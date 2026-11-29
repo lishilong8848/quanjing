@@ -1,3 +1,8 @@
+jest.mock('./active-personnel-directory', () => ({
+  ...jest.requireActual('./active-personnel-directory'),
+  readCachedActivePersonnel: jest.fn(),
+}));
+
 jest.mock('../../common/feishu/bitable-direct-read', () => ({
   ...jest.requireActual('../../common/feishu/bitable-direct-read'),
   resolveBitableAppToken: jest.fn(),
@@ -25,6 +30,8 @@ import {
   type TrainingSourceKey,
 } from './training-dashboard.fields';
 import { TrainingDashboardService } from './training-dashboard.service';
+import { buildActivePersonnelDirectory, readCachedActivePersonnel } from './active-personnel-directory';
+import { buildParticipationRows } from '../../../client/src/pages/CampusTrainingDashboard/training-detail-model';
 import {
   readTrainingDashboardSourceSnapshot,
   writeTrainingDashboardSourceSnapshot,
@@ -160,6 +167,14 @@ describe('TrainingDashboardService', () => {
     jest.mocked(readLatestPersistedBitableRecords).mockResolvedValue(null);
     jest.mocked(readTrainingDashboardSourceSnapshot).mockResolvedValue(null);
     jest.mocked(writeTrainingDashboardSourceSnapshot).mockResolvedValue();
+    jest.mocked(readCachedActivePersonnel).mockResolvedValue(buildActivePersonnelDirectory({
+      fetchedAt: Date.now(), expiresAt: Date.now() + 60_000,
+      records: [
+        { record_id: 'recEngineerB', fields: { 姓名: '同名员工', 员工姓名: [{ id: 'ou_engineer', name: '同名员工' }], 岗位: '暖通工程师', '机楼/专业': 'B楼' } },
+        { record_id: 'recOperatorD', fields: { 姓名: '同名员工', 岗位: '运维值班员', '机楼/专业': 'D楼' } },
+        { record_id: 'recEngineerE', fields: { 姓名: 'E楼工程师', 体系岗位: '电气工程师', '机楼/专业': 'E楼' } },
+      ],
+    }));
     installLiveSources();
   });
 
@@ -340,91 +355,58 @@ describe('TrainingDashboardService', () => {
     expect(readLatestPersistedBitableRecords).not.toHaveBeenCalled();
   });
 
-  it('monthly patrol training reads only current-month active stats with dashboard percentages', async () => {
-    installLiveSources({
-      ...validSources(),
-      activeStats: [
-        sourceRecord('activeStats', {
-          年份: '2026',
-          月份: '09',
-          楼栋: 'A楼',
-          培训完成率: 1,
-          考核达标率: 1,
-        }),
-        sourceRecord('activeStats', {
-          年份: '2026',
-          月份: '09',
-          楼栋: 'B楼',
-          培训完成率: 0.75,
-          考核达标率: 0,
-        }),
-        sourceRecord('activeStats', {
-          年份: '2026',
-          月份: '09',
-          楼栋: 'D楼',
-          培训完成率: 0.583,
-          考核达标率: 0,
-        }),
-        sourceRecord('activeStats', {
-          年份: '2026',
-          月份: '08',
-          楼栋: 'E楼',
-          培训完成率: 0,
-          考核达标率: 0,
-        }),
-      ],
-    });
+  it('uses the same eligible detail rates for the patrol card and training dashboard', async () => {
+    const sources = validSources();
+    sources.activeStats = ['B楼', 'D楼', 'E楼'].map((楼栋) => sourceRecord('activeStats', {
+      年份: '2026', 月份: '09', 楼栋, 培训完成率: 1, 考核达标率: 1,
+    }));
+    const score = (楼栋: string, employee: string, 签到: boolean, 考试分数: number | null, month = '2026-09') =>
+      sourceRecord('activeScores', { '员工 （文本）': employee, 楼栋, 课程: '安全培训', 签到, 考试分数, '月份（计划）': month });
+    sources.activeScores = [
+      score('B楼', '普通员工甲', true, 95),
+      score('B楼', '普通员工乙', false, null),
+      score('B楼', '同名员工', true, 99),
+      score('D楼', '同名员工', false, null),
+      score('E楼', 'E楼工程师', true, 95),
+      score('B楼', '普通员工乙', true, 90, '2026-08'),
+    ];
+    sources.activePlans = [sourceRecord('activePlans', {
+      培训课程名称: '安全培训', 培训年份: '2026', 培训月份: '09', '楼栋/专业': 'B楼',
+      在岗员工培训对应人员: '普通员工甲、普通员工乙、同名员工、计划未登记',
+    })];
     const service = new TrainingDashboardService({ axiosRef: {} } as never);
+    installLiveSources({ ...sources, activeScores: [score('B楼', '普通员工甲', true, 95)] });
+    const cachedPage = buildParticipationRows(await service.refresh('2026-09'));
+    expect(cachedPage.find(row => row.building === 'B楼')?.attendance.rate).toBe(100);
 
-    const rows = await service.getMonthlyPatrolParticipation('2026-09');
+    installLiveSources(sources);
+    jest.mocked(fetchBitableRecords).mockClear();
+    const card = await service.getMonthlyPatrolParticipation('2026-09');
+    const tableCalls = jest.mocked(fetchBitableRecords).mock.calls;
+    expect(tableCalls.map(([, options]) => configForTableId(options.tableId).key)).toEqual(['activeStats', 'activeScores', 'activePlans']);
+    expect(tableCalls.every(([, options]) => options.forceRefresh && options.strict)).toBe(true);
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(1);
-    expect(jest.mocked(fetchBitableRecords).mock.calls[0][1]).toEqual(
-      expect.objectContaining({
-        tableId: getTrainingTableId(
-          TRAINING_TABLE_CONFIGS.find(({ key }) => key === 'activeStats')!,
-        ),
-        forceRefresh: true,
-        strict: true,
-      }),
-    );
-    expect(rows).toEqual([
-      expect.objectContaining({
-        building: 'A楼',
-        trainingCompletionRate: 100,
-        assessmentPassRate: 100,
-      }),
-      expect.objectContaining({
-        building: 'B楼',
-        trainingCompletionRate: 75,
-        assessmentPassRate: 0,
-      }),
-      expect.objectContaining({
-        building: 'D楼',
-        trainingCompletionRate: 58.3,
-        assessmentPassRate: 0,
-      }),
-    ]);
+    const page = buildParticipationRows(await service.getDashboard('2026-09'));
+    expect(card.map(({ building, trainingCompletionRate, assessmentPassRate }) => [building, trainingCompletionRate, assessmentPassRate]))
+      .toEqual([['B楼', 50, 50], ['D楼', 0, 0]]);
+    expect(page.filter(row => row.assessment.rate !== null)
+      .map(row => [row.building, row.attendance.rate, row.assessment.rate]))
+      .toEqual(card.map(row => [row.building, row.trainingCompletionRate, row.assessmentPassRate]));
+    expect(page.find(row => row.building === 'E楼')?.attendance.rate).toBeNull();
   });
 
-  it('does not substitute last month when current-month training stats are missing', async () => {
-    installLiveSources({
-      ...validSources(),
-      activeStats: [
-        sourceRecord('activeStats', {
-          年份: '2026',
-          月份: '08',
-          楼栋: 'B楼',
-          培训完成率: 0.75,
-          考核达标率: 0,
-        }),
-      ],
-    });
+  it('does not use last-month scores or summary percentages for an empty current month', async () => {
     const service = new TrainingDashboardService({ axiosRef: {} } as never);
+    await expect(service.getMonthlyPatrolParticipation('2026-09')).resolves.toEqual([]);
+  });
 
-    await expect(
-      service.getMonthlyPatrolParticipation('2026-09'),
-    ).rejects.toThrow('月度培训统计缺少 2026-09 楼栋数据');
+  it('does not publish percentages when the personnel directory cannot be verified', async () => {
+    jest.mocked(readCachedActivePersonnel).mockRejectedValue(new Error('unavailable'));
+    const service = new TrainingDashboardService({ axiosRef: {} } as never);
+    await expect(service.getMonthlyPatrolParticipation('2026-07')).rejects.toThrow('人员岗位数据暂不可用');
+    const dashboard = await service.refresh('2026-07');
+    expect(dashboard.details.participationRolesUnavailable).toBe(true);
+    expect(buildParticipationRows(dashboard).every(row => row.attendance.rate === null && row.assessment.rate === null)).toBe(true);
   });
 
   it('projects the current legacy final-score field from the new-hire score table', () => {

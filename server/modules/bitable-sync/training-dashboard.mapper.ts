@@ -6,6 +6,7 @@ import type {
 } from '../../../shared/campus-training-dashboard.interface';
 import type { BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { mapTrainingDashboardDetails } from './training-dashboard.details';
+import type { ActivePersonnelDirectoryEntry } from './active-personnel-directory';
 import { TRAINING_ACTIVE_EMPLOYEE_TEXT_FIELD } from './training-dashboard.fields';
 
 export interface TrainingDashboardSources {
@@ -126,6 +127,7 @@ export function mapCampusTrainingDashboard(
   requestedMonth: string | undefined,
   syncedAt: string,
   passScore = DEFAULT_TRAINING_PASS_SCORE,
+  personnel: readonly ActivePersonnelDirectoryEntry[] = [],
 ): CampusTrainingDashboardResponse {
   sources = {
     ...sources,
@@ -239,6 +241,7 @@ export function mapCampusTrainingDashboard(
     summary,
     newHire.plans,
     passScore,
+    personnel,
   );
 
   return {

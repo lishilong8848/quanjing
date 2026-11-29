@@ -65,6 +65,7 @@ const STATUS_LABELS: Record<CrossRectificationStatus, string> = {
   pending: '待整改',
   unresolved: '未解决',
   verification: '待验收',
+  unknown: '待核对',
 };
 
 function toneForTag(tag: string): BadgeTone {
@@ -306,7 +307,7 @@ function CrossRectificationChart({
                     <LabelList
                       dataKey="rate"
                       position="top"
-                      formatter={(value) => `${value}%`}
+                      formatter={(value) => value == null ? '' : `${value}%`}
                       fill="#ea580c"
                       fontSize={11}
                       fontWeight={700}
@@ -436,13 +437,9 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                       <strong>
                         {query.trim()
                           ? '未找到匹配的历史遗留问题'
-                          : '暂无历史遗留未解决问题'}
+                          : '暂无已核对的历史遗留未解决问题'}
                       </strong>
-                      <span>
-                        {query.trim()
-                          ? '请尝试调整搜索关键词'
-                          : '历史问题均已完成整改闭环'}
-                      </span>
+                      {query.trim() && <span>请尝试调整搜索关键词</span>}
                     </div>
                   </TableCell>
                 </TableRow>

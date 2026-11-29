@@ -1,3 +1,4 @@
+import { readApprovalLedger } from '../approval-ledger-io';
 import { ServiceUnavailableException } from '@nestjs/common';
 import {
   closeSync,
@@ -167,6 +168,20 @@ export class PersonnelProfileNotificationStore {
       if (!valid(state)) throw unavailable();
       this.persisted = true;
       return state;
+    } catch {
+      throw unavailable();
+    }
+  }
+  async getForCardReview(requestId: string) {
+    try {
+      ordinary(this.filePath);
+      const raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024);
+      if (raw === undefined && !this.persisted) return undefined;
+      if (raw === undefined) throw unavailable();
+      this.persisted = true;
+      const state: NotificationState = JSON.parse(raw);
+      if (!valid(state)) throw unavailable();
+      return state.jobs[requestId];
     } catch {
       throw unavailable();
     }

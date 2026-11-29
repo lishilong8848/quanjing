@@ -2,6 +2,7 @@ import {leavePlanHash} from './leave-future-manager-handover';
 import { createHash } from 'node:crypto';
 import {
   BadRequestException,
+  HttpException,
   Inject,
   Injectable,
   Logger,
@@ -28,9 +29,13 @@ import {
 } from '../../../shared/leave-request-impact';
 import {
   buildLeaveApprovalCard,
+  buildLeaveApprovalValidationCard,
   buildLeaveProgressCard,
   buildLeaveRejectionPromptCard,
   buildLeaveSubstituteAdjustmentCard,
+  buildLeaveSubstitutePageCard,
+  readLeaveSubstitutePageViewKey,
+  buildLeaveSubstitutionNavigationRetryCard,
   buildLeaveSubstituteAdjustmentTerminalCard,
   buildLeaveSubstituteChangeNotificationCard,
   buildLeaveTerminalCard,
@@ -39,6 +44,7 @@ import {
 import { LeaveWorkflowGateway } from './leave-workflow.gateway';
 import { LeaveWorkflowDetailGateway } from './leave-workflow.detail-gateway';
 import { originalPostSignature, requiredOriginalPostGroups } from './leave-two-level-substitution';
+import { advanceLeaveSubstitutePage } from './leave-substitute-page';
 import { LeaveSubstituteOvertimeService } from './leave-substitute-overtime.service';
 import {
   buildLeaveShiftCandidateSets,
@@ -68,6 +74,7 @@ import type {
   LeaveShiftCandidateSet,
   LeaveShiftSubstituteAssignment,
   LeaveSubstituteCandidate,
+  LeaveSubstitutePageNavigation,
 } from './leave-workflow.types';
 
 const MAX_TASKS_PER_RUN = 25;
@@ -112,6 +119,7 @@ export interface LeaveApprovalActionAcceptanceInput {
   actorName?: string;
   action: 'approve' | 'reject';
   messageId: string;
+  pageViewKey?: string;
   substituteRequired?: boolean;
   substitutePersonRecordId?: string;
   shiftSelections?: LeaveShiftAssignmentSelection[];
@@ -125,11 +133,13 @@ export interface LeaveSubstituteUpdateAcceptanceInput {
   actorOpenId: string;
   actorName?: string;
   messageId: string;
+  pageViewKey?: string;
   substitutePersonRecordId?: string;
   shiftSelections?: LeaveShiftAssignmentSelection[];
+  pagedSubstitution?: true;
 }
 
-export interface LeaveCardViewInput {
+export interface LeaveCardViewInput extends LeaveSubstitutePageNavigation {
   recordId: string;
   stageKey: 'supervisor' | 'manager';
   stageVersion: number;
@@ -140,17 +150,18 @@ export interface LeaveCardViewInput {
   view:
     | 'rejection'
     | 'approval'
+    | 'substitute_page'
     | 'substitute_review'
     | 'substitute_required'
     | 'substitute_not_required';
 }
 
-export interface LeaveAdjustmentViewInput {
+export interface LeaveAdjustmentViewInput extends LeaveSubstitutePageNavigation {
   recordId: string;
   actorOpenId: string;
   messageId: string;
   expectedRevision: number;
-  view: 'review' | 'selection';
+  view: 'review' | 'selection' | 'substitute_page';
   shiftSelections?: LeaveShiftAssignmentSelection[];
 }
 
@@ -166,6 +177,9 @@ export interface LeaveWorkflowRecoveryResult {
 export class LeaveWorkflowService {
   private readonly logger = new Logger(LeaveWorkflowService.name);
   private readonly substituteSyncRuns = new Map<string, Promise<void>>();
+  private readonly substitutePageUpdates = new Map<string, Promise<void>>();
+  private readonly substitutePageViews = new Map<string, { key?: string; expiresAt: number }>();
+  private readonly adjustmentPageCandidates = new Map<string, { expiresAt: number; candidates: Promise<LeaveShiftCandidateSet[]> }>();
   private taskWakeHandler: (() => void) | null = null;
 
   constructor(
@@ -350,7 +364,8 @@ export class LeaveWorkflowService {
 
   async acceptApprovalAction(
     input: LeaveApprovalActionAcceptanceInput,
-  ): Promise<{ claimed: boolean; card: Record<string, unknown> }> {
+    options?: { deferSubstituteValidation: boolean },
+  ): Promise<{ claimed: boolean; card: Record<string, unknown>; validationPending?: 'own' | 'other' }> {
     const startedAt = Date.now();
     this.assertEnabled();
     if (!this.canActorContinue(input.actorOpenId)) {
@@ -359,8 +374,10 @@ export class LeaveWorkflowService {
       const application = await this.requireApplication(input.recordId);
       return { claimed: false, card: this.stageActionCard(application, previous, input.stageKey, input.stageVersion) };
     }
+    if (input.pageViewKey) this.assertCurrentSubstitutePage(input.messageId, input.pageViewKey);
     let shiftAssignments: LeaveShiftSubstituteAssignment[] | undefined;
-    if (input.action === 'approve') {
+    const pendingSelections = options?.deferSubstituteValidation && input.action === 'approve' ? input.shiftSelections || [] : undefined;
+    if (input.action === 'approve' && !pendingSelections) {
       const current = await this.requireApplication(input.recordId);
       const stage = current.currentStage;
       if (stage?.key === input.stageKey && stage.version === input.stageVersion && current.status === `${stage.key}_pending`) {
@@ -389,20 +406,38 @@ export class LeaveWorkflowService {
       shiftAssignments,
     };
     const commitStartedAt = Date.now();
-    const result = typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
-      ? await this.store.claimStageAction(actionInput,new Date(),(application,actorOpenId)=>{
-        if(!this.canActorContinue(actorOpenId)||!application.currentStage)return false;
-        const discipline=application.approvalPlan?.discipline,specialty=discipline?({electrical:'电气',hvac:'暖通',weak_current:'弱电',fire:'消防'} as const)[discipline]:undefined;
-        const members=application.currentStage.key==='manager'&&application.approvalPlan?.approvalClass==='manager'?null:this.accessConfiguration!.currentDutyRoutePeople(application.currentStage.key==='manager'?'leave_manager':'leave_supervisor',{building:application.snapshot.building,...(specialty?{specialty}:{})});
-        return members===null||members.some(person=>person.openId===actorOpenId);
-      })
-      : await this.store.claimStageAction(actionInput);
-    const card = this.stageActionCard(result.entry, result.action, input.stageKey, input.stageVersion);
+    const authorizer = typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
+      ? (application: LeaveWorkflowApplicationEntry, actorOpenId: string) => this.canConfirmStage(application, actorOpenId)
+      : undefined;
+    const result = pendingSelections
+      ? await this.store.claimStageAction(actionInput, new Date(), authorizer, pendingSelections)
+      : authorizer
+        ? await this.store.claimStageAction(actionInput, new Date(), authorizer)
+        : await this.store.claimStageAction(actionInput);
+    const card = result.validationPending
+      ? buildLeaveApprovalValidationCard(toCardContext(result.entry, input.stageKey, input.stageVersion))
+      : this.stageActionCard(result.entry, result.action, input.stageKey, input.stageVersion);
     const finishedAt = Date.now();
     const timing = `请休假受理耗时 record=${result.entry.recordId} prepareMs=${Math.max(0, commitStartedAt - startedAt)} commitMs=${Math.max(0, finishedAt - commitStartedAt)} totalMs=${Math.max(0, finishedAt - startedAt)} claimed=${result.accepted}`;
     if (finishedAt - startedAt >= 1000) this.logger.warn(timing);
     else this.logger.log(timing);
+    if (result.validationPending) {
+      if (result.accepted) this.taskWakeHandler?.();
+      return { claimed: result.accepted, card, validationPending: result.validationPending };
+    }
     return { claimed: result.accepted, card };
+  }
+
+  private canConfirmStage(application: LeaveWorkflowApplicationEntry, actorOpenId: string): boolean {
+    if (!this.canActorContinue(actorOpenId) || !application.currentStage) return false;
+    const resolver = this.accessConfiguration?.currentDutyRoutePeople;
+    if (!resolver || (application.currentStage.key === 'manager' && application.approvalPlan?.approvalClass === 'manager')) return true;
+    const discipline = application.approvalPlan?.discipline;
+    const specialty = discipline ? ({ electrical: '电气', hvac: '暖通', weak_current: '弱电', fire: '消防' } as const)[discipline] : undefined;
+    const members = resolver.call(this.accessConfiguration, application.currentStage.key === 'manager' ? 'leave_manager' : 'leave_supervisor', {
+      building: application.snapshot.building, ...(specialty ? { specialty } : {}),
+    });
+    return members === null || members.some(person => person.openId === actorOpenId);
   }
 
   private stageActionCard(
@@ -433,10 +468,11 @@ export class LeaveWorkflowService {
   async patchApprovalCardView(input: LeaveCardViewInput, card: Record<string, unknown>): Promise<void> {
     if (!input.messageId) throw new BadRequestException('缺少审批卡片消息');
     const before = await this.approvalCardViewState(input);
-    await this.gateway.patchInteractiveCard(input.messageId, before.terminalCard || card);
+    await this.patchTrackedSubstitutePage(input.messageId, before.terminalCard || card);
+    if (before.terminalCard) return;
     const after = await this.approvalCardViewState(input);
-    if (!before.terminalCard && after.terminalCard) {
-      await this.gateway.patchInteractiveCard(input.messageId, after.terminalCard);
+    if (after.terminalCard) {
+      await this.patchTrackedSubstitutePage(input.messageId, after.terminalCard);
     }
   }
 
@@ -455,7 +491,7 @@ export class LeaveWorkflowService {
     if (input.messageId && !deliveredStageMatches) throw new BadRequestException('审批消息与卡片阶段不匹配');
     const stage = application.currentStage;
     if (stage?.key === input.stageKey && stage.version === input.stageVersion &&
-      stage.approverOpenIds.includes(input.actorOpenId) && application.status === `${stage.key}_pending`) {
+      stage.approverOpenIds.includes(input.actorOpenId) && application.status === `${stage.key}_pending` && this.canConfirmStage(application, input.actorOpenId)) {
       return { application };
     }
     // 旧卡只允许恢复其已投递阶段的只读状态，不能借旧消息打开其他阶段。
@@ -496,30 +532,88 @@ export class LeaveWorkflowService {
   private async requireAdjustmentView(input: LeaveAdjustmentViewInput): Promise<LeaveWorkflowApplicationEntry> {
     this.assertEnabled();
     const application = await this.requireApplication(input.recordId);
-    if (!this.canActorContinue(input.actorOpenId) || application.status !== 'approved' || (application.snapshot.assignmentRevision || 0) !== input.expectedRevision || !this.currentAdjustmentApprovers(application).some((person) => person.openId === input.actorOpenId) || !application.substituteAdjustmentCards.some((delivery) => delivery.recipientOpenId === input.actorOpenId && delivery.messageId === input.messageId && delivery.businessKey.includes(`:${input.expectedRevision}:`) && !application.terminalCardMessageIds.includes(delivery.messageId))) throw new BadRequestException('该替班调整卡片已失效或无处理权限');
+    this.assertCurrentAdjustmentCard(application, input);
     return application;
+  }
+
+  private assertCurrentAdjustmentCard(application: LeaveWorkflowApplicationEntry, input: Pick<LeaveAdjustmentViewInput, 'actorOpenId' | 'expectedRevision' | 'messageId'>): void {
+    if (!this.isCurrentAdjustmentCard(application, input)) throw new BadRequestException('该替班调整卡片已失效或无处理权限');
+  }
+
+  private isCurrentAdjustmentCard(application: LeaveWorkflowApplicationEntry, input: Pick<LeaveAdjustmentViewInput, 'actorOpenId' | 'expectedRevision' | 'messageId'>): boolean {
+    return application.status === 'approved' &&
+      (application.snapshot.assignmentRevision ?? application.snapshot.substituteRevision ?? 0) === input.expectedRevision &&
+      this.canAdjustSubstitute(application, input.actorOpenId) &&
+      application.substituteAdjustmentCards.some(delivery => delivery.recipientOpenId === input.actorOpenId &&
+        delivery.messageId === input.messageId && delivery.businessKey.includes(`:substitute-adjustment:${input.expectedRevision}:`) &&
+        !application.terminalCardMessageIds.includes(delivery.messageId));
+  }
+
+  private canAdjustSubstitute(application: LeaveWorkflowApplicationEntry, actorOpenId: string): boolean {
+    return this.canActorContinue(actorOpenId) &&
+      this.currentAdjustmentApprovers(application).some(person => person.openId === actorOpenId);
   }
 
   async assertSubstituteAdjustmentNoChange(input: Omit<LeaveAdjustmentViewInput, 'view' | 'shiftSelections'>): Promise<void> {
     await this.requireAdjustmentView({ ...input, view: 'selection' });
   }
 
-  async renderSubstituteAdjustmentCardView(input: LeaveAdjustmentViewInput): Promise<Record<string, unknown>> {
-    const application = await this.requireAdjustmentView(input);
-    const candidateSets = await this.refreshCandidateSets(application);
+  private async renderSubstituteAdjustmentSelection(input: LeaveAdjustmentViewInput, application: LeaveWorkflowApplicationEntry): Promise<Record<string, unknown>> {
+    if (input.view === 'substitute_page') {
+      return this.renderSubstitutePage(application, toCardContext(application, 'manager', 1), input, input.expectedRevision);
+    }
+    const candidateSets = await this.loadAdjustmentPageCandidates(application, input.expectedRevision);
     return buildLeaveSubstituteAdjustmentCard({ ...toCardContext(application, 'manager', 1), candidateSets, ...(input.view === 'review' ? { substitutionReview: this.prepareSubstitutionReview(application, input.shiftSelections || [], candidateSets) } : {}) }, input.expectedRevision, true);
+  }
+
+  private loadAdjustmentPageCandidates(application: LeaveWorkflowApplicationEntry, revision: number): Promise<LeaveShiftCandidateSet[]> {
+    const key = `${application.recordId}:${revision}`;
+    const cached = this.adjustmentPageCandidates.get(key);
+    if (cached && cached.expiresAt > Date.now()) return cached.candidates;
+    if (this.adjustmentPageCandidates.size >= 32) {
+      const oldest = this.adjustmentPageCandidates.keys().next().value;
+      if (oldest !== undefined) this.adjustmentPageCandidates.delete(oldest);
+    }
+    const candidates = this.refreshCandidateSets(application).catch(error => {
+      if (this.adjustmentPageCandidates.get(key)?.candidates === candidates) this.adjustmentPageCandidates.delete(key);
+      throw error;
+    });
+    this.adjustmentPageCandidates.set(key, { candidates, expiresAt: Date.now() + 2 * 60_000 });
+    return candidates;
+  }
+
+  async prepareSubstituteAdjustmentNavigation(input: LeaveAdjustmentViewInput): Promise<() => Promise<void>> {
+    const application = await this.requireAdjustmentView(input);
+    if (input.view === 'substitute_page') {
+      this.assertCurrentSubstitutePage(input.messageId, input.pageViewKey);
+      return () => this.updateSubstitutePage(input.messageId, input.pageViewKey, async () => {
+        const card = await this.renderSubstituteAdjustmentSelection(input, application);
+        await this.patchSubstituteAdjustmentCardView(input, card);
+      });
+    }
+    const selections = input.shiftSelections || [];
+    if (input.view === 'review') this.assertNavigationShiftKeys(application, selections, false);
+    return async () => {
+      const card = await this.renderSubstituteAdjustmentSelection(input, application).catch(() => (
+        buildLeaveSubstitutionNavigationRetryCard(toCardContext(application, 'manager', 1), selections, input.expectedRevision)
+      ));
+      await this.patchSubstituteAdjustmentCardView(input, card);
+    };
   }
 
   async patchSubstituteAdjustmentCardView(input: LeaveAdjustmentViewInput, card: Record<string, unknown>): Promise<void> {
     await this.requireAdjustmentView(input);
-    await this.gateway.patchInteractiveCard(input.messageId, card);
+    await this.patchTrackedSubstitutePage(input.messageId, card);
     const after = await this.requireApplication(input.recordId);
-    if (after.status !== 'approved' || (after.snapshot.assignmentRevision || 0) !== input.expectedRevision) await this.gateway.patchInteractiveCard(input.messageId, buildLeaveSubstituteAdjustmentTerminalCard(toCardContext(after, 'manager', 1), after.snapshot.substituteUpdatedByName || '审批人'));
+    if (after.status !== 'approved' || (after.snapshot.assignmentRevision || 0) !== input.expectedRevision) await this.patchTrackedSubstitutePage(input.messageId, buildLeaveSubstituteAdjustmentTerminalCard(toCardContext(after, 'manager', 1), after.snapshot.substituteUpdatedByName || '审批人'));
   }
 
   async acceptSubstituteUpdateAction(
     input: LeaveSubstituteUpdateAcceptanceInput,
-  ): Promise<{ claimed: boolean; card: Record<string, unknown> }> {
+  ): Promise<
+    { claimed: boolean; card: Record<string, unknown>; validationPending?: undefined } |
+    { claimed: boolean; validationPending: 'own' | 'other' }
+  > {
     this.assertEnabled();
     if (!this.canActorContinue(input.actorOpenId)) {
       const previous = await this.store.getSubstituteUpdate(input.recordId, input.expectedRevision + 1);
@@ -527,28 +621,30 @@ export class LeaveWorkflowService {
       const application = await this.requireApplication(input.recordId);
       return { claimed: false, card: buildLeaveSubstituteAdjustmentTerminalCard(toCardContext(application, 'manager', 1), previous.actorName || '审批人') };
     }
-    const current = await this.requireApplication(input.recordId);
+    if (input.pageViewKey) this.assertCurrentSubstitutePage(input.messageId, input.pageViewKey);
     let shiftAssignments: LeaveShiftSubstituteAssignment[] | undefined;
-    if ((current.snapshot.shiftGroups || []).length) {
-      const candidateSets = hasCompleteCandidateSets(current.snapshot)
-        ? current.snapshot.candidateSets || []
-        : await this.refreshCandidateSets(current);
-      shiftAssignments = this.resolveSubmittedShiftAssignments(
-        current,
-        input.shiftSelections || [],
-        candidateSets,
-        input.actorOpenId,
-        input.actorName || '',
-        true,
-      );
+    if (!input.pagedSubstitution) {
+      const current = await this.requireApplication(input.recordId);
+      if (current.snapshot.shiftGroups?.length) {
+        const candidateSets = hasCompleteCandidateSets(current.snapshot)
+          ? current.snapshot.candidateSets || []
+          : await this.refreshCandidateSets(current);
+        shiftAssignments = this.resolveSubmittedShiftAssignments(
+          current, input.shiftSelections || [], candidateSets, input.actorOpenId, input.actorName || '', true,
+        );
+      }
     }
-    const updateInput = {
-      ...input,
-      shiftAssignments,
-    };
-    const result = typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
-      ? await this.store.claimSubstituteUpdate(updateInput, new Date(), (application, actorOpenId) => this.currentAdjustmentApprovers(application).some(person => person.openId === actorOpenId))
-      : await this.store.claimSubstituteUpdate(updateInput);
+    const updateInput = { ...input, shiftAssignments };
+    const authorize = (application: LeaveWorkflowApplicationEntry, actorOpenId: string) => this.canAdjustSubstitute(application, actorOpenId);
+    const result = input.pagedSubstitution
+      ? await this.store.claimSubstituteUpdate(updateInput, new Date(), authorize, { selections: input.shiftSelections || [] })
+      : typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
+        ? await this.store.claimSubstituteUpdate(updateInput, new Date(), authorize)
+        : await this.store.claimSubstituteUpdate(updateInput);
+    if (result.validationPending) {
+      if (result.accepted) this.taskWakeHandler?.();
+      return { claimed: result.accepted, validationPending: result.validationPending };
+    }
     const application = result.entry;
     if (result.reason === 'invalid_actor') return { claimed: false, card: buildLeaveTerminalCard({ ...toCardContext(application, 'manager', 1), outcome: 'rerouted', actorName: '岗位交接', message: '岗位权限已更新，请使用现任人员的新卡片办理' }) };
     return {
@@ -565,11 +661,21 @@ export class LeaveWorkflowService {
   ): Promise<Record<string, unknown>> {
     const { application, terminalCard } = await this.approvalCardViewState(input);
     if (terminalCard) return terminalCard;
+    return this.renderCurrentApprovalCardView(input, application);
+  }
+
+  private async renderCurrentApprovalCardView(input: LeaveCardViewInput, application: LeaveWorkflowApplicationEntry): Promise<Record<string, unknown>> {
     const context = toCardContext(
       application,
       input.stageKey,
       input.stageVersion,
     );
+    if (input.view === 'substitute_page') {
+      if (!input.messageId || (!context.substituteRequired && !context.substituteDecisionRequired)) {
+        throw new BadRequestException('该请休假阶段没有可编辑的替班安排');
+      }
+      return this.renderSubstitutePage(application, context, input);
+    }
     if (input.view === 'substitute_review') {
       if (!input.messageId) throw new BadRequestException('缺少审批卡片消息');
       const candidateSets = hasCompleteCandidateSets(application.snapshot) &&
@@ -596,6 +702,108 @@ export class LeaveWorkflowService {
           ? { substituteRequiredChoice: false }
           : {}),
     });
+  }
+
+  async prepareApprovalCardNavigation(input: LeaveCardViewInput): Promise<() => Promise<void>> {
+    const { application, terminalCard } = await this.approvalCardViewState(input);
+    if (terminalCard) return () => this.patchApprovalCardView(input, terminalCard);
+    if (input.view === 'substitute_page') {
+      const messageId = input.messageId;
+      if (!messageId) throw new BadRequestException('缺少审批卡片消息');
+      this.assertCurrentSubstitutePage(messageId, input.pageViewKey);
+      return () => this.updateSubstitutePage(messageId, input.pageViewKey, async () => {
+        // Reuse the authorised receipt's candidate snapshot for rendering. PATCH still rechecks the live stage.
+        const card = await this.renderCurrentApprovalCardView(input, application);
+        await this.patchApprovalCardView(input, card);
+      });
+    }
+    const selections = input.shiftSelections || [];
+    this.assertNavigationShiftKeys(application, selections, true);
+    return async () => {
+      const card = await this.renderCurrentApprovalCardView(input, application).catch(() => (
+        buildLeaveSubstitutionNavigationRetryCard(toCardContext(application, input.stageKey, input.stageVersion), selections)
+      ));
+      await this.patchApprovalCardView(input, card);
+    };
+  }
+
+  private async renderSubstitutePage(
+    application: LeaveWorkflowApplicationEntry,
+    context: LeaveCardContext,
+    input: LeaveSubstitutePageNavigation,
+    expectedRevision?: number,
+  ): Promise<Record<string, unknown>> {
+    const candidateSets = expectedRevision !== undefined
+      ? await this.loadAdjustmentPageCandidates(application, expectedRevision)
+      : hasCompleteCandidateSets(application.snapshot) &&
+      application.snapshot.candidateSets!.every(set => Array.isArray(set.twoLevelCandidates))
+      ? application.snapshot.candidateSets!
+      : await this.refreshCandidateSets(application);
+    const groups = context.shiftGroups || [];
+    try {
+      const state = advanceLeaveSubstitutePage(groups, candidateSets, input);
+      return buildLeaveSubstitutePageCard({ ...context, candidateSets }, state, expectedRevision);
+    } catch (error) {
+      if (!input.pageCommand || !(error instanceof BadRequestException)) throw error;
+      const state = advanceLeaveSubstitutePage(groups, candidateSets, { pageState: input.pageState });
+      return buildLeaveSubstitutePageCard({ ...context, candidateSets, submissionError: error.message }, state, expectedRevision);
+    }
+  }
+
+  private isCurrentSubstitutePage(messageId: string, key: string | undefined): boolean {
+    const current = this.substitutePageViews.get(messageId);
+    return !current || current.expiresAt <= Date.now() || current.key === key;
+  }
+
+  private assertCurrentSubstitutePage(messageId: string, key: string | undefined): void {
+    if (!this.isCurrentSubstitutePage(messageId, key)) {
+      throw new BadRequestException('替班卡片已更新，请在当前页操作');
+    }
+  }
+
+  private async patchTrackedSubstitutePage(messageId: string, card: Record<string, unknown>): Promise<void> {
+    try {
+      await this.gateway.patchInteractiveCard(messageId, card);
+    } catch (error) {
+      // After an uncertain PATCH either view may be visible, so let the next valid callback recover it.
+      this.substitutePageViews.delete(messageId);
+      throw error;
+    }
+    const key = readLeaveSubstitutePageViewKey(card);
+    if (!key && !this.substitutePageViews.has(messageId)) return;
+    this.substitutePageViews.delete(messageId);
+    if (this.substitutePageViews.size >= 512) {
+      const oldest = this.substitutePageViews.keys().next().value;
+      if (oldest !== undefined) this.substitutePageViews.delete(oldest);
+    }
+    this.substitutePageViews.set(messageId, { key, expiresAt: Date.now() + 60 * 60_000 });
+  }
+
+  private async updateSubstitutePage(messageId: string, key: string | undefined, update: () => Promise<void>): Promise<void> {
+    const previous = this.substitutePageUpdates.get(messageId);
+    const pending = (previous?.catch(() => undefined) || Promise.resolve()).then(async () => {
+      if (this.isCurrentSubstitutePage(messageId, key)) await update();
+    });
+    this.substitutePageUpdates.set(messageId, pending);
+    try {
+      await pending;
+    } finally {
+      if (this.substitutePageUpdates.get(messageId) === pending) this.substitutePageUpdates.delete(messageId);
+    }
+  }
+
+  private assertNavigationShiftKeys(application: LeaveWorkflowApplicationEntry, selections: LeaveShiftAssignmentSelection[], requireEveryShift: boolean): void {
+    const keys = new Set((application.snapshot.shiftGroups || []).map(group => group.shiftKey));
+    const submitted = new Set(selections.map(row => row.shiftKey));
+    if (!submitted.size || submitted.size !== selections.length || [...submitted].some(key => !keys.has(key))) {
+      throw new BadRequestException('替班核对包含无效或重复班次');
+    }
+    if (requireEveryShift) {
+      for (const selection of application.snapshot.shiftAssignments || []) {
+        if (selection.substitutePersonRecordId) submitted.add(selection.shiftKey);
+      }
+      if ([...keys].some(key => !submitted.has(key))) throw new BadRequestException('请为每个班次选择替班人员');
+    }
   }
 
   private buildCurrentApprovalPlan(input: LeaveApprovalRoutingInput): LeaveApprovalPlan {
@@ -651,7 +859,7 @@ export class LeaveWorkflowService {
         processed += 1;
       } catch (error) {
         failed += 1;
-        if (task.kind !== 'sync_leave_shift_details' && task.kind !== 'verify_future_manager_handover' && task.kind !== 'sync_stage_action_cards') {
+        if (task.kind !== 'sync_leave_shift_details' && task.kind !== 'verify_future_manager_handover' && task.kind !== 'sync_stage_action_cards' && task.kind !== 'validate_stage_approval') {
           await this.recordTaskFailure(task, error, timestamp);
         }
         await this.store.rescheduleTask(
@@ -694,6 +902,10 @@ export class LeaveWorkflowService {
       case 'apply_stage_action':
         await this.applyStageAction(task, now);
         return;
+      case 'validate_stage_approval':
+        if (task.payload.validationType === 'substitute_update') await this.validateSubstituteUpdate(task);
+        else await this.validateStageApproval(task);
+        return;
       case 'sync_stage_action_cards':
         await this.syncStageActionCards(task, now);
         return;
@@ -732,6 +944,84 @@ export class LeaveWorkflowService {
       default:
         throw new BadRequestException('未知的请休假工作流后台任务');
     }
+  }
+
+  private async validateStageApproval(task: LeaveWorkflowTaskEntry): Promise<void> {
+    const input = task.payload as unknown as LeaveApprovalActionAcceptanceInput;
+    if (input.recordId !== task.recordId || input.action !== 'approve' || !input.messageId ||
+        (input.stageKey !== 'supervisor' && input.stageKey !== 'manager') || !Number.isSafeInteger(input.stageVersion) || input.stageVersion < 1 || !Array.isArray(input.shiftSelections)) {
+      throw new BadRequestException('请休假待核验审批任务无效');
+    }
+    let failure = typeof task.payload.validationFailure === 'string' ? task.payload.validationFailure : '';
+    if (!failure) {
+      try {
+        const result = await this.acceptApprovalAction(input);
+        if (result.claimed || await this.store.getStageAction(input.recordId, input.stageKey, input.stageVersion)) return;
+        failure = '审批权限或阶段已变化，请查看最新审批卡片。';
+      } catch (error) {
+        const status = error instanceof HttpException ? error.getStatus() : 0;
+        if (status === 503 && error instanceof Error && error.message === '当前排班已变化，请刷新请假申请后重新审批') failure = `${error.message}。`;
+        else if ([400, 403, 404, 409].includes(status)) failure = '替班安排未通过核验，请重新选择后提交。';
+        else if (task.attempts >= 3) failure = '暂时无法完成替班核验，请稍后重新提交。';
+        else throw error;
+      }
+      await this.store.recordValidationFailure(task.key, task.claimToken, failure);
+    }
+    const view = { ...input, view: 'approval' as const };
+    const application = await this.requireApplication(input.recordId);
+    const stage = application.currentStage;
+    if (!this.canActorContinue(input.actorOpenId) || stage?.key === input.stageKey && stage.version === input.stageVersion &&
+        (!stage.approverOpenIds.includes(input.actorOpenId) || !this.canConfirmStage(application, input.actorOpenId))) {
+      await this.gateway.patchInteractiveCard(input.messageId, this.stageActionCard(application,
+        await this.store.getStageAction(input.recordId, input.stageKey, input.stageVersion), input.stageKey, input.stageVersion));
+      return;
+    }
+    const context = { ...toCardContext(application, input.stageKey, input.stageVersion), submissionError: failure };
+    const draft = new Map<string, LeaveShiftAssignmentSelection>();
+    for (const { shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature } of context.shiftAssignments || []) {
+      draft.set(shiftKey, { shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature });
+    }
+    for (const selection of input.shiftSelections || []) draft.set(selection.shiftKey, selection);
+    const card = input.shiftSelections?.length
+      ? buildLeaveSubstitutePageCard(context, { step: 'summary', shiftIndex: 0, candidatePage: 0, draft: [...draft.values()] })
+      : buildLeaveApprovalCard(context);
+    await this.patchApprovalCardView(view, card);
+  }
+
+  private async validateSubstituteUpdate(task: LeaveWorkflowTaskEntry): Promise<void> {
+    const input = task.payload as unknown as LeaveSubstituteUpdateAcceptanceInput;
+    const selections = input.shiftSelections;
+    if (input.recordId !== task.recordId || !input.messageId || !Number.isSafeInteger(input.expectedRevision) ||
+        input.expectedRevision < 0 || !Array.isArray(selections) || !selections.length) {
+      throw new BadRequestException('待核验的替班调整任务无效');
+    }
+    const application = await this.requireApplication(input.recordId);
+    if (!this.isCurrentAdjustmentCard(application, input)) return;
+    let failure = typeof task.payload.validationFailure === 'string' ? task.payload.validationFailure : '';
+    if (!failure) {
+      try {
+        const candidateSets = await this.refreshCandidateSets(application, selections);
+        const shiftAssignments = this.resolveSubmittedShiftAssignments(
+          application, selections, candidateSets, input.actorOpenId, input.actorName || '', true,
+        );
+        await this.store.claimSubstituteUpdate({ ...input, shiftAssignments }, new Date(),
+          (current, actorOpenId) => this.canAdjustSubstitute(current, actorOpenId), { task });
+        return;
+      } catch (error) {
+        const status = error instanceof HttpException ? error.getStatus() : 0;
+        if ([400, 403, 404, 409].includes(status) ||
+          status === 503 && error instanceof Error && error.message === '当前排班已变化，请刷新请假申请后重新审批') {
+          failure = '替班调整未通过核验，请重新选择后提交。';
+        } else if (task.attempts >= 3) failure = '暂时无法完成替班核验，请稍后重新提交。';
+        else throw error;
+      }
+      if (!await this.store.recordValidationFailure(task.key, task.claimToken, failure)) return;
+    }
+    const current = await this.requireApplication(input.recordId);
+    if (!this.isCurrentAdjustmentCard(current, input)) return;
+    const context = { ...toCardContext(current, 'manager', 1), submissionError: failure };
+    const card = buildLeaveSubstitutionNavigationRetryCard(context, selections, input.expectedRevision);
+    await this.patchSubstituteAdjustmentCardView({ ...input, view: 'selection' }, card);
   }
 
   private async syncPersonnelHandover(task: LeaveWorkflowTaskEntry, now: Date): Promise<void> {
@@ -1523,15 +1813,15 @@ export class LeaveWorkflowService {
       },
       now,
     );
+    await this.enqueueLeaveShiftDetailSync(
+      application.recordId,
+      application.snapshot,
+    );
     await this.enqueueApprovedLeaveScheduleSync(
       application.recordId,
       application.snapshot.assignmentRevision ??
         application.snapshot.substituteRevision ??
         0,
-    );
-    await this.enqueueLeaveShiftDetailSync(
-      application.recordId,
-      application.snapshot,
     );
     await this.store.enqueueTask({
       businessKey: `leave:${application.recordId}:result:approved`,
@@ -1577,7 +1867,13 @@ export class LeaveWorkflowService {
       return;
     }
     const assignments = application.snapshot.shiftAssignments || [];
-    const history = typeof this.store.getOriginalPostBackfillHistory === 'function' ? await this.store.getOriginalPostBackfillHistory(application.recordId) : [];
+    const history = typeof this.store.getScheduleAssignmentHistory === 'function'
+      ? await this.store.getScheduleAssignmentHistory(application.recordId)
+      : [];
+    const affectedScheduleIds = [...new Set([
+      ...(application.snapshot.shiftGroups || []).flatMap((group) => group.scheduleRecordIds),
+      ...assignments.flatMap((row) => row.scheduleRecordIds),
+    ])];
     const activeIds = new Set(assignments.flatMap((row) => [...row.scheduleRecordIds, ...(row.originalPostBackfills || []).flatMap((backup) => backup.group.scheduleRecordIds)]));
     const releasedOriginalPosts = [...new Map(history.flatMap((row) => (row.originalPostBackfills || []).flatMap((backup) => {
       const scheduleRecordIds = backup.group.scheduleRecordIds.filter((id) => !activeIds.has(id));
@@ -1598,6 +1894,16 @@ export class LeaveWorkflowService {
         applicantName: application.snapshot.applicantName,
         startAt: application.snapshot.startAt,
         endAt: application.snapshot.endAt,
+        ...(affectedScheduleIds.length ? { request: {
+          recordId: application.recordId,
+          scheduleRecordIds: affectedScheduleIds,
+          isBusinessTravel: application.snapshot.leaveType === '差旅',
+          revision,
+          previousAssignments: history.map((row) => ({
+            scheduleRecordIds: row.scheduleRecordIds,
+            substituteName: row.substituteName,
+          })),
+        } } : {}),
         ...(releasedOriginalPosts.length ? { releasedOriginalPosts } : {}),
         ...(application.snapshot.substituteName
           ? { substituteName: application.snapshot.substituteName }

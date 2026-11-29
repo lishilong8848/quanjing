@@ -1,4 +1,4 @@
-jest.mock('../../server/common/feishu-card-copy/transport', () => ({ isReadonlyCopyCallback: () => false, observeCardCallbackResult: jest.fn().mockResolvedValue(undefined) }));
+jest.mock('../../server/common/feishu-card-copy/transport', () => ({ ...jest.requireActual('../../server/common/feishu-card-copy/transport'), isReadonlyCopyCallback: () => false, observeCardCallbackResult: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../../server/common/hotfix-runtime-activation', () => ({ ...jest.requireActual('../../server/common/hotfix-runtime-activation'), currentHotfixActivation: () => ({ isAcceptingNewWork: () => true }) }));
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';

@@ -36,9 +36,11 @@ export function deriveTools(
   today: string,
 ) {
   const keyword = search.trim().toLocaleLowerCase();
-  const tools = snapshot.tools.filter(
+  const scopedTools = building
+    ? snapshot.tools.filter((tool) => tool.building === building)
+    : snapshot.tools;
+  const tools = scopedTools.filter(
     (t) =>
-      (!building || t.building === building) &&
       (!keyword ||
         [t.name, t.model, t.code, t.place]
           .join(' ')
@@ -46,14 +48,15 @@ export function deriveTools(
           .includes(keyword)),
   );
   const ids = new Set(tools.map((t) => t.id));
+  const scopedIds = building ? new Set(scopedTools.map((tool) => tool.id)) : null;
   const flows = snapshot.flows.filter(
     (f) =>
-      (!building ||
+      (!scopedIds ||
         f.building === building ||
-        f.toolIds.some((id) => ids.has(id))) &&
+        f.toolIds.some((id) => scopedIds.has(id))) &&
       (!keyword ||
         f.toolIds.some((id) => ids.has(id)) ||
-        [f.name, f.code, f.reason]
+        [f.name, f.code, f.reason, f.recordType, f.status]
           .join(' ')
           .toLocaleLowerCase()
           .includes(keyword)),
@@ -149,16 +152,27 @@ export function deriveToolsMonth(
         ) || a.id.localeCompare(b.id),
     );
   const relatedIds = new Set(flows.flatMap((flow) => flow.toolIds));
-  const maintenance = visible.tools.filter(
+  const visibleIds = new Set(visible.tools.map((tool) => tool.id));
+  const linkedMatches =
+    search.trim() && relatedIds.size
+      ? snapshot.tools.filter(
+          (tool) =>
+            relatedIds.has(tool.id) &&
+            !visibleIds.has(tool.id) &&
+            (!building || tool.building === building),
+        )
+      : [];
+  const monthTools = [...visible.tools, ...linkedMatches];
+  const maintenance = monthTools.filter(
     (tool) => !tool.scrapStatus && inMonth(tool.maintenanceDue),
   );
-  const inspection = visible.tools.filter(
+  const inspection = monthTools.filter(
     (tool) => !tool.scrapStatus && inMonth(tool.inspectionDue),
   );
   const dueIds = new Set(
     [...maintenance, ...inspection].map((tool) => tool.id),
   );
-  const total = visible.concerns.filter(
+  const total = [...visible.concerns, ...linkedMatches].filter(
     (tool) =>
       relatedIds.has(tool.id) ||
       dueIds.has(tool.id) ||

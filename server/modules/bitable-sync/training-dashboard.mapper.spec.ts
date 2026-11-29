@@ -32,6 +32,39 @@ function emptySources(
 }
 
 describe('training-dashboard.mapper', () => {
+  it('includes the twelve assigned courses with no score row in the 38 out of 50 example', () => {
+    const people = Array.from({ length: 5 }, (_, i) => ({ id: `ou-training-${i}`, name: `学员${i}` }));
+    const courses = Array.from({ length: 10 }, (_, i) => `课程${i + 1}`);
+    const plan = (course: string, fields: Record<string, unknown> = {}) => record({
+      培训课程名称: course, 培训年份: '2026', 培训月份: '07', '楼栋/专业': 'A楼',
+      '培训状态（此格为系统修改）': '待开展', 在岗员工培训对应人员: people,
+      '在岗员工培训对应人员（公式）': people.map(({ name }) => name),
+      ...fields,
+    });
+    const activeScores = people.flatMap((person, i) =>
+      courses.slice(0, i === 4 ? 10 : 7).map((course) => record({
+        楼栋: 'A楼', '月份（计划）': '2026-07', 课程: course,
+        '员工 （文本）': person.name, 签到: true, 考试分数: 90,
+      })));
+    const activePlans = [
+      ...courses.map((course) => plan(course)),
+      plan('取消课程', { '培训状态（此格为系统修改）': '已取消' }),
+      plan('历史课程', { 培训月份: '06' }),
+    ];
+    const dashboard = mapCampusTrainingDashboard(
+      emptySources({ activePlans, activeScores }), '2026-07', '2026-07-18T03:00:00.000Z',
+    );
+    const roster = dashboard.details.participants;
+    expect(roster).toHaveLength(5);
+    expect(roster.map((person) => person.totalCourses)).toEqual([10, 10, 10, 10, 10]);
+    const rows = roster.flatMap((person) => person.assessments);
+    expect(rows).toHaveLength(50);
+    expect(rows.filter((row) => row.signedIn === true)).toHaveLength(38);
+    expect(rows.filter((row) => row.status === 'passed')).toHaveLength(38);
+    expect(rows.filter((row) => row.plannedOnly)).toHaveLength(12);
+    expect(rows.filter((row) => row.plannedOnly).every((row) => row.signedIn === false && row.score === null)).toBe(true);
+  });
+
   describe('active employee text field compatibility', () => {
     const textField = '员工 （文本）';
     const score = (fields: Record<string, unknown>) =>
@@ -539,6 +572,183 @@ describe('training-dashboard.mapper', () => {
       'ou-second-signed-participant',
     );
     expect(JSON.stringify(result)).not.toContain('ou-absent-participant');
+  });
+
+  it('advances planned training attendance for each confirmed signup before course completion', () => {
+    const employeeA = { id: 'employee-a', name: '员工甲' };
+    const employeeB = { id: 'employee-b', name: '员工乙' };
+    const employeeC = { id: 'employee-c', name: '员工丙' };
+    const plan = (course: string, fields: Record<string, unknown> = {}) =>
+      record({
+        培训课程名称: course,
+        培训年份: '2026',
+        培训月份: '07',
+        '楼栋/专业': 'A楼',
+        '培训状态（此格为系统修改）': '待开展',
+        ...fields,
+      });
+    const score = (name: string, course: string, fields: Record<string, unknown> = {}) =>
+      record({
+        '员工 （文本）': [{ type: 'text', text: name }],
+        课程: course,
+        楼栋: 'A楼',
+        '月份（计划）': '2026-07',
+        签到: true,
+        ...fields,
+      });
+    const activePlans = [
+      plan('应急管理', {
+        在岗员工培训对应人员: [employeeA, employeeB],
+        '在岗员工培训对应人员（公式）': ['员工甲', '员工乙'],
+        实际参与培训人: [employeeB],
+      }),
+      plan('应急管理', { 在岗员工培训对应人员: [employeeB, employeeC] }),
+      plan('应急管理', {
+        '培训状态（此格为系统修改）': '已取消',
+        在岗员工培训对应人员: ['临时员工'],
+      }),
+      plan('消防操作', { 在岗员工培训对应人员: [employeeA] }),
+      plan('待补名单课程'),
+      plan('历史课程', { 培训月份: '06', 在岗员工培训对应人员: [employeeA] }),
+      plan('应急管理', { '楼栋/专业': 'B楼', 在岗员工培训对应人员: [employeeA] }),
+      plan('待补名单课程', { '楼栋/专业': 'C楼' }),
+    ];
+    const activeScores = [
+      score('员工甲', '应急管理'),
+      score('员工甲', '应急管理'),
+      score('员工乙', '应急管理', { 签到: false, 考试分数: 99 }),
+      score('临时员工', '应急管理'),
+      score('员工甲', '消防操作', { '月份（计划）': '2026-06' }),
+      score('员工甲', '待补名单课程', { 楼栋: 'C楼' }),
+      score('员工甲', '', { 楼栋: 'D楼' }),
+    ];
+    const readAttendance = (scores: TrainingDashboardSources['activeScores']) =>
+      mapCampusTrainingDashboard(
+        emptySources({ activePlans, activeScores: scores }),
+        '2026-07',
+        '2026-07-18T03:00:00.000Z',
+      ).details.attendanceProgress;
+
+    expect(readAttendance(activeScores)).toEqual([
+      { building: 'A楼', signedIn: 1, expected: 4, coursesWithoutRoster: 1 },
+      { building: 'B楼', signedIn: 0, expected: 1, coursesWithoutRoster: 0 },
+      { building: 'C楼', signedIn: 0, expected: 0, coursesWithoutRoster: 1 },
+    ]);
+    expect(readAttendance([...activeScores, score('员工甲', '消防操作')])?.[0]).toEqual({
+      building: 'A楼',
+      signedIn: 2,
+      expected: 4,
+      coursesWithoutRoster: 1,
+    });
+  });
+
+  it('matches stable identities without giving ambiguous or conflicting names extra signups', () => {
+    const people = [
+      { id: 'first-id', name: '同名员工' },
+      { id: 'second-id', name: '同名员工' },
+    ];
+    const activePlans = [
+      ['应急管理', [...people, '同名员工']],
+      ['消防操作', [people[0]]],
+      ['安全管理', ['同名员工']],
+    ].map(([course, roster]) =>
+      record({
+        培训课程名称: course,
+        培训年份: '2026',
+        培训月份: '07',
+        '楼栋/专业': 'A楼',
+        在岗员工培训对应人员: roster,
+      }),
+    );
+    const activeScores = [
+      ['应急管理', '同名员工'],
+      ['应急管理', people[1]],
+      ['消防操作', people[1]],
+      ['安全管理', people[0]],
+      ['安全管理', people[1]],
+    ].map(([course, employee]) =>
+      record({
+        员工: employee,
+        课程: course,
+        楼栋: 'A楼',
+        '月份（计划）': '2026-07',
+        签到: true,
+        考试分数: 95,
+      }),
+    );
+    const result = mapCampusTrainingDashboard(
+      emptySources({ activePlans, activeScores }),
+      '2026-07',
+      '2026-07-18T03:00:00.000Z',
+    );
+    expect(result.details.attendanceProgress).toEqual([
+      { building: 'A楼', signedIn: 1, expected: 4, coursesWithoutRoster: 0 },
+    ]);
+    expect(result.details.assessmentProgress).toEqual([
+      { building: 'A楼', passed: 1, failed: 0, pending: 0, absent: 3, coursesWithoutRoster: 0 },
+    ]);
+    expect(JSON.stringify(result.details.attendanceProgress)).not.toContain('second-id');
+  });
+
+  it('keeps every required assessment in the denominator, including missing score rows', () => {
+    const roster = ['甲', '乙', '丙', '丁', '戊', '己'].map((name, index) => ({
+      name, id: `roster-${index}`,
+    }));
+    const plan = (course: string, people: unknown, status = '待开展') =>
+      record({
+        培训课程名称: course,
+        培训年份: '2026',
+        培训月份: '07',
+        '楼栋/专业': 'A楼',
+        在岗员工培训对应人员: people,
+        '培训状态（此格为系统修改）': status,
+      });
+    const score = (
+      person: unknown,
+      course: string,
+      points: number | null,
+      signedIn = true,
+    ) => record({
+      员工: person, 课程: course, 楼栋: 'A楼', '月份（计划）': '2026-07',
+      签到: signedIn, 考试分数: points,
+    });
+    const result = mapCampusTrainingDashboard(
+      emptySources({
+        activePlans: [
+          plan('主课', roster),
+          plan('主课', ['甲', '乙']),
+          plan('取消课程', ['甲'], '已取消'),
+          plan('免考课程', ['甲'], '无需考核'),
+          plan('待补名单课程', []),
+        ],
+        activeScores: [
+          score(roster[0], '主课', 88),
+          score('甲', '主课', 88),
+          score(roster[1], '主课', null),
+          score(roster[2], '主课', 99, false),
+          score(roster[3], '主课', 0),
+          record({
+            员工: roster[5], 课程: '主课', 楼栋: 'A楼', '月份（计划）': '2026-07',
+            考试分数: 100,
+          }),
+          score({ id: 'visitor', name: '旁听' }, '主课', 100),
+          score('甲', '取消课程', 100),
+          score('甲', '免考课程', 100),
+          score('甲', '待补名单课程', null, false),
+          record({
+            员工: '乙', 课程: '成绩独有', 楼栋: 'B楼', '月份（计划）': '2026-07',
+            签到: true, 考试分数: 100,
+          }),
+        ],
+      }),
+      '2026-07',
+      '2026-07-18T03:00:00.000Z',
+    );
+
+    expect(result.details.assessmentProgress).toEqual([
+      { building: 'A楼', passed: 1, failed: 1, pending: 2, absent: 3, coursesWithoutRoster: 1 },
+      { building: 'B楼', passed: 1, failed: 0, pending: 0, absent: 0, coursesWithoutRoster: 1 },
+    ]);
   });
 
   it('reconciles monthly completion at the same building-by-course grain', () => {

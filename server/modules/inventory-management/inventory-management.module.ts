@@ -7,6 +7,7 @@ import { PurchaseInventoryModule } from '../purchase-inventory/purchase-inventor
 import { InventoryManagementController } from './inventory-management.controller';
 import { InventoryStocktakeController } from './inventory-stocktake.controller';
 import { InventoryStocktakeService } from './inventory-stocktake.service';
+import { InventoryStocktakePhotoService } from './inventory-stocktake-photo.service';
 import { InventoryStocktakeSource } from './inventory-stocktake.source';
 import { InventoryStocktakeStore } from './inventory-stocktake.store';
 import { InventoryStocktakeGenerationService } from './inventory-stocktake-generation.service';
@@ -19,6 +20,10 @@ import { InventoryInboundTaskLedgerStore } from './inventory-inbound-task-ledger
 import { InventoryInboundTaskService } from './inventory-inbound-task.service';
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { InventoryMovementCommandService } from './inventory-movement-command.service';
+import { InventoryBorrowService } from './inventory-borrow.service';
+import { InventoryBorrowReturnService } from './inventory-borrow-return.service';
+import { InventoryBorrowStore } from './inventory-borrow.store';
+import { InventoryBorrowNoticeService } from './inventory-borrow-notice.service';
 import { InventoryMovementDeletionService } from './inventory-movement-deletion.service';
 import { InventoryMovementDeletionTaskLedgerStore } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
@@ -46,6 +51,7 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
   controllers: [InventoryManagementController, InventoryStocktakeController, InventoryLedgerDeletionController],
   providers: [
     InventoryStocktakeService,
+    InventoryStocktakePhotoService,
     InventoryStocktakeSource,
     InventoryStocktakeStore,
     InventoryStocktakeGenerationService,
@@ -63,6 +69,10 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     InventoryInboundTaskService,
     InventoryInboundPhotoService,
     InventoryMovementCommandService,
+    InventoryBorrowStore,
+    InventoryBorrowService,
+    InventoryBorrowReturnService,
+    InventoryBorrowNoticeService,
     InventoryMovementDeletionTaskLedgerStore,
     InventoryMovementOperationCoordinator,
     InventoryMovementDeletionService,

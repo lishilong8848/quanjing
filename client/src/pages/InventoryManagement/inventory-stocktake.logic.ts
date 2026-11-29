@@ -11,6 +11,39 @@ import type {
   WarehouseBuilding,
 } from '@shared/inventory-management.interface';
 import { stocktakeWarehouse as sharedStocktakeWarehouse } from '@shared/inventory-stocktake-warehouse';
+
+export function stocktakeSheetIdentity(sheet: StocktakeSheet | null) {
+  return sheet && JSON.stringify([sheet.scope || 'sample', sheet.month, sheet.building, sheet.seed, sheet.createdAt]);
+}
+
+/** Photo uploads append independently of the stocktake line revision. */
+export function retainStocktakePhotos(line: StocktakeLine, previous?: StocktakeLine): StocktakeLine {
+  if (!previous?.photos?.length || previous.inventory.recordId !== line.inventory.recordId ||
+      previous.inventory.building !== line.inventory.building || previous.inventory.specialty !== line.inventory.specialty) return line;
+  const knownIds = new Set(line.photos?.map(photo => photo.id));
+  const missing = previous.photos.filter(photo => !knownIds.has(photo.id));
+  return missing.length ? { ...line, photos: [...(line.photos || []), ...missing] } : line;
+}
+
+export function reconcileStocktakeSheet(loaded: StocktakeSheet | null, cached?: StocktakeSheet | null) {
+  if (!loaded || !cached || stocktakeSheetIdentity(loaded) !== stocktakeSheetIdentity(cached)) return loaded;
+  if (loaded.scope === 'review') return cached.version > loaded.version ? cached : loaded;
+  const byId = new Map(cached.lines.map(line => [line.inventory.recordId, line]));
+  const useCachedVersion = cached.version > loaded.version && cached.lines.length === loaded.lines.length &&
+    loaded.lines.every(line => {
+      const prior = byId.get(line.inventory.recordId);
+      return prior && prior.inventory.building === line.inventory.building && prior.inventory.specialty === line.inventory.specialty;
+    });
+  // The server response determines visible membership even if a local write is newer.
+  const lines = loaded.lines.map(line => {
+    const previous = byId.get(line.inventory.recordId);
+    if (previous && useCachedVersion && previous.version >= line.version)
+      return retainStocktakePhotos(previous, line);
+    return retainStocktakePhotos(line, previous);
+  });
+  return { ...(useCachedVersion ? cached : loaded), lines };
+}
+
 export function confirmedStocktakeBulkDraftIds(
   lines: StocktakeLine[],
   submittedIds: string[],

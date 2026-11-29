@@ -57,6 +57,7 @@ function crossRecord(recordId: string): BitableRecordItem {
   return {
     record_id: recordId,
     fields: {
+      年度: '2026',
       月份: '6',
       楼栋: '南通A楼',
       类型: '其他',
@@ -557,12 +558,12 @@ describe('RiskInspectionService', () => {
     const service = new RiskInspectionService(httpService);
 
     const result = await service.getCrossDashboard({
-      month: '6月',
+      month: '2026-06',
       refresh: '0',
     });
 
     expect(result.sourceStatus).toBe('fresh');
-    expect(result.selectedMonth).toBe('6月');
+    expect(result.selectedMonth).toBe('2026年6月');
     expect(mockedResolve).toHaveBeenCalledWith(httpService, {
       appToken: 'E8bybwfd6a3kAKsBPmCc2WA0nch',
       wikiToken: '',

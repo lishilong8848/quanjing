@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import type { InventoryInboundTaskStatusResponse, PurchaseInboundConfirmRequest } from '../../shared/inventory-management.interface';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS } from '../../shared/inventory-movement-metadata';
 import { fetchBitableRecords } from '../../server/common/feishu/bitable-direct-read';
 import { InventoryInboundTaskLedgerStore } from '../../server/modules/inventory-management/inventory-inbound-task-ledger.store';
 import { InventoryInboundTaskService } from '../../server/modules/inventory-management/inventory-inbound-task.service';
@@ -63,7 +64,11 @@ describe('purchase inbound re-entry after a confirmed deletion', () => {
       tryGetRecord: jest.fn(async (_app: string, table: string, id: string) => structuredClone(read(table, id))),
       createRecord: jest.fn(async (_app: string, table: string, fields: Row['fields']) => {
         const id = `${table}-${++nextRecord}`;
-        rows[table].push({ record_id: id, fields: structuredClone(fields) });
+        const stored = structuredClone(fields);
+        if (table === TABLES.inventory && stored.存放位置 === 'A-01') {
+          stored.库内外 = { value: [{ text: '库内' }] };
+        }
+        rows[table].push({ record_id: id, fields: stored });
         return id;
       }),
       updateRecord: jest.fn(async (_app: string, table: string, id: string, fields: Row['fields']) => {
@@ -79,7 +84,13 @@ describe('purchase inbound re-entry after a confirmed deletion', () => {
       getFieldSchemas: jest.fn(async (_app: string, table: string) => {
         const fields: Record<string, number> = table === TABLES.purchase
           ? { 物品类别码: 1, 实际采购数量: 2, 是否已入库: 7, 采购流程: 3, 程序采购状态: 1 }
-          : table === TABLES.inventory ? { 存放位置: 3 } : {};
+          : table === TABLES.inventory ? {
+              存放位置: 3, 物品类别号: 1, 一级分类: 3, 二级分类: 3, 名称: 3,
+              '规格型号、设备序列号': 3, 品牌: 3, 计数单位: 3, '所属专业/设备/所持人': 3, 最小库存量: 2,
+            } : table === TABLES.inbound ? {
+              物品类别号: 1,
+              ...Object.fromEntries(INVENTORY_MOVEMENT_ITEM_FIELDS.map(field => [field, field === '库内外' ? 4 : 3])),
+            } : {};
         return Object.entries(fields).map(([fieldName, type]) => ({ fieldName, type, writable: true }));
       }),
     };
@@ -104,14 +115,26 @@ describe('purchase inbound re-entry after a confirmed deletion', () => {
         newItem: { primaryCategory: '设备', secondaryCategory: '传感器 A2', name: '测试传感器',
           specification: 'S-100', location: 'A-01', locationRecordId: 'location-1' } };
       const prepared = await purchase.prepareCategory(preparation, ADMIN);
+      expect(rows[TABLES.catalog]).toHaveLength(0);
+      expect(rows[TABLES.inventory]).toHaveLength(1);
+      expect(rows[TABLES.inbound]).toHaveLength(0);
+      expect(rows[TABLES.inventory][0]).toMatchObject({ record_id: prepared.catalogRecordId, fields: {
+        物品类别号: prepared.sku, 名称: '测试传感器', 一级分类: '设备', 二级分类: '传感器 A2', 存放位置: 'A-01',
+      } });
+      expect(JSON.parse(String(rows[TABLES.inventory][0].fields.采购入库准备参数)).status).toBe('prepared');
       const original: PurchaseInboundConfirmRequest = { ...preparation, mode: 'new',
         preparedCatalogRecordId: prepared.catalogRecordId, generatedSku: prepared.sku };
       const originalTask = await inbound.acceptPurchase(original, ADMIN, FINGERPRINT);
       const first = await waitForTask(inbound, originalTask.taskId);
       expect(first.task).toMatchObject({ status: 'completed', result: { success: true } });
       const oldRecord = rows[TABLES.inbound][0].record_id;
-      expect(rows[TABLES.inbound][0].fields.入库数量).toBe(5);
+      const inboundMaterial = {
+        物品类别号: prepared.sku, 一级分类: '设备', 二级分类: '传感器 A2', 名称: '测试传感器',
+        '规格型号、设备序列号': 'S-100', 库内外: ['库内'],
+      };
+      expect(rows[TABLES.inbound][0].fields).toMatchObject({ ...inboundMaterial, 入库数量: 5 });
       expect(execution.fields.是否已入库).toBe(true);
+      expect(JSON.parse(String(rows[TABLES.inventory][0].fields.采购入库准备参数)).status).toBe('committed');
 
       const remove = await deletion.accept({ clientMutationId: 'purchase-reentry-delete', movementType: 'inbound', recordId: oldRecord }, ADMIN, FINGERPRINT);
       await until(async () => (await deletionLedger.findByTaskId(remove.taskId))?.task.status === 'completed');
@@ -140,8 +163,8 @@ describe('purchase inbound re-entry after a confirmed deletion', () => {
       expect(second.task).toMatchObject({ status: 'completed', result: { success: true, alreadyProcessed: false } });
       expect(rows[TABLES.inbound]).toHaveLength(1);
       expect(rows[TABLES.inbound][0].record_id).not.toBe(oldRecord);
-      expect(rows[TABLES.inbound][0].fields).toMatchObject({ 入库数量: 4, 入库来源: `采购:${EXECUTION_ID}` });
-      expect(rows[TABLES.catalog]).toHaveLength(1);
+      expect(rows[TABLES.inbound][0].fields).toMatchObject({ ...inboundMaterial, 入库数量: 4, 入库来源: `采购:${EXECUTION_ID}` });
+      expect(rows[TABLES.catalog]).toHaveLength(0);
       expect(rows[TABLES.inventory]).toHaveLength(1);
       expect(rows[TABLES.inventory][0].fields.初始化库存数量).toBe(0);
       expect(execution.fields).toMatchObject({ 是否已入库: true, 实际采购数量: 4, 采购流程: '采购完成（已入库）' });
@@ -159,6 +182,7 @@ describe('purchase inbound re-entry after a confirmed deletion', () => {
       expect((await waitForTask(inbound, existing.taskId)).task).toMatchObject({ status: 'completed' });
       expect(rows[TABLES.inbound]).toHaveLength(1);
       expect(rows[TABLES.inbound][0].record_id).not.toBe(secondRecord);
+      expect(rows[TABLES.inbound][0].fields).toMatchObject(inboundMaterial);
       expect(rows[TABLES.inventory]).toHaveLength(1);
     } finally {
       await Promise.all([deletion.onModuleDestroy(), inbound.onModuleDestroy()]);

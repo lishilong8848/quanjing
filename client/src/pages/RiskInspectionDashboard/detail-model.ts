@@ -2,6 +2,7 @@ import type {
   AliRiskIssue,
   CrossBuildingRectification,
   CrossInspectionIssue,
+  CrossIssueKind,
 } from '@shared/risk-inspection.interface';
 
 export interface RiskDetailField {
@@ -14,7 +15,10 @@ export interface RiskDetailPayload {
   title: string;
   description: string;
   fields: RiskDetailField[];
+  crossIssueToEdit?: CrossIssueEditTarget;
 }
+
+export interface CrossIssueEditTarget { kind: CrossIssueKind; id: string }
 
 export function createAliIssueDetail(
   issue: AliRiskIssue,
@@ -51,6 +55,7 @@ export function createCrossIssueDetail(
   return {
     title: '交叉互查问题详情',
     description: `问题编号：${issue.id}`,
+    ...(issue.canEdit && issue.sourceKind ? { crossIssueToEdit: { kind: issue.sourceKind, id: issue.id } } : {}),
     fields: [
       { label: '问题描述', value: valueOrDash(issue.description), wide: true },
       {
@@ -165,7 +170,7 @@ export function createCrossBuildingDetail(
         label: '已整改数量',
         value: item.completedCount.toLocaleString(),
       },
-      { label: '整改率', value: `${item.rate}%` },
+      { label: '整改率', value: item.rate === null ? '待核对' : `${item.rate}%` },
     ],
   };
 }
@@ -180,6 +185,7 @@ function statusLabel(status: CrossInspectionIssue['status']): string {
     pending: '待整改',
     unresolved: '未解决',
     verification: '待验收',
+    unknown: '待核对',
   };
   return labels[status];
 }

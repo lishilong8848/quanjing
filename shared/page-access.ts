@@ -2,6 +2,7 @@ import type { AccessRole } from './access-control.interface';
 
 export const PAGE_ACCESS_ROLES = ['guest', 'site_member', 'editor', 'admin', 'inventory_admin', 'building_admin', 'purchase_admin', 'purchase_applicant', 'duty_editor', 'supply_chain_admin', 'professional_admin', 'professional_engineer', 'construction_admin'] as const satisfies readonly AccessRole[];
 export type RolePageRules = Partial<Record<AccessRole, string[]>>;
+export const CROSS_INSPECTION_PAGE = '/risk-inspection-dashboard/cross';
 export const PAGE_ACCESS_CATALOG = [
   {
     "path": "/nantong-base",
@@ -56,6 +57,11 @@ export const PAGE_ACCESS_CATALOG = [
   {
     "path": "/risk-inspection-dashboard",
     "label": "风险排查",
+    "group": "safety"
+  },
+  {
+    "path": CROSS_INSPECTION_PAGE,
+    "label": "交叉互查互纠",
     "group": "safety"
   },
   {
@@ -169,6 +175,7 @@ const GUEST_PAGES = new Set([
   '/system-monthly-report',
 ]);
 const MONTHLY_SCHEDULE_PAGE = '/monthly-schedule';
+const SITE_MEMBER_PAGES = [MONTHLY_SCHEDULE_PAGE, '/today-operations-panorama', CROSS_INSPECTION_PAGE];
 const CONSTRUCTION_MANAGEMENT_PAGE = '/construction-management';
 const CONTRACT_MANAGEMENT_PAGE = '/contract-management';
 const INVENTORY_MANAGEMENT_PAGE = '/inventory-management';
@@ -177,7 +184,7 @@ const CAMPUS_OPERATIONS_DASHBOARD_PAGE = '/campus-operations-dashboard';
 export function defaultCanAccessPage(role: AccessRole, pathname: string): boolean {
   const normalizedPathname = normalizePagePath(pathname);
   if (normalizedPathname === RETIRED_EXHAUST_VALVE_PAGE || normalizedPathname.startsWith(RETIRED_EXHAUST_VALVE_PAGE + '/')) return false;
-  if (role === 'site_member') return ['/monthly-schedule', '/today-operations-panorama'].some(page => normalizePagePath(pathname) === page || normalizePagePath(pathname).startsWith(`${page}/`)) || defaultCanAccessPage('guest', pathname);
+  if (role === 'site_member') return SITE_MEMBER_PAGES.some(page => normalizedPathname === page || normalizedPathname.startsWith(`${page}/`)) || defaultCanAccessPage('guest', pathname);
   if (role === 'admin') return true;
   if (role === 'guest' && normalizedPathname.startsWith('/monthly-schedule/')) return false;
   if (role === 'guest' && ['/today-operations-panorama', '/monthly-operations', '/operations-kb', '/meeting-management', '/system-monthly-report', '/ali-monthly-report'].some(path => normalizedPathname === path || normalizedPathname.startsWith(`${path}/`))) return false;
@@ -241,7 +248,7 @@ export function defaultCanAccessPage(role: AccessRole, pathname: string): boolea
 
 
 export function effectivePagePaths(role: AccessRole, rules?: RolePageRules): string[] {
-  if (role === 'site_member' && rules?.site_member === undefined) return [...new Set([...effectivePagePaths('guest', rules), '/monthly-schedule', '/today-operations-panorama'])];
+  if (role === 'site_member' && rules?.site_member === undefined) return [...new Set([...effectivePagePaths('guest', rules), ...SITE_MEMBER_PAGES])];
   return role === 'admin' ? [...activePages] : (rules?.[role] ?? activePages.filter(path => defaultCanAccessPage(role, path))).filter(path => path !== RETIRED_EXHAUST_VALVE_PAGE);
 }
 export function validPersonalPagePaths(role: AccessRole, paths: unknown): paths is string[] {
@@ -302,6 +309,7 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/threshold-management(?:\/|$)/, ['/threshold-management'], false],
   [/^\/api\/risk-inspection\/monthly-alarm-overview(?:\/|$)/, ['/monthly-alarm-overview'], true],
   [/^\/api\/risk-inspection\/ali-monthly-quality(?:\/|$)/, ['/quality-assessment', '/risk-inspection-dashboard'], true],
+  [/^\/api\/risk-inspection\/cross(?:\/guides)?$/, [CROSS_INSPECTION_PAGE, '/risk-inspection-dashboard'], true],
   [/^\/api\/risk-inspection(?:\/|$)/, ['/risk-inspection-dashboard'], true],
   [/^\/api\/bitable\/campus-operations-dashboard$/, ['/campus-operations-dashboard'], true],
   [/^\/api\/bitable\/campus-(?:training|certificate)-dashboard$/, ['/training-certification-management'], true],

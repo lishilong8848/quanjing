@@ -81,7 +81,7 @@ function mountPicker(label = '物品申请人', selected: PurchaseApplicationApp
   expect(pickerNode).toBeDefined();
   const Component = pickerNode.type as (props: any) => ReactElement;
   mockSlots.length = 0; mockCursor = 0; mockEffects.clear(); mockEffectsEnabled = true;
-  const props = { label, required: true, value: selected, defaultToSelf, onChange: jest.fn((value: PurchaseApplicationApplicant | null) => { props.value = value; }) };
+  const props = { label, required: true, movementType: pickerNode.props.movementType, value: selected, defaultToSelf, onChange: jest.fn((value: PurchaseApplicationApplicant | null) => { props.value = value; }) };
   let tree: ReactElement;
   function draw() {
     let iterations = 0;
@@ -125,7 +125,7 @@ describe('inventory applicant picker recovery and request isolation', () => {
     expect(picker.text()).toContain('正在搜索'); expect(picker.text()).not.toContain('没有匹配');
     expect(searchInventoryApplicants).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(250); picker.draw();
-    expect(searchInventoryApplicants).toHaveBeenCalledWith({ query: '合成', limit: 20 });
+    expect(searchInventoryApplicants).toHaveBeenCalledWith({ query: '合成', limit: 20, type: 'borrow' });
     expect(searchPurchaseApplicationApplicants).not.toHaveBeenCalled();
     picker.click(applicant.name);
     expect(picker.onChange).toHaveBeenLastCalledWith(applicant); expect(picker.input().props.value).toBe(applicant.name);
@@ -167,7 +167,7 @@ describe('inventory applicant picker recovery and request isolation', () => {
     const picker = mountPicker(); picker.change('旧姓名'); await jest.advanceTimersByTimeAsync(250); picker.draw();
     expect(picker.text()).toContain('读取超时'); picker.change('新姓名'); expect(picker.text()).not.toContain('读取超时');
     await jest.advanceTimersByTimeAsync(250); picker.draw();
-    expect(searchInventoryApplicants).toHaveBeenLastCalledWith({ query: '新姓名', limit: 20 }); expect(picker.text()).toContain('新姓名');
+    expect(searchInventoryApplicants).toHaveBeenLastCalledWith({ query: '新姓名', limit: 20, type: 'borrow' }); expect(picker.text()).toContain('新姓名');
   });
 
   it('retains a restored selected applicant without searching and cancels a pending debounce on unmount', () => {
@@ -228,6 +228,28 @@ describe('inventory applicant picker recovery and request isolation', () => {
     const picker = mountPicker('物品申请人', null, true); picker.unmount(); const writes = mockStateWrites;
     self.resolve([person()]); await Promise.resolve(); await Promise.resolve();
     expect(picker.onChange).not.toHaveBeenCalled(); expect(mockStateWrites).toBe(writes);
+  });
+
+  it('keeps the source restricted while allowing transfer to another warehouse, and toggles the return date', () => {
+    mockPrincipal = { role: 'inventory_admin', purchaseBuilding: 'E楼', buildings: ['E楼'] };
+    const render = () => {
+      mockCursor = 0;
+      return nodes(InventoryMovementCreateDialog({ type: 'borrow', open: true, initialBuilding: 'E楼', onOpenChange: jest.fn(), onCreated: jest.fn() }));
+    };
+    let dialog = render();
+    const options = (label: string) => nodes(dialog.find(el => el.props['aria-label'] === label)?.props.children)
+      .filter(el => el.type === 'option').map(el => el.props.value);
+    expect(options('来源楼栋')).toEqual(['E楼']);
+    expect(options('去向楼栋')).toContain('D楼');
+    expect(options('去向楼栋')).not.toContain('E楼');
+    const expected = () => dialog.find(el => el.props.label === '预计归还时间');
+    expect(expected()?.props.required).toBe(true);
+    const choices = dialog.filter(el => el.type === 'input' && el.props.name === 'borrow-return');
+    expect(choices.map(el => el.props.checked)).toEqual([true, false]);
+    choices[1].props.onChange();
+    dialog = render();
+    expect(expected()).toBeUndefined();
+    expect(dialog.filter(el => el.type === 'input' && el.props.name === 'borrow-return').map(el => el.props.checked)).toEqual([false, true]);
   });
 
   it('enables self default only for a new outbound personal authenticated account, never shared, restored, borrow or operator', () => {

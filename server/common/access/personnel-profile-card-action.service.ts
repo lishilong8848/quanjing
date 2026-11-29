@@ -217,7 +217,7 @@ export class PersonnelProfileCardActionService {
       throw new ForbiddenException('管理员权限已变化');
     return principal;
   }
-  private original(
+  private async original(
     requestId: string,
     messageId: string,
     accountId: string,
@@ -225,7 +225,7 @@ export class PersonnelProfileCardActionService {
     appId: string,
     decision?: string,
   ) {
-    const job = this.deliveryStore!.read().jobs[requestId];
+    const job = await this.deliveryStore!.getForCardReview(requestId);
     const delivery = job?.deliveries.find(
       (d) =>
         d.messageId === messageId &&
@@ -243,13 +243,13 @@ export class PersonnelProfileCardActionService {
     )
       throw new ForbiddenException('卡片资料预览尚未完整，请在平台核对后审批');
   }
-  handle(payload: unknown) {
+  async handle(payload: unknown) {
     if (!this.active || !enabled() || !this.store || !this.deliveryStore)
       throw new ServiceUnavailableException('资料审批服务尚未就绪，请稍后重试');
     const action = parseProfileReviewCard(payload),
       appId = process.env.FEISHU_APP_ID?.trim() || '';
     const principal = this.principal(action.openId, appId);
-    this.original(
+    await this.original(
       action.requestId,
       action.messageId,
       principal.accountId!,
@@ -257,7 +257,7 @@ export class PersonnelProfileCardActionService {
       appId,
       action.decision,
     );
-    const state = this.changes.assertCardReview(principal, action.requestId);
+    const state = await this.changes.assertCardReview(principal, action.requestId);
     if (state.status !== 'pending') {
       this.notifications.wake();
       return {
@@ -281,7 +281,7 @@ export class PersonnelProfileCardActionService {
         action.reason || '',
       ]),
     );
-    this.store.update((s) => {
+    await this.store.update((s) => {
       const previous = s.tasks[id];
       const competing = Object.values(s.tasks).find(
         (t) =>
@@ -359,7 +359,7 @@ export class PersonnelProfileCardActionService {
       await this.store!.withTask(job.id, () => this.execute(job.id));
     }
   }
-  private syncOriginal(job: ProfileCardActionJob) {
+  private async syncOriginal(job: ProfileCardActionJob) {
     try {
       this.deliveryStore!.update((state) => {
         const delivery = state.jobs[job.requestId]?.deliveries.find(
@@ -378,7 +378,7 @@ export class PersonnelProfileCardActionService {
         delete delivery.syncedVersion;
         delivery.nextAttemptAt = 0;
       });
-      this.store!.update((state) => {
+      await this.store!.update((state) => {
         delete state.tasks[job.id].cardRefreshPending;
       });
       this.notifications.wake();
@@ -390,7 +390,7 @@ export class PersonnelProfileCardActionService {
     const job = this.store!.read().tasks[id];
     if (!job || !this.active) return;
     if (!['queued', 'running'].includes(job.status)) {
-      if (job.cardRefreshPending) this.syncOriginal(job);
+      if (job.cardRefreshPending) await this.syncOriginal(job);
       return;
     }
     const input = {
@@ -401,18 +401,18 @@ export class PersonnelProfileCardActionService {
       comment:
         job.decision === 'approve' ? '飞书卡片同意整单资料修改' : job.reason!,
     };
-    this.store!.update((state) => {
+    await this.store!.update((state) => {
       state.tasks[id].status = 'running';
       state.tasks[id].attempts++;
     });
     try {
       if (this.changes.hasCardReviewReceipt(job.actorAccountId, input)) {
-        this.store!.update((state) => {
+        await this.store!.update((state) => {
           state.tasks[id].status = 'completed';
           state.tasks[id].cardRefreshPending = true;
           delete state.tasks[id].error;
         });
-        this.syncOriginal(job);
+        await this.syncOriginal(job);
         return;
       }
       if (job.appId !== process.env.FEISHU_APP_ID?.trim())
@@ -423,7 +423,7 @@ export class PersonnelProfileCardActionService {
         principal.authorizationVersion !== job.actorVersion
       )
         throw new ForbiddenException('管理员权限已变化');
-      this.original(
+      await this.original(
         job.requestId,
         job.messageId,
         job.actorAccountId,
@@ -431,21 +431,21 @@ export class PersonnelProfileCardActionService {
         job.appId,
         job.decision,
       );
-      this.changes.assertCardReview(principal, job.requestId);
+      await this.changes.assertCardReview(principal, job.requestId);
       await this.changes.review(principal, input);
-      this.store!.update((s) => {
+      await this.store!.update((s) => {
         s.tasks[id].status = 'completed';
         s.tasks[id].cardRefreshPending = true;
         delete s.tasks[id].error;
       });
-      this.syncOriginal(job);
+      await this.syncOriginal(job);
     } catch (error) {
       const transient =
         !(error instanceof HttpException) ||
         error.getStatus() >= 500 ||
         error.getStatus() === 429;
       const attempts = this.store!.read().tasks[id].attempts;
-      this.store!.update((s) => {
+      await this.store!.update((s) => {
         const target = s.tasks[id];
         target.status = transient && attempts < 3 ? 'queued' : 'failed';
         if (target.status === 'failed') target.cardRefreshPending = true;
@@ -456,7 +456,7 @@ export class PersonnelProfileCardActionService {
             : '审核结果待核对，请在平台资料变更审批中查看';
       });
       if (!transient || attempts >= 3) {
-        this.syncOriginal(job);
+        await this.syncOriginal(job);
         await this.feedback.enqueueLateFailure(
           {
             operator: { open_id: job.operatorOpenId },

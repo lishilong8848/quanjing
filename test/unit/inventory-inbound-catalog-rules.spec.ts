@@ -10,10 +10,50 @@ import * as ts from 'typescript';
 import {
   buildInventoryCatalogFields,
   buildInventoryLedgerFields,
+  buildInventoryMovementMaterialFields,
+  buildInventoryNewLedgerFields,
   generateInventorySku,
+  isInventoryLedgerPreparationPending,
+  readInventoryLedgerSpecialty,
 } from '../../server/modules/inventory-management/inventory-inbound-catalog.rules';
 
 describe('inventory inbound catalog rules', () => {
+  it('copies only an unambiguous native label while preserving punctuation and exact option text', () => {
+    const fields = {
+      名称: { name: '部件A, B' },
+      计数单位: ['件', '件'],
+      '规格型号、设备序列号': 'A、B',
+      品牌: ' ',
+      库内外: { value: [{ text: '库内' }, { text: '库外' }] },
+    };
+    expect(buildInventoryMovementMaterialFields(fields)).toEqual({ 名称: '部件A, B', 计数单位: '件', '规格型号、设备序列号': 'A、B' });
+    expect(buildInventoryMovementMaterialFields(fields, '库外')).toHaveProperty('库内外', '库外');
+    expect(buildInventoryMovementMaterialFields(fields, '库外', 4)).toHaveProperty('库内外', ['库外']);
+    expect(buildInventoryMovementMaterialFields(fields, undefined, 4)).not.toHaveProperty('库内外');
+  });
+
+  it('writes native metadata including zero minimum stock and reserves only active preparation receipts', () => {
+    expect(buildInventoryNewLedgerFields({ building: 'A楼', sku: 'A2208', newItem: {
+      primaryCategory: '机房耗材', secondaryCategory: '耗材A2', name: '滤芯', specification: 'X1',
+      location: 'A-01', brand: '示例', unit: '件', minimumQuantity: 0, specialty: '电气',
+    } })).toEqual({
+      楼栋: 'A楼', 物品类别号: 'A2208', 一级分类: '机房耗材', 二级分类: '耗材A2', 名称: '滤芯',
+      '规格型号、设备序列号': 'X1', '存放位置（程序）': 'A-01', 入库存放位置: 'A-01', 初始化库存数量: 0,
+      品牌: '示例', 计数单位: '件', 最小库存量: 0, '所属专业/设备/所持人': '电气',
+    });
+    expect(isInventoryLedgerPreparationPending({ record_id: 'ledger-1', fields: {
+      入库创建标识: '采购:execution', 采购入库准备参数: [{ text: '{"version":1,' }, { text: '"status":"prepared"}' }],
+    } })).toBe(true);
+    expect(isInventoryLedgerPreparationPending({ record_id: 'ledger-1', fields: {
+      入库创建标识: '采购:execution', 采购入库准备参数: '{"version":1,"status":"committed"}',
+    } })).toBe(false);
+  });
+
+  it('uses the known native discipline, including historical 配电, and retains the safe legacy fallback', () => {
+    expect(readInventoryLedgerSpecialty({ record_id: 'ledger-1', fields: { '所属专业/设备/所持人': '配电/制造商', 专业: '暖通' } })).toBe('电气');
+    expect(readInventoryLedgerSpecialty({ record_id: 'ledger-2', fields: { '所属专业/设备/所持人': '制造商', 专业: '暖通' } })).toBe('暖通');
+  });
+
   it('starts an empty A2 secondary category at A2001', () => {
     expect(
       generateInventorySku({
@@ -400,6 +440,8 @@ describe('inventory inbound catalog rules', () => {
         moduleResolution: ts.ModuleResolutionKind.Node10,
         esModuleInterop: true,
         skipLibCheck: true,
+        baseUrl: '.',
+        paths: { '@server/*': ['server/*'], '@shared/*': ['shared/*'] },
         types: ['jest', 'node'],
       },
     });

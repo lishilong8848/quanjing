@@ -5,7 +5,9 @@ import type {
 import type { DailyOperationsPatrolReport } from './daily-operations-patrol.types';
 import { patrolCorrectionLines } from './daily-operations-patrol.card';
 import type { TrainingParticipation } from '../../../shared/campus-training-dashboard.interface';
+import { formatTrainingPercent } from '../../../shared/training-participation-progress';
 import { buildFollowUpEntryButton } from '../bitable-sync/today-operations-follow-up-card';
+import type { MonthEndProgress } from '../bitable-sync/month-end-progress.model';
 
 export interface AttendanceMorningBriefInput {
   reportDate: string;
@@ -13,6 +15,7 @@ export interface AttendanceMorningBriefInput {
   sections: AttendanceSummarySection[];
   patrol: DailyOperationsPatrolReport | null;
   trainingParticipation?: TrainingParticipation[];
+  monthEndProgress?: MonthEndProgress;
   archiveRecordCount?: number;
   scheduleUrl: string;
   dashboardUrl: string;
@@ -183,7 +186,7 @@ export function buildAttendanceMorningBrief(
                 `**月度培训进展 · ${plain(input.reportDate.slice(0, 7))}**`,
                 ...incomplete.map(
                   (item) =>
-                    `**${plain(item.building)}**　培训 ${formatTrainingRate(item.trainingCompletionRate)}%　考核 ${formatTrainingRate(item.assessmentPassRate!)}%`,
+                    `**${plain(item.building)}**　培训 ${trainingRateMarkdown(item.trainingCompletionRate)}　考核 ${trainingRateMarkdown(item.assessmentPassRate)}`,
                 ),
               ].join('\n'),
             },
@@ -240,6 +243,9 @@ export function buildAttendanceMorningBrief(
   };
   if (Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024)
     throw new Error('每日简报超过消息大小限制，未发送截断数据');
+  if (Number(input.reportDate.slice(8, 10)) >= 25 && input.monthEndProgress) {
+    addMonthEndProgress(card, input.reportDate.slice(0, 7), input.monthEndProgress);
+  }
   return card;
 }
 
@@ -248,6 +254,27 @@ type CardBlock = Extract<
   { tag: 'column_set' }
 >;
 type CardElements = CardBlock['columns'][0]['elements'];
+
+function addMonthEndProgress(card: AttendanceAnomalyCard, month: string, progress: MonthEndProgress): void {
+  const lines: string[] = [];
+  if (progress.risk.length) lines.push('**风险排查**', ...progress.risk.map(plain));
+  if (progress.drill.length) lines.push('**演练**', ...progress.drill.map(plain));
+  if (!lines.length) return;
+  const section = { tag: 'markdown' as const, content: [`**风险排查与演练推进 · ${month}**`, ...lines].join('\n') };
+  card.body.elements.splice(-1, 0, block([section], true));
+  if (Buffer.byteLength(JSON.stringify(card), 'utf8') <= 30 * 1024) return;
+
+  // A busy attendance day can leave little room. Keep the original details and buttons.
+  card.body.elements = card.body.elements.flatMap(element =>
+    element.tag === 'column_set' ? element.columns[0].elements : [element],
+  );
+  for (const element of card.body.elements) {
+    if (element.tag === 'markdown') element.content = element.content.replace(/<text_tag color="(?:blue|neutral)">(上班|下班)<\/text_tag>/g, '$1');
+  }
+  if (Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024) {
+    section.content = '风险排查与演练进度超出简报容量，请在「智航考核」查看。';
+  }
+}
 
 function block(elements: CardElements, shaded = false): CardBlock {
   return {
@@ -275,6 +302,6 @@ function plain(value: string): string {
     .slice(0, 300);
 }
 
-function formatTrainingRate(value: number): string {
-  return String(Number(value.toFixed(1)));
+function trainingRateMarkdown(value: number | null): string {
+  return formatTrainingPercent(value).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

@@ -31,6 +31,7 @@ const EXPECTED_ADMIN_PATHS = [
   '/organization',
   '/training-certification-management',
   '/construction-management',
+  '/risk-inspection-dashboard/cross',
   '/risk-inspection-dashboard',
   '/quality-assessment',
   '/monthly-alarm-overview',
@@ -53,6 +54,7 @@ const EXPECTED_ADMIN_PATHS = [
 const EXPECTED_ADMIN_SWITCHER_PATHS = EXPECTED_ADMIN_PATHS.filter(
   (path) =>
     path !== '/today-focus-checklist' &&
+    path !== '/risk-inspection-dashboard/cross' &&
     path !== '/equipment-lifecycle-dashboard',
 );
 
@@ -151,6 +153,9 @@ describe('global page navigation directory', () => {
     expect(
       getAccessibleSwitcherPages('site_member').find((page) => page.path === '/today-operations-panorama')?.label,
     ).toBe('今日航图');
+    expect(getAccessibleSwitcherPages('site_member').map((page) => page.path)).toContain('/risk-inspection-dashboard/cross');
+    expect(getAccessibleSwitcherPages('site_member').map((page) => page.path)).not.toContain('/risk-inspection-dashboard');
+    expect(findNavigationPage('/risk-inspection-dashboard/cross')?.label).toBe('交叉互查互纠');
     expect(
       pages.some((page) => page.path === '/campus-operations-dashboard'),
     ).toBe(false);

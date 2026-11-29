@@ -89,7 +89,7 @@ import { resolvePurchaseStage } from './purchase-workflow.rules';
 import type { PurchaseCardCallbackResult } from './purchase-workflow-callback';
 import { PurchaseApplicationTaskLedgerStore } from './purchase-application-task-ledger.store';
 import { PurchaseWorkflowGateway, serializeInteractiveCard } from './purchase-workflow.gateway';
-import { PurchaseWorkflowService } from './purchase-workflow.service';
+import { doesCommandResultMatchExpected, PurchaseWorkflowService } from './purchase-workflow.service';
 import {
   PurchaseWorkflowStore,
   isFailedUnattemptedMigratedOrderCard,
@@ -101,6 +101,7 @@ import {
   type PurchaseManagerApprovalBatchItemEntry,
   type PurchaseManagerApprovalCardEntry,
   type PurchaseWorkflowNotificationInput,
+  type PurchaseWorkflowCommandEntry,
   type PurchaseWorkflowNotificationEntry,
 } from './purchase-workflow.store';
 import type { LifecycleReceiptPrepareInput } from './purchase-lifecycle-receipt-prepare-coordinator';
@@ -143,6 +144,8 @@ type PurchaseBatchFulfillmentCallbackAction = Extract<
   PurchaseCardCallbackResult,
   { kind: 'purchase_batch_fulfillment_action' }
 >;
+type FulfillmentCardResult = { claimed: boolean; card: Record<string, unknown> };
+type StageOrderReceipt = { orderReceipt: { type: 'info' | 'warning' | 'error'; content: string } };
 type PurchaseBatchCommandSnapshot = {
   status: PurchaseWorkflowNotificationEntry['status'];
   context: PurchaseBatchFulfillmentCommandContext;
@@ -162,6 +165,8 @@ export class PurchaseManagerApprovalService {
   private taskRunInProgress = false;
   private acceptedTaskRunTail: Promise<void> = Promise.resolve();
   private receiptRecoveryCursor = 0;
+  private webOrderReceiptCursor = '';
+  private webOrderRun?: Promise<void>;
   private nextBaseReceiptReconcileAt = 0;
   private readonly notificationClocks = new Map<string, { claimToken: string; logical: number; started: number }>();
 
@@ -712,7 +717,13 @@ export class PurchaseManagerApprovalService {
 
   async handlePurchaseBatchFulfillmentCardAction(
     result: PurchaseBatchFulfillmentCallbackAction,
-  ): Promise<{ claimed: boolean; card: Record<string, unknown> }> {
+  ): Promise<FulfillmentCardResult>;
+  async handlePurchaseBatchFulfillmentCardAction(
+    result: PurchaseBatchFulfillmentCallbackAction, receiptOnly: boolean,
+  ): Promise<FulfillmentCardResult | StageOrderReceipt>;
+  async handlePurchaseBatchFulfillmentCardAction(
+    result: PurchaseBatchFulfillmentCallbackAction, receiptOnly = false,
+  ): Promise<FulfillmentCardResult | StageOrderReceipt> {
     const startedAt = Date.now();
     assertFeishuBusinessIdentity(this.accessConfiguration, result.operatorOpenId);
     if (!this.isEnabled()) {
@@ -728,6 +739,7 @@ export class PurchaseManagerApprovalService {
         ...(result.lifecycle.formToken ? { formToken: result.lifecycle.formToken } : {}) } } : {}),
     } as const;
     if (result.action === 'submit_order') {
+      const stageReceiptOnly = receiptOnly && !result.lifecycle;
       const claim = await this.store.claimPurchaseBatchFulfillmentCommand(
         identity,
         (batch) => {
@@ -767,7 +779,21 @@ export class PurchaseManagerApprovalService {
             if (!duties || !duties.some(person => person.openId === result.operatorOpenId)) throw new ForbiddenException('采购下单岗位已变化');
           }
         },
+        !stageReceiptOnly,
       );
+      if (stageReceiptOnly) {
+        this.logSlowFulfillmentAcceptance(result.executionRecordId, result.action, startedAt, Date.now(), claim);
+        // The durable worker refreshes both the order card and the receipt card.
+        // A transient "syncing" card would block the reply on read-only mirror writes.
+        if (claim.claimed) setImmediate(() => {
+          void this.runAcceptedTasks().catch(error => this.logger.error(`下单已受理，等待后台重试：${safeErrorMessage(error)}`));
+        });
+        if (claim.entry.status === 'failed' || claim.entry.status === 'manual_reconciliation') {
+          return { orderReceipt: { type: 'error', content: '原下单请求需核对，请查看卡片处理结果' } };
+        }
+        if (claim.entry.status === 'completed') return { orderReceipt: { type: 'info', content: '该下单已完成' } };
+        return { orderReceipt: { type: 'info', content: claim.claimed ? '下单已受理，正在后台同步' : '该下单已受理，请勿重复提交' } };
+      }
       if (result.lifecycle) return { claimed: claim.claimed, card: lifecycleProcessingCard(claim.claimed) };
       const renderStartedAt = Date.now();
       const card = await this.renderPurchaseBatchPurchaserCard(
@@ -848,7 +874,8 @@ export class PurchaseManagerApprovalService {
       return { claimed: claim.claimed, card };
     }
 
-    const { batch } = await this.store.getPurchaseBatchForFulfillmentCard(identity);
+    const showOrderView = role === 'purchaser';
+    const { batch, fulfillmentNotifications } = await this.store.getPurchaseBatchForFulfillmentCard(identity, undefined, showOrderView);
     if (batch.stageCardTransition && 'executionRecordId' in result && result.executionRecordId) {
       this.assertMigratedStageAction(
         batch, batch.items.find(item => item.executionRecordId === result.executionRecordId),
@@ -883,6 +910,8 @@ export class PurchaseManagerApprovalService {
             selectedRecordId,
             'ledger',
             result.messageId,
+            undefined,
+            fulfillmentNotifications,
           )
         : await this.renderPurchaseBatchReceiptCard(batch, selectedRecordId, 'ledger');
     return {
@@ -996,6 +1025,8 @@ export class PurchaseManagerApprovalService {
     );
     const timestamp = resolveNow(now);
     this.taskRunInProgress = true;
+    const webOrders = this.runWebOrderReceiptTasks(timestamp).catch(error =>
+      recordTaskFailure(result, 'web-order-receipt', error));
     try {
       try {
         await this.gateway.ensureManagerApprovalFieldsAsApp?.();
@@ -1035,6 +1066,7 @@ export class PurchaseManagerApprovalService {
       result.processed += deliveryReceipts.processed; result.failed += deliveryReceipts.failed;
       return result;
     } finally {
+      await webOrders;
       this.taskRunInProgress = false;
     }
   }
@@ -1370,6 +1402,61 @@ export class PurchaseManagerApprovalService {
       return;
     }
 
+    await this.reconcileReceiptRecords(records, result, now);
+  }
+
+  onWebOrderCompleted(listener: () => void) {
+    return this.store.onWebOrderCompleted(listener);
+  }
+
+  runWebOrderReceiptTasks(now = new Date()): Promise<void> {
+    if (this.webOrderRun) return this.webOrderRun;
+    if (!this.isEnabled()) return Promise.resolve();
+    const run = this.reconcileNewWebOrders(now).finally(() => { this.webOrderRun = undefined; });
+    this.webOrderRun = run;
+    return run;
+  }
+
+  private async reconcileNewWebOrders(now: Date): Promise<void> {
+    const result: PurchaseManagerApprovalTaskRunResult = { processed: 0, failed: 0, manualReconciliation: 0, alerts: [], errors: [] };
+    const commands = await this.store.listWebOrdersAwaitingReceiptCard(5, this.webOrderReceiptCursor, now);
+    if (!commands.length) return;
+    for (const command of commands) {
+      this.webOrderReceiptCursor = command.key;
+      try {
+        const target = command.orderNotice!.receiptCardHandoff!;
+        if (target.appId !== readEnv('FEISHU_APP_ID')?.trim()) throw new ConflictException('采购签收卡应用已变化');
+        const record = await this.gateway.getExecutionRecordAsApp(command.recordId);
+        if (record.recordId !== command.recordId || record.requesterOpenId !== target.requesterOpenId || record.purchaserOpenId !== target.purchaserOpenId)
+          throw new ConflictException('下单记录收件人已变化，请核对');
+        const stage = resolvePurchaseStage(record.status);
+        if (stage === 'inbound' || stage === 'completed' || stage === 'terminated') {
+          await this.store.finishWebOrderReceiptHandoff(command);
+          continue;
+        }
+        if (stage !== 'receipt' || !doesCommandResultMatchExpected('order', record, command.expectedResultFingerprint))
+          throw new ConflictException('原下单结果待核对');
+        if (await this.store.isLifecycleRecord(record.recordId)) {
+          await this.store.finishWebOrderReceiptHandoff(command, true);
+          continue;
+        }
+        const before = result.errors.length;
+        await this.reconcileReceiptRecords([record], result, now, command);
+        if ((await this.store.findCommand(command.key))?.orderNotice?.receiptCardHandoff) {
+          const reason = result.errors.length > before ? result.errors[result.errors.length - 1]! : '签收卡批次或投递回执待核对';
+          await this.store.deferWebOrderReceiptHandoff(command, reason, now);
+        }
+      } catch (error) {
+        recordTaskFailure(result, `web-order-receipt:${command.recordId}`, error);
+        await this.store.deferWebOrderReceiptHandoff(command, safeErrorMessage(error), now);
+      }
+    }
+    if (result.errors.length) this.logger.warn(`网页下单后续通知待核对：${result.errors.join('；').slice(0, 500)}`);
+    await this.runAcceptedTasks(TASK_BATCH_MAX, now);
+  }
+
+  private async reconcileReceiptRecords(records: PurchaseWorkflowRecord[], result: PurchaseManagerApprovalTaskRunResult,
+    now: Date, webOrder?: PurchaseWorkflowCommandEntry): Promise<void> {
     const groups = new Map<string, PurchaseWorkflowRecord[]>();
     for (const record of records) {
       if (
@@ -1379,7 +1466,13 @@ export class PurchaseManagerApprovalService {
         continue;
       }
       try {
-        if (await this.isKnownLifecycleRecoveryBatch(record.approvalBatchId) ||
+        const migrated = webOrder && await this.store.stageCardInboundAuthority(record.recordId);
+        if (migrated) {
+          const scope = purchaseAuthorityTarget(record);
+          if (migrated.appId !== webOrder!.orderNotice!.receiptCardHandoff!.appId || !scope ||
+              migrated.target.building !== scope.building || migrated.target.specialty !== scope.specialty)
+            throw new ConflictException('分阶段采购归属已变化');
+        } else if (await this.isKnownLifecycleRecoveryBatch(record.approvalBatchId) ||
             await this.isKnownLifecycleRecoveryBatch(record.receiptCardBatchId)) continue;
       } catch (error) {
         recordTaskFailure(result, `purchase-receipt-base-origin:${record.recordId}`, error);
@@ -1507,6 +1600,7 @@ export class PurchaseManagerApprovalService {
               serializePurchaseManagerBatchApprovalCardContext(input),
             batchIdSource:
               persistedBatchIds.length === 1 ? 'persisted' : 'derived',
+            ...(webOrder ? { webOrderKey: webOrder.key } : {}),
             createIfMissing: hasDelivered
               ? persistedBatchIds.length === 1
               : !hasUncertainDelivery,

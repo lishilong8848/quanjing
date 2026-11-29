@@ -16,7 +16,7 @@ import { canRetryPreparedDeletion, InventoryLedgerDeletionStore, isTemporaryLedg
 
 const RETRY_DELAYS_MS = [1000, 3000] as const;
 const STAGE_LABELS: Record<NonNullable<InventoryLedgerDeletionTask['stage']>, string> = {
-  'validating-source': '核对删除数据源', 'reading-record': '读取待删除台账', 'reading-catalog': '核对物品类别与权限',
+  'validating-source': '核对删除数据源', 'reading-record': '读取待删除台账', 'reading-catalog': '核对台账物品资料与权限',
   'checking-latest': '删除前复核台账', deleting: '删除台账', reconciling: '核对删除结果', completed: '删除完成',
 };
 
@@ -112,8 +112,7 @@ export class InventoryLedgerDeletionService implements OnModuleInit, OnModuleDes
       if (!principal) throw new ForbiddenException('账号权限已变化，请重新登录后操作');
       const source = parseFeishuBitableLink(readEnv('FEISHU_WAREHOUSE_SOURCE_URL'));
       const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
-      const catalogId = readEnv('FEISHU_WAREHOUSE_CATALOG_TABLE_ID');
-      if (!tableId || !catalogId) throw new BadRequestException('库存台账或物品类别数据源未配置');
+      if (!tableId) throw new BadRequestException('库存台账数据源未配置');
       const appToken = await resolveBitableAppToken(this.http, { appToken: readEnv('FEISHU_WAREHOUSE_APP_TOKEN') || source.appToken, wikiToken: source.wikiToken, tableName: '库存台账' });
       if (entry.source && (entry.source.appToken !== appToken || entry.source.tableId !== tableId))
         throw new ConflictException('库存台账数据源已变化，请刷新后重新确认删除');
@@ -121,14 +120,11 @@ export class InventoryLedgerDeletionService implements OnModuleInit, OnModuleDes
       await this.progress(entry, 'reading-record');
       const record = await this.gateway.tryGetRecord(appToken, tableId, entry.request.recordId, '库存台账');
       if (!record) { await this.finish(entry, 'completed', '库存台账已不存在，无需重复删除'); return; }
-      await this.progress(entry, 'reading-catalog');
-      const catalog = await this.gateway.listRecords({ appToken, tableId: catalogId, tableName: '物品类别',
-        searchFilter: { conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'is', value: [entry.request.expected.sku] }] } });
-      const item = scopedInventoryItem(record, catalog, { ...principal, permissionContext: { module: 'inventory', action: 'delete' } });
+      const item = scopedInventoryItem(record, undefined, { ...principal, permissionContext: { module: 'inventory', action: 'delete' } });
       if (!item || !canPerformBusinessAction(principal, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty })) throw new ForbiddenException('这条库存台账超出删除权限范围');
       if (item.building !== entry.request.building || item.sku !== entry.request.expected.sku || item.quantity !== entry.request.expected.quantity || item.location !== entry.request.expected.location)
         throw new ConflictException('台账楼栋、物品、库存或库位已变化，请刷新后重新确认删除');
-      // Refresh immediately before the destructive call; do not delete a row changed during catalog lookup.
+      // Refresh immediately before the destructive call to catch concurrent changes.
       await this.progress(entry, 'checking-latest');
       const latest = await this.gateway.tryGetRecord(appToken, tableId, entry.request.recordId, '库存台账');
       if (!latest) { await this.finish(entry, 'completed', '库存台账已不存在，无需重复删除'); return; }

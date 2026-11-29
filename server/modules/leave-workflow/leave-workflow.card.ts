@@ -1,16 +1,32 @@
+import { createHash } from 'node:crypto';
 import type {
   LeaveApprovalStageKey,
   LeaveShiftCandidateSet,
   LeaveShiftAssignmentSelection,
   LeaveShiftSubstituteAssignment,
   LeaveSubstituteCandidate,
+  LeaveSubstitutePageState,
 } from './leave-workflow.types';
+import { LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE, LEAVE_SUBSTITUTE_SHIFTS_PER_PAGE } from './leave-workflow.types';
 import type { LeaveRequestShiftGroup } from '../../../shared/leave-request-impact';
 import { originalPostSignature, requiredOriginalPostGroups } from './leave-two-level-substitution';
 import { leaveBackfillFieldName } from './leave-workflow.form-fields';
+import { encodeLeaveSubstitutePageDraft } from './leave-substitute-page-payload';
 
 const CARD_MAX_BYTES = 30 * 1024;
+const CARD_MAX_ELEMENTS = 200;
+const INLINE_SUBSTITUTE_MAX_BYTES = 24 * 1024;
+const INLINE_SUBSTITUTE_MAX_ELEMENTS = 100;
 const LEAVE_SHIFT_FIELD_PREFIX = 'leave_shift_substitute_';
+const SHANGHAI_CARD_TIME_FORMAT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 
 export interface LeaveCardContext {
   recordId: string;
@@ -38,42 +54,336 @@ export interface LeaveCardContext {
   shiftAssignments?: LeaveShiftSubstituteAssignment[];
   assignmentRevision?: number;
   substitutionReview?: LeaveShiftAssignmentSelection[];
+  submissionError?: string;
 }
 
 export function buildLeaveApprovalCard(
   context: LeaveCardContext,
 ): Record<string, unknown> {
-  let card: Record<string, unknown>;
+  const canPage = !!context.shiftGroups?.length && (context.substituteDecisionRequired
+    ? context.substituteRequiredChoice === true
+    : context.substituteRequired === true);
+  if (canPage && preferPagedSubstitution(context)) return oversizedApprovalView(context);
+  let actions: Record<string, unknown>[];
   if (context.substituteDecisionRequired) {
     const substituteDecision = context.substituteRequiredChoice;
-    card = buildCard('blue', titleForStage(context), [
-      ...summary(context),
-      ...approvalEvidence(context),
+    actions = [
       ...(substituteDecision === true
         ? substituteApprovalElements(context)
         : substituteDecision === false
           ? [fullWidthAction('确认审批', 'primary_filled', 'approve', context)]
           : [substituteDecisionForm(context)]),
       ...(substituteDecision === true ? substituteReviewNavigation(context, 'approval') : []),
-      fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
-    ]);
+    ];
   } else if (context.substituteRequired) {
-    card = buildCard('blue', titleForStage(context), [
-      ...summary(context),
-      ...approvalEvidence(context),
+    actions = [
       ...substituteApprovalElements(context),
       ...substituteReviewNavigation(context, 'approval'),
-      fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
-    ]);
+    ];
   } else {
-    card = buildCard('blue', titleForStage(context), [
-      ...summary(context),
-      ...approvalEvidence(context),
-      fullWidthAction('同意', 'primary_filled', 'approve', context),
-      fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
-    ]);
+    actions = [fullWidthAction('同意', 'primary_filled', 'approve', context)];
   }
-  return assertMultiShiftCardSize(card, context.shiftGroups?.length || 0);
+  const details = context.shiftAssignments?.length || context.substituteName
+    ? [...summary(context), ...approvalEvidence(context)]
+    : compactApprovalDetails(context);
+  const card = buildCard('blue', titleForStage(context), [
+    ...(context.submissionError ? [{ tag: 'markdown', content: escape(context.submissionError) }] : []),
+    ...details,
+    ...actions,
+    fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
+  ]);
+  if (!canPage) return assertMultiShiftCardSize(card, context.shiftGroups?.length || 0);
+  return fitsInlineSubstitution(card) ? card : oversizedApprovalView(context);
+}
+
+function oversizedApprovalView(context: LeaveCardContext): Record<string, unknown> {
+  if (context.substitutionReview !== undefined || context.substituteRequiredChoice === true) {
+    return startPagedSubstitution(context);
+  }
+  const state = initialSubstitutePage(context);
+  const shiftCount = context.shiftGroups!.length;
+  const hasSavedChoices = state.draft.length === shiftCount;
+  const wireState: LeaveSubstituteWirePageState = {
+    ...state,
+    step: hasSavedChoices ? 'summary' : 'substitute',
+    draft: encodeLeaveSubstitutePageDraft(state.draft),
+  };
+  const pageViewKey = leaveSubstitutePageViewKey(context, wireState, 'entry');
+  const card = buildCard('blue', titleForStage(context), [
+    ...compactApprovalDetails(context, `**替班安排** ${shiftCount} 个班次${hasSavedChoices ? '已有人选，待核对' : '待安排'}`),
+    ...(context.submissionError ? [{ tag: 'markdown', content: escape(context.submissionError) }] : []),
+    substitutePageButton(context, wireState, pageViewKey, hasSavedChoices ? '核对替班' : '安排替班', undefined, 'open'),
+    fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
+  ]);
+  return assertMultiShiftCardSize(card, shiftCount);
+}
+
+function preferPagedSubstitution(context: LeaveCardContext): boolean {
+  const groups = context.shiftGroups || [];
+  const reviewed = context.substitutionReview;
+  const sets = new Map(context.candidateSets?.map((set) => [set.shiftKey, set]));
+  const selections = new Map(reviewed?.map((selection) => [selection.shiftKey, selection]));
+  let elements = 32;
+  for (const group of groups) {
+    const set = sets.get(group.shiftKey);
+    const selected = selections.get(group.shiftKey);
+    const choice = selected && set?.twoLevelCandidates?.find((item) => item.person.personRecordId === selected.substitutePersonRecordId);
+    elements += 5 + (choice ? choice.backfillCandidates.length + 3 : set?.candidates.length || 0);
+    if (elements > INLINE_SUBSTITUTE_MAX_ELEMENTS) return true;
+  }
+  return false;
+}
+
+function fitsInlineSubstitution(card: Record<string, unknown>): boolean {
+  return countCardElements(card) <= INLINE_SUBSTITUTE_MAX_ELEMENTS &&
+    Buffer.byteLength(JSON.stringify(card), 'utf8') <= INLINE_SUBSTITUTE_MAX_BYTES;
+}
+
+function initialSubstitutePage(context: LeaveCardContext): LeaveSubstitutePageState {
+  const draft = new Map((context.shiftAssignments || []).map(assignment => [assignment.shiftKey, assignmentSelection(assignment)]));
+  for (const selection of context.substitutionReview || []) draft.set(selection.shiftKey, selection);
+  return {
+    step: 'substitute', shiftIndex: 0, candidatePage: 0,
+    draft: [...draft.values()],
+  };
+}
+
+function startPagedSubstitution(context: LeaveCardContext, expectedRevision?: number): Record<string, unknown> {
+  return buildLeaveSubstitutePageCard(context, initialSubstitutePage(context), expectedRevision);
+}
+
+export function buildLeaveSubstitutePageCard(
+  context: LeaveCardContext,
+  state: LeaveSubstitutePageState,
+  expectedRevision?: number,
+): Record<string, unknown> {
+  const groups = context.shiftGroups || [];
+  const adjustment = expectedRevision !== undefined;
+  const group = groups[state.shiftIndex];
+  if (!group) throw new Error('替班班次已变化，请重新选择');
+  const sets = new Map(context.candidateSets?.map((set) => [set.shiftKey, set]));
+  const currentSet = sets.get(group.shiftKey);
+  const savedAssignments = new Map(context.shiftAssignments?.map((assignment) => [assignment.shiftKey, assignment]));
+  const draft = new Map(state.draft.map((selection) => [selection.shiftKey, selection]));
+  const selected = groups.map((shift) => {
+    const set = sets.get(shift.shiftKey);
+    const selection = draft.get(shift.shiftKey);
+    const choice = selection && set?.twoLevelCandidates?.find((item) => item.person.personRecordId === selection.substitutePersonRecordId);
+    const substitute = set?.twoLevelCandidates ? choice?.person
+      : selection && set?.candidates.find((person) => person.personRecordId === selection.substitutePersonRecordId);
+    const originalGroups = requiredOriginalPostGroups(choice?.originalGroups || []);
+    const backfill = originalGroups.length && selection?.originalPostSignature === originalPostSignature(originalGroups)
+      ? choice?.backfillCandidates.find((person) => person.personRecordId === selection.backfillPersonRecordId)
+      : undefined;
+    return { substitute, choice, originalGroups, backfill, complete: !!substitute && (!originalGroups.length || !!backfill) };
+  });
+  const missingIndex = selected.findIndex((selection) => !selection.complete);
+  const completeCount = selected.reduce((count, selection) => count + Number(selection.complete), 0);
+  const wireState = { ...state, draft: encodeLeaveSubstitutePageDraft(state.draft) };
+  const pageViewKey = leaveSubstitutePageViewKey(context, wireState, 'editor', expectedRevision);
+  const compactOptions: Array<{ text: { tag: 'plain_text'; content: string }; value: string }> = [];
+  const nav = (label: string, step: LeaveSubstitutePageState['step'], shiftIndex: number, candidatePage = 0) => {
+    compactOptions.push({ text: { tag: 'plain_text', content: label }, value: `page:${step}:${shiftIndex}:${candidatePage}` });
+    return substitutePageButton(context, { ...wireState, step, shiftIndex, candidatePage }, pageViewKey, label, expectedRevision);
+  };
+  const elements: Record<string, unknown>[] = adjustment ? [pagedApplicationSummary(context)] : compactApprovalDetails(context);
+  const progress = [
+    ...(context.submissionError ? [escape(context.submissionError)] : []),
+    `**替班安排 · 已完成 ${completeCount}/${groups.length} 班**`,
+  ];
+
+  if (state.step === 'summary') {
+    const start = state.candidatePage * LEAVE_SUBSTITUTE_SHIFTS_PER_PAGE;
+    const end = Math.min(groups.length, start + LEAVE_SUBSTITUTE_SHIFTS_PER_PAGE);
+    const rows = groups.slice(start, end).map((shift, index) => {
+      const item = selected[start + index];
+      return `${start + index + 1}. ${escape(shift.scheduleDate)} ${escape(shift.shift)} · ${item.substitute ? escape(item.substitute.name) : '待选替班'}${item.originalGroups.length ? ` · ${item.backfill ? `补位 ${escape(item.backfill.name)}` : '待选补位'}` : ''}`;
+    });
+    const changed = adjustment && state.draft.some((selection) => {
+      const current = savedAssignments.get(selection.shiftKey);
+      return current?.substitutePersonRecordId !== selection.substitutePersonRecordId ||
+        (current.backfillPersonRecordId || '') !== (selection.backfillPersonRecordId || '') ||
+        (current.originalPostSignature || '') !== (selection.originalPostSignature || '');
+    });
+    if (adjustment && missingIndex < 0 && !changed) rows.push('替班人员未变更，无需提交。');
+    elements.push({ tag: 'markdown', content: [...progress, ...rows].join('\n') });
+    if (start > 0) elements.push(nav('上一页班次', 'summary', state.shiftIndex, state.candidatePage - 1));
+    if (end < groups.length) elements.push(nav('下一页班次', 'summary', state.shiftIndex, state.candidatePage + 1));
+    const returnIndex = missingIndex >= 0 ? missingIndex : state.shiftIndex;
+    elements.push(nav(missingIndex >= 0 ? '继续填写' : '返回修改', 'substitute', returnIndex));
+    if (missingIndex < 0 && (!adjustment || changed)) {
+      const label = adjustment ? '提交替班调整' : '确认审批';
+      compactOptions.push({ text: { tag: 'plain_text', content: label }, value: 'finish' });
+      elements.push(substitutePageButton(context, wireState, pageViewKey, label, expectedRevision, 'finish'));
+    }
+  } else {
+    const active = selected[state.shiftIndex];
+    const backfillStep = state.step === 'backfill' && active.originalGroups.length > 0;
+    const choices = backfillStep ? active.choice?.backfillCandidates || [] : currentSet?.candidates || [];
+    const current = backfillStep ? active.backfill : active.substitute;
+    const start = state.candidatePage * LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE;
+    const page = choices.slice(start, start + LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE);
+    const options = page.map((person) => ({
+      text: { tag: 'plain_text' as const, content: pagedCandidateLabel(person, backfillStep ? [] : currentSet?.twoLevelCandidates?.find((item) => item.person.personRecordId === person.personRecordId)?.originalGroups || []) },
+      value: person.personRecordId,
+    }));
+    compactOptions.push(...options.map((option) => ({ ...option, value: `person:${option.value}` })));
+    const end = start + page.length;
+    const totalPages = Math.max(1, Math.ceil(choices.length / LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE));
+    const saved = savedAssignments.get(group.shiftKey);
+    const previous = saved?.substitutePersonRecordId === active.substitute?.personRecordId ? undefined : saved;
+    progress.push(
+      `**第 ${state.shiftIndex + 1}/${groups.length} 班 · ${backfillStep ? '原岗补位' : '选择替班'}**`,
+      shiftSubstituteDetail(group, previous).content,
+    );
+    if (backfillStep) {
+      progress.push(`**为 ${escape(active.substitute?.name)} 的原岗选择补位**`, ...active.originalGroups.map((original) => `${escape(original.buildings.join('、'))} ${escape(original.shift)} · ${escape(formatTime(original.startAt))} 至 ${escape(formatTime(original.endAt))}`));
+    }
+    progress.push(page.length
+      ? `第 ${Math.min(state.candidatePage + 1, totalPages)}/${totalPages} 页 · ${choices.length} 人${current ? ` · 已选 ${escape(current.name)}` : ''}`
+      : choices.length ? '本页已更新，请返回其他页选择。' : '本班当前无可选人员。');
+    elements.push({ tag: 'markdown', content: progress.join('\n') });
+    if (page.length) elements.push({
+      tag: 'form',
+      name: 'leave_paged_substitute_form',
+      elements: [
+        {
+          tag: 'select_static', name: 'leave_page_candidate', required: true, width: 'fill',
+          placeholder: { tag: 'plain_text', content: backfillStep ? '选择原岗补位人员' : '选择该班次替班人员' },
+          ...(current && page.some((person) => person.personRecordId === current.personRecordId) ? { initial_option: current.personRecordId } : {}),
+          options,
+        },
+        substitutePageButton(context, wireState, pageViewKey, backfillStep ? '选定补位人员' : '选定替班人员', expectedRevision, backfillStep ? 'choose_backfill' : 'choose_substitute'),
+      ],
+    });
+    if (start > 0) elements.push(nav('上一页人员', state.step, state.shiftIndex, state.candidatePage - 1));
+    if (end < choices.length) elements.push(nav('下一页人员', state.step, state.shiftIndex, state.candidatePage + 1));
+    if (backfillStep) elements.push(nav('修改本班替班人', 'substitute', state.shiftIndex));
+    else if (active.originalGroups.length) elements.push(nav('选择或修改补位', 'backfill', state.shiftIndex));
+    if (state.shiftIndex > 0) elements.push(nav('上一班次', 'substitute', state.shiftIndex - 1));
+    if (state.shiftIndex + 1 < groups.length) elements.push(nav('下一班次', 'substitute', state.shiftIndex + 1));
+    elements.push(nav('核对全部班次', 'summary', state.shiftIndex));
+  }
+  const commonActions = !adjustment ? [
+    ...(context.substituteDecisionRequired ? [fullWidthViewAction('返回审批选项', 'default', 'return_to_approval', context)] : []),
+    fullWidthViewAction('驳回', 'danger', 'open_rejection', context),
+  ] : [];
+  const template = adjustment ? 'orange' : 'blue';
+  const title = adjustment ? '请休假替班调整' : titleForStage(context);
+  const card = buildCard(template, title, [...elements, ...commonActions]);
+  if (fitsInlineSubstitution(card)) return card;
+  return assertMultiShiftCardSize(buildCard(template, title, [
+    ...elements.filter((element) => element.tag !== 'button' && element.tag !== 'form'),
+    {
+      tag: 'form', name: 'leave_paged_substitute_form', elements: [
+        {
+          tag: 'select_static', name: 'leave_page_candidate', required: true, width: 'fill',
+          placeholder: { tag: 'plain_text', content: '选择人员或操作' }, options: compactOptions,
+        },
+        substitutePageButton(context, wireState, pageViewKey, '继续', expectedRevision, 'perform'),
+      ],
+    },
+    ...commonActions,
+  ]), groups.length);
+}
+
+function assignmentSelection({ shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature }: LeaveShiftSubstituteAssignment): LeaveShiftAssignmentSelection {
+  return { shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature };
+}
+
+function pagedCandidateLabel(person: LeaveSubstituteCandidate, groups: LeaveRequestShiftGroup[]): string {
+  const label = [display(person.name), ...groups.map((group) => `${group.buildings.join('/')} ${group.shift}`)].join(' · ');
+  const characters = Array.from(label);
+  return characters.length > 80 ? `${characters.slice(0, 79).join('')}…` : label;
+}
+
+type LeaveSubstituteWirePageState = Omit<LeaveSubstitutePageState, 'draft'> & { draft: string };
+
+function leaveSubstitutePageViewKey(
+  context: LeaveCardContext,
+  state: LeaveSubstituteWirePageState,
+  mode: 'entry' | 'editor',
+  expectedRevision?: number,
+): string {
+  return createHash('sha256').update(JSON.stringify([
+    mode, context.recordId, context.applicationKey, context.stageKey, context.stageVersion,
+    expectedRevision, state.step, state.shiftIndex, state.candidatePage, state.draft, context.submissionError,
+  ])).digest('base64url').slice(0, 22);
+}
+
+export function readLeaveSubstitutePageViewKey(card: Record<string, unknown>): string | undefined {
+  const elements = (card.body as { elements?: unknown } | undefined)?.elements;
+  if (!Array.isArray(elements)) return undefined;
+  for (const element of elements) {
+    const buttons = element?.tag === 'form' && Array.isArray(element.elements) ? element.elements : [element];
+    for (const button of buttons) {
+      if (button?.tag !== 'button' || !Array.isArray(button.behaviors)) continue;
+      for (const behavior of button.behaviors) {
+        const value = behavior?.value;
+        if (behavior?.type === 'callback' && value?.workflowType === 'leave' &&
+            (value.action === 'substitute_page' || value.action === 'finish_substitute_page') &&
+            typeof value.pageViewKey === 'string' && /^[A-Za-z0-9_-]{22}$/u.test(value.pageViewKey)) {
+          return value.pageViewKey;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function substitutePageButton(
+  context: LeaveCardContext,
+  state: LeaveSubstituteWirePageState,
+  pageViewKey: string,
+  label: string,
+  expectedRevision?: number,
+  command?: 'choose_substitute' | 'choose_backfill' | 'finish' | 'perform' | 'open',
+): Record<string, unknown> {
+  const form = command !== undefined && command !== 'finish' && command !== 'open';
+  return {
+    tag: 'button', type: command ? 'primary_filled' : 'default', width: 'fill',
+    ...(form ? { name: 'leave_page_choose', form_action_type: 'submit' } : {}),
+    text: { tag: 'plain_text', content: label },
+    behaviors: [{ type: 'callback', value: {
+      version: 1, workflowType: 'leave', action: command === 'finish' ? 'finish_substitute_page' : 'substitute_page',
+      recordId: context.recordId, applicationKey: context.applicationKey, stageKey: context.stageKey,
+      stageVersion: context.stageVersion, pageState: state, pageViewKey,
+      ...(expectedRevision !== undefined ? { expectedRevision } : {}),
+      ...(form ? { command } : {}),
+    } }],
+  };
+}
+
+export function buildLeaveSubstitutionNavigationRetryCard(
+  context: LeaveCardContext, selections: LeaveShiftAssignmentSelection[], expectedRevision?: number,
+): Record<string, unknown> {
+  const adjustment = expectedRevision !== undefined;
+  const retryDraft = Object.fromEntries(selections.flatMap(({ shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature }) => [
+    [shiftSubstituteFieldName(shiftKey), substitutePersonRecordId],
+    ...(backfillPersonRecordId && originalPostSignature
+      ? [[leaveBackfillFieldName(shiftKey, substitutePersonRecordId, originalPostSignature), backfillPersonRecordId]]
+      : []),
+  ]));
+  const action = adjustment ? 'retry_substitute_adjustment' : 'retry_substitute_review';
+  return assertMultiShiftCardSize(buildCard('orange', adjustment ? '请休假替班调整' : titleForStage(context), [
+    ...summary(context),
+    { tag: 'markdown', content: context.submissionError || (selections.length
+      ? '暂时无法打开替班核对页。本次已选人员已保留，可使用原选择重试。'
+      : '暂时无法读取替班人员，请稍后重试。') },
+    {
+      tag: 'button', type: 'primary_filled', width: 'fill',
+      text: { tag: 'plain_text', content: '重试' },
+      behaviors: [{ type: 'callback', value: {
+        version: 1, workflowType: 'leave', action, recordId: context.recordId, retryDraft,
+        ...(adjustment ? { expectedRevision } : {
+          applicationKey: context.applicationKey, stageKey: context.stageKey, stageVersion: context.stageVersion,
+        }),
+      } }],
+    },
+    ...(selections.length ? [adjustment
+      ? substituteAdjustmentViewAction('重新选择', { ...context, assignmentRevision: expectedRevision })
+      : fullWidthViewAction('重新选择', 'default', 'return_to_approval', context)] : []),
+  ]), context.shiftGroups?.length || 0);
 }
 
 export function buildLeaveRejectionPromptCard(
@@ -362,7 +672,7 @@ function substituteAdjustmentViewAction(
 function shiftSubstituteDetail(
   group: LeaveRequestShiftGroup,
   current?: LeaveShiftSubstituteAssignment,
-): Record<string, unknown> {
+): { tag: 'markdown'; content: string } {
   const location = [...group.buildings, ...group.teams].filter(Boolean).join(' · ');
   return {
     tag: 'markdown',
@@ -457,6 +767,8 @@ export function buildLeaveSubstituteAdjustmentCard(
   showEditor = context.substitutionReview !== undefined,
 ): Record<string, unknown> {
   const cardContext = { ...context, assignmentRevision: expectedRevision };
+  const canPage = showEditor && !!context.shiftGroups?.length;
+  if (canPage && preferPagedSubstitution(cardContext)) return startPagedSubstitution(cardContext, expectedRevision);
   const form = !showEditor ? undefined : context.shiftGroups?.length
     ? multiShiftSubstituteForm(cardContext, 'adjustment')
     : {
@@ -497,7 +809,8 @@ export function buildLeaveSubstituteAdjustmentCard(
       substituteAdjustmentViewAction('调整人员', cardContext),
     ]),
   ]);
-  return assertMultiShiftCardSize(card, context.shiftGroups?.length || 0);
+  if (!canPage) return assertMultiShiftCardSize(card, context.shiftGroups?.length || 0);
+  return fitsInlineSubstitution(card) ? card : startPagedSubstitution(cardContext, expectedRevision);
 }
 
 export function buildLeaveSubstituteAdjustmentTerminalCard(
@@ -595,6 +908,14 @@ export function buildLeaveTerminalCard(
   ]);
 }
 
+export function buildLeaveApprovalValidationCard(context: LeaveCardContext): Record<string, unknown> {
+  return buildCard('orange', `${applicationTitle(context)} · 替班安排核验中`, [
+    ...summary(context),
+    { tag: 'markdown', content: '确认已提交，正在核验当前排班和替班安排。审批结果将在这张卡片更新。' },
+    { tag: 'button', type: 'default', width: 'fill', disabled: true, text: { tag: 'plain_text', content: '确认审批' } },
+  ]);
+}
+
 function buildCard(
   template: 'blue' | 'green' | 'orange' | 'red',
   title: string,
@@ -623,21 +944,43 @@ function titleForStage(context: LeaveCardContext): string {
     : `${applicationTitle(context)} · 待主管审批`;
 }
 
-function summary(context: LeaveCardContext): Array<Record<string, unknown>> {
+function applicantLine(context: LeaveCardContext): string {
   const identityDetails = [
     normalizeCardBuilding(context.building),
     stripInternalIdentifiers(context.position),
   ]
     .filter(Boolean)
     .join(' · ');
+  const name = escape(stripInternalIdentifiers(context.applicantName));
+  return `**${name}**${identityDetails ? `  <font color="grey">${escape(identityDetails)}</font>` : ''}`;
+}
+
+function pagedApplicationSummary(context: LeaveCardContext): { tag: 'markdown'; content: string } {
+  return {
+    tag: 'markdown',
+    content: [
+      applicantLine(context),
+      '**申请概览**',
+      `类型 ${escape(context.leaveType)} · 申请工时 ${formatHours(context.leaveHours)} 小时 · 审批天数 ${formatHours(context.approvalDayCount)} 天`,
+      `**申请时段** ${escape(formatTime(context.startAt))} 至 ${escape(formatTime(context.endAt))}`,
+      `**原因** ${escape(context.reason)}`,
+    ].join('\n'),
+  };
+}
+
+function compactApprovalDetails(context: LeaveCardContext, note?: string): Record<string, unknown>[] {
+  const overview = pagedApplicationSummary(context);
+  const [legend, ...attachments] = approvalEvidence(context);
+  if (note) overview.content += `\n${note}`;
+  if (legend?.tag === 'markdown') overview.content += `\n${legend.content}`;
+  return [overview, ...attachments];
+}
+
+function summary(context: LeaveCardContext): Array<Record<string, unknown>> {
   return [
     {
       tag: 'markdown',
-      content: `**${escape(stripInternalIdentifiers(context.applicantName))}**${
-        identityDetails
-          ? `  <font color="grey">${escape(identityDetails)}</font>`
-          : ''
-      }`,
+      content: applicantLine(context),
     },
     {
       tag: 'markdown',
@@ -890,17 +1233,10 @@ function fullWidthViewAction(
 }
 
 function formatTime(value: string): string {
-  const timestamp = Date.parse(display(value));
-  if (!Number.isFinite(timestamp)) return display(value).replace(/T/u, ' ');
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(timestamp);
+  const normalized = display(value);
+  const timestamp = Date.parse(normalized);
+  if (!Number.isFinite(timestamp)) return normalized.replace(/T/u, ' ');
+  const parts = SHANGHAI_CARD_TIME_FORMAT.formatToParts(timestamp);
   const read = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value || '';
   return `${read('year')}-${read('month')}-${read('day')} ${read('hour')}:${read('minute')}`;
@@ -951,5 +1287,40 @@ function assertMultiShiftCardSize(
   ) {
     throw new Error(`飞书逐班次替班卡片超过 30 KB：班次数 ${groupCount}`);
   }
+  if (countCardElements(card) > CARD_MAX_ELEMENTS) {
+    const body = card.body as { elements: Record<string, unknown>[] };
+    body.elements = compactCardText(body.elements);
+    if (countCardElements(card) > CARD_MAX_ELEMENTS) {
+      throw new Error(`飞书请休假卡片完整保留候选项后仍超过 ${CARD_MAX_ELEMENTS} 个元素`);
+    }
+  }
   return card;
+}
+
+// The Card JSON 2.0 limit also counts nested elements, including option labels.
+function countCardElements(value: unknown): number {
+  if (!value || typeof value !== 'object') return 0;
+  let count = 'tag' in value && typeof value.tag === 'string' ? 1 : 0;
+  for (const child of Object.values(value)) count += countCardElements(child);
+  return count;
+}
+
+function compactCardText(elements: Record<string, unknown>[]): Record<string, unknown>[] {
+  const result: Record<string, unknown>[] = [];
+  let lines: string[] = [];
+  for (const element of elements) {
+    const text = element.tag === 'div' ? element.text : element;
+    if (Object.keys(element).length === 2 && text && typeof text === 'object'
+        && Object.keys(text).length === 2 && 'tag' in text
+        && (element.tag === 'markdown' || (element.tag === 'div' && text.tag === 'lark_md'))
+        && 'content' in text && typeof text.content === 'string') {
+      lines.push(text.content);
+    } else {
+      if (lines.length) result.push({ tag: 'markdown', content: lines.join('\n\n') });
+      lines = [];
+      result.push(element);
+    }
+  }
+  if (lines.length) result.push({ tag: 'markdown', content: lines.join('\n\n') });
+  return result;
 }

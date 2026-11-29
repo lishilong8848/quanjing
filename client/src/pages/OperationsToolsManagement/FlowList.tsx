@@ -45,7 +45,7 @@ export function FlowList({
                   ? 'tools-status-success'
                   : ['退回', '已终止', '检修转报废'].includes(f.status)
                     ? 'tools-status-danger'
-                    : f.status === '待完善'
+                    : ['待完善', '未登记进度'].includes(f.status)
                       ? 'tools-status-warning'
                       : 'tools-status-info'
               }

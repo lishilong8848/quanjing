@@ -4,8 +4,15 @@ import {
   buildLeaveSubstituteAdjustmentCard,
   buildLeaveSubstituteAdjustmentTerminalCard,
   buildLeaveSubstituteChangeNotificationCard,
+  buildLeaveSubstitutePageCard,
   buildLeaveTerminalCard,
+  readLeaveSubstitutePageViewKey,
 } from './leave-workflow.card';
+import { originalPostSignature } from './leave-two-level-substitution';
+import { LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE } from './leave-workflow.types';
+import type { LeaveShiftAssignmentSelection } from './leave-workflow.types';
+import { parseLeaveLongConnectionCardAction } from './leave-workflow.callback';
+import { createHash } from 'node:crypto';
 
 describe('leave workflow cards', () => {
   const context = {
@@ -46,6 +53,8 @@ describe('leave workflow cards', () => {
     expect(serialized).toContain('"stageVersion":1');
     expect(serialized).toContain('同意');
     expect(serialized).toContain('驳回');
+    expect(serialized.match(/"tag":"/g)?.length).toBeLessThanOrEqual(6);
+    expect(serialized).not.toContain('substitute_page');
     expect(serialized).not.toContain('leave_rejection_reason');
     expect(serialized).toContain('open_rejection');
   });
@@ -84,6 +93,7 @@ describe('leave workflow cards', () => {
     expect(imageIndex).toBeGreaterThan(0);
     expect(approvalIndex).toBeGreaterThan(imageIndex);
     expect(JSON.stringify(elements.slice(0, imageIndex))).toContain('流程截图');
+    expect(JSON.stringify(card).match(/"tag":"/g)?.length).toBeLessThanOrEqual(8);
   });
 
   it('keeps approval available when the screenshot cannot be previewed', () => {
@@ -132,6 +142,252 @@ describe('leave workflow cards', () => {
     );
     expect(serialized).not.toContain('ou_substitute');
     expect(serialized).not.toContain('"selected"');
+  });
+
+  describe('cross-month multi-shift card element budget', () => {
+    const dates = ['2026-11-29', '2026-11-30', '2026-12-03', '2026-12-05'];
+    const shiftGroups = dates.map((date, index) => ({
+      shiftKey: `${date}T09:00__${date}T18:00`, scheduleDate: date, startAt: `${date}T09:00:00+08:00`,
+      endAt: `${date}T18:00:00+08:00`, kind: 'white' as const, shift: '白班',
+      buildings: ['B楼'], teams: ['一班'], scheduleRecordIds: [`schedule-${index}`], leaveHours: 8,
+    }));
+    function fixture(counts: number[], reason = context.reason) {
+      return {
+        ...context, reason, shiftGroups, substituteRequired: true,
+        startAt: shiftGroups[0].startAt, endAt: shiftGroups[3].endAt,
+        screenshotImageKeys: ['img_demo_1'],
+        candidateSets: counts.map((count, shift) => ({
+          shiftKey: shiftGroups[shift].shiftKey,
+          candidates: Array.from({ length: count }, (_, i) => ({
+            personRecordId: `rec_${shift}_${i}`, openId: '', name: `候选${i}`, position: '值班员', buildings: ['B楼'],
+          })),
+        })),
+      };
+    }
+
+    const elements = (card: Record<string, unknown>) => (card.body as { elements: Array<Record<string, any>> }).elements;
+    const options = (card: Record<string, unknown>) => elements(card).find((element) => element.tag === 'form')?.elements[0].options.map((option: { value: string }) => option.value);
+    function openFromEntry(card: Record<string, unknown>, label: string) {
+      const button = elements(card).find((element) => element.tag === 'button' && element.text?.content === label);
+      const parsed = parseLeaveLongConnectionCardAction({
+        event_type: 'card.action.trigger',
+        operator: { open_id: 'ou_approver' },
+        context: { open_message_id: 'om_leave_1' },
+        action: { tag: 'button', value: button?.behaviors[0].value },
+      });
+      if (parsed.kind !== 'view' || parsed.view !== 'substitute_page' || !parsed.pageState) {
+        throw new Error('替班入口未打开分页操作');
+      }
+      return parsed;
+    }
+
+    it.each([[60, 23, 60, 23], [65, 65, 65, 65]])('paginates all eligible values for %j without truncation', (...counts) => {
+      const input = fixture(counts);
+      const initial = buildLeaveApprovalCard(input);
+      const original = JSON.stringify(initial);
+      expect(options(initial)).toBeUndefined();
+      expect(original).not.toContain('select_static');
+      expect(original).not.toContain('rec_0_0');
+      expect(original).not.toContain('rec_1_0');
+      expect(original).not.toContain('"action":"approve"');
+      expect(original.match(/"tag":"/g)?.length).toBeLessThanOrEqual(8);
+      for (const label of ['流程截图', '申请概览', '申请工时', '审批天数', '驳回', context.reason, dates[0]]) {
+        expect(original).toContain(label);
+      }
+      expect(elements(initial).find((element) => element.tag === 'img')?.img_key).toBe('img_demo_1');
+      expect(elements(initial).filter((element) => element.tag === 'button').map((element) => element.behaviors[0].value.action))
+        .toEqual(['substitute_page', 'open_rejection']);
+      const entry = openFromEntry(initial, '安排替班');
+      expect(entry).toMatchObject({ recordId: context.recordId, stageKey: context.stageKey, stageVersion: context.stageVersion, messageId: 'om_leave_1', pageState: { step: 'substitute', shiftIndex: 0, candidatePage: 0, draft: [] } });
+      const opened = buildLeaveSubstitutePageCard(input, entry.pageState!);
+      expect(options(opened)).toHaveLength(LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE);
+      expect(JSON.stringify(opened)).toContain('下一页人员');
+      input.candidateSets.forEach((set, shiftIndex) => {
+        const reachable: string[] = [];
+        const pageCount = Math.ceil(set.candidates.length / LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE);
+        for (let candidatePage = 0; candidatePage < pageCount; candidatePage++) {
+          const card = buildLeaveSubstitutePageCard(input, { step: 'substitute', shiftIndex, candidatePage, draft: [] });
+          const serialized = JSON.stringify(card);
+          expect(serialized.match(/"tag":"/g)?.length).toBeLessThan(50);
+          expect(Buffer.byteLength(serialized)).toBeLessThan(9000);
+          reachable.push(...options(card));
+        }
+        expect(reachable).toEqual(set.candidates.map((person) => person.personRecordId));
+      });
+    });
+
+    it('pages moderate candidate sets early and keeps a small set inline', () => {
+      const mediumInput = fixture([13, 13, 13, 13]);
+      const initial = buildLeaveApprovalCard(mediumInput);
+      expect(options(initial)).toBeUndefined();
+      const medium = buildLeaveSubstitutePageCard(mediumInput, openFromEntry(initial, '安排替班').pageState!);
+      expect(options(medium)).toHaveLength(13);
+      expect(JSON.stringify(medium)).toContain('"name":"leave_page_candidate"');
+      expect(JSON.stringify(medium)).not.toContain('rec_1_0');
+      const small = buildLeaveApprovalCard(fixture([5, 5, 5, 5]));
+      const form = elements(small).find((element) => element.tag === 'form');
+      expect(form?.elements.filter((element: { tag: string }) => element.tag === 'select_static')).toHaveLength(4);
+      expect(JSON.stringify(small)).not.toContain('"name":"leave_page_candidate"');
+    });
+
+    it('opens the actual picker immediately after the optional substitute decision', () => {
+      const optional = {
+        ...fixture([60, 23, 60, 23]), substituteDecisionRequired: true, substituteRequiredChoice: true,
+      };
+      const card = buildLeaveApprovalCard(optional);
+      expect(options(card)).toHaveLength(LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE);
+      expect(JSON.stringify(card)).not.toContain('"content":"安排替班"');
+    });
+
+    it('binds editor buttons to the visible page instead of their individual next destinations', () => {
+      const input = fixture([60, 23, 60, 23]);
+      const startingPage = { step: 'substitute' as const, shiftIndex: 0, candidatePage: 0, draft: [] };
+      const entry = buildLeaveApprovalCard(input);
+      const card = buildLeaveSubstitutePageCard(input, startingPage);
+      const origin = readLeaveSubstitutePageViewKey(card);
+      expect(origin).toMatch(/^[A-Za-z0-9_-]{22}$/u);
+      expect(readLeaveSubstitutePageViewKey(entry)).not.toBe(origin);
+      const buttons = elements(card).flatMap((element) => element.tag === 'form' ? element.elements : [element]);
+      const pageActions = buttons.flatMap((button: Record<string, any>) => button.behaviors || [])
+        .map((behavior) => behavior.value).filter((value) => value?.action === 'substitute_page');
+      expect(pageActions).toHaveLength(4);
+      expect(pageActions.map((value) => value.pageViewKey)).toEqual(Array.from({ length: 4 }, () => origin));
+      expect(pageActions.some((value) => value.pageState.candidatePage === 1)).toBe(true);
+      expect(pageActions.some((value) => value.pageState.step === 'summary')).toBe(true);
+      const next = buildLeaveSubstitutePageCard(input, { ...startingPage, candidatePage: 1 });
+      const retry = buildLeaveSubstitutePageCard({ ...input, submissionError: '候选已更新' }, startingPage);
+      const saved = buildLeaveSubstitutePageCard(input, { ...startingPage, draft: [{
+        shiftKey: input.shiftGroups[0].shiftKey,
+        substitutePersonRecordId: input.candidateSets[0].candidates[0].personRecordId,
+      }] });
+      expect(new Set([origin, ...[entry, next, retry, saved].map(readLeaveSubstitutePageViewKey)]).size).toBe(5);
+      expect(readLeaveSubstitutePageViewKey(buildLeaveApprovalCard(context))).toBeUndefined();
+    });
+
+    it('opens a prefilled review when saved assignments already cover the shifts', () => {
+      const input = fixture([60, 23, 60, 23]);
+      const draft = input.candidateSets.map((set) => ({ shiftKey: set.shiftKey, substitutePersonRecordId: set.candidates[0].personRecordId }));
+      const shiftAssignments = input.shiftGroups.map((group, index) => ({
+        ...group, ...draft[index], substituteName: '候选0', substituteOpenId: 'ou_previous',
+        updatedByOpenId: 'ou_approver', updatedByName: '审批人', updatedAt: group.startAt,
+      }));
+      const current = { ...input, shiftAssignments };
+      const initial = buildLeaveApprovalCard(current);
+      const serialized = JSON.stringify(initial);
+      expect(options(initial)).toBeUndefined();
+      expect(serialized).not.toContain('"action":"approve"');
+      expect(serialized).not.toContain('finish_substitute_page');
+      const entry = openFromEntry(initial, '核对替班');
+      expect(entry.pageState).toEqual({ step: 'summary', shiftIndex: 0, candidatePage: 0, draft });
+      const reviewCard = buildLeaveSubstitutePageCard(current, entry.pageState!);
+      const review = JSON.stringify(reviewCard);
+      expect(review).toContain('已完成 4/4 班');
+      expect(review).toContain('finish_substitute_page');
+      const finish = elements(reviewCard).find((element) => element.tag === 'button' && element.text?.content === '确认审批')!;
+      expect(finish.behaviors[0].value.pageViewKey).toBe(readLeaveSubstitutePageViewKey(reviewCard));
+    });
+
+    it('paginates original-post candidates and enables finish only after all shifts are complete', () => {
+      const input = fixture([65, 65, 65, 65]);
+      const originalGroups = [input.shiftGroups[1]];
+      const backfills = input.candidateSets[1].candidates;
+      const candidateSets = input.candidateSets.map((set, index) => ({
+        ...set,
+        twoLevelCandidates: set.candidates.map((person, personIndex) => ({
+          person,
+          originalGroups: index === 0 && personIndex === 0 ? originalGroups : [],
+          backfillCandidates: index === 0 && personIndex === 0 ? backfills : [],
+        })),
+      }));
+      const paged = { ...input, candidateSets };
+      const draft: LeaveShiftAssignmentSelection[] = input.candidateSets.map((set) => ({ shiftKey: set.shiftKey, substitutePersonRecordId: set.candidates[0].personRecordId }));
+      const base = { draft, shiftIndex: 0, candidatePage: 2 };
+      const backfillPage = buildLeaveSubstitutePageCard(paged, { ...base, step: 'backfill' }, 3);
+      expect(options(backfillPage)).toEqual(backfills.slice(48).map((person) => person.personRecordId));
+      expect(JSON.stringify(backfillPage)).toContain('"expectedRevision":3');
+      expect(JSON.stringify(backfillPage)).toContain('"command":"choose_backfill"');
+      const summaryPage = { ...base, candidatePage: 0, step: 'summary' as const };
+      expect(JSON.stringify(buildLeaveSubstitutePageCard(paged, summaryPage))).not.toContain('finish_substitute_page');
+      const completed = [...draft];
+      completed[0] = {
+        ...completed[0], backfillPersonRecordId: backfills[64].personRecordId, originalPostSignature: originalPostSignature(originalGroups),
+      };
+      const approved = JSON.stringify(buildLeaveSubstitutePageCard(paged, { ...summaryPage, draft: completed }));
+      expect(approved).toContain('finish_substitute_page');
+      expect(approved).toContain('补位 候选64');
+      expect(approved).toContain('已完成 4/4 班');
+    });
+
+    it('renders a bounded navigation card with one payload for a 64-shift draft', () => {
+      const person = (seed: string) => ({
+        personRecordId: `rec${createHash('sha256').update(seed).digest('hex').slice(0, 17)}`,
+        name: '测试候选', openId: '', position: '值班员', buildings: ['B楼'],
+      });
+      const groups = Array.from({ length: 64 }, (_, index) => {
+        const scheduleDate = new Date(Date.UTC(2026, 7, 1 + index)).toISOString().slice(0, 10);
+        const startAt = `${scheduleDate}T09:00`;
+        const endAt = `${scheduleDate}T18:00`;
+        return { ...shiftGroups[0], shiftKey: `${startAt}__${endAt}`, scheduleDate, startAt, endAt, scheduleRecordIds: [`schedule-${index}`] };
+      });
+      const candidateSets = groups.map((group, index) => {
+        const primary = person(`primary-${index}`);
+        const backup = person(`backup-${index}`);
+        const original = { ...group, buildings: ['C楼'], scheduleRecordIds: [`original-${index}`] };
+        const candidates = [primary, ...Array.from({ length: 64 }, (_, extra) => person(`extra-${index}-${extra}`))];
+        return {
+          shiftKey: group.shiftKey, candidates,
+          twoLevelCandidates: [{ person: primary, originalGroups: [original], backfillCandidates: [backup] }],
+        };
+      });
+      const draft = candidateSets.map((set) => {
+        const [primary] = set.twoLevelCandidates;
+        return {
+          shiftKey: set.shiftKey, substitutePersonRecordId: primary.person.personRecordId,
+          backfillPersonRecordId: primary.backfillCandidates[0].personRecordId,
+          originalPostSignature: originalPostSignature(primary.originalGroups),
+        };
+      });
+      const card = buildLeaveSubstitutePageCard({ ...context, shiftGroups: groups, candidateSets, substituteRequired: true }, { step: 'substitute', shiftIndex: 30, candidatePage: 1, draft });
+      const serialized = JSON.stringify(card);
+      const editor = elements(card).find((element) => element.tag === 'form')!;
+      const callback = editor.elements[1].behaviors[0].value;
+      expect(callback.command).toBe('perform');
+      expect(callback.pageViewKey).toBe(readLeaveSubstitutePageViewKey(card));
+      expect(parseLeaveLongConnectionCardAction({
+        operator: { open_id: 'ou_approver' },
+        context: { open_message_id: 'om_leave_1' },
+        action: { tag: 'button', value: callback, form_value: { leave_page_candidate: 'page:substitute:31:0' } },
+      })).toMatchObject({ kind: 'view', view: 'substitute_page', pageState: { shiftIndex: 31, candidatePage: 0, draft } });
+      expect(options(card)).toEqual([
+        ...candidateSets[30].candidates.slice(24, 48).map((candidate) => `person:${candidate.personRecordId}`),
+        'page:substitute:30:0', 'page:substitute:30:2', 'page:backfill:30:0',
+        'page:substitute:29:0', 'page:substitute:31:0', 'page:summary:30:0',
+      ]);
+      expect(serialized.match(/"draft":/g)).toHaveLength(1);
+      expect(serialized.match(/"tag":"/g)?.length).toBeLessThan(50);
+      expect(Buffer.byteLength(serialized)).toBeLessThan(15 * 1024);
+    });
+
+    it('requires an effective change to finish the adjustment from its summary', () => {
+      const input = fixture([2, 2, 2, 2]);
+      const draft = input.candidateSets.map((set) => ({ shiftKey: set.shiftKey, substitutePersonRecordId: set.candidates[0].personRecordId }));
+      const shiftAssignments = input.shiftGroups.map((group, index) => ({
+        ...group, ...draft[index], substituteName: '候选0', substituteOpenId: 'ou_previous',
+        updatedByOpenId: 'ou_approver', updatedByName: '审批人', updatedAt: group.startAt,
+      }));
+      const initial = { step: 'summary' as const, shiftIndex: 0, candidatePage: 0, draft };
+      const current = { ...input, shiftAssignments };
+      const unchanged = JSON.stringify(buildLeaveSubstitutePageCard(current, initial, 3));
+      expect(unchanged).toContain('替班人员未变更，无需提交。');
+      expect(unchanged).not.toContain('finish_substitute_page');
+      const revised = [...draft];
+      revised[0] = { ...revised[0], substitutePersonRecordId: input.candidateSets[0].candidates[1].personRecordId };
+      expect(JSON.stringify(buildLeaveSubstitutePageCard(current, { ...initial, draft: revised }, 3))).toContain('finish_substitute_page');
+    });
+
+    it('keeps the card body size check for unusually large mandatory evidence text', () => {
+      expect(() => buildLeaveApprovalCard(fixture([1, 1, 1, 1], '大'.repeat(12000)))).toThrow('30 KB');
+    });
   });
 
   it('renders one required substitute selector for every actual shift', () => {

@@ -32,6 +32,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import {
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -101,11 +102,12 @@ import {
 } from './alarm-request-state';
 import { formatShanghaiBusinessDateKey } from './business-date';
 import {
+  loadPanoramaCharts,
   RackLoadChart,
   RackUsageGauge,
   SevenDayAlarmChart,
   YesterdayAlarmChart,
-} from './charts';
+} from './lazy-charts';
 import { KpiComparisonMarquee } from './KpiComparisonMarquee';
 import { RackUsageDetailDialog } from './RackUsageDetailDialog';
 import {
@@ -271,7 +273,15 @@ function KpiCard({
   const comparisonId = useId();
   const Icon = resolveIcon(item.icon);
   const DirectionIcon = directionIcon(item.direction);
-  const compactValue = item.value.replace(/[^\d]/g, '').length >= 7;
+  const exactLabel = item.exactValue
+    ? [item.exactValue, item.unit].filter(Boolean).join(' ')
+    : undefined;
+  const hasTooltip = Boolean(exactLabel || item.helpText);
+  const compactValue =
+    Boolean(exactLabel) || item.value.replace(/[^\d]/g, '').length >= 7;
+  const cardLabel = exactLabel
+    ? `查看${item.title}具体清单，${exactLabel}`
+    : `查看${item.title}具体清单`;
   const className = `today-panorama-card today-panorama-kpi-card today-panorama-tone-${item.tone}${compactValue ? ' is-compact-value' : ''}${onClick ? ' is-interactive' : ''}`;
   const content = (
     <>
@@ -310,22 +320,23 @@ function KpiCard({
     <button
       type="button"
       className={className}
-      aria-label={`查看${item.title}具体清单`}
+      aria-label={cardLabel}
       aria-describedby={comparisonId}
       onClick={onClick}
     >
       {content}
     </button>
   ) : (
-    <article className={className} tabIndex={item.helpText ? 0 : undefined}>
+    <article className={className} tabIndex={hasTooltip ? 0 : undefined}>
       {content}
     </article>
   );
 
-  return item.helpText ? (
+  return hasTooltip ? (
     <Tooltip>
       <TooltipTrigger asChild>{card}</TooltipTrigger>
       <TooltipContent sideOffset={8} className="max-w-72">
+        {exactLabel ? <span className="block tabular-nums">{exactLabel}</span> : null}
         {item.helpText}
       </TooltipContent>
     </Tooltip>
@@ -566,6 +577,10 @@ function MaintenanceOverview({
   );
 }
 
+const chartPlaceholder = (
+  <div className="h-full rounded-xl bg-blue-50/60 motion-safe:animate-pulse" aria-hidden="true" />
+);
+
 function RackOverview({
   summary,
   stale,
@@ -594,7 +609,18 @@ function RackOverview({
           onClick={() => setRackUsageDialogOpen(true)}
         >
           <span className="today-panorama-rack-gauge-chart">
-            <RackUsageGauge value={summary.usageRate} />
+            <Suspense
+              fallback={
+                <span className="today-panorama-rack-gauge-visual relative block h-full">
+                  <span className="today-panorama-rack-gauge-value">
+                    <strong>{Math.round(summary.usageRate)}%</strong>
+                    <small>机柜使用率</small>
+                  </span>
+                </span>
+              }
+            >
+              <RackUsageGauge value={summary.usageRate} />
+            </Suspense>
           </span>
           <span className="today-panorama-rack-gauge-caption">
             上线 <strong>{summary.online.toLocaleString()}</strong>
@@ -626,7 +652,9 @@ function RackOverview({
       <div className="today-panorama-rack-chart-block">
         <p className="today-panorama-chart-subtitle">各楼IT负载率</p>
         <div className="today-panorama-rack-chart">
-          <RackLoadChart data={summary.buildingLoads} />
+          <Suspense fallback={chartPlaceholder}>
+            <RackLoadChart data={summary.buildingLoads} />
+          </Suspense>
         </div>
       </div>
       <RackUsageDetailDialog
@@ -718,10 +746,12 @@ function AlarmCharts({
           </div>
         </header>
         <div className="today-panorama-alarm-chart">
-          <SevenDayAlarmChart
-            data={data.sevenDayByBuilding}
-            onSelect={onSelect}
-          />
+          <Suspense fallback={chartPlaceholder}>
+            <SevenDayAlarmChart
+              data={data.sevenDayByBuilding}
+              onSelect={onSelect}
+            />
+          </Suspense>
         </div>
       </article>
 
@@ -749,10 +779,12 @@ function AlarmCharts({
         </header>
         <div className="today-panorama-yesterday-layout">
           <div className="today-panorama-alarm-chart">
-            <YesterdayAlarmChart
-              data={data.yesterdayByBuilding}
-              onSelect={onSelect}
-            />
+            <Suspense fallback={chartPlaceholder}>
+              <YesterdayAlarmChart
+                data={data.yesterdayByBuilding}
+                onSelect={onSelect}
+              />
+            </Suspense>
           </div>
           <aside className="today-panorama-yesterday-summary">
             <h3>昨日告警汇总</h3>
@@ -1411,7 +1443,8 @@ function TodayOperationsPanoramaContent() {
   const { role } = access;
   const canForceRefresh = canUsePageAction(access, 'today_operations', 'refresh', access.capabilities.canForceRefresh);
   const canReadAttendance = canUsePageAction(access, 'attendance', 'read', role !== 'guest');
-  const todayAttendance = useTodayAttendanceSnapshot(canReadAttendance);
+  const [attendanceRequested, setAttendanceRequested] = useState(false);
+  const todayAttendance = useTodayAttendanceSnapshot(canReadAttendance && attendanceRequested);
   const [now, setNow] = useState(() => new Date());
   const businessDateKey = formatShanghaiBusinessDateKey(now);
   const [operationsReady, setOperationsReady] = useState(false);
@@ -1430,6 +1463,7 @@ function TodayOperationsPanoramaContent() {
   const [sealingLoadState, setSealingLoadState] =
     useState<OverviewLoadState>('loading');
   const [alarmReady, setAlarmReady] = useState(false);
+  const [chartsReady, setChartsReady] = useState(false);
   const [manualRefreshToken, setManualRefreshToken] = useState(0);
   const buildingMetricTriggerRef = useRef<HTMLButtonElement | null>(null);
   const topKpiRequestIdRef = useRef(0);
@@ -1575,6 +1609,16 @@ function TodayOperationsPanoramaContent() {
     };
   }, [businessDateKey, loadSealingInfo]);
 
+  useEffect(() => {
+    if (overviewLoadState === 'loading') return;
+    let active = true;
+    void loadPanoramaCharts().then(
+      () => { if (active) setChartsReady(true); },
+      () => undefined,
+    );
+    return () => { active = false; };
+  }, [overviewLoadState]);
+
   const onDutyLeadShift = resolveShanghaiOnDutyLeadShift(now);
   const topKpis = useMemo(
     () =>
@@ -1661,7 +1705,7 @@ function TodayOperationsPanoramaContent() {
       aria-label="智舱今日全景"
       data-screenshot-target="today-operations-panorama"
       data-screenshot-ready={
-        operationsReady && overviewReady && sealingReady && alarmReady
+        operationsReady && overviewReady && sealingReady && alarmReady && chartsReady
           ? 'true'
           : 'false'
       }
@@ -1714,7 +1758,10 @@ function TodayOperationsPanoramaContent() {
                 | ((event: ReactMouseEvent<HTMLButtonElement>) => void)
                 | undefined =
                 item.key === 'on-duty' && topKpiData
-                  ? () => setOnDutyDialogOpen(true)
+                  ? () => {
+                      setAttendanceRequested(true);
+                      setOnDutyDialogOpen(true);
+                    }
                   : selectedMetricKey && topKpiData
                     ? (event) => {
                         buildingMetricTriggerRef.current = event.currentTarget;

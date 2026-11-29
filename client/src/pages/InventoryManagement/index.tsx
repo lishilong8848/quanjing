@@ -116,7 +116,7 @@ const sourceLabels: Record<
   inbound: '入库填写',
   outbound: '出库填写',
   borrow: '借调填写',
-  catalog: '物品类别',
+  catalog: '台账物品资料',
   prices: '库房物资价格',
   stocktake: '盘点记录表',
   managers: '楼栋负责人',
@@ -639,6 +639,13 @@ export default function InventoryManagementPage() {
           <InventoryMovementPage
             key={JSON.stringify([activeSection, readScope])}
             type={activeSection}
+            borrowRecordId={activeSection === 'borrow' ? searchParams.get('borrowRecordId') || undefined : undefined}
+            onBorrowRecordChange={(recordId) => setSearchParams(current => {
+              const next = new URLSearchParams(current);
+              if (recordId) next.set('borrowRecordId', recordId);
+              else next.delete('borrowRecordId');
+              return next;
+            }, { replace: true })}
             searchQuery=""
             canConfirmOutbound={
               canUsePageAction(principal, 'inventory', 'confirm', (isProfessionalBusinessPrincipal(principal) ? hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'confirm' }) : role === 'admin') ||

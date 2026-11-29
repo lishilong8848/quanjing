@@ -48,6 +48,7 @@ export function InventorySectionNav({
       const searchParams = new URLSearchParams(current);
       if (section === 'overview') searchParams.delete('view');
       else searchParams.set('view', section);
+      if (section !== 'borrow') searchParams.delete('borrowRecordId');
       return searchParams;
     });
   };

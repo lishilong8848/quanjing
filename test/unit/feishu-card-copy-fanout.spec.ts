@@ -32,9 +32,9 @@ describe('recipient-specific update reservations (offline)',()=>{
     await fanout.cancelUpdate(token);await fanout.cancelUpdate(token);
     expect(good.cancelUpdate).toHaveBeenCalledTimes(1);expect(bad.cancelUpdate).toHaveBeenCalledTimes(1);
   });
-  it('recognizes either readonly message despite another damaged ledger',()=>{
+  it('recognizes either readonly message despite another damaged ledger',async()=>{
     const bad=recipient(),good=recipient();bad.isCopyMessage.mockImplementation(()=>{throw new Error('damaged')});good.isCopyMessage.mockReturnValue(true);
-    expect(new FeishuCardCopyFanout([bad,good],jest.fn()).isCopyMessage('om_copy')).toBe(true);
+    await expect(new FeishuCardCopyFanout([bad,good],jest.fn()).isCopyMessage('om_copy')).resolves.toBe(true);
   });
   it('isolates enrollment failures and rejects unissued update tokens',async()=>{
     const bad=recipient(),good=recipient();bad.delivered.mockRejectedValue(new Error('enroll failure'));

@@ -244,7 +244,10 @@ describe('construction management interaction performance boundaries', () => {
     expect(source).not.toMatch(
       /import\s*\{[\s\S]*?\bOnlineWorkFormDialog\b[\s\S]*?\}\s*from\s*'\.\/online-work-form';/,
     );
-    expect(source).toContain('<React.Suspense fallback={null}>');
+    expect(source).toContain('<React.Suspense fallback={<OnlineWorkFormLoading />}>');
+    expect(source).toContain('{workApplicationOnlineFormTarget && (');
+    expect(source).toContain('{onlineFormTarget && (');
+    expect(source).toContain('onPointerEnter={warmOnlineWorkForm}');
     expect(source).toContain('<LazyOnlineWorkFormDialog');
 
     const dashboardStartupSource = source.slice(
@@ -257,6 +260,38 @@ describe('construction management interaction performance boundaries', () => {
       "import('./online-work-form')",
     );
     expect(dashboardStartupSource).not.toContain('window.setTimeout');
+  });
+
+  it('bounds the rendered sign-in roster and paints pending feedback before generating the attachment', () => {
+    const onlineFormSource = readFileSync(
+      path.resolve(__dirname, '../../client/src/pages/ConstructionManagement/online-work-form.tsx'),
+      'utf8',
+    );
+    const generationSource = onlineFormSource.slice(
+      onlineFormSource.indexOf('const handleGenerateFile ='),
+      onlineFormSource.indexOf('const values = currentDraft'),
+    );
+    const rosterSource = onlineFormSource.slice(
+      onlineFormSource.indexOf('function TrainingSignInTemplateForm'),
+      onlineFormSource.indexOf('function RiskDisclosureTemplateForm'),
+    );
+    expect(rosterSource).toContain('const crewPageSize = 30');
+    expect(rosterSource).toContain('visibleCrewMembers.map(');
+    expect(rosterSource).toContain('onClick={onSelectAllCrewMembers}');
+    expect(rosterSource).toContain('decoding="async"');
+    const printSource = onlineFormSource.slice(
+      onlineFormSource.indexOf('function renderTrainingSignInHtml'),
+      onlineFormSource.indexOf('function renderWorkApplicationHtml'),
+    );
+    expect(printSource).toContain('Math.ceil(draft.people.length / peoplePerSheet)');
+    expect(printSource).toContain('draft.people[offset + index + rowsPerSheet]');
+    expect(printSource).toContain('page-break-before: always');
+    expect(generationSource).toMatch(/generatingRef\.current = true;[\s\S]*setGenerating\(true\);[\s\S]*await yieldToBrowserForConstructionResponse\(\);[\s\S]*createOnlineWorkFormFile\(/);
+    const submitSource = source.slice(
+      source.indexOf('const handleGeneratedOnlineFormSubmit ='),
+      source.indexOf('const handleDailyPermitUpload ='),
+    );
+    expect(submitSource).toMatch(/toast\.loading\(`\$\{label\}已生成，正在上传`\);[\s\S]*await createConstructionFollowup\(formData\)[\s\S]*result\.taskId[\s\S]*已受理，正在后台回填/);
   });
 
   it('loads independent construction tables concurrently on refresh', () => {

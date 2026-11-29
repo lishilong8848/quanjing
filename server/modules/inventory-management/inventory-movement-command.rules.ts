@@ -8,6 +8,7 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
+import { INVENTORY_LEDGER_SPECIALTY_FIELD } from './inventory-inbound-catalog.rules';
 
 interface MovementSourceRecord {
   id?: string;
@@ -18,20 +19,19 @@ interface MovementSourceRecord {
 export function buildMovementOptions(input: {
   catalog: MovementSourceRecord[];
   inventory: MovementSourceRecord[];
+  catalogIsInventory?: boolean;
   type: InventoryMovementCreateRequest['type'];
   building: InventoryMovementCreateRequest['building'];
   query?: string;
   limit?: number;
 }): InventoryMovementOptionItem[] {
-  const inventoryByKey = new Map<
-    string,
-    {
+  type Stock = {
       recordId: string;
       quantity: number;
       location: string;
       stockConsistencyError?: string;
-    }
-  >();
+  };
+  const inventoryByKey = new Map<string, Stock[]>();
   for (const record of input.inventory) {
     const fields = record.fields || {};
     const sku = fieldText(fields, ['物品类别号']);
@@ -40,25 +40,27 @@ export function buildMovementOptions(input: {
     const key = optionKey(sku, building);
     const current = inventoryByKey.get(key);
     const recordId = getRecordId(record);
-    if (current && (!recordId || current.recordId !== recordId)) {
-      inventoryByKey.set(key, {
+    if (recordId && current?.some(stock => stock.recordId === recordId)) continue;
+    if (current && input.type !== 'borrow') {
+      inventoryByKey.set(key, [{
         recordId: '',
         quantity: 0,
         location: '',
         stockConsistencyError:
           '当前楼栋存在重复库存台账，请先合并或清理后再办理库存操作',
-      });
+      }]);
       continue;
     }
-    if (current) continue;
-    inventoryByKey.set(key, {
+    const stock: Stock = {
       recordId,
       quantity: numberValue(fieldValue(fields, ['剩余库存'])),
       location: firstNonEmptyFieldText(
         fields,
         getWarehouseInventoryLocationReadFieldNames(),
       ),
-    });
+    };
+    if (current) current.push(stock);
+    else inventoryByKey.set(key, [stock]);
   }
 
   const query = String(input.query || '')
@@ -72,7 +74,7 @@ export function buildMovementOptions(input: {
       ? null
       : Math.min(10_000, Math.max(1, requestedLimit));
   const items = input.catalog
-    .map((record): InventoryMovementOptionItem | null => {
+    .flatMap((record): InventoryMovementOptionItem[] => {
       const fields = record.fields || {};
       const sku = fieldText(fields, ['物品类别号', '物品类别号（单选）']);
       const building = fieldBuilding(fields, ['楼栋']);
@@ -83,12 +85,16 @@ export function buildMovementOptions(input: {
         !catalogRecordId ||
         building !== input.building
       ) {
-        return null;
+        return [];
       }
-      const inventory = inventoryByKey.get(optionKey(sku, building));
-      return {
+      const available = inventoryByKey.get(optionKey(sku, building)) || [undefined];
+      const matched = input.catalogIsInventory && input.type === 'borrow'
+        ? available.filter(stock => stock?.recordId === catalogRecordId)
+        : available;
+      return matched.map(inventory => ({
         catalogRecordId,
-        specialty: fieldText(fields, ['专业']),        inventoryRecordId: inventory?.recordId || '',
+        specialty: firstNonEmptyFieldText(fields, [INVENTORY_LEDGER_SPECIALTY_FIELD, '专业']),
+        inventoryRecordId: inventory?.recordId || '',
         sku,
         name: fieldText(fields, ['名称']) || '未命名物品',
         specification: fieldText(fields, ['规格型号、设备序列号']),
@@ -102,7 +108,7 @@ export function buildMovementOptions(input: {
         ...(inventory?.stockConsistencyError
           ? { stockConsistencyError: inventory.stockConsistencyError }
           : {}),
-      };
+      }));
     })
     .filter((item): item is InventoryMovementOptionItem => {
       if (!item) return false;
@@ -248,16 +254,22 @@ export function validateMovementCreateRequest(
     if (!clean(request.operatorOpenId)) {
       throw new BadRequestException('请选择经办人');
     }
-    const expectedReturnAt = parseIsoDateTime(request.expectedReturnAt);
-    if (expectedReturnAt === null) {
-      throw new BadRequestException('请选择有效 ISO 8601 预计归还时间');
+    if (request.requiresReturn !== undefined && typeof request.requiresReturn !== 'boolean')
+      throw new BadRequestException('请选择是否需要归还');
+    if (request.requiresReturn !== false) {
+      const expectedReturnAt = parseIsoDateTime(request.expectedReturnAt);
+      if (expectedReturnAt === null) {
+        throw new BadRequestException('请选择有效 ISO 8601 预计归还时间');
+      }
+      if (expectedReturnAt <= now.getTime()) {
+        throw new BadRequestException('预计归还时间必须晚于当前时间');
+      }
+      if (expectedReturnAt <= occurredAt) {
+        throw new BadRequestException('预计归还时间必须晚于借调时间');
+      }
     }
-    if (expectedReturnAt <= now.getTime()) {
-      throw new BadRequestException('预计归还时间必须晚于当前时间');
-    }
-    if (expectedReturnAt <= occurredAt) {
-      throw new BadRequestException('预计归还时间必须晚于借调时间');
-    }
+    if (!request.destinationBuilding || request.destinationBuilding === request.building)
+      throw new BadRequestException('请选择不同于来源楼栋的去向楼栋');
   }
 }
 
@@ -315,9 +327,9 @@ export function buildMovementCreateFields(
     借调数量: request.quantity,
     借出楼栋: request.building,
     借调时间: occurredAt,
-    预期归还时间: Date.parse(request.expectedReturnAt || ''),
+    ...(request.requiresReturn === false ? {} : { 预期归还时间: Date.parse(request.expectedReturnAt || '') }),
     借调原因: clean(request.reason),
-    物品状态: '借调中',
+    ...(request.requiresReturn === false ? {} : { 物品状态: '未归还' }),
   };
 }
 

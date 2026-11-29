@@ -36,36 +36,62 @@ function day(iso: string) {
   return new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 10);
 }
 
+const effectiveStart = (row: ZhihangChangeProgress) =>
+  row.deferredStart || row.plannedStart || '';
+
+const closedStatus =
+  /^(?:已?(?:完成|结束|关闭|取消|终止|撤销|作废|驳回)|实施(?:成功|失败|完成|结束))$/;
+
+export function isUpcomingProgress(
+  row: ZhihangChangeProgress,
+  periodEnd: string,
+) {
+  const begins = effectiveStart(row);
+  return (
+    !!begins &&
+    day(begins) > periodEnd &&
+    !row.actualEnd &&
+    !closedStatus.test(row.status) &&
+    !closedStatus.test(row.executionStatus)
+  );
+}
+
 export function progressScope(
   rows: ZhihangChangeProgress[],
   start: string,
   end: string,
   building: string,
   history = false,
+  includeUpcoming = false,
 ) {
-  return rows
-    .filter((row) => {
-      if (building !== 'all' && !row.buildings.includes(building)) return false;
-      if (history) return true;
-      const begins = row.deferredStart || row.plannedStart;
-      const ends = row.deferredEnd || row.plannedEnd || begins;
-      return !!begins && !!ends && day(begins) <= end && day(ends) >= start;
-    })
-    .sort((a, b) => {
-      const score = (r: ZhihangChangeProgress) => {
-        const f = progressAttention(r);
-        return (
-          Number(f.customer) * 4 + Number(f.post) * 4 + Number(f.delayed) * 2
-        );
-      };
-      return (
-        score(b) - score(a) ||
-        (b.deferredStart || b.plannedStart || '').localeCompare(
-          a.deferredStart || a.plannedStart || '',
-        ) ||
-        a.id.localeCompare(b.id)
-      );
-    });
+  const inScope: ZhihangChangeProgress[] = [];
+  const upcoming: ZhihangChangeProgress[] = [];
+  for (const row of rows) {
+    if (building !== 'all' && !row.buildings.includes(building)) continue;
+    const begins = effectiveStart(row);
+    const ends = row.deferredEnd || row.plannedEnd || begins;
+    if (history || (begins && day(begins) <= end && day(ends) >= start)) {
+      inScope.push(row);
+    } else if (includeUpcoming && isUpcomingProgress(row, end)) {
+      upcoming.push(row);
+    }
+  }
+  const score = (row: ZhihangChangeProgress) => {
+    const { customer, post, delayed } = progressAttention(row);
+    return Number(customer) * 4 + Number(post) * 4 + Number(delayed) * 2;
+  };
+  inScope.sort(
+    (a, b) =>
+      score(b) - score(a) ||
+      effectiveStart(b).localeCompare(effectiveStart(a)) ||
+      a.id.localeCompare(b.id),
+  );
+  upcoming.sort(
+    (a, b) =>
+      effectiveStart(a).localeCompare(effectiveStart(b)) ||
+      a.id.localeCompare(b.id),
+  );
+  return inScope.concat(upcoming);
 }
 
 export function filterProgress(

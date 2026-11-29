@@ -445,11 +445,12 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     'utf8',
   );
 
-  it('checks immediately and while visible every 15 seconds, on focus, and on visibility restore', () => {
+  it('checks after the leading schedule read and while visible every 15 seconds, on focus, and on visibility restore', () => {
     expect(pageSource).toContain(
       'const SCHEDULE_SNAPSHOT_REVALIDATE_INTERVAL_MS = 15 * 1000;',
     );
     expect(pageSource).toContain('void checkScheduleSnapshotRevision();');
+    expect(pageSource).toContain('if (!canStartScheduleSecondaryReads) return undefined;');
     expect(pageSource).toContain(
       "window.addEventListener('focus', checkScheduleSnapshotRevision)",
     );
@@ -468,7 +469,7 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     );
   });
 
-  it('invalidates all local schedule caches and starts a newer ordinary schedule load', () => {
+  it('retains cached months and starts a scoped local schedule read', () => {
     const start = pageSource.indexOf('const invalidateScheduleLoads');
     const end = pageSource.indexOf(
       'const checkScheduleSnapshotRevision',
@@ -476,9 +477,9 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     );
     const refreshSource = pageSource.slice(start, end);
 
-    expect(refreshSource).toContain('monthlyScheduleCache.clear();');
-    expect(refreshSource).toContain('longWhiteScheduleCache.clear();');
-    expect(refreshSource).toContain('monthlyScheduleReadInFlight.clear();');
+    expect(refreshSource).not.toContain('monthlyScheduleCache.clear();');
+    expect(refreshSource).not.toContain('longWhiteScheduleCache.clear();');
+    expect(refreshSource).toContain('monthlyScheduleReadInFlight.delete(key);');
     expect(refreshSource).toContain('scheduleLoadSeqRef.current += 1;');
     expect(refreshSource).toContain(
       'scheduleMonthRequestGenerationRef.current.set(',
@@ -492,6 +493,11 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     expect(refreshSource).toContain(
       'additionalDateKeys: scheduleSnapshotDateKeys',
     );
+    expect(refreshSource).toContain(
+      'const refreshDateKeys = getAdjacentScheduleMonthDateKeys(businessDateKey);',
+    );
+    expect(refreshSource).toContain('refreshDateKeys,');
+    expect(refreshSource).toContain('expireRollingLongWhiteScheduleCache(refreshDateKeys);');
     expect(refreshSource).toContain('signal,');
     expect(refreshSource).toContain(
       'if (signal.aborted || !loaded) return false;',

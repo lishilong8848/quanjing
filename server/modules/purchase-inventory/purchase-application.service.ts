@@ -1,6 +1,7 @@
 import { HttpService } from '@nestjs/axios';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { matchesSelfServicePersonnelIdentity } from '../../common/access/self-service-applicant';
+import { PurchaseApplicationValidationException } from '../../common/interfaces/exception.interface';
 import {
   BadRequestException,
   ConflictException,
@@ -53,6 +54,7 @@ import {
 import { PurchaseCodeService } from './purchase-code.service';
 import { PurchaseManagerApprovalService } from './purchase-manager-approval.service';
 import { comparisonAttachmentIssue } from '../../../shared/purchase-comparison-attachments';
+import { purchaseApplicationToday } from '../../../shared/purchase-application-date';
 import { readPurchaseSource } from './purchase-source-read';
 
 const CATALOG_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
@@ -307,7 +309,7 @@ export class PurchaseApplicationService {
   acceptApplications(
     request: PurchaseApplicationBatchRequest,
     files: PurchaseApplicationUploadFile[],
-    today = shanghaiDate(),
+    today = purchaseApplicationToday(),
     idempotencyKeyValue = '',
     submissionFingerprintValue = '',
     fingerprintRequest: PurchaseApplicationBatchRequest = request,
@@ -565,7 +567,7 @@ export class PurchaseApplicationService {
   async submitApplications(
     request: PurchaseApplicationBatchRequest,
     files: PurchaseApplicationUploadFile[],
-    today = shanghaiDate(),
+    today = purchaseApplicationToday(),
     approvalBatchId = '',
   ): Promise<PurchaseApplicationSubmitResponse> {
     const normalizedFiles = normalizePurchaseApplicationUploadFiles(files);
@@ -718,26 +720,21 @@ export class PurchaseApplicationService {
   ): PurchaseApplicationBatchRequest {
     const validation = validatePurchaseApplication(request, today);
     if (!validation.value) {
-      throw new BadRequestException({
-        message: '采购申请内容校验失败',
-        issues: validation.issues,
-      });
+      this.logger.warn(`采购申请校验未通过 ${JSON.stringify({ codes: [...new Set(validation.issues.map(({ code }) => code))] })}`);
+      throw new PurchaseApplicationValidationException('采购申请内容校验失败', validation.issues);
     }
     const comparisonFiles = selectComparisonFiles(validation.value, files);
     validateAttachments(comparisonFiles);
     const attachmentIssue = validation.value.shared.procurementForm === '三方比价'
       ? comparisonAttachmentIssue(comparisonFiles.map(file => ({ type: verifiedComparisonImageType(file) }))) : null;
     if (attachmentIssue) {
-      throw new BadRequestException({
-        message: attachmentIssue,
-        issues: [
-          {
-            code: 'REQUIRED_COMPARISON_ATTACHMENT',
-            path: 'shared.comparisonAttachment',
-            message: attachmentIssue,
-          },
-        ],
-      });
+      throw new PurchaseApplicationValidationException(attachmentIssue, [
+        {
+          code: 'REQUIRED_COMPARISON_ATTACHMENT',
+          path: 'shared.comparisonAttachment',
+          message: attachmentIssue,
+        },
+      ]);
     }
     return validation.value;
   }
@@ -1585,10 +1582,6 @@ function recordWriteOutcomeIsUncertain(error: unknown): boolean {
   const status = Number(response?.status);
   if (!Number.isInteger(status) || status <= 0) return true;
   return status === 408 || status === 425 || status === 429 || status >= 500;
-}
-
-function shanghaiDate(): string {
-  return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

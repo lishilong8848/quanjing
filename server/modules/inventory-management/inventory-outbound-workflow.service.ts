@@ -1,7 +1,9 @@
 import { cancelHotfixInitialization, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
 import { businessAuthorizationSnapshot, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { canAccessBuilding } from '../../../shared/building-access';
-import { assertProfessionalBitableRecord, assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
+import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
+import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula } from '../../../shared/inventory-borrow-schema';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -54,7 +56,15 @@ import type {
   InventoryOutboundApprovalSnapshot,
 } from '../inventory-outbound-approval/inventory-outbound-approval.types';
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
-import { InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
+import { InventoryMovementOperationCoordinator, inventoryStockResource } from './inventory-movement-operation-coordinator';
+import { InventoryBorrowStore } from './inventory-borrow.store';
+import {
+  buildInventoryMovementMaterialFields,
+  INVENTORY_LEDGER_ZONE_FIELD,
+  isInventoryLedgerPreparationPending,
+  readInventoryLedgerSpecialty,
+  readInventoryMovementMaterialValue,
+} from './inventory-inbound-catalog.rules';
 import {
   assertInventoryOutboundCanonicalRequest,
   buildInventoryOutboundRequestFingerprint as buildOutboundFingerprint,
@@ -68,6 +78,7 @@ import {
   InventoryWorkflowGateway,
   InventoryWorkflowRecordDefinitelyNotWrittenError,
   InventoryWorkflowRecordNotFoundError,
+  type InventoryWorkflowFieldSchema,
 } from './inventory-workflow.gateway';
 import {
   InventoryOutboundTaskLedgerStore,
@@ -77,8 +88,8 @@ import {
 
 const TABLES = {
   inventory: { name: '库存台账', env: 'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID' },
-  catalog: { name: '物品类别', env: 'FEISHU_WAREHOUSE_CATALOG_TABLE_ID' },
   outbound: { name: '出库填写', env: 'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID' },
+  borrow: { name: '借调填写', env: 'FEISHU_WAREHOUSE_BORROW_TABLE_ID' },
 } as const;
 
 const ROUTING_STATUS = '待路由';
@@ -124,25 +135,21 @@ export interface InventoryOutboundRecoveryOptions {
 interface OutboundConfig {
   appToken: string;
   inventoryTableId: string;
-  catalogTableId: string;
   outboundTableId: string;
+  borrowTableId: string;
 }
 
 interface OutboundIdentity {
   building: WarehouseBuilding;
   catalogRecordId: string;
   sku: string;
-  catalogRecord?: BitableRecordItem;
+  inventoryRecord: BitableRecordItem;
+  native: boolean;
 }
 
 interface ApprovedDecisionContext {
   snapshot: InventoryOutboundApprovalSnapshot;
   decision: InventoryOutboundApprovalDecision;
-}
-
-interface CoreSnapshot {
-  catalog: BitableRecordItem[];
-  inventory: BitableRecordItem[];
 }
 
 type PreparedPendingCreate =
@@ -247,6 +254,7 @@ export class InventoryOutboundWorkflowService
     private readonly operationCoordinator?: InventoryMovementOperationCoordinator,
     @Optional()
     private readonly approvalFinalizerRegistry?: InventoryOutboundApprovalFinalizerRegistry,
+    @Optional() private readonly borrows?: InventoryBorrowStore,
   ) {
     this.approvalFinalizerRegistry?.register(this);
     this.recoveryScanInitialDelayMs = positiveInteger(
@@ -532,8 +540,28 @@ export class InventoryOutboundWorkflowService
       }
       assertNoLegacyOutboundFields(request);
       normalizedRequest = normalizeOutboundRequest(request);
-      await this.assertProfessionalCatalog(principal, normalizedRequest);
       authorizeBuildingScope(principal, normalizedRequest.building);
+      if (isProfessionalBusinessPrincipal(principal)) {
+        const config = await this.resolveConfig();
+        const bound = await this.gateway.listRecords({
+          appToken: config.appToken,
+          tableId: config.outboundTableId,
+          tableName: TABLES.outbound.name,
+          searchFilter: buildExactTextSearchFilter('出库创建标识', normalizedRequest.clientMutationId),
+        });
+        if (bound.length > 1) throw new ConflictException('检测到重复出库创建标识记录');
+        if (bound.length === 1) {
+          const identity = await this.resolveRecordIdentity(config, bound[0]);
+          if (identity.catalogRecordId !== normalizedRequest.catalogRecordId ||
+              identity.building !== normalizedRequest.building || identity.sku !== normalizedRequest.sku) {
+            throw new ForbiddenException('无权恢复该出库申请');
+          }
+          assertProfessionalInventory(principal, identity.inventoryRecord, identity.building);
+        } else {
+          const record = await this.getInventoryRecord(config, normalizedRequest.catalogRecordId, normalizedRequest, principal);
+          assertProfessionalInventory(principal, record, normalizedRequest.building);
+        }
+      }
       principalFingerprint = normalizePrincipalFingerprint(
         principalFingerprintValue,
       );
@@ -615,7 +643,6 @@ export class InventoryOutboundWorkflowService
     assertNoLegacyOutboundFields(request);
     const normalizedRequest = normalizeOutboundRequest(request);
     authorizeBuildingScope(principal, normalizedRequest.building);
-    await this.assertProfessionalCatalog(principal, normalizedRequest);
     const fingerprint = buildOutboundFingerprint(normalizedRequest);
     const stockKey = buildStockKey(
       normalizedRequest.building,
@@ -682,18 +709,13 @@ export class InventoryOutboundWorkflowService
           return;
         }
         const identity = await withOutboundRecoveryStage(
-          '读取关联物品类别',
+          '核对关联库存台账',
           () => this.resolveRecordIdentity(config, record),
         );
         const request = buildPendingRequest(record, identity);
         assertPendingApplicationFingerprint(record, request);
         const fingerprint = fieldText(record.fields, ['出库请求指纹']);
-        const snapshot = await withOutboundRecoveryStage(
-          '核对物品类别和库存',
-          () => this.loadCoreSnapshot(config, identity),
-        );
-        const option = findOption(snapshot, request, true);
-        if (!option) throw consistencyConflict('无法恢复出库物品信息');
+        const option = inventoryOption(identity);
         assertRoutingReadback(record, request, fingerprint, option);
         await withOutboundRecoveryStage('恢复审批路由', () =>
           this.recoverPendingApproval(record, request, fingerprint, option),
@@ -730,7 +752,7 @@ export class InventoryOutboundWorkflowService
             initialIdentity.sku,
           );
 
-          return this.runSerial(this.serialByStockKey, stockKey, async () => {
+          const commit = () => this.runSerial(this.serialByStockKey, stockKey, async () => {
             const authoritativeRecord = await this.getOutboundRecordOrThrow(
               config,
               normalizedRecordId,
@@ -743,11 +765,15 @@ export class InventoryOutboundWorkflowService
               config,
               authoritativeRecord,
             );
-            assertProfessionalBitableRecord(principal, identity.catalogRecord);
+            assertProfessionalInventory(principal, identity.inventoryRecord, identity.building);
             if (!sameIdentity(initialIdentity, identity)) {
               throw consistencyConflict('出库记录的楼栋或物品已变化');
             }
-            await this.ensureFields(config);
+            const outboundSchema = await this.getOutboundSchema(config);
+            this.requireOutboundWorkflowFields(outboundSchema);
+            if (identity.native && fieldText(authoritativeRecord.fields, ['程序出库状态']) !== CONFIRMED_STATUS) {
+              await this.assertNativeStockAccounting(config, outboundSchema);
+            }
             return this.confirmLocked(
               config,
               authoritativeRecord,
@@ -756,6 +782,9 @@ export class InventoryOutboundWorkflowService
               approvedDecision,
             );
           });
+          return this.operationCoordinator
+            ? this.operationCoordinator.run([inventoryStockResource(initialIdentity.building, initialIdentity.sku)], commit)
+            : commit();
         },
       );
     };
@@ -791,12 +820,13 @@ export class InventoryOutboundWorkflowService
     fingerprint: string,
     principal?: AccessPrincipal,
   ): Promise<PreparedPendingCreate> {
-    await this.assertProfessionalCatalog(principal, request);
     let config: OutboundConfig;
     let markers: BitableRecordItem[];
+    let outboundSchema: InventoryWorkflowFieldSchema[];
     try {
       config = await this.resolveConfig();
-      await this.ensureCreationMarkerField(config);
+      outboundSchema = await this.getOutboundSchema(config);
+      requireSchemaField(outboundSchema, '出库创建标识', 1);
       markers = await this.gateway.listRecords({
         appToken: config.appToken,
         tableId: config.outboundTableId,
@@ -827,17 +857,22 @@ export class InventoryOutboundWorkflowService
           getRecordId(markers[0]),
           TABLES.outbound.name,
         );
-        const option = buildReconciliationOption(persisted, request);
+        const native = Boolean(fieldText(persisted.fields, [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]));
+        const identity = native || isProfessionalBusinessPrincipal(principal)
+          ? await this.resolveRecordIdentity(config, persisted)
+          : undefined;
+        if (identity) assertProfessionalInventory(principal, identity.inventoryRecord, identity.building);
+        const option = identity ? inventoryOption(identity) : buildReconciliationOption(persisted, request);
         const recovered = await this.recoverPendingApproval(
           persisted,
           request,
           fingerprint,
           option,
-          true,
+          !identity,
         );
         const response = buildCreateResponse(
           recovered,
-          buildReconciliationOption(recovered, request),
+          identity ? option : buildReconciliationOption(recovered, request),
           true,
           '出库申请已存在',
         );
@@ -849,15 +884,26 @@ export class InventoryOutboundWorkflowService
     }
 
     try {
-      await this.ensureFields(config, true);
-      const snapshot = await this.loadCoreSnapshot(config, request);
-      const option = findOption(snapshot, request, false);
+      this.requireOutboundWorkflowFields(outboundSchema);
+      await this.assertNativeStockAccounting(config, outboundSchema);
+      const inventoryRecord = await this.getInventoryRecord(config, request.catalogRecordId, request, principal);
+      assertProfessionalInventory(principal, inventoryRecord, request.building);
+      await this.assertSelectedLedgerUnique(config, request, request.catalogRecordId);
+      const option = inventoryOption({ ...request, inventoryRecord });
       validateMovementCreateRequest(request, option);
-      if (!option) {
-        throw new BadRequestException('请选择有效物品');
-      }
-      const fields = buildMovementCreateFields(request, option, fingerprint);
-      return { config, fields, option };
+      const material = buildNativeOutboundMaterial(outboundSchema, inventoryRecord.fields);
+      await this.ensureNativeLedgerKey(config, inventoryRecord, request);
+      const { 物品类别号: _legacyLink, ...fields } = buildMovementCreateFields(request, option, fingerprint);
+      return {
+        config,
+        fields: {
+          ...fields,
+          ...material,
+          [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: option.inventoryRecordId,
+          [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: option.sku,
+        },
+        option,
+      };
     } catch (error) {
       if (isRetryablePreflightError(error)) {
         throw new PendingCreateMarkerOutcomeUncertainError(error, false);
@@ -884,7 +930,14 @@ export class InventoryOutboundWorkflowService
       recordId,
       TABLES.outbound.name,
     );
-    assertRoutingReadback(persisted, request, fingerprint, prepared.option);
+    assertRoutingReadback(persisted, request, fingerprint, prepared.option, true);
+    for (const name of [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, ...INVENTORY_MOVEMENT_ITEM_FIELDS]) {
+      const expected = prepared.fields[name];
+      if (expected !== undefined &&
+          readInventoryMovementMaterialValue(persisted.fields?.[name]) !== readInventoryMovementMaterialValue(expected)) {
+        throw consistencyConflict(`出库申请的「${name}」写入结果待核对`);
+      }
+    }
     const approval = await this.registerPendingApproval(
       persisted,
       request,
@@ -928,11 +981,7 @@ export class InventoryOutboundWorkflowService
               option
                 ? Promise.resolve(option)
                 : this.resolveConfig().then(async (config) =>
-                    findOption(
-                      await this.loadCoreSnapshot(config, request),
-                      request,
-                      true,
-                    ),
+                    inventoryOption(await this.resolveRecordIdentity(config, record)),
                   ),
             ]);
           if (!approvers.length) {
@@ -1316,19 +1365,24 @@ export class InventoryOutboundWorkflowService
             recordId,
             TABLES.outbound.name,
           );
-          const option = buildReconciliationOption(persisted, entry.request);
+          const native = Boolean(fieldText(persisted.fields, [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]));
+          const identity = native || entry.professionalPrincipal
+            ? await this.resolveRecordIdentity(config, persisted)
+            : undefined;
+          if (identity) assertProfessionalInventory(entry.professionalPrincipal, identity.inventoryRecord, identity.building);
+          const option = identity ? inventoryOption(identity) : buildReconciliationOption(persisted, entry.request);
           await assertLeaseOwnership();
           const recovered = await this.recoverPendingApproval(
             persisted,
             entry.request,
             entry.requestFingerprint,
             option,
-            true,
+            !identity,
           );
           this.managementService?.invalidateCache();
           const result = buildCreateResponse(
             recovered,
-            buildReconciliationOption(recovered, entry.request),
+            identity ? option : buildReconciliationOption(recovered, entry.request),
             true,
             '出库申请已通过原编号对账确认',
           );
@@ -1473,8 +1527,7 @@ export class InventoryOutboundWorkflowService
       if (approvedDecision) {
         assertApprovedDecisionMatchesRecord(record, approvedDecision);
       }
-      const snapshot = await this.loadCoreSnapshot(config, identity);
-      const option = findIdentityOption(snapshot, identity, true);
+      const option = inventoryOption(identity);
       const response = buildConfirmResponse(
         record,
         option,
@@ -1517,8 +1570,7 @@ export class InventoryOutboundWorkflowService
     let expectedQuantity: number | null = null;
     let expectedTime: number | null = null;
     if (legacyPending) {
-      const snapshot = await this.loadCoreSnapshot(config, identity);
-      option = findIdentityOption(snapshot, identity, true);
+      option = inventoryOption(identity);
       updateFields = {
         程序出库状态: CONFIRMED_STATUS,
         出库确认标识: confirmationId,
@@ -1526,11 +1578,11 @@ export class InventoryOutboundWorkflowService
     } else {
       const pendingRequest = buildPendingRequest(record, identity);
       assertPendingApplicationFingerprint(record, pendingRequest);
-      const snapshot = await this.loadCoreSnapshot(config, pendingRequest);
-      const availableOption = findOption(snapshot, pendingRequest, true);
-      if (!availableOption) {
-        throw new BadRequestException('请选择有效物品');
+      if (await this.borrows?.hasUnverifiedDebit(identity.building, identity.sku)) {
+        throw new ConflictException('此物品的借出数量正在核对，请稍后确认出库');
       }
+      if (identity.native) await this.assertSelectedLedgerUnique(config, identity, identity.catalogRecordId);
+      const availableOption = inventoryOption(identity);
       if (availableOption.stockConsistencyError) {
         throw new ConflictException(availableOption.stockConsistencyError);
       }
@@ -1572,6 +1624,10 @@ export class InventoryOutboundWorkflowService
       expectedQuantity,
       expectedTime,
     );
+    const persistedBinding = readOutboundBinding(persisted.fields);
+    if (persistedBinding.native !== identity.native || persistedBinding.recordId !== identity.catalogRecordId) {
+      throw consistencyConflict('正式出库所属库存台账已变化');
+    }
     if (approvedDecision) {
       assertApprovedDecisionMatchesRecord(persisted, approvedDecision);
     }
@@ -1597,12 +1653,44 @@ export class InventoryOutboundWorkflowService
     }
   }
 
-  private async assertProfessionalCatalog(principal: AccessPrincipal | undefined, request: InventoryOutboundMovementCreateRequest): Promise<void> {
-    if (!isProfessionalBusinessPrincipal(principal)) return;
-    const config = await this.resolveConfig();
-    const record = await this.gateway.getRecord(config.appToken, config.catalogTableId, clean(request.catalogRecordId), TABLES.catalog.name);
-    assertProfessionalBitableRecord(principal, record);
-    assertProfessionalRecordScope(principal, recordProfessionalSpecialty(record), request.building);
+  private async getInventoryRecord(
+    config: OutboundConfig,
+    recordId: string,
+    expected: { building: WarehouseBuilding; sku?: string },
+    principal?: AccessPrincipal,
+  ): Promise<BitableRecordItem> {
+    if (!/^rec[A-Za-z0-9]+$/.test(recordId)) {
+      throw new BadRequestException('请选择有效库存台账');
+    }
+    let stock: BitableRecordItem;
+    try {
+      stock = await this.gateway.getRecord(
+        config.appToken,
+        config.inventoryTableId,
+        recordId,
+        TABLES.inventory.name,
+      );
+    } catch (error) {
+      if (error instanceof InventoryWorkflowRecordNotFoundError) {
+        throw new BadRequestException('所选库存台账不存在，请重新选择');
+      }
+      throw error;
+    }
+    const sku = normalizeSku(fieldText(stock.fields, ['物品类别号']));
+    const building = fieldBuilding(stock.fields, ['楼栋']);
+    if (building !== expected.building && isProfessionalBusinessPrincipal(principal)) {
+      throw new ForbiddenException('当前操作超出授权的楼栋范围');
+    }
+    if (
+      getRecordId(stock) !== recordId ||
+      !sku ||
+      (expected.sku && sku !== normalizeSku(expected.sku)) ||
+      building !== expected.building ||
+      isInventoryLedgerPreparationPending(stock)
+    ) {
+      throw consistencyConflict('库存台账所属楼栋或物品已变化，请重新选择');
+    }
+    return stock;
   }
 
   private async resolveRecordIdentity(
@@ -1610,141 +1698,126 @@ export class InventoryOutboundWorkflowService
     record: BitableRecordItem,
   ): Promise<OutboundIdentity> {
     const building = requireBuilding(record.fields);
-    const catalogRecordId = linkedRecordId(
-      fieldValue(record.fields, ['物品类别号']),
-    );
-    if (!catalogRecordId) {
-      const sku = normalizeSku(fieldText(record.fields, ['物品类别号']));
-      if (!sku) throw consistencyConflict('出库记录缺少物品类别号');
-      return { building, catalogRecordId: '', sku };
-    }
-    let catalogRecord: BitableRecordItem;
-    try {
-      catalogRecord = await this.gateway.getRecord(
-        config.appToken,
-        config.catalogTableId,
-        catalogRecordId,
-        TABLES.catalog.name,
-      );
-    } catch (error) {
-      if (error instanceof InventoryWorkflowRecordNotFoundError) {
-        throw consistencyConflict('关联物品类别不存在');
+    const binding = readOutboundBinding(record.fields);
+    if (binding.native) {
+      const nativeSku = readNativeOutboundSku(record.fields);
+      const inventoryRecord = await this.getInventoryRecord(config, binding.recordId, { building, sku: nativeSku });
+      if (fieldText(inventoryRecord.fields, [BORROW_FIELDS.ledgerKey]) !== binding.recordId) {
+        throw consistencyConflict('出库库存台账记账标识缺失或已变化');
       }
-      throw error;
+      return { building, catalogRecordId: binding.recordId, native: true, inventoryRecord,
+        sku: normalizeSku(fieldText(inventoryRecord.fields, ['物品类别号'])) };
     }
-    const sku = normalizeSku(
-      fieldText(catalogRecord.fields, ['物品类别号', '物品类别号（单选）']),
-    );
-    if (!sku) throw consistencyConflict('关联物品类别缺少类别号');
-    const catalogBuilding = fieldBuilding(catalogRecord.fields, ['楼栋']);
-    if (catalogBuilding && catalogBuilding !== building) {
-      throw consistencyConflict('关联物品类别不属于出库楼栋');
+
+    // An old outbound keeps its original linked ID for its request fingerprint.
+    // Its displayed SKU comes from the old outbound row, and its stock from the ledger.
+    const sku = readLegacyOutboundSku(record.fields);
+    const matches = await this.findMatchingLedger(config, { building, sku });
+    if (matches.length !== 1) {
+      throw consistencyConflict('历史出库无法唯一对应当前库存台账');
     }
-    return { building, catalogRecordId, sku, catalogRecord };
+    return { building, catalogRecordId: binding.recordId, sku, native: false, inventoryRecord: matches[0] };
   }
 
-  private async loadCoreSnapshot(
+  private async findMatchingLedger(config: OutboundConfig, key: { building: WarehouseBuilding; sku: string }) {
+    const records = await this.gateway.listRecords({
+      appToken: config.appToken,
+      tableId: config.inventoryTableId,
+      tableName: TABLES.inventory.name,
+      searchFilter: { conjunction: 'and', conditions: [
+        { field_name: '楼栋', operator: 'is', value: [key.building] },
+        { field_name: '物品类别号', operator: 'is', value: [key.sku] },
+      ] },
+    });
+    return records.filter((stock) =>
+      fieldBuilding(stock.fields, ['楼栋']) === key.building &&
+      normalizeSku(fieldText(stock.fields, ['物品类别号'])) === key.sku &&
+      !isInventoryLedgerPreparationPending(stock),
+    );
+  }
+
+  private async assertSelectedLedgerUnique(config: OutboundConfig, key: { building: WarehouseBuilding; sku: string }, id: string) {
+    const matches = await this.findMatchingLedger(config, key);
+    if (matches.length > 1) {
+      throw new ConflictException('当前楼栋存在重复库存台账，请先合并或清理后再办理库存操作');
+    }
+    if (!matches[0] || getRecordId(matches[0]) !== id) {
+      throw consistencyConflict('未读取到一致的库存台账，请稍后重试');
+    }
+  }
+
+  private getOutboundSchema(config: OutboundConfig): Promise<InventoryWorkflowFieldSchema[]> {
+    return this.gateway.getFieldSchemas(config.appToken, config.outboundTableId, TABLES.outbound.name);
+  }
+
+  private requireOutboundWorkflowFields(fields: InventoryWorkflowFieldSchema[]): void {
+    for (const name of [
+      '程序出库状态', '程序出库申请时间', '出库请求指纹', '出库确认标识', '出库创建标识',
+    ]) requireSchemaField(fields, name, 1);
+    requireSchemaField(fields, '程序出库申请数量', 2);
+  }
+
+  private async assertNativeStockAccounting(
     config: OutboundConfig,
-    identity: Pick<
-      OutboundIdentity,
-      'building' | 'catalogRecordId' | 'sku' | 'catalogRecord'
-    >,
-  ): Promise<CoreSnapshot> {
-    const sku = normalizeSku(identity.sku);
-    if (!sku) throw new BadRequestException('请选择有效物品');
-    const cachedCatalogRecord =
-      identity.catalogRecord &&
-      (identity.catalogRecord.record_id || identity.catalogRecord.id) ===
-        identity.catalogRecordId
-        ? identity.catalogRecord
-        : null;
-    const catalogPromise = cachedCatalogRecord
-      ? Promise.resolve([cachedCatalogRecord])
-      : identity.catalogRecordId
-        ? this.gateway
-            .getRecord(
-              config.appToken,
-              config.catalogTableId,
-              identity.catalogRecordId,
-              TABLES.catalog.name,
-            )
-            .then((record) => [record])
-            .catch((error) => {
-              if (error instanceof InventoryWorkflowRecordNotFoundError)
-                return [];
-              throw error;
-            })
-        : this.gateway.listRecords({
-            appToken: config.appToken,
-            tableId: config.catalogTableId,
-            tableName: TABLES.catalog.name,
-            searchFilter: buildExactTextSearchFilter('物品类别号', sku),
-          });
-    const [catalog, inventory] = await Promise.all([
-      catalogPromise,
-      this.gateway.listRecords({
-        appToken: config.appToken,
-        tableId: config.inventoryTableId,
-        tableName: TABLES.inventory.name,
-        searchFilter: buildExactTextSearchFilter('楼栋', identity.building),
-      }),
+    outbound: InventoryWorkflowFieldSchema[],
+  ): Promise<void> {
+    const binding = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId, 1);
+    const legacyLink = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink, 18);
+    const quantity = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.quantity, 2);
+    const status = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.status, 1);
+    if (!config.borrowTableId) throw new BadRequestException('借调填写未配置，无法校验出库记账公式');
+    const [stock, borrow] = await Promise.all([
+      this.gateway.getFieldSchemas(config.appToken, config.inventoryTableId, TABLES.inventory.name),
+      this.gateway.getFieldSchemas(config.appToken, config.borrowTableId, TABLES.borrow.name),
     ]);
-    return { catalog, inventory };
-  }
-
-  private async ensureCreationMarkerField(
-    config: OutboundConfig,
-  ): Promise<void> {
-    await this.gateway.ensureTextField(
-      config.appToken,
-      config.outboundTableId,
-      '出库创建标识',
-      TABLES.outbound.name,
-    );
-  }
-
-  private async ensureFields(
-    config: OutboundConfig,
-    creationMarkerAlreadyEnsured = false,
-  ): Promise<void> {
-    const preparations = [
-      this.gateway.ensureTextField(
-        config.appToken,
-        config.outboundTableId,
-        '程序出库状态',
-        TABLES.outbound.name,
-      ),
-      this.gateway.ensureTextField(
-        config.appToken,
-        config.outboundTableId,
-        '程序出库申请时间',
-        TABLES.outbound.name,
-      ),
-      this.gateway.ensureTextField(
-        config.appToken,
-        config.outboundTableId,
-        '出库请求指纹',
-        TABLES.outbound.name,
-      ),
-      this.gateway.ensureTextField(
-        config.appToken,
-        config.outboundTableId,
-        '出库确认标识',
-        TABLES.outbound.name,
-      ),
-      this.gateway.ensureNumberField(
-        config.appToken,
-        config.outboundTableId,
-        '程序出库申请数量',
-        TABLES.outbound.name,
-      ),
-    ];
-    if (!creationMarkerAlreadyEnsured) {
-      preparations.push(this.ensureCreationMarkerField(config));
+    const expected = nativeOutboundStockFormula({
+      ledgerTable: config.inventoryTableId,
+      borrowTable: config.borrowTableId,
+      outboundTable: config.outboundTableId,
+      ledgerKey: requireSchemaField(stock, BORROW_FIELDS.ledgerKey, 1).fieldId,
+      inboundTotal: requireSchemaField(stock, '当前累积入库数量', 19).fieldId,
+      outboundTotal: requireSchemaField(stock, '当前累积出库数量', 19).fieldId,
+      initial: requireSchemaField(stock, '初始化库存数量', 2).fieldId,
+      quantity: requireSchemaField(borrow, '借调数量', 2).fieldId,
+      sourceId: requireSchemaField(borrow, BORROW_FIELDS.sourceId, 1).fieldId,
+      destinationId: requireSchemaField(borrow, BORROW_FIELDS.destinationId, 1).fieldId,
+      outboundLedgerId: binding.fieldId,
+      outboundLegacyLink: legacyLink.fieldId,
+      outboundQuantity: quantity.fieldId,
+      outboundProgramStatus: status.fieldId,
+    });
+    const actual = requireSchemaField(stock, '剩余库存', 20).formulaExpression;
+    if (!actual || normalizeStockFormula(actual) !== normalizeStockFormula(expected)) {
+      throw new BadRequestException('库存台账未启用按库存记录ID扣减的出库公式，暂不能提交');
     }
-    await Promise.all(preparations);
   }
 
+  private async ensureNativeLedgerKey(
+    config: OutboundConfig,
+    inventoryRecord: BitableRecordItem,
+    request: InventoryOutboundMovementCreateRequest,
+  ): Promise<void> {
+    const id = request.catalogRecordId;
+    const key = fieldText(inventoryRecord.fields, [BORROW_FIELDS.ledgerKey]);
+    if (key === id) return;
+    if (key) throw consistencyConflict('库存台账已有不一致的记账标识，请先核对');
+    const initialize = async () => {
+      const fresh = await this.getInventoryRecord(config, id, request);
+      const existing = fieldText(fresh.fields, [BORROW_FIELDS.ledgerKey]);
+      if (existing === id) return;
+      if (existing) throw consistencyConflict('库存台账已有不一致的记账标识，请先核对');
+      await this.gateway.updateRecord(
+        config.appToken, config.inventoryTableId, id, { [BORROW_FIELDS.ledgerKey]: id }, TABLES.inventory.name,
+      );
+      const confirmed = await this.getInventoryRecord(config, id, request);
+      if (fieldText(confirmed.fields, [BORROW_FIELDS.ledgerKey]) !== id) {
+        throw consistencyConflict('库存台账记账标识未确认，请使用原申请编号重试');
+      }
+    };
+    if (this.operationCoordinator) {
+      await this.operationCoordinator.run([inventoryStockResource(request.building, request.sku)], initialize);
+    } else await initialize();
+  }
   private async resolveConfig(): Promise<OutboundConfig> {
     const source = parseFeishuBitableLink(
       readEnv('FEISHU_WAREHOUSE_SOURCE_URL'),
@@ -1755,12 +1828,11 @@ export class InventoryOutboundWorkflowService
       tableName: '南通运维全景驾驶舱-库房管理',
     });
     const inventoryTableId = readEnv(TABLES.inventory.env);
-    const catalogTableId = readEnv(TABLES.catalog.env);
+    const borrowTableId = readEnv(TABLES.borrow.env);
     const outboundTableId = readEnv(TABLES.outbound.env);
     if (!inventoryTableId) throw new Error(`${TABLES.inventory.name}未配置`);
-    if (!catalogTableId) throw new Error(`${TABLES.catalog.name}未配置`);
     if (!outboundTableId) throw new Error(`${TABLES.outbound.name}未配置`);
-    return { appToken, inventoryTableId, catalogTableId, outboundTableId };
+    return { appToken, inventoryTableId, outboundTableId, borrowTableId };
   }
 
   private runSerial<T>(
@@ -1841,45 +1913,92 @@ function assertNoLegacyOutboundFields(
   }
 }
 
-function findOption(
-  snapshot: CoreSnapshot,
-  request: InventoryOutboundMovementCreateRequest,
-  includeUnavailable: boolean,
-): InventoryMovementOptionItem | undefined {
-  return buildMovementOptions({
-    catalog: snapshot.catalog,
-    inventory: snapshot.inventory,
-    type: includeUnavailable ? 'inbound' : 'outbound',
-    building: request.building,
-    query: request.sku,
-    limit: 100,
-  }).find(
-    (item) =>
-      item.catalogRecordId === request.catalogRecordId &&
-      normalizeSku(item.sku) === normalizeSku(request.sku),
-  );
+function inventoryOption(identity: Pick<OutboundIdentity, 'inventoryRecord' | 'catalogRecordId' | 'building' | 'sku'>): InventoryMovementOptionItem {
+  const records = [identity.inventoryRecord];
+  const [option] = buildMovementOptions({
+    catalog: records,
+    inventory: records,
+    type: 'outbound',
+    building: identity.building,
+  });
+  if (!option || normalizeSku(option.sku) !== normalizeSku(identity.sku)) {
+    throw new BadRequestException('请选择有效库存台账');
+  }
+  return { ...option, catalogRecordId: identity.catalogRecordId };
 }
 
-function findIdentityOption(
-  snapshot: CoreSnapshot,
-  identity: OutboundIdentity,
-  includeUnavailable: boolean,
-): InventoryMovementOptionItem {
-  const option = buildMovementOptions({
-    catalog: snapshot.catalog,
-    inventory: snapshot.inventory,
-    type: includeUnavailable ? 'inbound' : 'outbound',
-    building: identity.building,
-    query: identity.sku,
-    limit: 100,
-  }).find(
-    (item) =>
-      (!identity.catalogRecordId ||
-        item.catalogRecordId === identity.catalogRecordId) &&
-      normalizeSku(item.sku) === identity.sku,
+function requireSchemaField(fields: InventoryWorkflowFieldSchema[], name: string, type: number | readonly number[]) {
+  const matches = fields.filter((field) => field.fieldName === name);
+  const [field] = matches;
+  const expected = typeof type === 'number' ? [type] : type;
+  if (matches.length !== 1 || field?.type == null || !expected.includes(field.type) || !field.fieldId ||
+    ([1, 2, 3, 4, 18].includes(field.type) && field.writable !== true)) {
+    throw new BadRequestException(`出库记账字段「${name}」未配置或类型错误`);
+  }
+  return { ...field, fieldId: field.fieldId };
+}
+
+function buildNativeOutboundMaterial(
+  schema: InventoryWorkflowFieldSchema[],
+  fields: BitableRecordItem['fields'],
+) {
+  requireSchemaField(schema, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1);
+  const zone = requireSchemaField(schema, INVENTORY_LEDGER_ZONE_FIELD, [3, 4]);
+  const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3);
+  for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
+    const { optionNames } = name === INVENTORY_LEDGER_ZONE_FIELD ? zone : requireSchemaField(schema, name, 3);
+    const value = readInventoryMovementMaterialValue(material[name]);
+    if (value && optionNames && !optionNames.includes(value)) {
+      throw new BadRequestException(`出库字段「${name}」缺少台账选项「${value}」`);
+    }
+  }
+  return material;
+}
+
+function normalizeStockFormula(value: string): string {
+  return value.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, (token) => token.startsWith('"') ? token : '');
+}
+
+function assertProfessionalInventory(principal: AccessPrincipal | undefined, record: BitableRecordItem, building: WarehouseBuilding) {
+  assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), building);
+}
+
+function readOutboundBinding(fields: Record<string, unknown> | undefined): { recordId: string; native: boolean } {
+  const nativeId = fieldText(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]);
+  const oldLink = fieldValue(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink]);
+  const oldIds = [...new Set(collectLinkedRecordIds(oldLink, false))];
+  if (nativeId) {
+    if (!/^rec[A-Za-z0-9]+$/.test(nativeId) ||
+      (oldLink !== undefined && oldLink !== null && oldLink !== '' && !(Array.isArray(oldLink) && oldLink.length === 0))) {
+      throw consistencyConflict('出库库存台账标识无效或仍含历史物品类别关联');
+    }
+    return { recordId: nativeId, native: true };
+  }
+  if (oldIds.length > 1) throw consistencyConflict('历史出库记录关联了多个物品类别');
+  return { recordId: oldIds[0] || '', native: false };
+}
+
+function readNativeOutboundSku(fields: Record<string, unknown> | undefined): string {
+  const values = displayValues(fieldValue(fields, [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]));
+  const skus = [...new Set(values.map(normalizeSku).filter(Boolean))];
+  if (skus.length > 1) throw consistencyConflict('出库记录包含多个物品类别号');
+  return skus[0] || '';
+}
+
+function readLegacyOutboundSku(fields: Record<string, unknown> | undefined): string {
+  const nativeSku = readNativeOutboundSku(fields);
+  const projected = displayValues(fieldValue(fields, ['物品类别号（单选）']));
+  const link = fieldValue(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink]);
+  const linked = typeof link === 'string' ? [link] : (Array.isArray(link) ? link : [link]).flatMap(item =>
+    isRecord(item) ? displayValues(item.text_arr) : [],
   );
-  if (!option) throw new BadRequestException('请选择有效物品');
-  return option;
+  const skus = [...new Set((projected.length ? projected : linked).map(normalizeSku).filter(Boolean))];
+  if (nativeSku && skus.some((sku) => sku !== nativeSku)) {
+    throw consistencyConflict('历史出库记录的物品类别号与已核对的类别号不一致');
+  }
+  if (nativeSku) return nativeSku;
+  if (skus.length !== 1) throw consistencyConflict('历史出库记录缺少唯一可核对的物品类别号');
+  return skus[0];
 }
 
 function buildPendingRequest(
@@ -2107,9 +2226,8 @@ function assertRecoverableCreateRecord(
   ]);
   const persistedOccurredAt = fieldDateIso(record.fields, ['程序出库申请时间']);
   const persistedBuilding = requireBuilding(record.fields);
-  const persistedCatalogRecordId = linkedRecordId(
-    fieldValue(record.fields, ['物品类别号']),
-  );
+  const persistedBinding = readOutboundBinding(record.fields);
+  const persistedCatalogRecordId = persistedBinding.recordId;
   const persistedApplicantOpenId = fieldPersonOpenId(record.fields, [
     '物品申请人',
   ]);
@@ -2155,6 +2273,13 @@ function assertRecoverableCreateRecord(
   }
   if (persistedCatalogRecordId !== request.catalogRecordId) {
     throw consistencyConflict('出库物品关联与请求不一致');
+  }
+  if (persistedBinding.native && option?.inventoryRecordId && option.inventoryRecordId !== persistedCatalogRecordId) {
+    throw consistencyConflict('出库库存记录ID与原台账不一致');
+  }
+  const nativeSku = readNativeOutboundSku(record.fields);
+  if (nativeSku && nativeSku !== normalizeSku(request.sku)) {
+    throw consistencyConflict('出库物品类别号与请求不一致');
   }
   if (persistedApplicantOpenId !== request.applicantOpenId) {
     throw consistencyConflict('物品申请人与请求不一致');
@@ -2207,6 +2332,7 @@ function assertRoutingReadback(
   request: InventoryOutboundMovementCreateRequest,
   fingerprint: string,
   option: InventoryMovementOptionItem,
+  requireNative = false,
 ): void {
   assertRecoverableCreateRecord(record, request, fingerprint, option);
   if (fieldText(record.fields, ['程序出库状态']) !== APPROVAL_PENDING_STATUS) {
@@ -2233,10 +2359,7 @@ function assertRoutingReadback(
   if (requireBuilding(record.fields) !== request.building) {
     throw consistencyConflict('出库楼栋未持久化');
   }
-  if (
-    linkedRecordId(fieldValue(record.fields, ['物品类别号'])) !==
-    request.catalogRecordId
-  ) {
+  if (requireNative && !readOutboundBinding(record.fields).native) {
     throw consistencyConflict('出库物品关联未持久化');
   }
 }
@@ -2279,7 +2402,7 @@ function requiresPendingApprovalRegistration(
 
 function assertConfirmedApplicationConsistency(
   record: BitableRecordItem,
-  identity: OutboundIdentity,
+  identity: Pick<OutboundIdentity, 'catalogRecordId' | 'sku' | 'building'>,
 ): void {
   const fields = record.fields || {};
   const presentFields = PROGRAM_OUTBOUND_APPLICATION_FIELDS.filter(
@@ -2443,7 +2566,9 @@ function sameIdentity(
   return (
     initial.building === authoritative.building &&
     initial.sku === authoritative.sku &&
-    initial.catalogRecordId === authoritative.catalogRecordId
+    initial.catalogRecordId === authoritative.catalogRecordId &&
+    initial.native === authoritative.native &&
+    getRecordId(initial.inventoryRecord) === getRecordId(authoritative.inventoryRecord)
   );
 }
 
@@ -2582,11 +2707,6 @@ function fieldDateIso(
   const timestamp =
     typeof value === 'number' ? value : Date.parse(fieldText(fields, names));
   return Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null;
-}
-
-function linkedRecordId(value: unknown): string {
-  const recordIds = Array.from(new Set(collectLinkedRecordIds(value, false)));
-  return recordIds.length === 1 ? recordIds[0] : '';
 }
 
 function collectLinkedRecordIds(

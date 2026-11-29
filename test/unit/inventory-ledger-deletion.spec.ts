@@ -25,7 +25,7 @@ describe('库存台账持久化删除', () => {
   });
   afterEach(() => { jest.useRealTimers(); rmSync(root, { recursive: true, force: true }); process.env = { ...env }; });
   function setup() {
-    let record: any = { record_id: 'rec_test', fields: { '名称': '测试物品', '物品类别号': 'C100', '楼栋': 'C楼', '剩余库存': 0 } };
+    let record: any = { record_id: 'rec_test', fields: { '名称': '测试物品', '物品类别号': 'C100', '楼栋': 'C楼', '剩余库存': 0, '所属专业/设备/所持人': '配电/设备' } };
     const gateway = {
       tryGetRecord: jest.fn(async () => record),
       listRecords: jest.fn().mockResolvedValue([]),
@@ -100,13 +100,11 @@ describe('库存台账持久化删除', () => {
   });
   it('allows configured C-building electrical deletion and rejects another building', async () => {
     const s = setup();
-    s.gateway.listRecords.mockResolvedValue([{ record_id: 'catalog', fields: { '物品类别号': 'C100', '楼栋': 'C楼', '专业': '电气' } }]);
     const scoped: AccessPrincipal = { role: 'professional_engineer', purchaseBuilding: 'C楼', specialties: ['电气'],
       personalRules: [{ id: 'inventory-delete-C', module: 'inventory', actions: ['read', 'delete'], buildings: ['C楼'], specialties: ['电气'], effect: 'allow' }] };
     await s.service.accept(request(), scoped, 'actor-scoped'); await s.service.waitForIdle();
     expect((await s.service.status(request().clientMutationId, 'actor-scoped')).status).toBe('completed');
     const other = setup(); other.getRecord().fields['楼栋'] = 'A楼';
-    other.gateway.listRecords.mockResolvedValue([{ record_id: 'catalog', fields: { '物品类别号': 'C100', '楼栋': 'A楼', '专业': '电气' } }]);
     await other.service.accept({ ...request(), clientMutationId: 'ledger-delete-0002', building: 'A楼' }, scoped, 'actor-scoped'); await other.service.waitForIdle();
     expect(other.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
   });
@@ -126,11 +124,10 @@ describe('库存台账持久化删除', () => {
     expect(s.gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
   });
 
-  it('reads only the selected SKU catalog while preserving the final fresh record check', async () => {
+  it('uses only the selected ledger record while preserving the final fresh record check', async () => {
     const s = setup();
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledWith({ appToken: 'app_test', tableId: 'tbl_catalog', tableName: '物品类别',
-      searchFilter: { conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'is', value: ['C100'] }] } });
+    expect(s.gateway.listRecords).not.toHaveBeenCalled();
     expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(2);
     expect(s.gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
   });
@@ -165,36 +162,36 @@ describe('库存台账持久化删除', () => {
 
   it('persists the failed read stage and stops after two automatic retries', async () => {
     jest.useFakeTimers(); const s = setup();
-    s.gateway.listRecords.mockRejectedValue(Object.assign(new Error('timeout of 1299ms exceeded'), { code: 'ECONNABORTED' }));
+    s.gateway.tryGetRecord.mockRejectedValue(Object.assign(new Error('timeout of 1299ms exceeded'), { code: 'ECONNABORTED' }));
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
     let entry = await s.store.findDeletion(request().clientMutationId);
-    expect(entry).toMatchObject({ phase: 'prepared', task: { status: 'pending', stage: 'reading-catalog', retryCount: 1, definitelyNotDeleted: true } });
+    expect(entry).toMatchObject({ phase: 'prepared', task: { status: 'pending', stage: 'reading-record', retryCount: 1, definitelyNotDeleted: true } });
     expect(entry?.task.nextAttemptAt).toBe(new Date(Date.now() + 1000).toISOString());
     await s.service.status(request().clientMutationId, 'actor-admin'); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(1); // polling cannot bypass backoff
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(1); // polling cannot bypass backoff
     await jest.advanceTimersByTimeAsync(1000); await s.service.waitForIdle();
     expect((await s.store.findDeletion(request().clientMutationId))?.task.retryCount).toBe(2);
     await jest.advanceTimersByTimeAsync(3000); await s.service.waitForIdle();
     entry = await s.store.findDeletion(request().clientMutationId);
-    expect(entry?.task).toMatchObject({ status: 'failed', stage: 'reading-catalog', retryCount: 2, retryable: true, definitelyNotDeleted: true });
-    expect(entry?.task.nextAttemptAt).toBeUndefined(); expect(entry?.task.message).toContain('核对物品类别与权限');
+    expect(entry?.task).toMatchObject({ status: 'failed', stage: 'reading-record', retryCount: 2, retryable: true, definitelyNotDeleted: true });
+    expect(entry?.task.nextAttemptAt).toBeUndefined(); expect(entry?.task.message).toContain('读取待删除台账');
     await jest.advanceTimersByTimeAsync(120000); await s.service.status(request().clientMutationId, 'actor-admin'); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(3); expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(3); expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
     expect(s.gateway.invalidateRecordsCache).not.toHaveBeenCalled(); expect(s.management.invalidateCache).not.toHaveBeenCalled();
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(4); // explicit retry, no reset of automatic retry count
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(4); // explicit retry, no reset of automatic retry count
     await jest.advanceTimersByTimeAsync(120000); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(4);
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(4);
   });
 
   it('recovers a persisted backoff after restart without deleting early or creating a new request', async () => {
     jest.useFakeTimers(); const s = setup();
-    s.gateway.listRecords.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
+    s.gateway.tryGetRecord.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
     await s.service.onModuleDestroy();
     const restarted = s.create(new InventoryLedgerDeletionStore(join(root, 'deletions.json')));
     await restarted.status(request().clientMutationId, 'actor-admin'); await restarted.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(1);
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(1);
     await jest.advanceTimersByTimeAsync(999); await restarted.waitForIdle(); expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
     await jest.advanceTimersByTimeAsync(1); await restarted.waitForIdle();
     expect((await restarted.status(request().clientMutationId, 'actor-admin')).status).toBe('completed');
@@ -203,7 +200,7 @@ describe('库存台账持久化删除', () => {
 
   it('revalidates changed quantity and permissions on a prepared retry', async () => {
     jest.useFakeTimers(); const s = setup();
-    s.gateway.listRecords.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
+    s.gateway.tryGetRecord.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
     s.getRecord().fields['剩余库存'] = 5;
     await jest.advanceTimersByTimeAsync(1000); await s.service.waitForIdle();
@@ -211,7 +208,7 @@ describe('库存台账持久化删除', () => {
     expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
     const other = setup(); let authorized = true;
     const service = other.create(other.store, { currentPrincipal: () => authorized ? admin : undefined });
-    other.gateway.listRecords.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
+    other.gateway.tryGetRecord.mockRejectedValueOnce(Object.assign(new Error('temporary failure'), { code: 'ECONNRESET' }));
     await service.accept(request(), { ...admin, accountId: 'account', authorizationVersion: 1 }, 'actor-admin'); await service.waitForIdle();
     authorized = false; await jest.advanceTimersByTimeAsync(1000); await service.waitForIdle();
     expect((await service.status(request().clientMutationId, 'actor-admin')).retryable).toBe(false);
@@ -234,7 +231,7 @@ describe('库存台账持久化删除', () => {
     expect((await s.service.status(request().clientMutationId, 'actor-admin')).retryable).toBe(false);
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
     expect(s.gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(1);
+    expect(s.gateway.listRecords).not.toHaveBeenCalled();
   });
 
   it('marks an issued DELETE as result-unknown until its receipt settles', async () => {
@@ -262,11 +259,11 @@ describe('库存台账持久化删除', () => {
   });
 
   it('never retries a permission rejection even if its text mentions timeout', async () => {
-    jest.useFakeTimers(); const s = setup(); s.gateway.listRecords.mockRejectedValue(new ForbiddenException('权限读取超时，请重新登录'));
+    jest.useFakeTimers(); const s = setup(); s.gateway.tryGetRecord.mockRejectedValue(new ForbiddenException('权限读取超时，请重新登录'));
     await s.service.accept(request(), admin, 'actor-admin'); await s.service.waitForIdle();
     expect((await s.service.status(request().clientMutationId, 'actor-admin'))).toMatchObject({ status: 'failed', retryable: false, retryCount: 0 });
     await jest.advanceTimersByTimeAsync(5000); await s.service.waitForIdle();
-    expect(s.gateway.listRecords).toHaveBeenCalledTimes(1); expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
+    expect(s.gateway.tryGetRecord).toHaveBeenCalledTimes(1); expect(s.gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
   });
 
   it('checks current account permission again after the final record read', async () => {

@@ -7,10 +7,10 @@ export interface PrimaryCardDelivery {
 }
 export interface CardCopyObserver {
   delivered(event: PrimaryCardDelivery): Promise<void>;
-  reserveUpdate(messageId: string): Promise<unknown>;
+  reserveUpdate(messageId: string, defer?: boolean): Promise<unknown>;
   cancelUpdate?(operation: unknown): Promise<void>;
   updated(messageId: string, card: Record<string, unknown>, operation?: unknown): Promise<void>;
-  isCopyMessage(messageId: string): boolean;
+  isCopyMessage(messageId: string): boolean | Promise<boolean>;
   diagnostic(code: string): void;
 }
 let observer: CardCopyObserver | undefined;
@@ -32,9 +32,9 @@ function messageApi(url: string): URL | undefined {
 }
 function apiSuccess(response: AxiosResponse<unknown>): boolean { return response.status >= 200 && response.status < 300 && record(response.data) && response.data.code === 0; }
 function note(code: string): void { try { observer?.diagnostic(code); } catch { /* Diagnostics cannot change an accepted business result. */ } }
-async function releaseUpdateReservation(operation: unknown): Promise<void> {
+async function releaseUpdateReservation(operation: unknown, owner = observer): Promise<void> {
   if (!operation) return;
-  try { await observer?.cancelUpdate?.(operation); } catch { note('CARD_COPY_UPDATE_CANCEL_FAILED'); }
+  try { await owner?.cancelUpdate?.(operation); } catch { note('CARD_COPY_UPDATE_CANCEL_FAILED'); }
 }
 
 export async function observedCardPost(http: Pick<AxiosInstance, 'post'>, source: string, url: string, body: unknown, config: unknown, logicalDeliveryId?: string): Promise<AxiosResponse<any>> {
@@ -67,11 +67,12 @@ export async function observedCardPatch(http: Pick<AxiosInstance, 'patch'>, _sou
   return response;
 }
 
-export async function observeCardUpdate(_source: string, messageId: string | undefined, card: Record<string, unknown>): Promise<void> {
-  if (!observer || !messageId || !/^om_[A-Za-z0-9_-]+$/.test(messageId)) return;
+export async function observeCardUpdate(_source: string, messageId: string | undefined, card: Record<string, unknown>, defer = false): Promise<void> {
+  const owner = observer;
+  if (!owner || !messageId || !/^om_[A-Za-z0-9_-]+$/.test(messageId)) return;
   let operation: unknown;
-  try { operation = await observer.reserveUpdate(messageId); if (operation) await observer.updated(messageId, card, operation); }
-  catch { await releaseUpdateReservation(operation); note('CARD_COPY_CALLBACK_CAPTURE_FAILED'); }
+  try { operation = await owner.reserveUpdate(messageId, defer); if (operation) await owner.updated(messageId, card, operation); }
+  catch { await releaseUpdateReservation(operation, owner); note('CARD_COPY_CALLBACK_CAPTURE_FAILED'); }
 }
 /** Token updates carry a private callback capability; only the original message ID is recorded. */
 export async function observedCardTokenUpdate(http: Pick<AxiosInstance, 'post'>, _source: string, url: string, body: unknown, config: unknown, messageId?: string): Promise<AxiosResponse<any>> {
@@ -96,10 +97,13 @@ export function originalCardMessageId(payload: unknown): string | undefined {
 export async function observeCardCallbackResult(source: string, payload: unknown, result: unknown): Promise<void> {
   if (!record(result) || !record(result.card)) return;
   const card = result.card.type === 'raw' ? parseCard(result.card.data) : parseCard(result.card);
-  if (card) await observeCardUpdate(source, originalCardMessageId(payload), card);
+  if (card) await observeCardUpdate(source, originalCardMessageId(payload), card, true);
 }
-export function isReadonlyCopyCallback(payload: unknown): boolean {
+export function isReadonlyCopyCallback(payload: unknown): boolean | Promise<boolean> {
   const id = originalCardMessageId(payload);
-  if (!id) return false;
-  try { return observer?.isCopyMessage(id) === true; } catch { return false; }
+  if (!id || !observer) return false;
+  try {
+    const result = observer.isCopyMessage(id);
+    return typeof result === 'boolean' ? result : result.catch(() => false);
+  } catch { return false; }
 }

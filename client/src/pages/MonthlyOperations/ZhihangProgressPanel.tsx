@@ -37,9 +37,11 @@ import { Panel, EmptyState } from './charts';
 import type { PanelProps } from './Overview';
 import { eventTime as time } from './EventList';
 import { useZhihangProgress } from './change-data';
+import { DEMO_AS_OF } from './period';
 import {
   delayLabel,
   filterProgress,
+  isUpcomingProgress,
   progressAttention,
   progressScope,
   PROGRESS_FOCUS,
@@ -79,6 +81,11 @@ export function ZhihangProgressPanel({ view }: Pick<PanelProps, 'view'>) {
   const [page, setPage] = useState(1);
   const [selectedId, select] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
+  const includeUpcoming =
+    scope === 'period' &&
+    view.period.mode === 'month' &&
+    view.period.start <= DEMO_AS_OF &&
+    DEMO_AS_OF <= view.period.end;
   const rows = useMemo(
     () =>
       progressScope(
@@ -87,8 +94,16 @@ export function ZhihangProgressPanel({ view }: Pick<PanelProps, 'view'>) {
         view.period.end,
         view.building,
         scope === 'history',
+        includeUpcoming,
       ),
-    [data, view.period.start, view.period.end, view.building, scope],
+    [
+      data,
+      view.period.start,
+      view.period.end,
+      view.building,
+      scope,
+      includeUpcoming,
+    ],
   );
   const filtered = useMemo(
     () => filterProgress(rows, focus, query),
@@ -220,14 +235,27 @@ export function ZhihangProgressPanel({ view }: Pick<PanelProps, 'view'>) {
                             : ''
                         }
                       >
-                        {row.node || '未标注'}
+                        {row.node || row.executionStatus || row.status || '未标注'}
                       </span>
+                      {row.node &&
+                        row.executionStatus &&
+                        row.executionStatus !== row.node && (
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            {row.executionStatus}
+                          </div>
+                        )}
                     </TableCell>
                     <TableCell>
                       <span className="mo-progress-time">
                         {time(row.deferredStart || row.plannedStart)}
                         <br />至 {time(row.deferredEnd || row.plannedEnd)}
                       </span>
+                      {includeUpcoming &&
+                        isUpcomingProgress(row, view.period.end) && (
+                          <div className="mt-1">
+                            <Badge variant="secondary">后续计划</Badge>
+                          </div>
+                        )}
                     </TableCell>
                     <TableCell>
                       <Attention row={row} />

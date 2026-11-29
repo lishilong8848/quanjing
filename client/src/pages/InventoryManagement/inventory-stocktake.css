@@ -402,6 +402,100 @@
 .stocktake-mobile-location {
   display: none;
 }
+.stocktake-photo-hint {
+  margin: 0;
+  padding: .4rem 1.25rem;
+  color: var(--muted-foreground);
+  font-size: .75rem;
+}
+.stocktake-photo-row:focus-visible,
+.stocktake-photo-row.is-dragging {
+  outline: 2px solid var(--color-blue-500);
+  outline-offset: -2px;
+}
+.stocktake-photo-row.is-dragging { background: var(--color-blue-50); }
+.stocktake-item-top {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: .35rem;
+}
+.stocktake-item-top > strong {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.stocktake-evidence,
+.stocktake-evidence-strip {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: .2rem;
+}
+.stocktake-evidence {
+  flex: 0 0 auto;
+  max-width: 68%;
+}
+.stocktake-evidence-strip {
+  max-width: 4.5rem;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+}
+.stocktake-evidence-action {
+  flex: 0 0 auto;
+  width: 1.85rem;
+  height: 1.85rem;
+}
+.stocktake-evidence-status {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  color: var(--muted-foreground);
+  font-size: .75rem;
+}
+.stocktake-evidence button svg,
+.stocktake-evidence-status svg { width: 1rem; height: 1rem; }
+.stocktake-evidence-thumb {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--stocktake-border);
+  border-radius: .375rem;
+  color: var(--muted-foreground);
+  background: var(--muted);
+  cursor: zoom-in;
+}
+.stocktake-evidence-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.stocktake-evidence-count {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  padding-inline: .2rem;
+  border-top-left-radius: .2rem;
+  background: rgb(15 23 42 / 80%);
+  color: white;
+  font-size: .625rem;
+  line-height: .9rem;
+}
+.stocktake-evidence-error {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .4rem;
+  color: var(--destructive);
+  overflow-wrap: anywhere;
+  font-size: .75rem;
+}
+@media (pointer: coarse) {
+  .stocktake-photo-hint { display: none; }
+  .stocktake-evidence-action, .stocktake-evidence-thumb { width: 2.15rem; height: 2.15rem; }
+}
 @media (max-width: 1100px) {
   .stocktake-row {
     grid-template-columns:

@@ -49,16 +49,14 @@ export function getDefaultCrossOverviewMonth(
   selectedMonth: string,
   now = new Date(),
 ): string {
-  const monthPart = new Intl.DateTimeFormat('en-US', {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
     timeZone: 'Asia/Shanghai',
+    year: 'numeric',
     month: 'numeric',
-  })
-    .formatToParts(now)
-    .find(({ type }) => type === 'month')?.value;
-  const currentMonth = Number(monthPart);
-  const previousMonth = `${
-    Number.isFinite(currentMonth) && currentMonth > 1 ? currentMonth - 1 : 12
-  }月`;
+  }).formatToParts(now).map(({ type, value }) => [type, value]));
+  const currentYear = Number(parts.year);
+  const currentMonth = Number(parts.month);
+  const previousMonth = currentMonth === 1 ? `${currentYear - 1}年12月` : `${currentYear}年${currentMonth - 1}月`;
 
   if (months.includes(previousMonth)) return previousMonth;
   if (months.includes(selectedMonth)) return selectedMonth;
@@ -89,8 +87,8 @@ export function buildCrossBuildingRectification(
         issueCount,
         completedCount,
         rate:
-          issueCount === 0
-            ? 0
+          buildingIssues.some(({ status }) => status === 'unknown')
+            ? null
             : Math.round((completedCount / issueCount) * 1_000) / 10,
       };
     });

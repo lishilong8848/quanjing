@@ -480,6 +480,8 @@ describe('purchase workflow card callback API', () => {
       action: 'approve_pending_comprehensive',
       approvalBatchId: 'purchase-application-task-1',
     });
+    expect(managerService.runAcceptedTasks).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(managerService.runAcceptedTasks).toHaveBeenCalledTimes(1);
     expect(managerService.handleManagerCardAction).not.toHaveBeenCalled();
     expect(store.claimCardAction).not.toHaveBeenCalled();
@@ -681,7 +683,7 @@ describe('purchase workflow card callback API', () => {
     await expect(response).resolves.toMatchObject({ toast: { type: 'warning' } });
     expect(service.runAcceptedTasks).not.toHaveBeenCalled();
     finish(managerCard);
-    await jest.advanceTimersByTimeAsync(0);
+    await jest.advanceTimersByTimeAsync(1);
     expect(service.runAcceptedTasks).toHaveBeenCalledTimes(1);
   });
 

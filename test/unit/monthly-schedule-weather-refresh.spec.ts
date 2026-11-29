@@ -441,7 +441,7 @@ describe('MonthlySchedule weather refresh policy', () => {
     }
   });
 
-  it('keeps weather requests out of both presentation components and derives both screenshot callbacks from the shared readiness', () => {
+  it('keeps weather requests out of both presentation components and waits for the lazy trend chart', () => {
     const source = readMonthlySchedulePage();
 
     for (const componentName of ['WeatherWidget', 'WeatherTrendPanel']) {
@@ -461,11 +461,16 @@ describe('MonthlySchedule weather refresh policy', () => {
       );
       expect(loadStateCalls).toHaveLength(1);
       expect(loadStateCalls[0].arguments[0]?.getText()).toBe(
-        'weatherSnapshot.screenshotReadiness',
+        componentName === 'WeatherTrendPanel'
+          ? 'weatherTrendReadiness'
+          : 'weatherSnapshot.screenshotReadiness',
       );
     }
 
     const trend = findFunction(source, 'WeatherTrendPanel');
+    expect(trend.getText()).toMatch(
+      /weatherSnapshot\.screenshotReadiness === 'ready' && hourlyData\.length > 0\s*\? chartState/,
+    );
     expect(findCallExpressions(trend, 'useWeatherSnapshot')).toHaveLength(0);
     const weatherSnapshotParameter = trend.parameters.find(
       (parameter) =>

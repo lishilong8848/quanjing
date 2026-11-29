@@ -85,7 +85,7 @@ describe('today operations top KPI model', () => {
         direction: 'up',
       },
       {
-        value: '1,026,221',
+        value: '102.62万',
         unit: 'KWh',
         comparison: '较昨日 ↓ 779 KWh',
         direction: 'down',
@@ -97,6 +97,25 @@ describe('today operations top KPI model', () => {
         direction: 'down',
       },
     ]);
+  });
+
+  it.each([
+    [9_720_000, '972万', '9,720,000'],
+    [988_712.125, '98.87万', '988,712.125'],
+    [88_700, '8.87万', '88,700'],
+    [100_000_000, '1亿', '100,000,000'],
+  ])('retains the exact reading when abbreviating %s', (value, compact, exact) => {
+    const cards = buildTopKpis({
+      ...metrics,
+      electricityKwh: { ...metrics.electricityKwh, value },
+    });
+
+    expect(cards.find((card) => card.key === 'electricity')).toMatchObject({
+      value: compact,
+      exactValue: exact,
+      unit: 'KWh',
+    });
+    expect(cards.find((card) => card.key === 'water')?.exactValue).toBeUndefined();
   });
 
   it('uses a neutral dated caption when a source has no previous value', () => {

@@ -264,14 +264,29 @@ export interface InventoryBatchAcceptanceResponse {
 }
 
 /** @deprecated Use an explicit strict inbound request mode. */
-export interface InventoryMovementCreateLegacyRequest extends InventoryMovementCreateRequestBase {
-  type: 'inbound' | 'borrow';
+export interface InventoryLegacyInboundMovementCreateRequest extends InventoryMovementCreateRequestBase {
+  type: 'inbound';
   clientMutationId?: never;
   mode?: never;
   catalogRecordId: string;
   sku: string;
   newItem?: never;
 }
+
+export interface InventoryBorrowMovementCreateRequest extends InventoryMovementCreateRequestBase {
+  type: 'borrow';
+  catalogRecordId: string;
+  sku: string;
+  inventoryRecordId?: string;
+  clientMutationId?: string;
+  requiresReturn?: boolean;
+  mode?: never;
+  newItem?: never;
+}
+
+export type InventoryMovementCreateLegacyRequest =
+  | InventoryLegacyInboundMovementCreateRequest
+  | InventoryBorrowMovementCreateRequest;
 
 export type InventoryMovementCreateRequest =
   | InventoryNewInboundMovementCreateRequest
@@ -717,6 +732,7 @@ export interface InventoryMovementItem {
   status: string;
   occurredAt: string | null;
   expectedReturnAt: string | null;
+  requiresReturn?: boolean;
   overdue: boolean;
   sourceKind?: 'manual' | 'purchase';
 }

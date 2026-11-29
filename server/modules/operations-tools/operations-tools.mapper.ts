@@ -259,12 +259,28 @@ export function mapToolServiceRecord(record: BitableRecordItem): OperationsToolF
   const attachments = [fields['维护记录单'], fields['送检报告']].flatMap((files) =>
     Array.isArray(files) ? files.map((file) => extractDisplayText(file?.name)).filter(Boolean) : [],
   );
+  const conclusion =
+    extractDisplayText(fields['检测结论']).trim() ||
+    extractDisplayText(fields['工具检测是否合格']).trim();
+  const status = extractDisplayText(fields['审批进度']).trim();
+  const hasRecordedConclusion =
+    conclusion &&
+    !/^(?:true|false|待检测|未检测|待填写|未填写|待完善|[-—]+)$/i.test(conclusion);
+  // A recorded date or conclusion describes progress without implying an approval decision.
+  const recordedProgress = flow.actualDate
+    ? '已登记实际日期'
+    : hasRecordedConclusion
+      ? '已登记检测结论'
+      : flow.date
+        ? '已有办理计划'
+        : '未登记进度';
   return {
     ...flow,
     kind: recordType === '工具送检' ? 'inspection' : 'maintenance',
     recordType,
     attachments: [...new Set(attachments)],
-    reason: extractDisplayText(fields['检测结论']).trim() || flow.reason,
+    status: status || recordedProgress,
+    reason: conclusion || flow.reason,
   };
 }
 export function assertToolsPrincipal(

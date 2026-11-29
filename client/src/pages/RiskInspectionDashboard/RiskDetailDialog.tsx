@@ -1,4 +1,4 @@
-import { FileText, X } from 'lucide-react';
+import { FileText, Pencil, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import {
@@ -15,9 +15,11 @@ import type { RiskDetailPayload } from './detail-model';
 export function RiskDetailDialog({
   detail,
   onClose,
+  onEdit,
 }: {
   detail: RiskDetailPayload | null;
   onClose: () => void;
+  onEdit?: () => void;
 }) {
   return (
     <Dialog
@@ -65,6 +67,14 @@ export function RiskDetailDialog({
             </div>
           ))}
         </dl>
+        {onEdit && (
+          <div className="risk-issue-detail-actions">
+            <Button type="button" onClick={onEdit}>
+              <Pencil aria-hidden="true" />
+              编辑问题与整改
+            </Button>
+          </div>
+        )}
       </DialogContent>
     </Dialog>
   );

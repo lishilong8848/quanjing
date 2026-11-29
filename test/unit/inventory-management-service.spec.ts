@@ -84,10 +84,10 @@ describe('InventoryManagementService', () => {
     const items=service.getItems({building:'A楼'},true);
     const movements=service.getMovements({type:'inbound',building:'B楼'},true);
     await new Promise(resolve=>setImmediate(resolve));
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
     release([]);await Promise.all([items,movements]);
     await service.getItems({},true);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(5);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
   });
 
   it('does not use an ordinary in-flight read to satisfy a forced refresh', async () => {
@@ -97,7 +97,7 @@ describe('InventoryManagementService', () => {
     (fetchBitableRecords as jest.Mock).mockReturnValue(delayed);
     const normal=service.getItems({},false),forced=service.getItems({},true);
     await new Promise(resolve=>setImmediate(resolve));
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(4);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
     release([]);await Promise.all([normal,forced]);
   });
 
@@ -107,7 +107,7 @@ describe('InventoryManagementService', () => {
     await expect(service.getItems({},true)).rejects.toThrow('synthetic read failure');
     (fetchBitableRecords as jest.Mock).mockResolvedValue([]);
     await expect(service.getItems({},true)).resolves.toBeDefined();
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(4);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
   });
 
   it('rejects old-generation reads and starts fresh reads after invalidation', async () => {
@@ -121,7 +121,7 @@ describe('InventoryManagementService', () => {
     (getBitableRecordCacheGeneration as jest.Mock).mockReturnValue(1);
     const current=service.getItems({},true);
     await new Promise(resolve=>setImmediate(resolve));
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(4);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
     release([]);await oldCheck;await expect(current).resolves.toBeDefined();
   });
 
@@ -129,26 +129,26 @@ describe('InventoryManagementService', () => {
     const service = new InventoryManagementService({ axiosRef: {} } as never);
     (fetchBitableRecords as jest.Mock).mockRejectedValueOnce(new Error('数据在读取期间已变更，请重新读取'));
     await expect(service.getItems({})).resolves.toMatchObject({ items: [], total: 0 });
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
   });
 
-  it('discards the ledger result when its generation changes while the catalog is still reading', async () => {
+  it('discards the ledger result when its generation changes while the movement table is still reading', async () => {
     let inventoryGeneration = 0;
-    let resolveCatalog!: (rows: never[]) => void;
-    const delayedCatalog = new Promise<never[]>((resolve) => { resolveCatalog = resolve; });
+    let finishMovement!: (rows: Array<{ fields: Record<string, unknown> }>) => void;
+    const delayedMovement = new Promise<Array<{ fields: Record<string, unknown> }>>((resolve) => { finishMovement = resolve; });
     (getBitableRecordCacheGeneration as jest.Mock).mockImplementation(
       (_app, table) => table === TABLES.inventory ? inventoryGeneration : 0,
     );
     (fetchBitableRecords as jest.Mock).mockImplementation(async (_http, { tableId }) =>
-      tableId === TABLES.catalog ? delayedCatalog : [
-        { record_id: 'recA', fields: { 楼栋: 'A楼', 名称: inventoryGeneration ? '新库存' : '旧库存' } },
+      tableId === TABLES.inbound ? delayedMovement : [
+        { record_id: 'recA', fields: { 楼栋: 'A楼', 物品类别号: 'A101', 名称: inventoryGeneration ? '新库存' : '旧库存' } },
       ],
     );
     const service = new InventoryManagementService({ axiosRef: {} } as never);
-    const result = service.getItems({ building: 'A楼' });
+    const result = service.getMovements({ type: 'inbound', building: 'A楼' });
     await new Promise((resolve) => setImmediate(resolve));
     inventoryGeneration++;
-    resolveCatalog([]);
+    finishMovement([{ fields: { 楼栋: 'A楼', 物品类别号: 'A101', 入库数量: 1 } }]);
     await expect(result).resolves.toMatchObject({ items: [expect.objectContaining({ name: '新库存' })] });
     expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
   });
@@ -160,7 +160,7 @@ describe('InventoryManagementService', () => {
       return [];
     });
     await expect(service.getItems({})).rejects.toMatchObject({ status: 503 });
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(4);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
   });
 
   it('returns a manually refreshed ledger even when its photo index is still loading', async () => {
@@ -179,7 +179,7 @@ describe('InventoryManagementService', () => {
     });
   });
 
-  it('reads the eight warehouse tables with the configured cache policy', async () => {
+  it('reads seven warehouse tables and uses the ledger for item metadata', async () => {
     const service = new InventoryManagementService({ axiosRef: {} } as never);
     const dashboard = await service.getDashboard(true);
 
@@ -187,12 +187,13 @@ describe('InventoryManagementService', () => {
       expect.anything(),
       expect.objectContaining({ appToken: 'QmxAbhXNJaA9YKsbfZyclzhGnSd' }),
     );
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(8);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
     expect(
       (fetchBitableRecords as jest.Mock).mock.calls.map(
         (call) => call[1].tableId,
       ),
-    ).toEqual(expect.arrayContaining(Object.values(TABLES)));
+    ).toEqual(expect.arrayContaining(Object.values(TABLES).filter((tableId) => tableId !== TABLES.catalog)));
+    expect(dashboard.sectionStatus.catalog).toEqual(dashboard.sectionStatus.inventory);
     expect(fetchBitableRecords).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -241,11 +242,11 @@ describe('InventoryManagementService', () => {
     const second = await service.getDashboard(false);
 
     expect(second).toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(8);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
 
     const refreshed = await service.getDashboard(true);
     expect(refreshed).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(16);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
   });
 
   it('clears the mapped dashboard when the cache is invalidated', async () => {
@@ -256,7 +257,7 @@ describe('InventoryManagementService', () => {
     const second = await service.getDashboard(false);
 
     expect(second).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(16);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
   });
 
   it('reuses a scoped dashboard and isolates other buildings and authorization versions', async () => {
@@ -275,14 +276,14 @@ describe('InventoryManagementService', () => {
       service.getDashboard(false, { ...principal }),
     ]);
     expect(repeated).toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(8);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
     expect(first.summary.totalQuantity).toBe(2);
 
     const otherBuilding = await service.getDashboard(false, { ...principal, purchaseBuilding: 'B楼' });
     expect(otherBuilding.summary.totalQuantity).toBe(5);
     const newVersion = await service.getDashboard(false, { ...principal, authorizationVersion: 2 });
     expect(newVersion).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(24);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(21);
   });
 
   it('reuses item projections for the same source arrays and remaps when the source changes', async () => {
@@ -351,7 +352,7 @@ describe('InventoryManagementService', () => {
       .resolves.toMatchObject({ type: 'image/jpeg' });
     expect(photoService.downloadThumbnail).toHaveBeenCalledTimes(1);
     expect(gateway.tryGetRecord).toHaveBeenCalledWith('app-token', TABLES.inventory, 'recA', '库存台账');
-    expect((fetchBitableRecords as jest.Mock).mock.calls.every(([, options]) => options.tableId === TABLES.catalog)).toBe(true);
+    expect(fetchBitableRecords).not.toHaveBeenCalled();
   });
 
   it('starts a fresh read after invalidation without letting the older read refill the cache', async () => {
@@ -363,12 +364,12 @@ describe('InventoryManagementService', () => {
     const freshReadResult = new Promise<[]>((resolve) => {
       releaseFreshRead = resolve;
     });
-    for (let index = 0; index < 8; index += 1) {
+    for (let index = 0; index < 7; index += 1) {
       (fetchBitableRecords as jest.Mock).mockImplementationOnce(
         () => olderReadResult,
       );
     }
-    for (let index = 0; index < 8; index += 1) {
+    for (let index = 0; index < 7; index += 1) {
       (fetchBitableRecords as jest.Mock).mockImplementationOnce(
         () => freshReadResult,
       );
@@ -383,7 +384,7 @@ describe('InventoryManagementService', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(16);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
 
     releaseFreshRead([]);
     const freshDashboard = await freshRead;
@@ -393,7 +394,7 @@ describe('InventoryManagementService', () => {
 
     expect(cachedDashboard).toBe(freshDashboard);
     expect(cachedDashboard).not.toBe(olderDashboard);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(16);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
   });
 
   it('keeps the last successful dashboard when a forced section refresh is incomplete', async () => {
@@ -429,7 +430,7 @@ describe('InventoryManagementService', () => {
       const firstWave = new Promise<[]>((resolve) => {
         releaseFirstWave = resolve;
       });
-      for (let index = 0; index < 8; index += 1) {
+      for (let index = 0; index < 7; index += 1) {
         (fetchBitableRecords as jest.Mock).mockImplementationOnce(
           () => firstWave,
         );
@@ -440,14 +441,14 @@ describe('InventoryManagementService', () => {
       await Promise.resolve();
       await Promise.resolve();
       const forcedRead = service.getDashboard(true);
-      expect(fetchBitableRecords).toHaveBeenCalledTimes(8);
+      expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
 
       releaseFirstWave([]);
       const olderDashboard = await olderRead;
       const forcedDashboard = await forcedRead;
 
       expect(forcedDashboard).not.toBe(olderDashboard);
-      expect(fetchBitableRecords).toHaveBeenCalledTimes(16);
+      expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
       expect(fetchBitableRecords).toHaveBeenLastCalledWith(
         expect.anything(),
         expect.objectContaining({ forceRefresh: true }),
@@ -458,24 +459,13 @@ describe('InventoryManagementService', () => {
   it('reads and filters only the inventory ledger for the paged item endpoint', async () => {
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) => {
-        if (options.tableId === TABLES.catalog) {
-          return Promise.resolve([
-            {
-              record_id: 'catalog-low',
-              fields: {
-                物品类别号: 'SKU-LOW',
-                名称: ['低库存滤芯'],
-                楼栋: ['A楼'],
-              },
-            },
-          ]);
-        }
+        if (options.tableId !== TABLES.inventory) throw new Error('unexpected item source');
         return Promise.resolve([
           {
             record_id: 'rec-low',
             fields: {
               物品类别号: 'SKU-LOW',
-              名称: ['opt-low'],
+              名称: '低库存滤芯',
               楼栋: 'A楼',
               剩余库存: 1,
               最小库存量: 5,
@@ -498,7 +488,7 @@ describe('InventoryManagementService', () => {
     const service = new InventoryManagementService({ axiosRef: {} } as never);
     const response = await service.getItems({ building: 'A楼', risk: 'low' });
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(1);
     expect(fetchBitableRecords).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ tableId: TABLES.inventory }),
@@ -508,28 +498,17 @@ describe('InventoryManagementService', () => {
     expect(response.items[0]?.name).toBe('低库存滤芯');
   });
 
-  it('reads only the selected movement source with catalog and inventory context', async () => {
+  it('reads the borrow and ledger tables and resolves item details by source ledger ID', async () => {
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) => {
-        if (options.tableId === TABLES.catalog) {
-          return Promise.resolve([
-            {
-              record_id: 'catalog-1',
-              fields: {
-                物品类别号: 'SKU-1',
-                名称: ['应急电源'],
-                计数单位: ['台'],
-                楼栋: ['D楼'],
-              },
-            },
-          ]);
-        }
         if (options.tableId === TABLES.inventory) {
           return Promise.resolve([
             {
               record_id: 'inventory-1',
               fields: {
                 物品类别号: 'SKU-1',
+                名称: '应急电源',
+                计数单位: '台',
                 楼栋: ['D楼'],
                 存放位置: ['D-01'],
               },
@@ -541,7 +520,7 @@ describe('InventoryManagementService', () => {
             {
               record_id: 'borrow-open',
               fields: {
-                物品类别号: [{ id: 'catalog-1' }],
+                借出库存记录ID: 'inventory-1',
                 借出楼栋: ['D楼'],
                 借调数量: 2,
                 物品状态: ['未归还'],
@@ -572,13 +551,13 @@ describe('InventoryManagementService', () => {
       status: '未归还',
     });
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
     expect(
       (fetchBitableRecords as jest.Mock).mock.calls.map(
         (call) => call[1].tableId,
       ),
     ).toEqual(
-      expect.arrayContaining([TABLES.inventory, TABLES.catalog, TABLES.borrow]),
+      expect.arrayContaining([TABLES.inventory, TABLES.borrow]),
     );
     expect(fetchBitableRecords).not.toHaveBeenCalledWith(
       expect.anything(),
@@ -590,7 +569,7 @@ describe('InventoryManagementService', () => {
     );
     expect(response).toMatchObject({
       total: 1,
-      items: [expect.objectContaining({ recordId: 'borrow-open' })],
+      items: [expect.objectContaining({ recordId: 'borrow-open', sku: 'SKU-1', name: '应急电源', unit: '台' })],
       summary: expect.objectContaining({ totalQuantity: 2 }),
     });
   });

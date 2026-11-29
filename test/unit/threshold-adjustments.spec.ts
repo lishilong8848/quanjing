@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ThresholdStore } from '../../server/modules/threshold-management/threshold.store';
 import { ThresholdAdjustmentStore } from '../../server/modules/threshold-management/threshold-adjustment.store';
+import * as approvalLedgerIo from '../../server/common/approval-ledger-io';
 import { ThresholdAdjustmentService as ActualThresholdAdjustmentService } from '../../server/modules/threshold-management/threshold-adjustment.service';
 import { withSyntheticBusinessIdentity } from './synthetic-business-identity.fixture';
 const ThresholdAdjustmentService = withSyntheticBusinessIdentity(ActualThresholdAdjustmentService, 4);
@@ -117,7 +118,7 @@ describe('阈值双审批、计划日期与工程师确认', () => {
   };
   let oldPath: string | undefined, sequence: number;
   beforeEach(async () => {
-    jest.useFakeTimers();
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
     jest.setSystemTime(new Date('2026-10-09T03:00:00Z'));
     jest
       .spyOn(config, 'getFeishuAuthPayload')
@@ -172,7 +173,7 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     engineerOpenId: 'ou_qa_engineer',
   });
   async function submit() {
-    const a = service.submit(request(), principal('ou_qa_engineer'));
+    const a = await service.submit(request(), principal('ou_qa_engineer'));
     await service.runPending();
     return a.id;
   }
@@ -189,8 +190,8 @@ describe('阈值双审批、计划日期与工程师确认', () => {
   function managerSends() {
     return messages.sendInteractiveCard.mock.calls.filter(call => call[0] === 'ou_qa_manager');
   }
-  function addLegacyManagerReceipt(id: string) {
-    service.ledger.change(id, entry => {
+  async function addLegacyManagerReceipt(id: string) {
+    await service.ledger.change(id, entry => {
       entry.messages.push({ openId: 'ou_qa_manager', messageId: 'om_legacy_manager', uuid: 'legacy-manager', kind: 'approval_result', patchedRevision: 1 });
       entry.adjustment.revision++;
       entry.adjustment.syncState = 'pending';
@@ -204,52 +205,42 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     return service.ledger.get(id)!.messages.find(message => message.kind === 'confirmation')!;
   }
   test('重复申请幂等，原值不改变；重复键内容不同拒绝', async () => {
-    const a = service.submit(request(), principal('ou_qa_engineer'));
-    expect(service.submit(request(), principal('ou_qa_engineer')).id).toBe(
+    const a = await service.submit(request(), principal('ou_qa_engineer'));
+    expect((await service.submit(request(), principal('ou_qa_engineer'))).id).toBe(
       a.id,
     );
-    expect(() =>
-      service.submit(
+    await expect(service.submit(
         { ...request(), value: '240' },
         principal('ou_qa_engineer'),
-      ),
-    ).toThrow('内容');
+      )).rejects.toThrow('内容');
     expect(store.list().records[0].value).toBe('220');
     expect(service.ledger.list()).toHaveLength(1);
   });
-  test('管理员可以代对应工程师提交，非管理员不可代提交', () => {
+  test('管理员可以代对应工程师提交，非管理员不可代提交', async () => {
     expect(
-      service.submit(request(), principal('ou_qa_manager', 'admin')).engineer
+      (await service.submit(request(), principal('ou_qa_manager', 'admin'))).engineer
         .openId,
     ).toBe('ou_qa_engineer');
-    expect(() =>
-      service.submit(
+    await expect(service.submit(
         { ...request(), clientMutationId: 'threshold-qa-request-0002' },
         principal('ou_qa_manager'),
-      ),
-    ).toThrow('代提交');
+      )).rejects.toThrow('代提交');
   });
-  test('本地共享账号、跨楼栋工程师及旧值都不能提交', () => {
-    expect(() =>
-      service.submit(request(), {
+  test('本地共享账号、跨楼栋工程师及旧值都不能提交', async () => {
+    await expect(service.submit(request(), {
         role: 'admin',
         purchaseBuilding: null,
         accountId: 'local-admin',
-      }),
-    ).toThrow('飞书');
-    expect(() =>
-      service.submit(
+      })).rejects.toThrow('飞书');
+    await expect(service.submit(
         { ...request(), expectedVersion: 2 },
         principal('ou_qa_engineer'),
-      ),
-    ).toThrow('已变化');
+      )).rejects.toThrow('已变化');
     gateway.peekContext.mockReturnValue({
       ...context,
       engineers: [{ ...context.engineers[0], buildings: ['B楼'] }],
     });
-    expect(() =>
-      service.submit(request(), principal('ou_qa_engineer')),
-    ).toThrow('工程师');
+    await expect(service.submit(request(), principal('ou_qa_engineer'))).rejects.toThrow('工程师');
   });
   test('一个角色通过不足以生效，双方并发通过也仅记录一次', async () => {
     const id = await submit();
@@ -266,6 +257,37 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     expect(a.state).toBe('awaiting_completion');
     expect(a.stages.filter((s) => s.decision)).toHaveLength(2);
     expect(store.list().records[0].value).toBe('220');
+  });
+  test('审批决定先落账并回执，后台扫描随后启动', async () => {
+    const id = await submit();
+    jest.mocked(service.kick).mockClear();
+
+    const write = approvalLedgerIo.writeApprovalLedger;
+    let release!: () => void;
+    const persisted = new Promise<void>(resolve => { release = resolve; });
+    let start!: () => void;
+    const writing = new Promise<void>(resolve => { start = resolve; });
+    const delayed = jest.spyOn(approvalLedgerIo, 'writeApprovalLedger').mockImplementationOnce(async (file, bytes) => {
+      start();
+      await persisted;
+      await write(file, bytes);
+    });
+    const approval = approve(id, 'building');
+    try {
+      await writing;
+      expect(service.ledger.get(id)!.adjustment.stages.find(stage => stage.role === 'building')?.decision).toBeUndefined();
+      expect(service.kick).not.toHaveBeenCalled();
+    } finally {
+      release();
+      delayed.mockRestore();
+    }
+    const receipt = await approval;
+
+    expect(receipt.claimed).toBe(true);
+    expect(service.ledger.get(id)!.adjustment.stages.find(stage => stage.role === 'building')?.decision?.action).toBe('approve');
+    expect(service.kick).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(0);
+    expect(service.kick).toHaveBeenCalledTimes(1);
   });
   test('到预计时间才发送确认；已完成后原子更新，重复确认不重复更新', async () => {
     const id = await submit();
@@ -315,8 +337,8 @@ describe('阈值双审批、计划日期与工程师确认', () => {
   test.each(['pending', 'awaiting_completion', 'rejected', 'conflict'] as const)('旧经理知会卡在%s状态不刷新、不补发', async state => {
     const id = await submit();
     if (state === 'awaiting_completion') await readyForCompletion(id);
-    addLegacyManagerReceipt(id);
-    service.ledger.change(id, entry => { entry.adjustment.state = state; });
+    await addLegacyManagerReceipt(id);
+    await service.ledger.change(id, entry => { entry.adjustment.state = state; });
     await service.runPending();
     await service.runPending();
     expect(managerSends()).toHaveLength(0);
@@ -325,8 +347,8 @@ describe('阈值双审批、计划日期与工程师确认', () => {
   });
   test('旧经理知会卡只在调整成功时更新原卡，重跑不新增或重复刷新', async () => {
     const id = await submit();
-    addLegacyManagerReceipt(id);
-    service.ledger.change(id, entry => {
+    await addLegacyManagerReceipt(id);
+    await service.ledger.change(id, entry => {
       entry.adjustment.managers.push({ openId: 'ou_qa_second_manager', name: '第二位知会经理' });
       entry.messages.push({ openId: 'ou_qa_second_manager', messageId: 'om_legacy_second_manager', uuid: 'legacy-second-manager', kind: 'approval_result', patchedRevision: 1 });
     });
@@ -355,14 +377,14 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     await service.runPending();
     expect(managerSends()).toHaveLength(0);
     store.finishSync(jobs[0].result.clientMutationId, { state: 'success' });
-    service.retry(id, principal('ou_qa_engineer'));
+    await service.retry(id, principal('ou_qa_engineer'));
     await service.runPending();
     await service.runPending();
     expect(service.ledger.get(id)!.adjustment.state).toBe('completed');
     expect(managerSends()).toHaveLength(1);
   });
   test('经理本人是申请人时保留申请结果通知，而非额外知会', async () => {
-    const id = service.submit(request(), principal('ou_qa_manager', 'admin')).id;
+    const id = (await service.submit(request(), principal('ou_qa_manager', 'admin'))).id;
     await service.runPending();
     await readyForCompletion(id);
     expect(service.ledger.get(id)!.adjustment.applicant.openId).toBe('ou_qa_manager');
@@ -494,6 +516,7 @@ describe('阈值双审批、计划日期与工程师确认', () => {
       action(id, 'building', 'ou_qa_building', m.messageId, 'open_reject'),
     );
     expect(result.card).toBeUndefined();
+    await settleNavigation(service);
     expect(messages.patchInteractiveCard).toHaveBeenCalledWith(
       m.messageId,
       expect.objectContaining({ schema: '2.0' }),
@@ -506,10 +529,16 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     const id = await submit(), m = service.ledger.get(id)!.messages.find(value => value.openId === 'ou_qa_building')!;
     let finish!: () => void;
     const slow = new Promise<void>(resolve => { finish = resolve; });
+    messages.patchInteractiveCard.mockClear();
     messages.patchInteractiveCard.mockImplementationOnce(() => slow);
     const response = await service.handleCardAction(action(id, 'building', 'ou_qa_building', m.messageId, 'open_reject'));
     expect(response).toMatchObject({ claimed: false });
     expect(response.card).toBeUndefined();
+    expect(messages.patchInteractiveCard).not.toHaveBeenCalled();
+    await Promise.resolve();
+    jest.advanceTimersByTime(0);
+    await Promise.resolve();
+    expect(messages.patchInteractiveCard).toHaveBeenCalledTimes(1);
     await service.handleCardAction(action(id, 'building', 'ou_qa_building', m.messageId, 'return'));
     finish();
     await settleNavigation(service);
@@ -522,7 +551,9 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     let finish!: () => void;
     messages.patchInteractiveCard.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
     await service.handleCardAction(action(id, 'building', 'ou_qa_building', m.messageId, 'open_reject'));
-    for (let tick = 0; tick < 10 && !finish; tick++) await Promise.resolve();
+    await Promise.resolve();
+    jest.advanceTimersByTime(0);
+    await Promise.resolve();
     expect(finish).toBeDefined();
     await approve(id, 'building');
     finish();
@@ -538,7 +569,9 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     let reject!: (error: Error) => void;
     messages.patchInteractiveCard.mockImplementationOnce(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
     await service.handleCardAction(action(id, 'building', 'ou_qa_building', m.messageId, 'open_reject'));
-    for (let tick = 0; tick < 10 && !reject; tick++) await Promise.resolve();
+    await Promise.resolve();
+    jest.advanceTimersByTime(0);
+    await Promise.resolve();
     expect(reject).toBeDefined();
     await approve(id, 'building');
     reject(new Error('synthetic unknown network result'));
@@ -584,11 +617,11 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     messages.sendInteractiveCard
       .mockImplementationOnce(async () => 'om_sent_once')
       .mockRejectedValueOnce(new Error('模拟网络故障'));
-    const id = service.submit(request(), principal('ou_qa_engineer')).id;
+    const id = (await service.submit(request(), principal('ou_qa_engineer'))).id;
     await service.runPending();
     expect(service.ledger.get(id)!.messages).toHaveLength(1);
     expect(service.ledger.get(id)!.adjustment.error).toContain('模拟网络');
-    service.retry(id, principal('ou_qa_engineer'));
+    await service.retry(id, principal('ou_qa_engineer'));
     await service.runPending();
     expect(
       messages.sendInteractiveCard.mock.calls.filter(
@@ -609,7 +642,7 @@ describe('阈值双审批、计划日期与工程师确认', () => {
   });
   test('合法审批动作恢复已耗尽的同步重试，不会清除错误后永久卡住', async () => {
     const id = await submit();
-    service.ledger.change(id, (e) => {
+    await service.ledger.change(id, (e) => {
       e.attempts = 6;
       e.adjustment.syncState = 'error';
       e.adjustment.error = '模拟重试耗尽';
@@ -631,17 +664,17 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     await service.handleCardAction(
       action(id, 'engineer', 'ou_qa_engineer', receipt.messageId, 'complete'),
     );
-    service.ledger.change(id, (e) => {
+    await service.ledger.change(id, (e) => {
       e.adjustment.state = 'applying';
       e.adjustment.syncState = 'error';
       e.adjustment.error = '模拟创建任务前中断';
     });
-    expect(() => service.retry(id, principal('ou_qa_engineer'))).not.toThrow();
+    await service.retry(id, principal('ou_qa_engineer'));
     await service.runPending();
     expect(store.list().records[0].value).toBe('230');
     expect(service.ledger.get(id)!.adjustment.state).toBe('completed');
   });
-  test('卡片拒绝跨角色动作，斜杠与多行原值原样保留', () => {
+  test('卡片拒绝跨角色动作，斜杠与多行原值原样保留', async () => {
     expect(() =>
       parseThresholdAdjustmentAction(
         action(
@@ -653,7 +686,7 @@ describe('阈值双审批、计划日期与工程师确认', () => {
         ),
       ),
     ).toThrow('不匹配');
-    const a = service.submit(
+    const a = await service.submit(
       { ...request(), value: '/' },
       principal('ou_qa_engineer'),
     );
@@ -670,5 +703,6 @@ describe('阈值双审批、计划日期与工程师确认', () => {
 });
 
 async function settleNavigation(service: ActualThresholdAdjustmentService): Promise<void> {
+  jest.advanceTimersByTime(0);
   await Promise.all((service as unknown as { navigationUpdates: Map<string, Promise<void>> }).navigationUpdates.values());
 }

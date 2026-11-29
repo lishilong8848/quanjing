@@ -644,6 +644,83 @@ describe('purchase manager batch approval service', () => {
     expect(commands[0]).toMatchObject({ status: 'pending', recordId: fixture.executionRecordId });
   });
 
+  it('acknowledges a stage order only after durable acceptance and processes concurrent clicks once', async () => {
+    const f = await approvedReceiptBatch();
+    const command = {
+      kind: 'purchase_batch_fulfillment_action' as const, eventId: 'evt-stage-order-first',
+      operatorOpenId: 'ou_purchase_admin', messageId: 'om_recovery_assignment', action: 'submit_order' as const,
+      approvalBatchId: f.approvalBatchId, executionRecordId: f.executionRecordId,
+      actualQuantity: 3, actualAmount: 838.35, note: '同一订单',
+    };
+    const worker = jest.spyOn(f.service, 'runAcceptedTasks').mockImplementation(() => new Promise(() => {}));
+    const render = jest.spyOn(f.service as any, 'renderPurchaseBatchPurchaserCard').mockRejectedValue(Error('render unavailable'));
+    const diskWrite = (store as any).write.bind(store);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    let writing!: () => void;
+    const writeStarted = new Promise<void>(resolve => { writing = resolve; });
+    const write = jest.spyOn(store as any, 'write').mockImplementationOnce(async ledger => {
+      writing();
+      await blocked;
+      return diskWrite(ledger);
+    });
+    let acknowledged = false;
+    const first = f.service.handlePurchaseBatchFulfillmentCardAction(command, true).then(result => { acknowledged = true; return result; });
+    const duplicate = f.service.handlePurchaseBatchFulfillmentCardAction({ ...command, eventId: 'evt-stage-order-next' }, true);
+    try {
+      await writeStarted;
+      expect(acknowledged).toBe(false);
+      expect(worker).not.toHaveBeenCalled();
+      release();
+      await expect(first).resolves.toEqual({ orderReceipt: { type: 'info', content: '下单已受理，正在后台同步' } });
+      await expect(duplicate).resolves.toEqual({ orderReceipt: { type: 'info', content: '该下单已受理，请勿重复提交' } });
+      await expect(f.service.handlePurchaseBatchFulfillmentCardAction({ ...command, eventId: 'evt-stage-order-changed', actualAmount: 999 }, true))
+        .rejects.toThrow('内容不同');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(worker).toHaveBeenCalledTimes(1);
+      expect(render).not.toHaveBeenCalled();
+      expect(write).toHaveBeenCalledTimes(1);
+      expect((await store.listNotifications({ kind: 'manager_batch_order_command' })).map(row => row.recordId)).toEqual([f.executionRecordId]);
+    } finally {
+      release();
+      worker.mockRestore(); render.mockRestore(); write.mockRestore();
+    }
+  });
+
+  it('returns a persistence error without reporting order acceptance or starting a worker', async () => {
+    const f = await approvedReceiptBatch();
+    const worker = jest.spyOn(f.service, 'runAcceptedTasks');
+    const write = jest.spyOn(store as any, 'write').mockRejectedValueOnce(Error('disk unavailable'));
+    try {
+      await expect(f.service.handlePurchaseBatchFulfillmentCardAction({
+        kind: 'purchase_batch_fulfillment_action', eventId: 'evt-stage-order-no-disk', operatorOpenId: 'ou_purchase_admin',
+        messageId: 'om_recovery_assignment', action: 'submit_order', approvalBatchId: f.approvalBatchId,
+        executionRecordId: f.executionRecordId, actualQuantity: 2, actualAmount: 100, note: '',
+      }, true)).rejects.toThrow('disk unavailable');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(worker).not.toHaveBeenCalled();
+      expect(await store.listNotifications({ kind: 'manager_batch_order_command' })).toHaveLength(0);
+    } finally { write.mockRestore(); worker.mockRestore(); }
+  });
+
+  it('shows the assigned order form from one authorized snapshot without waiting for another queue read', async () => {
+    const f = await approvedReceiptBatch();
+    const reads = jest.spyOn(store as any, 'read');
+    const blocked = jest.spyOn(store, 'listNotifications').mockRejectedValue(Error('second ledger read blocked'));
+    try {
+      const open = {
+        kind: 'purchase_batch_fulfillment_action' as const, action: 'open_order' as const, eventId: 'evt-open-stage-order',
+        operatorOpenId: 'ou_purchase_admin', messageId: 'om_recovery_assignment',
+        approvalBatchId: f.approvalBatchId, executionRecordId: f.executionRecordId,
+      };
+      const result = await f.service.handlePurchaseBatchFulfillmentCardAction(open);
+      expect(JSON.stringify(result.card)).toContain('purchase_batch_order_form');
+      expect(reads).toHaveBeenCalledTimes(1);
+      expect(blocked).not.toHaveBeenCalled();
+      await expect(f.service.handlePurchaseBatchFulfillmentCardAction({ ...open, operatorOpenId: 'ou_other' })).rejects.toThrow();
+    } finally { reads.mockRestore(); blocked.mockRestore(); }
+  });
+
   it('accepts purchase submission with a single ledger read on a large notification history', async () => {
     const fixture = await approvedReceiptBatch();
     const file = join(directory, 'purchase-workflow-ledger.json');
@@ -659,18 +736,23 @@ describe('purchase manager batch approval service', () => {
     await writeFile(file, bytes);
     const read = jest.spyOn(store as any, 'read');
     const samples: { ms: number; reads: number; claimed: boolean }[] = [];
-    const execution = new FeishuCardActionExecution<{ claimed: boolean; card: Record<string, unknown> }>(() => {});
+    const execution = new FeishuCardActionExecution<{ orderReceipt: { content: string } }>(() => {});
+    const worker = jest.spyOn(fixture.service, 'runAcceptedTasks').mockImplementation(() => new Promise(() => {}));
     try {
       for (let i = 0; i < 3; i += 1) {
         read.mockClear();
         const started = performance.now();
-        const result = await execution.run({ syntheticSample: i }, () => fixture.service.handlePurchaseBatchFulfillmentCardAction({
-          kind: 'purchase_batch_fulfillment_action', eventId: `evt-single-read-${i}`,
-          operatorOpenId: 'ou_purchase_admin', messageId: 'om_recovery_assignment', action: 'submit_order',
-          approvalBatchId: fixture.approvalBatchId, executionRecordId: fixture.executionRecordId,
-          actualQuantity: 20, actualAmount: 1894.89, note: '',
-        }));
-        samples.push({ ms: performance.now() - started, reads: read.mock.calls.length, claimed: result.claimed });
+        const result = await execution.run({ syntheticSample: i }, async () => {
+          const ack = await fixture.service.handlePurchaseBatchFulfillmentCardAction({
+            kind: 'purchase_batch_fulfillment_action', eventId: `evt-single-read-${i}`,
+            operatorOpenId: 'ou_purchase_admin', messageId: 'om_recovery_assignment', action: 'submit_order',
+            approvalBatchId: fixture.approvalBatchId, executionRecordId: fixture.executionRecordId,
+            actualQuantity: 20, actualAmount: 1894.89, note: '',
+          }, true);
+          if (!('orderReceipt' in ack)) throw new Error('expected durable stage-order receipt');
+          return ack;
+        });
+        samples.push({ ms: performance.now() - started, reads: read.mock.calls.length, claimed: result.orderReceipt.content === '下单已受理，正在后台同步' });
       }
       const probe = process.env.NT_PURCHASE_SUBMIT_PROBE;
       if (probe && /^output\/approval-live-acceptance-20261022\/[a-z0-9-]+\.json$/.test(probe)) {
@@ -678,7 +760,7 @@ describe('purchase manager batch approval service', () => {
       }
       expect(samples.map(sample => sample.reads)).toEqual([1, 1, 1]);
       expect(samples.map(sample => sample.claimed)).toEqual([true, false, false]);
-    } finally { read.mockRestore(); }
+    } finally { worker.mockRestore(); read.mockRestore(); }
   });
 
   it('exposes slow purchase ledger phases under production warn/error logging without payloads', async () => {

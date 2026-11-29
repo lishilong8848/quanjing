@@ -33,6 +33,8 @@ export interface InventoryWorkflowFieldSchema {
   fieldId?: string;
   type: number | null;
   uiType: string;
+  formulaExpression?: string;
+  optionNames?: string[];
   /** Field-type capability only; actual write permission is still enforced by Feishu. */
   writable: boolean;
 }
@@ -42,6 +44,7 @@ interface InventoryWorkflowRawField {
   field_id?: unknown;
   type?: unknown;
   ui_type?: unknown;
+  property?: { formula_expression?: unknown; formula?: unknown; options?: Array<{name?:unknown}> };
 }
 
 interface RecordListResponse {
@@ -416,6 +419,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     fields: Record<string, unknown>,
     tableName: string,
+    clientToken?: string,
   ): Promise<string> {
     let token: string;
     try {
@@ -435,6 +439,7 @@ export class InventoryWorkflowGateway {
         { fields },
         {
           headers: authorizationHeader(token),
+          ...(clientToken ? { params: { client_token: clientToken } } : {}),
           timeout: 30_000,
         },
       );
@@ -759,11 +764,15 @@ export class InventoryWorkflowGateway {
       const parsedType = Number(field.type);
       const type = Number.isInteger(parsedType) ? parsedType : null;
       const fieldId = clean(field.field_id);
+      const formula = clean(field.property?.formula_expression || field.property?.formula);
       schemas.set(fieldName, {
         fieldName,
         ...(fieldId ? { fieldId } : {}),
         type,
         uiType: clean(field.ui_type),
+        ...(formula ? { formulaExpression: formula } : {}),
+        ...(type === 3 && Array.isArray(field.property?.options)
+          ? {optionNames:field.property.options.map(option=>clean(option?.name)).filter(Boolean)} : {}),
         writable: type !== null && WRITABLE_RECORD_FIELD_TYPES.has(type),
       });
     });
@@ -1011,6 +1020,15 @@ function recordPostWasDefinitelyRejected(error: unknown): boolean {
     DEFINITELY_REJECTED_RECORD_POST_HTTP_STATUSES.has(httpStatus(error)) ||
     DEFINITELY_REJECTED_RECORD_POST_FEISHU_CODES.has(feishuErrorCode(error))
   );
+}
+
+/** Only used for a first PUT whose record was subsequently read back at its exact original revision. */
+export function inventoryRecordPutWasRejected(error:unknown):boolean {
+  if (error instanceof InventoryWorkflowRecordDefinitelyNotWrittenError) return true;
+  const status = httpStatus(error);
+  const code = feishuErrorCode(error);
+  if (status === 408 || status === 409 || status >= 500 || code === 1254607) return false;
+  return [401,403,404].includes(status) || DEFINITELY_REJECTED_RECORD_POST_FEISHU_CODES.has(code);
 }
 
 function isExplicitFeishuResponseCode(

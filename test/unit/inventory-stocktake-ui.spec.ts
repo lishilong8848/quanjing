@@ -1,6 +1,35 @@
 const logic = () =>
   require('../../client/src/pages/InventoryManagement/inventory-stocktake.logic');
 describe('盘点清单交互规则', () => {
+  it('preserves independently saved photo receipts when an older gallery arrives in a sheet or line response', () => {
+    const inventory = { recordId: 'r1', building: 'C楼', specialty: '弱电' };
+    const line = { inventory, version: 1, photos: [{ id: 'before' }, { id: 'just-uploaded' }] };
+    const sheet = { scope: 'sample', month: '2026-11', building: 'C楼', seed: 's1', createdAt: '2026-11-01', version: 4, lines: [line] };
+    const lateRead = { ...sheet, lines: [{ ...line, photos: [{ id: 'before' }] }] };
+    const read = logic().reconcileStocktakeSheet(lateRead, sheet);
+    expect(read.lines[0].photos).toEqual(line.photos);
+    const confirmed = { ...line, status: 'confirmed', version: 2, photos: [{ id: 'before' }] };
+    expect(logic().retainStocktakePhotos(confirmed, read.lines[0])).toEqual({ ...confirmed, photos: line.photos });
+    expect(logic().retainStocktakePhotos(line, read.lines[0])).toBe(line);
+  });
+
+  it('merges only visible rows of the same generated sample sheet and record scope', () => {
+    const line = (id: string) => ({ inventory: { recordId: id, building: 'C楼', specialty: '弱电' }, version: 2, photos: [{ id: 'old-' + id }] });
+    const sheet = { scope: 'sample', month: '2026-11', building: 'C楼', seed: 's1', createdAt: '2026-11-01', version: 7, lines: [line('a'), line('b')] };
+    const visibleLine = { ...line('b'), photos: [] };
+    const visible = { ...sheet, version: 5, lines: [visibleLine] };
+    const matched = logic().reconcileStocktakeSheet(visible, sheet);
+    expect(matched.lines).toEqual([line('b')]);
+    expect(matched.version).toBe(visible.version);
+    for (const changed of [{ scope: 'review' }, { month: '2026-12' }, { building: 'D楼' }, { seed: 's2' }, { createdAt: '2026-11-02' }]) {
+      const newSheet = { ...visible, ...changed };
+      expect(logic().reconcileStocktakeSheet(newSheet, sheet)).toBe(newSheet);
+    }
+    const reclassified = { ...visibleLine, inventory: { ...visibleLine.inventory, specialty: '暖通' } };
+    expect(logic().reconcileStocktakeSheet({ ...visible, lines: [reclassified] }, sheet).lines).toEqual([reclassified]);
+    expect(logic().reconcileStocktakeSheet(null, sheet)).toBeNull();
+  });
+
   it('builds all pending bulk lines including hidden pages, retains zero and saved quantities, and rejects missing difference notes', () => {
     const lines = Array.from({ length: 65 }, (_, i) => ({
       inventory: {

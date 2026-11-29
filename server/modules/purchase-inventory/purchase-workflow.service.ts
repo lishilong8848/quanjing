@@ -128,6 +128,10 @@ const MANDATORY_INBOUND_NOTIFICATION_KINDS = [
 ] as const satisfies readonly PurchaseWorkflowNotificationKind[];
 const DETAIL_CACHE_TTL_MS = 30_000;
 const DETAIL_CACHE_MAX = 200;
+const LEGACY_APPROVAL_READ_BUDGET_MS = 650;
+const LEGACY_APPROVAL_ADMISSION_BUDGET_MS = 850;
+const LEGACY_APPROVAL_RETRY_WINDOW_MS = 5_000;
+const MAX_LEGACY_APPROVAL_READS = 32;
 const COMMAND_CLAIM_LEASE_MS = 60_000;
 const ORDER_NOTICE_RECOVERY_BATCH_MAX = 5;
 const WAREHOUSE_INBOUND_RECOVERY_SCAN_INTERVAL_MS = 60_000;
@@ -150,6 +154,24 @@ export interface PurchaseWorkflowTaskRunResult {
   recoveredWarehouseInboundNotifications: number;
   recoveredCompletionNotifications: number;
   errors: string[];
+}
+
+export class PurchaseApprovalSourcePendingError extends ConflictException {
+  constructor() {
+    super('原采购卡片核验未完成，本次审批未受理，请稍后从原卡片重试');
+  }
+}
+
+interface LegacyApprovalEvidence {
+  record: PurchaseWorkflowRecord;
+  scope: NonNullable<ReturnType<typeof purchaseAuthorityTarget>>;
+  fallback: readonly { openId: string }[];
+}
+
+interface LegacyApprovalRead {
+  promise: Promise<LegacyApprovalEvidence>;
+  timedOut: boolean;
+  retryUntil?: number;
 }
 
 interface ManualInventoryInboundCompletedContext {
@@ -186,6 +208,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
     string,
     Promise<PurchaseWorkflowDetail>
   >();
+  private readonly legacyApprovalReads = new Map<string, LegacyApprovalRead>();
   private readonly runningCommands = new Map<
     string,
     {
@@ -395,6 +418,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
       async (record, actor) => ({
         patch: buildOrderPatch(record, actor, input),
         recipients: [record.requesterOpenId, record.purchaserOpenId],
+        webOrder: true,
         message: `采购任务 ${record.requestCode || record.itemName} 已下单，等待到货签收`,
       }),
       input,
@@ -538,6 +562,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
   }
 
   async acceptApprovalCardAction(input: PurchaseWorkflowCardActionClaimInput) {
+    const startedAt = performance.now();
     if (!this.accessConfiguration) throw new ServiceUnavailableException('采购审批鉴权端口未配置');
     const appId = process.env.FEISHU_APP_ID?.trim();
     if (!appId || !/^cli_[A-Za-z0-9_-]+$/.test(appId)) throw new ServiceUnavailableException('采购审批应用身份未配置');
@@ -567,20 +592,87 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
         return { ...claim, card: approvalClaimCard(frozen, claim.entry) };
       }
     }
-    const record = await this.gateway.getExecutionRecordAsApp(input.recordId), scope = purchaseAuthorityTarget(record);
-    if (record.recordId !== input.recordId || !scope) throw new ConflictException('采购审批记录或授权范围不明确');
-    const configured = this.accessConfiguration.currentDutyRoutePeople('purchase_approver', scope);
-    const fallback = configured === null ? await this.gateway.resolveConfiguredApproversAsApp(scope) : configured;
+    const sourceKey = this.legacyApprovalSourceKey(appId, input.recordId);
+    const { record, scope, fallback, retryUntil } = await this.readLegacyApprovalEvidence(sourceKey, input.recordId, startedAt);
     const claim = await this.store.claimCardAction(input, new Date(), () => {
       if (!input.deliveryMessageId) throw new ForbiddenException('采购审批原消息凭据缺失，请使用新审批卡办理');
       assertFeishuBusinessIdentity(this.accessConfiguration, input.actorOpenId);
       if (appId !== process.env.FEISHU_APP_ID?.trim()) throw new ConflictException('采购审批应用身份已变化');
-      const current = this.accessConfiguration!.currentDutyRoutePeople('purchase_approver', scope) ?? fallback;
-      if (!current.some(person => person.openId === input.actorOpenId)) throw new ForbiddenException('当前采购审批岗位已变化，请使用现任人员的新卡片');
+      if (sourceKey !== this.legacyApprovalSourceKey(appId, input.recordId)) throw new ConflictException('采购审批记录来源已变化');
+      if (retryUntil !== undefined && retryUntil <= performance.now()) throw new PurchaseApprovalSourcePendingError();
+      const current = this.accessConfiguration!.currentDutyRoutePeople('purchase_approver', scope);
+      const hadOriginalDuty = fallback.some(person => person.openId === input.actorOpenId);
+      // After a timeout, recheck the source of the legacy roster. The organization
+      // lookup only enriches names and cannot add a configured approver.
+      const hasCurrentDuty = current !== null ? current.some(person => person.openId === input.actorOpenId) :
+        hadOriginalDuty && (retryUntil === undefined || this.configuredLegacyApprovalOpenIds(scope).includes(input.actorOpenId));
+      if (!hasCurrentDuty) throw new ForbiddenException('当前采购审批岗位已变化，请使用现任人员的新卡片');
       if (resolvePurchaseStage(record.status) !== 'application') throw new ConflictException('采购申请已处于其他流程阶段');
+      if (performance.now() - startedAt >= LEGACY_APPROVAL_ADMISSION_BUDGET_MS) throw new PurchaseApprovalSourcePendingError();
       return { appId, scope };
     });
     return { ...claim, card: approvalClaimCard(toApprovalCardInput(record), claim.entry) };
+  }
+
+  private legacyApprovalSourceKey(appId: string, recordId: string): string {
+    return JSON.stringify([appId, recordId, readEnv('FEISHU_PURCHASE_INVENTORY_SOURCE_URL'),
+      readEnv('FEISHU_PURCHASE_INVENTORY_APP_TOKEN'), readEnv('FEISHU_PURCHASE_EXECUTION_TABLE_ID'),
+      readEnv('FEISHU_PURCHASE_ORGANIZATION_TABLE_ID')]);
+  }
+
+  private async readLegacyApprovalEvidence(key: string, recordId: string, startedAt: number): Promise<LegacyApprovalEvidence & { retryUntil?: number }> {
+    const now = performance.now();
+    const remaining = LEGACY_APPROVAL_READ_BUDGET_MS - (now - startedAt);
+    if (remaining <= 0) throw new PurchaseApprovalSourcePendingError();
+    for (const [sourceKey, previous] of this.legacyApprovalReads) {
+      if (previous.retryUntil !== undefined && previous.retryUntil <= now) this.legacyApprovalReads.delete(sourceKey);
+    }
+    let reading = this.legacyApprovalReads.get(key);
+    if (!reading) {
+      if (this.legacyApprovalReads.size >= MAX_LEGACY_APPROVAL_READS) throw new PurchaseApprovalSourcePendingError();
+      const attempt: LegacyApprovalRead = {
+        timedOut: false,
+        promise: this.loadLegacyApprovalEvidence(recordId).then(evidence => {
+          if (attempt.timedOut) attempt.retryUntil = performance.now() + LEGACY_APPROVAL_RETRY_WINDOW_MS;
+          else this.legacyApprovalReads.delete(key);
+          return evidence;
+        }, error => {
+          this.legacyApprovalReads.delete(key);
+          throw error;
+        }),
+      };
+      reading = attempt;
+      this.legacyApprovalReads.set(key, reading);
+    }
+    const attempt = reading;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      // A slow source read may finish after the reply, but can never claim an approval on its own.
+      const evidence = await Promise.race([attempt.promise, new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => {
+          attempt.timedOut = true;
+          reject(new PurchaseApprovalSourcePendingError());
+        }, remaining);
+      })]);
+      if (performance.now() - startedAt >= LEGACY_APPROVAL_READ_BUDGET_MS) throw new PurchaseApprovalSourcePendingError();
+      return { ...evidence, retryUntil: attempt.retryUntil };
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+  }
+
+  private configuredLegacyApprovalOpenIds(scope: LegacyApprovalEvidence['scope']): string[] {
+    const configured = readConfiguredCardMembers('purchase_approvers', scope.building, scope.specialty);
+    return configured?.map(person => person.openId) ?? readEnv('PURCHASE_WORKFLOW_APPROVER_OPEN_IDS').split(',').map(openId => openId.trim());
+  }
+
+  private async loadLegacyApprovalEvidence(recordId: string): Promise<LegacyApprovalEvidence> {
+    const record = await this.gateway.getExecutionRecordAsApp(recordId);
+    const scope = purchaseAuthorityTarget(record);
+    if (record.recordId !== recordId || !scope) throw new ConflictException('采购审批记录或授权范围不明确');
+    const configured = this.accessConfiguration!.currentDutyRoutePeople('purchase_approver', scope);
+    const fallback = configured ?? await this.gateway.resolveConfiguredApproversAsApp(scope);
+    return { record, scope, fallback };
   }
 
   async enqueueApprovalRequests(recordId: string): Promise<void> {
@@ -1939,6 +2031,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
       patch: PurchaseWorkflowFieldPatch;
       recipients: string[];
       message: string;
+      webOrder?: boolean;
     }>,
     requestPayload: unknown = null,
   ): Promise<PurchaseWorkflowCommandResult> {
@@ -1993,6 +2086,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
       patch: PurchaseWorkflowFieldPatch;
       recipients: string[];
       message: string;
+      webOrder?: boolean;
     }>,
   ): Promise<PurchaseWorkflowCommandResult> {
     const existing = await this.store.findCommand(key);
@@ -2030,12 +2124,18 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
 
     const startedAt = new Date().toISOString();
     const managerApprovalEnabled = action === 'order' && isPurchaseManagerApprovalEnabled();
+    const webOrderApp = managerApprovalEnabled && prepared.webOrder ? readEnv('FEISHU_APP_ID')?.trim() || '' : '';
+    const handoff = /^cli_[A-Za-z0-9_-]+$/.test(webOrderApp) &&
+      [record.requesterOpenId, record.purchaserOpenId].every(id => /^ou_[A-Za-z0-9_-]{1,128}$/.test(id))
+      ? { appId: webOrderApp, requesterOpenId: record.requesterOpenId, purchaserOpenId: record.purchaserOpenId }
+      : undefined;
     const orderNotice = action === 'order' && (this.isEnabled() || managerApprovalEnabled) ? {
       recipientOpenIds: [...new Set([
         ...prepared.recipients,
         ...(managerApprovalEnabled ? readPurchaseManagerApprovers().map(person => person.openId) : []),
       ].filter(Boolean))],
       text: prepared.message || `采购任务 ${record.requestCode || record.itemName} 已下单，等待到货签收`,
+      ...(handoff ? { receiptCardHandoff: handoff } : {}),
       ...(session.acceptedFulfillment ? { deferUntilFulfillment: true } : {}),
     } : undefined;
     const claim = await this.store.claimCommand({
@@ -2117,11 +2217,12 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
     const completedCommand: PurchaseWorkflowCommandEntry = {
       ...claim.entry,
       completedAt: new Date().toISOString(),
-      notificationWarnings: [],
+      notificationWarnings: managerApprovalEnabled && prepared.webOrder && !handoff
+        ? ['下单已保存，签收卡路由待核对：请检查采购应用、申请人和采购人的飞书身份'] : [],
     };
     await this.store.recordCommand(completedCommand);
 
-    const notificationWarnings: string[] = [];
+    const notificationWarnings: string[] = [...completedCommand.notificationWarnings];
     if (action !== 'order' && this.isEnabled()) {
       try {
         await this.gateway.sendTextNotification(
@@ -2411,7 +2512,7 @@ function hasActionReachedPostState(
   return ['inbound', 'completed'].includes(stage);
 }
 
-function doesCommandResultMatchExpected(
+export function doesCommandResultMatchExpected(
   action: PurchaseWorkflowAction,
   record: PurchaseWorkflowRecord,
   expectedResultFingerprint: string,

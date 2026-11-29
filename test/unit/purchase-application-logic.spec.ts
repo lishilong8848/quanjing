@@ -660,6 +660,35 @@ describe('purchase application draft logic', () => {
     expect(originalFiles).toEqual([{ type: 'application/pdf' }]);
   });
 
+  it('rejects a restored D楼 draft with an expired or invalid delivery date before submitting', () => {
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-25T16:00:00Z'));
+    try {
+      const draft = makeValidDraft('单一采购');
+      draft.shared.building = 'D楼';
+      draft.shared.expectedDeliveryDate = '2026-11-20';
+      expect(validatePurchaseApplicationForUi(draft, [])).toContainEqual({
+        code: 'PAST_DELIVERY_DATE',
+        path: 'shared.expectedDeliveryDate',
+        message: '期望交付日期不能早于今天，请重新选择',
+      });
+      expect(validatePurchaseApplicationForUi(draft, [], { recoveringSubmission: true })).toEqual([]);
+
+      draft.shared.expectedDeliveryDate = '2026-11-25';
+      expect(validatePurchaseApplicationForUi(draft, [])).toContainEqual(
+        expect.objectContaining({ code: 'PAST_DELIVERY_DATE' }),
+      );
+      now.mockReturnValue(Date.parse('2026-11-25T15:59:59Z'));
+      expect(validatePurchaseApplicationForUi(draft, [])).toEqual([]);
+
+      draft.shared.expectedDeliveryDate = '2027-02-29';
+      expect(validatePurchaseApplicationForUi(draft, [])).toContainEqual(
+        expect.objectContaining({ code: 'INVALID_DELIVERY_DATE', path: 'shared.expectedDeliveryDate' }),
+      );
+    } finally {
+      now.mockRestore();
+    }
+  });
+
   it('requires a reason instead of an attachment for offline single procurement', () => {
     const draft = makeValidDraft('单一采购', '线下');
     draft.shared.singleReason = '   ';

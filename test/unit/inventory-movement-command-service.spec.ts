@@ -14,6 +14,7 @@ jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS } from '../../shared/inventory-movement-metadata';
 import type {
   InventoryMovementCreateRequest,
   InventoryMovementCreateResponse,
@@ -26,6 +27,7 @@ import {
 } from '../../server/common/feishu/bitable-direct-read';
 import { getWarehouseInventoryLocationFieldName } from '../../server/common/config/warehouse-inventory-location.config';
 import { InventoryMovementCommandService } from '../../server/modules/inventory-management/inventory-movement-command.service';
+import { buildInventoryNewLedgerFields } from '../../server/modules/inventory-management/inventory-inbound-catalog.rules';
 import { InventoryInboundPhotoService } from '../../server/modules/inventory-management/inventory-inbound-photo.service';
 
 const ENV_KEYS = [
@@ -44,11 +46,10 @@ const TABLES = {
   inbound: 'tbl_inbound',
   outbound: 'tbl_outbound',
   borrow: 'tbl_borrow',
-  catalog: 'tbl_catalog',
 };
 
 const CATALOG = {
-  record_id: 'catalog-a101',
+  record_id: 'inventory-a101',
   fields: {
     物品类别号: 'A101',
     名称: '测试滤芯',
@@ -66,7 +67,8 @@ const INVENTORY = {
   fields: {
     物品类别号: 'A101',
     楼栋: ['A楼'],
-    存放位置: ['A-1F-001'],
+    ...CATALOG.fields,
+    '存放位置（程序）': 'A-1F-001',
     剩余库存: '5',
   },
 };
@@ -105,6 +107,17 @@ function createDeferred<T>(): {
   return { promise, resolve };
 }
 
+const MOVEMENT_MATERIAL_SCHEMAS = [
+  ...INVENTORY_MOVEMENT_ITEM_FIELDS
+    .map(fieldName => ({ fieldName, type: 3, uiType: 'SingleSelect', writable: true })),
+  { fieldName: '物品类别号', type: 1, uiType: 'Text', writable: true },
+];
+
+const MATERIAL_SCHEMAS = [
+  ...MOVEMENT_MATERIAL_SCHEMAS.filter(schema => schema.fieldName !== '库内外'),
+  { fieldName: '最小库存量', type: 2, uiType: 'Number', writable: true },
+];
+
 describe('InventoryMovementCommandService', () => {
   const originalEnv = Object.fromEntries(
     ENV_KEYS.map((key) => [key, process.env[key]]),
@@ -131,20 +144,15 @@ describe('InventoryMovementCommandService', () => {
     process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = TABLES.inbound;
     process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = TABLES.outbound;
     process.env.FEISHU_WAREHOUSE_BORROW_TABLE_ID = TABLES.borrow;
-    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = TABLES.catalog;
+    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = 'retired-table-must-not-be-read';
     (resolveBitableAppToken as jest.Mock).mockResolvedValue('app-token');
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) =>
         Promise.resolve(
-          options.tableId === TABLES.catalog
-            ? [CATALOG]
-            : options.tableId === TABLES.inventory
-              ? [INVENTORY]
-              : [],
+          options.tableId === TABLES.inventory ? [INVENTORY] : [],
         ),
     );
     recordsByTable = {
-      [TABLES.catalog]: [{ ...CATALOG, fields: { ...CATALOG.fields } }],
       [TABLES.inventory]: [{ ...INVENTORY, fields: { ...INVENTORY.fields } }],
       [TABLES.inbound]: [],
       [TABLES.outbound]: [],
@@ -162,10 +170,15 @@ describe('InventoryMovementCommandService', () => {
                 uiType: 'SingleSelect',
                 writable: true,
               },
+              ...MATERIAL_SCHEMAS,
             ]
-          : [],
+          : tableId === TABLES.inbound ? MOVEMENT_MATERIAL_SCHEMAS : [],
     );
-    gateway.updateRecord.mockResolvedValue(undefined);
+    gateway.updateRecord.mockImplementation(async (_app, table, id, fields) => {
+      const record = recordsByTable[table]?.find(item => item.record_id === id);
+      if (!record) throw new Error('unknown update record');
+      Object.assign(record.fields, fields);
+    });
     gateway.listRecords.mockImplementation((options: { tableId: string }) =>
       Promise.resolve(
         (recordsByTable[options.tableId] || []).map((record) => ({
@@ -174,9 +187,12 @@ describe('InventoryMovementCommandService', () => {
         })),
       ),
     );
-    gateway.searchRecords.mockImplementation((options: { tableId: string }) =>
+    gateway.searchRecords.mockImplementation((options: { tableId: string; filter?: { conditions: Array<{ field_name: string; operator: string; value: string[] }> } }) =>
       Promise.resolve(
-        (recordsByTable[options.tableId] || []).map((record) => ({
+        (recordsByTable[options.tableId] || []).filter(record => options.filter?.conditions.every(condition => {
+          const actual = String(record.fields[condition.field_name] ?? '');
+          return condition.operator === 'contains' ? actual.includes(condition.value[0]) : actual === condition.value[0];
+        }) ?? true).map((record) => ({
           ...record,
           fields: { ...record.fields },
         })),
@@ -202,6 +218,10 @@ describe('InventoryMovementCommandService', () => {
   });
 
   afterEach(() => {
+    for (const key of ['getRecord', 'searchRecords', 'createRecord', 'getFieldSchemas'] as const) {
+      expect(gateway[key].mock.calls.flat().some(argument => argument === 'retired-table-must-not-be-read' ||
+        argument?.tableId === 'retired-table-must-not-be-read')).toBe(false);
+    }
     jest.restoreAllMocks();
   });
 
@@ -228,7 +248,7 @@ describe('InventoryMovementCommandService', () => {
 
     expect(result).toEqual([
       expect.objectContaining({
-        catalogRecordId: 'catalog-a101',
+        catalogRecordId: 'inventory-a101',
         inventoryRecordId: 'inventory-a101',
         sku: 'A101',
         name: '测试滤芯',
@@ -238,7 +258,30 @@ describe('InventoryMovementCommandService', () => {
     ]);
   });
 
-  it('force-refreshes both catalog and inventory snapshots without changing search semantics', async () => {
+  it('recovers a completed old purchase from matching ledger and movement receipts without looking up the retired ID', async () => {
+    const request = trustedNewRequest('legacy-canonical-recovery');
+    const sourceKey = '采购:legacy-completed-source';
+    const sku = 'A2222';
+    const fingerprint = strictNewInboundFingerprint(request);
+    recordsByTable[TABLES.inventory] = [{ record_id: 'native-ledger', fields: {
+      ...buildInventoryNewLedgerFields({ building: request.building, sku, newItem: request.newItem }),
+      入库创建标识: sourceKey, 入库请求指纹: fingerprint,
+    } }];
+    recordsByTable[TABLES.inbound] = [{ record_id: 'existing-inbound', fields: {
+      楼栋: request.building, 物品类别号: sku, 入库数量: request.quantity, 入库日期: Date.parse(request.occurredAt),
+      入库来源: sourceKey, 入库请求指纹: fingerprint,
+    } }];
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    const result = await service.createTrustedInbound(sourceKey, request, undefined, {
+      recoverOnly: true, requirePreparedCatalog: true, expectedCatalogRecordId: 'retired-prior-category', expectedSku: sku,
+    });
+    expect(result).toMatchObject({ inventoryRecordId: 'native-ledger', inboundRecordId: 'existing-inbound', alreadyProcessed: true });
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(gateway.getRecord).not.toHaveBeenCalled();
+  });
+
+  it('force-refreshes the canonical inventory snapshot without changing search semantics', async () => {
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
       gateway as never,
@@ -252,18 +295,9 @@ describe('InventoryMovementCommandService', () => {
       refresh: true,
     });
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(1);
     expect(fetchBitableRecords).toHaveBeenNthCalledWith(
       1,
-      expect.anything(),
-      expect.objectContaining({
-        tableId: TABLES.catalog,
-        forceRefresh: true,
-        strict: true,
-      }),
-    );
-    expect(fetchBitableRecords).toHaveBeenNthCalledWith(
-      2,
       expect.anything(),
       expect.objectContaining({
         tableId: TABLES.inventory,
@@ -294,7 +328,7 @@ describe('InventoryMovementCommandService', () => {
     const request: InventoryMovementCreateRequest = {
       type: 'outbound',
       clientMutationId: 'outbound-create-1',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -326,7 +360,7 @@ describe('InventoryMovementCommandService', () => {
     await expect(
       service.createMovement({
         type: 'outbound',
-        catalogRecordId: 'catalog-a101',
+        catalogRecordId: 'inventory-a101',
         sku: 'A101',
         building: 'A楼',
         quantity: 2,
@@ -377,7 +411,7 @@ describe('InventoryMovementCommandService', () => {
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) =>
         Promise.resolve(
-          options.tableId === TABLES.catalog
+          options.tableId === TABLES.inventory
             ? [CATALOG]
             : [{ ...INVENTORY, fields: { ...INVENTORY.fields, 剩余库存: 1 } }],
         ),
@@ -390,7 +424,7 @@ describe('InventoryMovementCommandService', () => {
     await expect(
       service.createMovement({
         type: 'borrow',
-        catalogRecordId: 'catalog-a101',
+        catalogRecordId: 'inventory-a101',
         sku: 'A101',
         building: 'A楼',
         quantity: 2,
@@ -404,8 +438,8 @@ describe('InventoryMovementCommandService', () => {
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 
-  it('prepares a durable purchase catalog record without creating a ledger or inbound row', async () => {
-    recordsByTable[TABLES.catalog] = [
+  it('reserves a durable canonical ledger row without posting movements', async () => {
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-b-a2007',
         fields: {
@@ -418,7 +452,6 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
@@ -433,12 +466,11 @@ describe('InventoryMovementCommandService', () => {
     );
 
     expect(result).toMatchObject({
-      catalogRecordId: 'tbl_catalog-record-2',
+      catalogRecordId: 'tbl_inventory-record-2',
       sku: 'A2008',
       alreadyPrepared: false,
     });
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(2);
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(2);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
     expect(
@@ -446,7 +478,7 @@ describe('InventoryMovementCommandService', () => {
     ).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          tableId: TABLES.catalog,
+          tableId: TABLES.inventory,
           filter: {
             conjunction: 'and',
             conditions: [
@@ -459,7 +491,7 @@ describe('InventoryMovementCommandService', () => {
           },
         }),
         expect.objectContaining({
-          tableId: TABLES.catalog,
+          tableId: TABLES.inventory,
           filter: {
             conjunction: 'and',
             conditions: [
@@ -474,9 +506,11 @@ describe('InventoryMovementCommandService', () => {
       ]),
     );
     expect(gateway.listRecords).not.toHaveBeenCalled();
-    expect(recordsByTable[TABLES.catalog][1].fields).toEqual(
+    expect(recordsByTable[TABLES.inventory][1].fields).toEqual(
       expect.objectContaining({
         物品类别号: 'A2008',
+        初始化库存数量: 0,
+        名称: '采购滤芯',
         入库创建标识: '采购:exec-prepare-1',
         入库请求指纹: expect.stringMatching(/^[a-f0-9]{64}$/),
         采购入库准备参数: expect.any(String),
@@ -484,7 +518,7 @@ describe('InventoryMovementCommandService', () => {
     );
     expect(
       JSON.parse(
-        String(recordsByTable[TABLES.catalog][1].fields.采购入库准备参数),
+        String(recordsByTable[TABLES.inventory][1].fields.采购入库准备参数),
       ).request.newItem,
     ).toEqual(
       expect.objectContaining({
@@ -494,8 +528,7 @@ describe('InventoryMovementCommandService', () => {
     );
   });
 
-  it('starts the prepared-marker and category-number searches concurrently', async () => {
-    recordsByTable[TABLES.catalog] = [];
+  it('reconciles the durable reservation before searching category and prefix in parallel', async () => {
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const markerRead = createDeferred<TestRecord[]>();
@@ -525,7 +558,10 @@ describe('InventoryMovementCommandService', () => {
 
     try {
       await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(startedFields).toEqual(['二级分类', '入库创建标识']);
+      expect(startedFields).toEqual(['入库创建标识']);
+      markerRead.resolve([]);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(startedFields).toEqual(['入库创建标识', '二级分类', '物品类别号']);
     } finally {
       markerRead.resolve([]);
       categoryRead.resolve([
@@ -543,11 +579,10 @@ describe('InventoryMovementCommandService', () => {
     }
   });
 
-  it('starts category lookups while field validation is still pending and waits before writing', async () => {
-    recordsByTable[TABLES.catalog] = [];
+  it('does not read or write reservations until typed field validation completes', async () => {
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
-    const schemaRead = createDeferred<never[]>();
+    const schemaRead = createDeferred<Array<{fieldName: string; type: number; uiType: string; writable: boolean}>>();
     gateway.getFieldSchemas.mockReturnValue(schemaRead.promise);
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
@@ -561,21 +596,20 @@ describe('InventoryMovementCommandService', () => {
     try {
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(gateway.getFieldSchemas).toHaveBeenCalled();
-      expect(gateway.searchRecords).toHaveBeenCalledTimes(1);
-      expect(
-        gateway.searchRecords.mock.calls[0]?.[0]?.filter?.conditions?.[0]
-          ?.field_name,
-      ).toBe('二级分类');
+      expect(gateway.searchRecords).not.toHaveBeenCalled();
       expect(gateway.createRecord).not.toHaveBeenCalled();
     } finally {
-      schemaRead.resolve([]);
+      schemaRead.resolve([
+        { fieldName: getWarehouseInventoryLocationFieldName(), type: 3, uiType: 'SingleSelect', writable: true },
+        ...MATERIAL_SCHEMAS,
+        { fieldName: '库内外', type: 3, uiType: 'SingleSelect', writable: true },
+      ]);
       await preparation;
     }
-    expect(gateway.searchRecords).toHaveBeenCalledTimes(2);
+    expect(gateway.searchRecords).toHaveBeenCalledTimes(3);
   });
 
   it('reuses the same prepared purchase catalog for an identical retry', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -597,12 +631,11 @@ describe('InventoryMovementCommandService', () => {
     );
 
     expect(retry).toEqual({ ...first, alreadyPrepared: true });
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the legacy prepared fingerprint and payload shape when no location record id exists', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -619,7 +652,7 @@ describe('InventoryMovementCommandService', () => {
       { role: 'admin', purchaseBuilding: null },
     );
 
-    const fields = recordsByTable[TABLES.catalog][0].fields;
+    const fields = recordsByTable[TABLES.inventory][0].fields;
     const payload = JSON.parse(String(fields.采购入库准备参数));
     expect(payload.request.newItem).not.toHaveProperty('locationRecordId');
     expect(fields.入库请求指纹).toBe(
@@ -654,7 +687,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('serializes different prepared purchases in the same secondary category', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -682,12 +714,11 @@ describe('InventoryMovementCommandService', () => {
     ]);
 
     expect([first.sku, second.sku]).toEqual(['A2001', 'A2002']);
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(2);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
   });
 
   it('serializes conflicting preparations for the same purchase source across categories', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -720,11 +751,10 @@ describe('InventoryMovementCommandService', () => {
       'fulfilled',
       'rejected',
     ]);
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
   });
 
   it('rejects a purchase new inbound before any write when a prepared catalog is required', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -740,12 +770,11 @@ describe('InventoryMovementCommandService', () => {
         { role: 'admin', purchaseBuilding: null },
         { requirePreparedCatalog: true },
       ),
-    ).rejects.toThrow('请先生成新的物品类别号');
+    ).rejects.toThrow('库存台账中没有可核验的预备记录');
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 
-  it('reuses the prepared purchase catalog when completing the ledger and inbound rows', async () => {
-    recordsByTable[TABLES.catalog] = [];
+  it('reuses the reserved ledger row and posts the inbound once', async () => {
     recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];
     installStatefulGateway();
@@ -778,18 +807,15 @@ describe('InventoryMovementCommandService', () => {
       catalogRecordId: prepared.catalogRecordId,
       alreadyProcessed: false,
     });
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
     expect(gateway.createRecord.mock.calls.map((call) => call[1])).toEqual([
-      TABLES.catalog,
       TABLES.inventory,
       TABLES.inbound,
     ]);
   });
 
   it('completes a prepared legacy purchase when only the location id and default minimum shape changed', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];
     installStatefulGateway();
@@ -809,7 +835,7 @@ describe('InventoryMovementCommandService', () => {
       principal,
     );
     const legacyFingerprint =
-      recordsByTable[TABLES.catalog][0].fields['入库请求指纹'];
+      recordsByTable[TABLES.inventory][0].fields['入库请求指纹'];
     const currentRequest = trustedNewRequest('current-transport');
     currentRequest.newItem.minimumQuantity = 0;
 
@@ -834,7 +860,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('stops before the next multitable write when the inbound task lease is lost', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];
     installStatefulGateway();
@@ -861,14 +886,13 @@ describe('InventoryMovementCommandService', () => {
 
     expect(assertOwnership).toHaveBeenCalledTimes(3);
     expect(gateway.createRecord.mock.calls.map((call) => call[1])).toEqual([
-      TABLES.catalog,
+      TABLES.inventory,
     ]);
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
   });
 
   it('rejects a legacy prepared marker when its stable location id differs from the current request', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];
     installStatefulGateway();
@@ -887,10 +911,10 @@ describe('InventoryMovementCommandService', () => {
       principal,
     );
     const preparedPayload = JSON.parse(
-      String(recordsByTable[TABLES.catalog][0].fields['采购入库准备参数']),
+      String(recordsByTable[TABLES.inventory][0].fields['采购入库准备参数']),
     );
     delete preparedPayload.request.newItem.locationRecordId;
-    recordsByTable[TABLES.catalog][0].fields['入库请求指纹'] =
+    recordsByTable[TABLES.inventory][0].fields['入库请求指纹'] =
       strictNewInboundFingerprint(preparedPayload.request);
     const currentRequest = trustedNewRequest('current-location-id');
     currentRequest.newItem.locationRecordId = 'location-a-current';
@@ -902,12 +926,12 @@ describe('InventoryMovementCommandService', () => {
         expectedSku: prepared.sku,
       }),
     ).rejects.toBeInstanceOf(ConflictException);
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
   });
 
-  it('creates a strict new inbound in catalog-ledger-inbound order with server-generated identity', async () => {
-    recordsByTable[TABLES.catalog] = [
+  it('creates a strict new inbound directly in the ledger and inbound tables with server-generated identity', async () => {
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-b-a2007',
         fields: {
@@ -920,7 +944,6 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const managementService = {
       invalidateCache: jest.fn(),
@@ -934,16 +957,9 @@ describe('InventoryMovementCommandService', () => {
     const response = await service.createMovement(NEW_INBOUND_REQUEST);
 
     expect(gateway.createRecord.mock.calls.map((call) => call[1])).toEqual([
-      TABLES.catalog,
       TABLES.inventory,
       TABLES.inbound,
     ]);
-    expect(gateway.ensureTextField).toHaveBeenCalledWith(
-      'app-token',
-      TABLES.catalog,
-      '入库创建标识',
-      '物品类别',
-    );
     expect(gateway.ensureTextField).toHaveBeenCalledWith(
       'app-token',
       TABLES.inventory,
@@ -969,7 +985,6 @@ describe('InventoryMovementCommandService', () => {
       '入库填写',
     );
     for (const [tableId, tableName] of [
-      [TABLES.catalog, '物品类别'],
       [TABLES.inventory, '库存台账'],
       [TABLES.inbound, '入库填写'],
     ] as const) {
@@ -983,27 +998,15 @@ describe('InventoryMovementCommandService', () => {
     expect(gateway.createRecord).toHaveBeenNthCalledWith(
       1,
       'app-token',
-      TABLES.catalog,
-      {
-        楼栋: 'A楼',
-        物品类别号: 'A2008',
-        一级分类: '机房耗材',
-        二级分类: '过滤器 A2',
-        名称: '新风滤芯',
-        '规格型号、设备序列号': 'MERV 8',
-        入库创建标识: '手工:manual-new-1',
-        入库请求指纹: expect.stringMatching(/^[a-f0-9]{64}$/),
-      },
-      '物品类别',
-    );
-    expect(gateway.createRecord).toHaveBeenNthCalledWith(
-      2,
-      'app-token',
       TABLES.inventory,
       {
         楼栋: 'A楼',
         物品类别号: 'A2008',
         初始化库存数量: 0,
+        一级分类: '机房耗材',
+        二级分类: '过滤器 A2',
+        名称: '新风滤芯',
+        '规格型号、设备序列号': 'MERV 8',
         '存放位置（程序）': 'A-1F-001',
         入库存放位置: 'A-1F-001',
         入库创建标识: '手工:manual-new-1',
@@ -1011,14 +1014,18 @@ describe('InventoryMovementCommandService', () => {
       },
       '库存台账',
     );
-    expect(gateway.createRecord.mock.calls[1]?.[2]).not.toHaveProperty(
+    expect(gateway.createRecord.mock.calls[0]?.[2]).not.toHaveProperty(
       '存放位置',
     );
     expect(gateway.createRecord).toHaveBeenNthCalledWith(
-      3,
+      2,
       'app-token',
       TABLES.inbound,
       {
+        一级分类: '机房耗材',
+        二级分类: '过滤器 A2',
+        名称: '新风滤芯',
+        '规格型号、设备序列号': 'MERV 8',
         物品类别号: 'A2008',
         入库数量: 3,
         楼栋: 'A楼',
@@ -1032,7 +1039,7 @@ describe('InventoryMovementCommandService', () => {
       (call) => call[2].入库请求指纹,
     );
     expect(new Set(fingerprints)).toHaveProperty('size', 1);
-    expect(gateway.getRecord).toHaveBeenCalledTimes(3);
+    expect(gateway.getRecord).toHaveBeenCalledTimes(2);
     expect(response).toEqual(
       expect.objectContaining({
         success: true,
@@ -1071,7 +1078,6 @@ describe('InventoryMovementCommandService', () => {
   it('creates the inventory ledger with only the configured formal location field plus the inbound shadow field', async () => {
     process.env.FEISHU_WAREHOUSE_INVENTORY_LOCATION_FIELD_NAME =
       '迁移后存放位置';
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1092,7 +1098,7 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('audits existing strict inbound fields once per table without issuing duplicate field ensures', async () => {
-    recordsByTable[TABLES.catalog] = [
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-b-a2007',
         fields: {
@@ -1105,27 +1111,11 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     gateway.getFieldSchemas.mockImplementation(
       async (_appToken: string, tableId: string) => {
-        if (tableId === TABLES.catalog) {
-          return [
-            {
-              fieldName: '入库创建标识',
-              type: 1,
-              uiType: 'Text',
-              writable: true,
-            },
-            {
-              fieldName: '入库请求指纹',
-              type: 1,
-              uiType: 'Text',
-              writable: true,
-            },
-          ];
-        }
         if (tableId === TABLES.inventory) {
           return [
+            ...MATERIAL_SCHEMAS,
             {
               fieldName: '入库创建标识',
               type: 1,
@@ -1159,6 +1149,7 @@ describe('InventoryMovementCommandService', () => {
           ];
         }
         return [
+          ...MOVEMENT_MATERIAL_SCHEMAS,
           { fieldName: '入库来源', type: 1, uiType: 'Text', writable: true },
           {
             fieldName: '入库请求指纹',
@@ -1179,7 +1170,6 @@ describe('InventoryMovementCommandService', () => {
 
     expect(gateway.getFieldSchemas.mock.calls.map((call) => call[1])).toEqual([
       TABLES.inventory,
-      TABLES.catalog,
       TABLES.inbound,
     ]);
     expect(gateway.ensureTextField).not.toHaveBeenCalled();
@@ -1187,11 +1177,11 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('starts independent strict inbound field schema reads before waiting for any result', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const schemasByTable = {
       [TABLES.inventory]: [
+        ...MATERIAL_SCHEMAS,
         {
           fieldName: getWarehouseInventoryLocationFieldName(),
           type: 3,
@@ -1208,16 +1198,13 @@ describe('InventoryMovementCommandService', () => {
         },
         { fieldName: '入库请求指纹', type: 1, uiType: 'Text', writable: true },
       ],
-      [TABLES.catalog]: [
-        { fieldName: '入库创建标识', type: 1, uiType: 'Text', writable: true },
-        { fieldName: '入库请求指纹', type: 1, uiType: 'Text', writable: true },
-      ],
       [TABLES.inbound]: [
+        ...MOVEMENT_MATERIAL_SCHEMAS,
         { fieldName: '入库来源', type: 1, uiType: 'Text', writable: true },
         { fieldName: '入库请求指纹', type: 1, uiType: 'Text', writable: true },
       ],
     };
-    const schemaTableIds = [TABLES.inventory, TABLES.catalog, TABLES.inbound];
+    const schemaTableIds = [TABLES.inventory, TABLES.inbound];
     const reads = new Map(
       schemaTableIds.map((tableId) => [
         tableId,
@@ -1267,9 +1254,8 @@ describe('InventoryMovementCommandService', () => {
                 writable: true,
               },
             ]
-          : [],
+          : MOVEMENT_MATERIAL_SCHEMAS,
     );
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1298,9 +1284,8 @@ describe('InventoryMovementCommandService', () => {
                 writable: true,
               },
             ]
-          : [],
+          : MOVEMENT_MATERIAL_SCHEMAS,
     );
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1315,8 +1300,84 @@ describe('InventoryMovementCommandService', () => {
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 
+  it('rejects a legacy lookup before reserving or creating inbound records', async () => {
+    gateway.getFieldSchemas.mockResolvedValueOnce(MATERIAL_SCHEMAS).mockResolvedValueOnce(
+      MOVEMENT_MATERIAL_SCHEMAS.map(field => field.fieldName === '名称'
+        ? { ...field, type: 19, uiType: 'Lookup', writable: false }
+        : field),
+    );
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+
+    await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toThrow('入库填写字段“名称”必须是可写单选类型');
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+  });
+
+  it('snapshots exact material and destination zone from the existing native ledger and keeps a retry immutable', async () => {
+    recordsByTable[TABLES.inventory][0].fields['所属专业/设备/所持人'] = '配电/示例';
+    recordsByTable[TABLES.inventory][0].fields['库内外'] = { value: [{ text: '库外' }, { text: '库外' }] };
+    installStatefulGateway();
+    const request = {
+      type: 'inbound', mode: 'existing', clientMutationId: 'existing-material-snapshot',
+      catalogRecordId: INVENTORY.record_id, sku: 'A101', building: 'A楼', quantity: 2,
+      occurredAt: '2026-07-12T10:00:00.000Z',
+    } as const;
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    const first = await service.createMovement(request);
+
+    expect(recordsByTable[TABLES.inbound][0].fields).toMatchObject({
+      物品类别号: 'A101', 一级分类: '耗材', 二级分类: '过滤器', 名称: '测试滤芯', '规格型号、设备序列号': 'MERV 8',
+      品牌: '测试品牌', 计数单位: '个', '所属专业/设备/所持人': '配电/示例', 库内外: '库外',
+    });
+    recordsByTable[TABLES.inventory][0].fields.库内外 = '库内';
+    const retryService = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    await expect(retryService.createMovement(request)).resolves.toMatchObject({ recordId: first.recordId });
+    expect(recordsByTable[TABLES.inbound][0].fields.库内外).toBe('库外');
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('includes direct material on the legacy manual inbound form without reading the category table', async () => {
+    installStatefulGateway();
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    await expect(service.createMovement({
+      type: 'inbound', catalogRecordId: INVENTORY.record_id, sku: 'A101', building: 'A楼', quantity: 2,
+      occurredAt: '2026-07-12T10:00:00.000Z',
+    })).resolves.toMatchObject({ success: true, type: 'inbound' });
+
+    expect(recordsByTable[TABLES.inbound][0].fields).toMatchObject({
+      物品类别号: 'A101', 一级分类: '耗材', 二级分类: '过滤器', 名称: '测试滤芯',
+      '规格型号、设备序列号': 'MERV 8', 品牌: '测试品牌', 计数单位: '个',
+    });
+    expect((fetchBitableRecords as jest.Mock).mock.calls.map(([, options]) => options.tableId)).toEqual([TABLES.inventory]);
+  });
+
+  it('resolves the exact destination location after a new ledger lookup has not yet calculated', async () => {
+    recordsByTable[TABLES.inventory] = [];
+    gateway.getFieldSchemas.mockImplementation(async (_appToken: string, tableId: string) =>
+      tableId === TABLES.inventory
+        ? [{ fieldName: getWarehouseInventoryLocationFieldName(), type: 3, uiType: 'SingleSelect', writable: true }, ...MATERIAL_SCHEMAS]
+        : MOVEMENT_MATERIAL_SCHEMAS.map(field => field.fieldName === '库内外'
+          ? { ...field, type: 4, uiType: 'MultiSelect' }
+          : field),
+    );
+    installStatefulGateway();
+    const location = { resolveSelectedLocation: jest.fn().mockResolvedValue({ category: '库外' }) };
+    const service = new InventoryMovementCommandService(
+      { axiosRef: {} } as never, gateway as never, undefined, undefined, undefined, undefined,
+      location as never,
+    );
+    const request = trustedNewRequest('new-location-snapshot');
+    request.newItem.locationRecordId = 'storage-location-a-001';
+    const result = await service.createTrustedInbound('采购:exec-new-location-snapshot', request, undefined);
+
+    expect(location.resolveSelectedLocation).toHaveBeenCalledWith('A楼', 'storage-location-a-001', request.newItem.location);
+    expect(recordsByTable[TABLES.inbound][0].fields).toMatchObject({
+      库内外: ['库外'], 名称: request.newItem.name, 物品类别号: result.response.movement.sku,
+    });
+  });
+
   it('uses POST search filters for strict new inbound reads', async () => {
-    recordsByTable[TABLES.catalog] = [
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-b-a2007',
         fields: {
@@ -1326,7 +1387,6 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
@@ -1339,7 +1399,7 @@ describe('InventoryMovementCommandService', () => {
     expect(reads).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          tableId: TABLES.catalog,
+          tableId: TABLES.inventory,
           filter: {
             conjunction: 'and',
             conditions: [
@@ -1378,7 +1438,7 @@ describe('InventoryMovementCommandService', () => {
           },
         }),
         expect.objectContaining({
-          tableId: TABLES.catalog,
+          tableId: TABLES.inventory,
           filter: {
             conjunction: 'and',
             conditions: [
@@ -1396,7 +1456,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('starts independent strict inbound marker reads before waiting for any result', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1412,7 +1471,7 @@ describe('InventoryMovementCommandService', () => {
       purchaseBuilding: null,
     });
 
-    const markerTableIds = [TABLES.catalog, TABLES.inventory, TABLES.inbound];
+    const markerTableIds = [TABLES.inventory, TABLES.inbound];
     const reads = new Map(
       markerTableIds.map((tableId) => [
         tableId,
@@ -1451,7 +1510,7 @@ describe('InventoryMovementCommandService', () => {
     }
   });
 
-  it('uses a directed catalog read and POST search filters for strict existing inbound', async () => {
+  it('uses canonical ledger POST search filters for strict existing inbound', async () => {
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
@@ -1461,7 +1520,7 @@ describe('InventoryMovementCommandService', () => {
       type: 'inbound',
       mode: 'existing',
       clientMutationId: 'manual-existing-filtered',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -1470,17 +1529,11 @@ describe('InventoryMovementCommandService', () => {
 
     await service.createMovement(request);
 
-    expect(gateway.getRecord).toHaveBeenCalledWith(
-      'app-token',
-      TABLES.catalog,
-      'catalog-a101',
-      '物品类别',
-    );
     const reads = gateway.searchRecords.mock.calls.map(([options]) => options);
     expect(reads).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          tableId: TABLES.catalog,
+          tableId: TABLES.inventory,
           filter: {
             conjunction: 'and',
             conditions: [
@@ -1547,7 +1600,7 @@ describe('InventoryMovementCommandService', () => {
       type: 'inbound',
       mode: 'existing',
       clientMutationId: 'manual-existing-1',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -1592,8 +1645,7 @@ describe('InventoryMovementCommandService', () => {
     );
   });
 
-  it('continues a strict new inbound from the completed catalog stage after a retry', async () => {
-    recordsByTable[TABLES.catalog] = [];
+  it('retries a rejected canonical ledger creation without duplicate inbound', async () => {
     recordsByTable[TABLES.inventory] = [];
     const ledgerFailure = new Error('temporary ledger network failure');
     installStatefulGateway(TABLES.inventory, ledgerFailure);
@@ -1609,11 +1661,11 @@ describe('InventoryMovementCommandService', () => {
     await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toBe(
       ledgerFailure,
     );
-    expect(managementService.invalidateCache).toHaveBeenCalledTimes(1);
+    expect(managementService.invalidateCache).not.toHaveBeenCalled();
     const response = await service.createMovement(NEW_INBOUND_REQUEST);
 
     expect(
-      recordsByTable[TABLES.catalog].filter(
+      recordsByTable[TABLES.inventory].filter(
         (record) => record.fields.入库创建标识 === '手工:manual-new-1',
       ),
     ).toHaveLength(1);
@@ -1624,11 +1676,10 @@ describe('InventoryMovementCommandService', () => {
     ).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
     expect(response.recordId).toBe('tbl_inbound-record-1');
-    expect(managementService.invalidateCache).toHaveBeenCalledTimes(2);
+    expect(managementService.invalidateCache).toHaveBeenCalledTimes(1);
   });
 
   it('continues from completed catalog and ledger stages after an inbound write failure', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     const inboundFailure = new Error('temporary inbound network failure');
     installStatefulGateway(TABLES.inbound, inboundFailure);
@@ -1642,12 +1693,11 @@ describe('InventoryMovementCommandService', () => {
     );
     const response = await service.createMovement(NEW_INBOUND_REQUEST);
 
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
     expect(
       gateway.createRecord.mock.calls.filter(
-        (call) => call[1] === TABLES.catalog,
+        (call) => call[1] === TABLES.inventory,
       ),
     ).toHaveLength(1);
     expect(
@@ -1673,7 +1723,7 @@ describe('InventoryMovementCommandService', () => {
       type: 'inbound',
       mode: 'existing',
       clientMutationId: 'manual-existing-concurrent',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -1694,7 +1744,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('serializes different strict new mutations in the same secondary category to avoid SKU collisions', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1718,14 +1767,13 @@ describe('InventoryMovementCommandService', () => {
     ]);
 
     expect(
-      recordsByTable[TABLES.catalog].map((record) => record.fields.物品类别号),
+      recordsByTable[TABLES.inventory].map((record) => record.fields.物品类别号),
     ).toEqual(['A2001', 'A2002']);
     expect(first.movement?.sku).toBe('A2001');
     expect(second.movement?.sku).toBe('A2002');
   });
 
   it('shares the category lock between manual and trusted purchase new-item inbounds', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1761,11 +1809,11 @@ describe('InventoryMovementCommandService', () => {
     ]);
 
     expect(
-      recordsByTable[TABLES.catalog].map((record) => record.fields.物品类别号),
+      recordsByTable[TABLES.inventory].map((record) => record.fields.物品类别号),
     ).toEqual(['A2001', 'A2002']);
     expect(purchase.response.movement.sku).toBe('A2001');
     expect(manual.movement?.sku).toBe('A2002');
-    expect(recordsByTable[TABLES.catalog][0].fields).toEqual(
+    expect(recordsByTable[TABLES.inventory][0].fields).toEqual(
       expect.objectContaining({
         品牌: '采购品牌',
         计数单位: '个',
@@ -1775,7 +1823,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('returns trusted persisted record ids and maps the current transport mutation id', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1815,7 +1862,7 @@ describe('InventoryMovementCommandService', () => {
 
     expect(first).toEqual(
       expect.objectContaining({
-        catalogRecordId: 'tbl_catalog-record-1',
+        catalogRecordId: 'tbl_inventory-record-1',
         inventoryRecordId: 'tbl_inventory-record-1',
         inboundRecordId: 'tbl_inbound-record-1',
         alreadyProcessed: false,
@@ -1828,7 +1875,7 @@ describe('InventoryMovementCommandService', () => {
     );
     expect(retry).toEqual(
       expect.objectContaining({
-        catalogRecordId: 'tbl_catalog-record-1',
+        catalogRecordId: 'tbl_inventory-record-1',
         inventoryRecordId: 'tbl_inventory-record-1',
         inboundRecordId: 'tbl_inbound-record-1',
         alreadyProcessed: true,
@@ -1839,13 +1886,11 @@ describe('InventoryMovementCommandService', () => {
         }),
       }),
     );
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
   });
 
   it('maps each in-flight trusted retry to its own transport mutation id', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1876,7 +1921,6 @@ describe('InventoryMovementCommandService', () => {
     expect(retry.response.movement.clientMutationId).toBe(
       'purchase-transport-concurrent-retry',
     );
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
   });
@@ -1888,7 +1932,7 @@ describe('InventoryMovementCommandService', () => {
   ])(
     'rejects a trusted purchase source key reused with different %s',
     async (_label, changedFields) => {
-      recordsByTable[TABLES.catalog] = [];
+      recordsByTable[TABLES.inventory] = [];
       recordsByTable[TABLES.inventory] = [];
       installStatefulGateway();
       const service = new InventoryMovementCommandService(
@@ -1919,7 +1963,6 @@ describe('InventoryMovementCommandService', () => {
   );
 
   it('rejects trusted recovery when persisted purchase catalog metadata changed', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1933,7 +1976,7 @@ describe('InventoryMovementCommandService', () => {
       request,
       { role: 'admin', purchaseBuilding: null },
     );
-    recordsByTable[TABLES.catalog][0].fields.品牌 = '被篡改的品牌';
+    recordsByTable[TABLES.inventory][0].fields.品牌 = '被篡改的品牌';
     gateway.createRecord.mockClear();
 
     await expect(
@@ -1950,7 +1993,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('rejects recover-only trusted requests without a persisted inbound marker', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1972,7 +2014,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('recovers a completed trusted purchase in read-only mode without field or record writes', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -1997,7 +2038,7 @@ describe('InventoryMovementCommandService', () => {
     );
 
     expect(recovered).toMatchObject({
-      catalogRecordId: 'tbl_catalog-record-1',
+      catalogRecordId: 'tbl_inventory-record-1',
       inventoryRecordId: 'tbl_inventory-record-1',
       inboundRecordId: 'tbl_inbound-record-1',
       alreadyProcessed: true,
@@ -2010,7 +2051,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('rejects duplicate persisted purchase source markers', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -2043,7 +2083,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('recovers a trusted purchase through its marker after a directed read failure', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const directedReadFailure = new Error('directed purchase read unavailable');
@@ -2070,7 +2109,6 @@ describe('InventoryMovementCommandService', () => {
     expect(recovered.response.movement.clientMutationId).toBe(
       'purchase-directed-read-retry',
     );
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
   });
@@ -2100,7 +2138,7 @@ describe('InventoryMovementCommandService', () => {
     );
     const request = {
       type: 'inbound',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -2139,7 +2177,7 @@ describe('InventoryMovementCommandService', () => {
   ])(
     'rejects an in-flight mutation reused with a different %s fingerprint',
     async (_label, conflictingRequest) => {
-      recordsByTable[TABLES.catalog] = [];
+      recordsByTable[TABLES.inventory] = [];
       recordsByTable[TABLES.inventory] = [];
       installStatefulGateway();
       const service = new InventoryMovementCommandService(
@@ -2155,14 +2193,13 @@ describe('InventoryMovementCommandService', () => {
         expect.objectContaining({ success: true }),
       );
 
-      expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
+      expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
       expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
       expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
     },
   );
 
   it('recovers the same purchase source across authorized caller identities', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -2201,7 +2238,7 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('stops before creating any stage when a persisted marker has another fingerprint', async () => {
-    recordsByTable[TABLES.catalog] = [
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-conflicting-marker',
         fields: {
@@ -2216,7 +2253,6 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -2229,12 +2265,11 @@ describe('InventoryMovementCommandService', () => {
     ).rejects.toBeInstanceOf(ConflictException);
     expect(gateway.ensureTextField).toHaveBeenCalled();
     expect(gateway.createRecord).not.toHaveBeenCalled();
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
   });
 
   it('rejects duplicate persisted markers instead of silently choosing the first record', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
@@ -2260,12 +2295,12 @@ describe('InventoryMovementCommandService', () => {
     ['inbound building', TABLES.inbound, '楼栋', 'B楼'],
     ['inbound quantity', TABLES.inbound, '入库数量', undefined],
     ['inbound occurredAt', TABLES.inbound, '入库日期', undefined],
-    ['catalog name', TABLES.catalog, '名称', undefined],
+    ['catalog name', TABLES.inventory, '名称', undefined],
     ['ledger SKU association', TABLES.inventory, '物品类别号', 'B9001'],
   ])(
     'rejects recovery when persisted %s is missing or inconsistent',
     async (_label, tableId, fieldName, replacement) => {
-      recordsByTable[TABLES.catalog] = [];
+      recordsByTable[TABLES.inventory] = [];
       recordsByTable[TABLES.inventory] = [];
       installStatefulGateway();
       const service = new InventoryMovementCommandService(
@@ -2289,7 +2324,7 @@ describe('InventoryMovementCommandService', () => {
   );
 
   it('rejects a strict new item when its secondary category belongs to another primary category', async () => {
-    recordsByTable[TABLES.catalog] = [
+    recordsByTable[TABLES.inventory] = [
       {
         record_id: 'catalog-a2001',
         fields: {
@@ -2300,7 +2335,6 @@ describe('InventoryMovementCommandService', () => {
         },
       },
     ];
-    recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const service = new InventoryMovementCommandService(
       { axiosRef: {} } as never,
@@ -2317,7 +2351,7 @@ describe('InventoryMovementCommandService', () => {
     {
       type: 'inbound',
       clientMutationId: 'strict-signal-without-mode',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -2333,7 +2367,7 @@ describe('InventoryMovementCommandService', () => {
     {
       type: 'inbound',
       mode: 'existing',
-      catalogRecordId: 'catalog-a101',
+      catalogRecordId: 'inventory-a101',
       sku: 'A101',
       building: 'A楼',
       quantity: 2,
@@ -2357,7 +2391,6 @@ describe('InventoryMovementCommandService', () => {
   );
 
   it('recovers through persisted markers when a directed post-create read fails', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const directedReadFailure = new Error('directed read unavailable');
@@ -2370,13 +2403,11 @@ describe('InventoryMovementCommandService', () => {
     await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toBe(
       directedReadFailure,
     );
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
-    expect(recordsByTable[TABLES.inventory]).toHaveLength(0);
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(0);
 
     const response = await service.createMovement(NEW_INBOUND_REQUEST);
     expect(response).toEqual(expect.objectContaining({ success: true }));
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
   });
@@ -2389,7 +2420,7 @@ describe('InventoryMovementCommandService', () => {
     const operator = { role: 'admin', accountId: 'operator', purchaseBuilding: null } as const;
     const request = {
       type: 'inbound', mode: 'existing', clientMutationId: 'manual-with-photos',
-      building: 'A楼', sku: 'A101', catalogRecordId: 'catalog-a101',
+      building: 'A楼', sku: 'A101', catalogRecordId: 'inventory-a101',
       quantity: 2, occurredAt: '2026-07-12T10:00:00.000Z',
       photoIds: ['a'.repeat(64), 'b'.repeat(64)],
     } as const;
@@ -2416,7 +2447,6 @@ describe('InventoryMovementCommandService', () => {
   });
 
   it('adds photos for a newly created item without changing the prepared category fingerprint', async () => {
-    recordsByTable[TABLES.catalog] = [];
     recordsByTable[TABLES.inventory] = [];
     installStatefulGateway();
     const attachments = [{ file_token: 'new-item-photo' }];
@@ -2438,8 +2468,7 @@ describe('InventoryMovementCommandService', () => {
       requirePreparedCatalog: true, expectedCatalogRecordId: prepared.catalogRecordId, expectedSku: prepared.sku,
     });
     expect(result.catalogRecordId).toBe(prepared.catalogRecordId);
-    expect(recordsByTable[TABLES.catalog]).toHaveLength(1);
-    expect(recordsByTable[TABLES.catalog][0].fields['物品图片']).toBeUndefined();
+    expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inventory][0].fields['物品图片']).toEqual(attachments);
     expect(recordsByTable[TABLES.inbound][0].fields['物品图片']).toEqual(attachments);
   });
@@ -2455,7 +2484,7 @@ describe('InventoryMovementCommandService', () => {
     );
     await service.createMovement({
       type: 'inbound', mode: 'existing', clientMutationId: 'manual-preserve-photos',
-      building: 'A楼', sku: 'A101', catalogRecordId: 'catalog-a101',
+      building: 'A楼', sku: 'A101', catalogRecordId: 'inventory-a101',
       quantity: 2, occurredAt: '2026-07-12T10:00:00.000Z', photoIds: ['a'.repeat(64)],
     }, { role: 'admin', accountId: 'operator', purchaseBuilding: null });
     expect(gateway.updateRecord).not.toHaveBeenCalled();
@@ -2482,8 +2511,7 @@ describe('InventoryMovementCommandService', () => {
   ])(
     'maps SKU rule failures for secondary category %s to BadRequestException',
     async (secondaryCategory, catalog, expectedMessage) => {
-      recordsByTable[TABLES.catalog] = catalog;
-      recordsByTable[TABLES.inventory] = [];
+      recordsByTable[TABLES.inventory] = catalog;
       installStatefulGateway();
       const service = new InventoryMovementCommandService(
         { axiosRef: {} } as never,

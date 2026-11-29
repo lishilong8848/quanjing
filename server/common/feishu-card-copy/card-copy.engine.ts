@@ -32,14 +32,14 @@ export class FeishuCardCopyEngine implements CardCopyObserver {
     await this.options.store.enroll({ sourceMessageId: event.messageId, groupKey, card, sourceStartedAt: event.startedAt, now: this.now(),
       ...(event.recipientType === 'open_id' ? { originalRecipientOpenId: event.recipientId } : {}) });
   }
-  reserveUpdate(messageId: string) { return this.options.store.reserveUpdate(messageId); }
+  reserveUpdate(messageId: string, defer?: boolean) { return this.options.store.reserveUpdate(messageId, defer); }
   async cancelUpdate(operation: unknown): Promise<void> { if (isOperation(operation)) await this.options.store.cancelUpdate(operation); }
   async updated(messageId: string, card: Record<string, unknown>, operation?: unknown): Promise<void> {
     if (!isOperation(operation)) return;
     if (this.stopped || !this.options.targetValid()) { await this.options.store.cancelUpdate(operation); return; }
     await this.options.store.applyUpdate(messageId, operation, sanitizeReadonlyCard(card), this.now());
   }
-  isCopyMessage(messageId: string): boolean { return this.options.store.isMirrorMessageId(messageId); }
+  isCopyMessage(messageId: string): Promise<boolean> { return this.options.store.isMirrorMessageId(messageId); }
   stop(): void { this.stopped = true; }
   async flush(limit = 4): Promise<void> {
     await this.flushGroup(limit);

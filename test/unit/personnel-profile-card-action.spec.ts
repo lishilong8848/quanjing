@@ -19,6 +19,7 @@ import {
   parseProfileReviewCard,
 } from '../../server/common/access/personnel-profile-card-action.service';
 import { PersonnelProfileCardActionStore } from '../../server/common/access/personnel-profile-card-action.store';
+import * as approvalLedgerIo from '../../server/common/approval-ledger-io';
 import { PersonnelProfileNotificationStore } from '../../server/common/access/personnel-profile-notification.store';
 import { FeishuCardActionRouter } from '../../server/modules/purchase-inventory/feishu-card-action.router';
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -155,7 +156,7 @@ describe('durable direct profile card review', () => {
           release = r;
         }),
     );
-    const response = handler.handle(payload());
+    const response = await handler.handle(payload());
     expect(response.toast.content).toContain('已受理');
     expect(response.toast.content).not.toContain('已更新');
     expect(Object.keys(store.read().tasks)).toHaveLength(1);
@@ -167,59 +168,87 @@ describe('durable direct profile card review', () => {
     expect(Object.values(store.read().tasks)[0].status).toBe('completed');
   });
   it('deduplicates repeated clicks and excludes a competing opposite decision', async () => {
-    handler.handle(payload());
-    handler.handle({ ...payload(), event_id: 'retry' });
-    expect(() => handler.handle(payload('reject'))).toThrow('已有审核操作');
+    await handler.handle(payload());
+    await handler.handle({ ...payload(), event_id: 'retry' });
+    await expect(handler.handle(payload('reject'))).rejects.toThrow('已有审核操作');
     await handler.flush();
     expect(changes.review).toHaveBeenCalledTimes(1);
     expect(changes.review.mock.calls[0][1].clientMutationId).toBe(
       Object.keys(store.read().tasks)[0],
     );
   });
-  it('rejects missing or mirrored message IDs even for administrators', () => {
-    expect(() => handler.handle({ ...payload(), context: {} })).toThrow(
+  it('keeps the event loop responsive and awaits durable admission during concurrent clicks', async () => {
+    jest.spyOn(handler as any, 'wake').mockImplementation(() => undefined);
+    const write = approvalLedgerIo.writeApprovalLedger;
+    let release!: () => void;
+    const persist = new Promise<void>(resolve => { release = resolve; });
+    let signal!: () => void;
+    const writing = new Promise<void>(resolve => { signal = resolve; });
+    const delayed = jest.spyOn(approvalLedgerIo, 'writeApprovalLedger').mockImplementationOnce(async (file, bytes) => {
+      signal();
+      await persist;
+      await write(file, bytes);
+    });
+    const first = handler.handle(payload());
+    try {
+      await writing;
+      const repeat = handler.handle({ ...payload(), event_id: 'async-retry' });
+      const other = expect(handler.handle(payload('reject'))).rejects.toThrow('已有审核操作');
+      expect(await Promise.race([first, new Promise(resolve => setImmediate(() => resolve('event-loop-ready')))]))
+        .toBe('event-loop-ready');
+      expect(Object.keys(store.read().tasks)).toHaveLength(0);
+      release();
+      const receipts = await Promise.all([first, repeat]);
+      expect(receipts.every(receipt => receipt.toast.content.includes('已受理'))).toBe(true);
+      await other;
+      expect(Object.keys(store.read().tasks)).toHaveLength(1);
+    } finally {
+      release();
+      delayed.mockRestore();
+    }
+  });
+  it('rejects missing or mirrored message IDs even for administrators', async () => {
+    await expect(handler.handle({ ...payload(), context: {} })).rejects.toThrow(
       '原卡片',
     );
-    expect(() =>
-      handler.handle({ ...payload(), context: { open_message_id: 'om_copy' } }),
-    ).toThrow('只读副本');
+    await expect(handler.handle({ ...payload(), context: { open_message_id: 'om_copy' } })).rejects.toThrow('只读副本');
     expect(changes.review).not.toHaveBeenCalled();
   });
-  it('does not let an operator forge another administrator identity in value', () => {
+  it('does not let an operator forge another administrator identity in value', async () => {
     const p = payload();
     (p.action.value as any).operator = 'ou_admin';
-    expect(() => handler.handle(p)).toThrow('按钮已失效');
+    await expect(handler.handle(p)).rejects.toThrow('按钮已失效');
     account.role = 'guest';
-    expect(() => handler.handle(payload())).toThrow('管理员');
+    await expect(handler.handle(payload())).rejects.toThrow('管理员');
   });
-  it('rejects self-linked users and stale versions before enqueue', () => {
+  it('rejects self-linked users and stale versions before enqueue', async () => {
     changes.assertCardReview.mockImplementation(() => {
       throw new ForbiddenException('不能审核本人或关联账号');
     });
-    expect(() => handler.handle(payload())).toThrow('关联账号');
+    await expect(handler.handle(payload())).rejects.toThrow('关联账号');
     changes.assertCardReview.mockReturnValue({ status: 'pending', version: 2 });
-    expect(() => handler.handle(payload())).toThrow('申请已变化');
+    await expect(handler.handle(payload())).rejects.toThrow('申请已变化');
   });
-  it('requires a complete original preview for approve but still permits reject', () => {
+  it('requires a complete original preview for approve but still permits reject', async () => {
     deliveries.update((s) => {
       (s.jobs[requestId].deliveries[0] as any).approveAvailable = false;
     });
-    expect(() => handler.handle(payload())).toThrow('预览尚未完整');
-    expect(handler.handle(payload('reject')).toast.content).toContain('已受理');
+    await expect(handler.handle(payload())).rejects.toThrow('预览尚未完整');
+    expect((await handler.handle(payload('reject'))).toast.content).toContain('已受理');
   });
-  it('does not claim source write success when the request has already progressed', () => {
+  it('does not claim source write success when the request has already progressed', async () => {
     state = { status: 'writing', version: 4 };
-    expect(handler.handle(payload()).toast.content).toContain('已处理');
+    expect((await handler.handle(payload())).toast.content).toContain('已处理');
     expect(changes.review).not.toHaveBeenCalled();
     expect(notifications.wake).toHaveBeenCalled();
   });
   it('bounds transient failures before review to three attempts', async () => {
-    handler.handle(payload());
+    await handler.handle(payload());
     config.currentPrincipal.mockImplementation(() => {
       throw new ServiceUnavailableException('temporary');
     });
     for (let i = 0; i < 3; i++) {
-      store.update((s) => {
+      await store.update((s) => {
         for (const t of Object.values(s.tasks)) t.nextAttemptAt = 0;
       });
       await handler.flush();
@@ -231,20 +260,21 @@ describe('durable direct profile card review', () => {
     expect(feedback.enqueueLateFailure).toHaveBeenCalledTimes(1);
   });
   it('reconciles an already committed original review before checking changed actor permissions', async () => {
-    handler.handle(payload());
+    await handler.handle(payload());
     committed = true;
     account.version = 2;
     await handler.flush();
     expect(changes.review).not.toHaveBeenCalled();
     expect(Object.values(store.read().tasks)[0].status).toBe('completed');
   });
-  it('does not requeue failed old actions over another accepted decision', () => {
-    handler.handle(payload());
-    store.update((s) => {
+  it('does not requeue failed old actions over another accepted decision', async () => {
+    jest.spyOn(handler as any, 'wake').mockImplementation(() => undefined);
+    await handler.handle(payload());
+    await store.update((s) => {
       Object.values(s.tasks)[0].status = 'failed';
     });
-    handler.handle(payload('reject'));
-    expect(() => handler.handle(payload())).toThrow('已有审核操作');
+    await handler.handle(payload('reject'));
+    await expect(handler.handle(payload())).rejects.toThrow('已有审核操作');
   });
   it('routes the actual SDK flattened event without a new HTTP endpoint', async () => {
     const no = { isEnabled: () => false } as any;
@@ -290,8 +320,9 @@ describe('durable direct profile card review', () => {
     expect(changes.review).toHaveBeenCalledTimes(1);
   });
   it('replays a durable running job after a process restart using the original mutation', async () => {
-    handler.handle(payload('reject'));
-    store.update((s) => {
+    jest.spyOn(handler as any, 'wake').mockImplementation(() => undefined);
+    await handler.handle(payload('reject'));
+    await store.update((s) => {
       Object.values(s.tasks)[0].status = 'running';
     });
     const restored = new PersonnelProfileCardActionService(
@@ -312,7 +343,7 @@ describe('durable direct profile card review', () => {
     await restored.onModuleDestroy();
   });
   it('reports a deferred source-identity refusal only after durable acceptance without changing global feedback filters', async () => {
-    handler.handle(payload());
+    await handler.handle(payload());
     changes.review.mockRejectedValue(
       new ForbiddenException('不能审核关联身份'),
     );
@@ -324,18 +355,16 @@ describe('durable direct profile card review', () => {
     expect(error.message).toBe('资料审核未完成，请在平台核对或联系管理员');
     expect(Object.values(store.read().tasks)[0].error).toBe('不能审核关联身份');
   });
-  it('does not send a deferred error notification for an unaccepted forged card', () => {
-    expect(() =>
-      handler.handle({
+  it('does not send a deferred error notification for an unaccepted forged card', async () => {
+    await expect(handler.handle({
         ...payload(),
         context: { open_message_id: 'om_mirror' },
-      }),
-    ).toThrow();
+      })).rejects.toThrow();
     expect(feedback.enqueueLateFailure).not.toHaveBeenCalled();
     expect(Object.keys(store.read().tasks)).toHaveLength(0);
   });
-  it('returns a legacy processing card with no actions only after durable acceptance', () => {
-    const response = handler.handle(payload());
+  it('returns a legacy processing card with no actions only after durable acceptance', async () => {
+    const response = await handler.handle(payload());
     expect(Object.keys(store.read().tasks)).toHaveLength(1);
     expect(response.card?.type).toBe('raw');
     const card = response.card!.data as any;
@@ -348,26 +377,26 @@ describe('durable direct profile card review', () => {
     expect(JSON.stringify(card)).not.toContain('profile_change_review');
     expect(JSON.stringify(card)).not.toContain('138');
     expect(JSON.stringify(card)).toContain('正在核对');
-    expect(handler.handle(payload()).card).toEqual(response.card);
+    expect((await handler.handle(payload())).card).toEqual(response.card);
   });
-  it('shows the actual terminal status and never calls approval complete for writing', () => {
+  it('shows the actual terminal status and never calls approval complete for writing', async () => {
     state = { status: 'writing', version: 2 };
-    expect(JSON.stringify(handler.handle(payload()).card)).toContain(
+    expect(JSON.stringify((await handler.handle(payload())).card)).toContain(
       '资料同步中',
     );
     state = { status: 'rejected', version: 2 };
-    expect(JSON.stringify(handler.handle(payload()).card)).toContain('已驳回');
+    expect(JSON.stringify((await handler.handle(payload())).card)).toContain('已驳回');
   });
   it('requires a rejection reason and carries it into the exact original review', async () => {
     const bad = payload('reject');
     bad.action.form_value!.rejection_reason = '  ';
-    expect(() => handler.handle(bad)).toThrow('驳回原因');
-    handler.handle(payload('reject'));
+    await expect(handler.handle(bad)).rejects.toThrow('驳回原因');
+    await handler.handle(payload('reject'));
     await handler.flush();
     expect(changes.review.mock.calls[0][1].comment).toBe('合成驳回原因');
   });
   it('invalidates only the original known message for restoring pending controls after a deferred failure', async () => {
-    handler.handle(payload());
+    await handler.handle(payload());
     changes.review.mockRejectedValue(new ForbiddenException('关联身份'));
     await handler.flush();
     const d = deliveries.read().jobs[requestId].deliveries[0];
@@ -377,7 +406,7 @@ describe('durable direct profile card review', () => {
     expect(notifications.wake).toHaveBeenCalled();
   });
   it('retries only original-card synchronization if notification persistence failed after a committed review', async () => {
-    handler.handle(payload());
+    await handler.handle(payload());
     const update = jest.spyOn(deliveries, 'update');
     update.mockImplementationOnce(() => {
       throw new Error('disk unavailable');

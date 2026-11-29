@@ -4,6 +4,7 @@ import { dispatchAccessInvalidated } from '../access/access-events';
 import { constructionFetch } from './construction-fetch';
 import { applyCurrentCsrfToken, getCurrentCsrfToken } from './csrf-token';
 import { retryPurchaseReceiptAcceptance } from './purchase-receipt-retry';
+import type { InventoryBorrowReturnDetail, InventoryBorrowReturnRequest } from '@shared/inventory-borrow-return';
 import type { DutyLocalSyncTaskResponse } from '@shared/duty-local-sync.interface';
 import type {
   NantongAssistantChatRequest,
@@ -87,6 +88,7 @@ import type {
   InventoryMovementDeletionAcceptedResponse,
   InventoryMovementDeletionTaskStatusResponse,
   InventoryMovementCreateRequest,
+  InventoryBorrowMovementCreateRequest,
   InventoryMovementCreateResponse,
   InventoryOutboundAcceptedResponse,
   InventoryOutboundConfirmRequest,
@@ -1238,9 +1240,46 @@ export async function createWarehouseStorageLocation(
   return response.data;
 }
 
+export async function createInventoryBorrow(
+  data: InventoryBorrowMovementCreateRequest,
+): Promise<InventoryMovementCreateResponse> {
+  const response = await axiosForBackend({
+    url: '/api/inventory-management/borrows',
+    method: 'POST',
+    data,
+    timeout: 60_000,
+  });
+  assertSuccessfulBackendResponse(response);
+  if (!isInventoryMovementCreateResponse(response.data) || response.data.type !== 'borrow' || !response.data.recordId.trim()) {
+    throw new Error('未收到完整借调回执，请使用原请求重试');
+  }
+  return response.data;
+}
+
+/** GET also resolves the actions available to the current user for this record. */
+export async function inventoryBorrowReturn(recordId: string, submission?: InventoryBorrowReturnRequest): Promise<InventoryBorrowReturnDetail> {
+  if (!/^rec[A-Za-z0-9_-]{1,125}$/.test(recordId)) throw new Error('借调记录编号无效，请从借调列表重新打开');
+  const response = await axiosForBackend({
+    url: `/api/inventory-management/borrows/${encodeURIComponent(recordId)}/return`,
+    method: submission ? 'POST' : 'GET',
+    ...(submission ? { data: submission } : {}),
+    timeout: submission ? 60_000 : 15_000,
+  });
+  assertSuccessfulBackendResponse(response);
+  const detail = response.data as InventoryBorrowReturnDetail | undefined;
+  if (detail?.recordId !== recordId || !['awaiting-return', 'awaiting-receipt', 'completed', 'not-required', 'unverified'].includes(detail.stage) ||
+      typeof detail.revision !== 'string' || !Array.isArray(detail.actions) || !Number.isFinite(detail.quantity) ||
+      ![detail.itemName, detail.sku, detail.unit, detail.sourceBuilding, detail.destinationBuilding].every(v => typeof v === 'string') ||
+      ![detail.expectedReturnAt, detail.returnedAt, detail.confirmedAt].every(v => v === null || (typeof v === 'string' && Number.isFinite(Date.parse(v))))) {
+    throw new Error(submission ? '归还操作回执未确认，请核对原提交' : '借调详情不完整，请重新读取');
+  }
+  return detail;
+}
+
 export async function createInventoryMovement(
   data: InventoryMovementCreateRequest,
 ): Promise<InventoryMovementCreateResponse | InventoryInboundAcceptedResponse> {
+  if (data.type === 'borrow') return createInventoryBorrow(data);
   const response = await axiosForBackend({
     url: '/api/inventory-management/movements',
     method: 'POST',
@@ -1688,7 +1727,7 @@ export async function searchPurchaseApplicationApplicants(
 }
 
 export async function searchInventoryApplicants(
-  params: PurchaseApplicationApplicantSearchParams,
+  params: PurchaseApplicationApplicantSearchParams & { type?: 'borrow' },
 ): Promise<PurchaseApplicationApplicant[]> {
   const response = await axiosForBackend({
     url: '/api/inventory-management/applicant-search',

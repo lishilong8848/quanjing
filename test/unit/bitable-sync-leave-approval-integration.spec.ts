@@ -18,33 +18,26 @@ function methodSource(start: string, end: string): string {
 }
 
 describe('BitableSyncService leave approval integration', () => {
-  it.each([
-    [
-      'fetchFeishuNonDutyRecords',
-      'private async fetchFeishuNonDutyRecords',
-      'private async fetchFeishuScheduleRecords',
-    ],
-    [
-      'fetchFeishuScheduleRecords',
-      'private async fetchFeishuScheduleRecords',
-      'private async fetchFeishuFestivalImportantRecords',
-    ],
-  ])(
-    '%s reads schedule records and the approval snapshot concurrently',
-    (_name, start, end) => {
-      const block = methodSource(start, end);
+  it('joins explicitly refreshed non-duty records with the approval snapshot', () => {
+    const block = methodSource('private async fetchFeishuNonDutyRecords', 'private async fetchFeishuFestivalImportantRecords');
+    expect(block).toContain('strict = false');
+    expect(block).toContain('Promise.all([');
+    expect(block).toContain('fetchBitableRecords(this.httpService');
+    expect(block).toContain('fetchLeaveApprovalSnapshot(this.httpService');
+    expect(block).toContain('forceRefresh,');
+    expect(block).toContain('strict,');
+    expect(block).toContain('enrichScheduleRecordsWithLeaveApproval(records, approvalSnapshot)');
+  });
 
-      expect(block).toContain('strict = false');
-      expect(block).toContain('Promise.all([');
-      expect(block).toContain('fetchBitableRecords(this.httpService');
-      expect(block).toContain('fetchLeaveApprovalSnapshot(this.httpService');
-      expect(block).toContain('forceRefresh,');
-      expect(block).toContain('strict,');
-      expect(block).toContain(
-        'enrichScheduleRecordsWithLeaveApproval(records, approvalSnapshot)',
-      );
-    },
-  );
+  it('reads both rosters and the cached approval snapshot concurrently for the daily view', () => {
+    const block = methodSource('private async getTodayLeaveStaffFromFeishu', 'const buildingData =');
+    expect(block).toContain('Promise.all([');
+    expect(block).toContain("this.readRollingScheduleRecords('non-duty', date, date");
+    expect(block).toContain("this.readRollingScheduleRecords('schedule', date, date");
+    expect(block).toContain('readCachedLeaveApprovalSnapshot()');
+    expect(block).toContain('enrichScheduleRecordsWithLeaveApproval(nonDutyRows, approval)');
+    expect(block).toContain('enrichScheduleRecordsWithLeaveApproval(scheduleRows, approval)');
+  });
 
   it('always serves non-duty schedules from the approval-aware Feishu source', () => {
     const block = methodSource(

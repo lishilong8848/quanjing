@@ -1,4 +1,4 @@
-jest.mock('../../server/common/feishu-card-copy/transport', () => ({ isReadonlyCopyCallback: () => false, observeCardCallbackResult: async () => {} }));
+jest.mock('../../server/common/feishu-card-copy/transport', () => ({ ...jest.requireActual('../../server/common/feishu-card-copy/transport'), isReadonlyCopyCallback: () => false, observeCardCallbackResult: async () => {} }));
 jest.mock('../../server/common/hotfix-runtime-activation', () => ({ currentHotfixActivation: () => ({ isAcceptingNewWork: () => true }) }));
 import { ForbiddenException } from '@nestjs/common';
 import { FeishuCardActionRouter } from '../../server/modules/purchase-inventory/feishu-card-action.router';
@@ -46,9 +46,11 @@ describe('purchase lifecycle page callback transports', () => {
     expect(await controller().handlePurchaseCardCallback(request as any)).toMatchObject({ toast: { type: 'info' }, card: { type: 'raw' } });
     expect(manager.handleLifecycleForm).toHaveBeenCalledTimes(2);
     expect(manager.handleLifecycleForm.mock.calls[0][0]).toMatchObject({ kind: 'lifecycle_form_action', messageId: 'om_message', operatorOpenId: 'ou_manager' });
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(2);
     manager.handleLifecycleForm.mockResolvedValueOnce({ claimed: false, card: { schema: '2.0', body: { elements: [] } } });
     expect(await router().handle(form)).toMatchObject({ toast: { type: 'warning' } });
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(2);
   });
   it('does not return a processing card or run work when lifecycle form authorization is denied', async () => {
@@ -80,6 +82,7 @@ describe('purchase lifecycle page callback transports', () => {
     const request = { headers: {}, rawBody: Buffer.from(JSON.stringify({ schema: '2.0', header: { event_id: 'evt_approve', event_type: 'card.action.trigger', token: 'synthetic-token' }, event })) };
     expect(await router().handle(event)).toMatchObject({ toast: { type: 'info' } });
     expect(await controller().handlePurchaseCardCallback(request as any)).toMatchObject({ toast: { type: 'info' } });
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(2);
   });
 });

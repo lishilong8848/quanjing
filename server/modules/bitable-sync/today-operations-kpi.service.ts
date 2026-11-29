@@ -170,6 +170,11 @@ interface OnDutyShiftSourceRow extends LongWhiteDutyStaffSourceRow {
 
 @Injectable()
 export class TodayOperationsKpiService {
+  private kpiRequest?: {
+    businessDate: string;
+    forceRefresh: boolean;
+    promise: Promise<TodayOperationsKpiResponse>;
+  };
   private snapshot:
     | {
         businessDate: string;
@@ -200,15 +205,43 @@ export class TodayOperationsKpiService {
       return this.snapshot.response;
     }
 
+    const active = this.kpiRequest;
+    if (
+      active?.businessDate === businessDate &&
+      (!forceRefresh || active.forceRefresh)
+    ) {
+      return active.promise;
+    }
+
+    const canPublish = (): boolean =>
+      this.kpiRequest?.promise === promise &&
+      formatShanghaiDate(Date.now()) === businessDate;
+    const promise = this.refreshKpis(now, businessDate, forceRefresh, canPublish);
+    this.kpiRequest = { businessDate, forceRefresh, promise };
+    try {
+      return await promise;
+    } finally {
+      if (this.kpiRequest?.promise === promise) this.kpiRequest = undefined;
+    }
+  }
+
+  private async refreshKpis(
+    now: number,
+    businessDate: string,
+    forceRefresh: boolean,
+    canPublish: () => boolean,
+  ): Promise<TodayOperationsKpiResponse> {
     try {
       const response = await this.loadKpis(new Date(now), forceRefresh);
-      this.snapshot = {
-        businessDate,
-        approvalVisibilityVersion: APPROVAL_VISIBILITY_CACHE_VERSION,
-        expiresAt: now + APPROVAL_VISIBILITY_CACHE_TTL_MS,
-        retryAt: 0,
-        response,
-      };
+      if (canPublish()) {
+        this.snapshot = {
+          businessDate,
+          approvalVisibilityVersion: APPROVAL_VISIBILITY_CACHE_VERSION,
+          expiresAt: now + APPROVAL_VISIBILITY_CACHE_TTL_MS,
+          retryAt: 0,
+          response,
+        };
+      }
       return response;
     } catch {
       if (
@@ -220,13 +253,15 @@ export class TodayOperationsKpiService {
           ...withSafeOnDutyPeopleDetails(this.snapshot.response, businessDate),
           sourceStatus: 'stale',
         };
-        this.snapshot = {
-          businessDate,
-          approvalVisibilityVersion: APPROVAL_VISIBILITY_CACHE_VERSION,
-          expiresAt: 0,
-          retryAt: now + STALE_RETRY_MS,
-          response: staleResponse,
-        };
+        if (canPublish()) {
+          this.snapshot = {
+            businessDate,
+            approvalVisibilityVersion: APPROVAL_VISIBILITY_CACHE_VERSION,
+            expiresAt: 0,
+            retryAt: now + STALE_RETRY_MS,
+            response: staleResponse,
+          };
+        }
         return staleResponse;
       }
       throw new ServiceUnavailableException(

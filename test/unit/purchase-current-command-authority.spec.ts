@@ -7,7 +7,7 @@ import * as defaults from '../../server/common/access/access-configuration.defau
 import { AccessConfigurationService } from '../../server/common/access/access-configuration.service';
 import { feishuIdentityFingerprint } from '../../server/common/access/feishu-access-approved-grants';
 import { PurchaseWorkflowStore } from '../../server/modules/purchase-inventory/purchase-workflow.store';
-import { PurchaseWorkflowService, type PurchaseWorkflowSession } from '../../server/modules/purchase-inventory/purchase-workflow.service';
+import { PurchaseApprovalSourcePendingError, PurchaseWorkflowService, type PurchaseWorkflowSession } from '../../server/modules/purchase-inventory/purchase-workflow.service';
 import { resolvePurchaseWorkflowSession } from '../../server/modules/purchase-inventory/purchase-workflow-session';
 import { PurchaseManagerApprovalService } from '../../server/modules/purchase-inventory/purchase-manager-approval.service';
 import { serializePurchaseManagerApprovalCardContext } from '../../server/modules/purchase-inventory/purchase-manager-approval-card';
@@ -298,6 +298,46 @@ describe('采购原命令受理使用当前权限',()=>{
     const {gateway,workflow,input}=await boundLegacyApproval(false);
     gateway.getExecutionRecordAsApp.mockImplementation(async()=>{throw new Error('SYNTHETIC_REQUIRED_SOURCE_CHECK');});
     await expect(workflow.acceptApprovalCardAction(input)).rejects.toThrow('SYNTHETIC_REQUIRED_SOURCE_CHECK');expect(gateway.getExecutionRecordAsApp).toHaveBeenCalledTimes(1);expect(await native.listCardActions()).toHaveLength(0);
+  });
+  it('旧卡权威读取超时不认领，读取完成后原卡可重试且仍校验当前身份、岗位和消息', async () => {
+    const { current, gateway, workflow, input } = await boundLegacyApproval(false);
+    const savedApprovers = process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS;
+    process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS = 'ou_source';
+    let releaseRead!: (value: typeof current) => void;
+    gateway.getExecutionRecordAsApp.mockReturnValueOnce(new Promise(resolve => { releaseRead = resolve; }));
+    try {
+      await Promise.all([
+        expect(workflow.acceptApprovalCardAction(input)).rejects.toBeInstanceOf(PurchaseApprovalSourcePendingError),
+        expect(workflow.acceptApprovalCardAction({ ...input, eventId: 'evt_parallel' })).rejects.toBeInstanceOf(PurchaseApprovalSourcePendingError),
+      ]);
+      expect(gateway.getExecutionRecordAsApp).toHaveBeenCalledTimes(1);
+      expect(await native.listCardActions()).toEqual([]);
+
+      releaseRead(structuredClone(current));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(await native.listCardActions()).toEqual([]);
+      await expect(workflow.acceptApprovalCardAction({ ...input, actorOpenId: 'ou_target' })).rejects.toThrow('已送达授权不匹配');
+      await expect(workflow.acceptApprovalCardAction({ ...input, deliveryMessageId: 'om_wrong_card' })).rejects.toThrow('已送达授权不匹配');
+      jest.spyOn(access, 'canUseFeishuBusinessIdentity').mockReturnValueOnce(false);
+      await expect(workflow.acceptApprovalCardAction(input)).rejects.toThrow('当前人员不可办理');
+      process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS = 'ou_target';
+      await expect(workflow.acceptApprovalCardAction(input)).rejects.toThrow('当前采购审批岗位');
+      expect(await native.listCardActions()).toEqual([]);
+
+      process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS = 'ou_source';
+      expect(await workflow.acceptApprovalCardAction(input)).toMatchObject({ claimed: true });
+      expect(await workflow.acceptApprovalCardAction({ ...input, eventId: 'evt_explicit_replay' })).toMatchObject({ claimed: false });
+      expect(gateway.getExecutionRecordAsApp).toHaveBeenCalledTimes(1);
+      expect(await native.listCardActions()).toHaveLength(1);
+
+      current.status = '到货已签收（待入库）';
+      expect((await workflow.runPendingTasks(1)).failed).toBe(1);
+      expect(gateway.updateExecutionRecordAsApp).not.toHaveBeenCalled();
+      expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+    } finally {
+      if (savedApprovers === undefined) delete process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS;
+      else process.env.PURCHASE_WORKFLOW_APPROVER_OPEN_IDS = savedApprovers;
+    }
   });
   it.each(['race','accepted','handover','lost_write','co_role','send_retry','return'] as const)('%s旧版审批新动作核当前岗位，已受理动作在收权后仍沿原队列执行',async mode=>{
     const recordId='recSyntheticOrder',current={...record(),status:'未开始（待审批）',approvalCompleted:false,warehouseConfirmed:false,purchaserOpenId:'',purchaserName:''};

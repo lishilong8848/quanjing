@@ -19,8 +19,11 @@ function snapshot(actor: AccessPrincipal) {
   const rows = [ ['a', 'A楼', '电气'], ['b', 'B楼', '电气'], ['heat', 'B楼', '暖通'], ['unknown', 'B楼', ''], ['c', 'C楼', '电气'] ];
   const sourceKeys: InventorySourceKey[] = ['inventory', 'inbound', 'outbound', 'borrow', 'catalog', 'prices', 'stocktake', 'managers'];
   return buildInventoryManagementSnapshot({ principal: actor, generatedAt: '2026-10-27T00:00:00Z', sourceUrl: '',
-    inventory: rows.map(([id, building]) => raw(`inventory-${id}`, { 物品类别号: id, 楼栋: building, 剩余库存: 2, 最小库存量: 3, ...(id === 'b' ? { 专业: '暖通' } : {}) })),
-    catalog: rows.map(([id, building, specialty]) => raw(`catalog-${id}`, { 物品类别号: id, 楼栋: building, 专业: specialty, 名称: `合成-${id}` })),
+    inventory: rows.map(([id, building, specialty]) => raw(`inventory-${id}`, {
+      物品类别号: id, 楼栋: building, 剩余库存: 2, 最小库存量: 3,
+      '所属专业/设备/所持人': specialty, 名称: `合成-${id}`, ...(id === 'b' ? { 专业: '暖通' } : {}),
+    })),
+    catalog: [],
     inbound: rows.map(([id, building]) => raw(`inbound-${id}`, { 物品类别号: id, 楼栋: building, 入库数量: 1, 入库日期: '2026-10-26T00:00:00Z' })),
     outbound: [], borrow: [], prices: [], stocktakeSummaries: [], managers: [],
     sectionStatus: Object.fromEntries(sourceKeys.map(key => [key, { configured: true, count: rows.length }])) as never,
@@ -28,7 +31,7 @@ function snapshot(actor: AccessPrincipal) {
 }
 
 describe('inventory mapping and query policy do not reapply a raw-role building clamp', () => {
-  it('maps authoritative catalog specialty before filtering, and keeps the explicit B-building grant in dashboard and paged reads', () => {
+  it('maps authoritative ledger specialty before filtering and retains the explicit B-building grant', () => {
     const actor = principal(), result = snapshot(actor);
     expect(result.items.map(item => [item.recordId, item.specialty])).toEqual([['inventory-a', '电气'], ['inventory-b', '电气']]);
     expect(result.dashboard.buildings.map(item => item.building)).toEqual(['A楼', 'B楼']);
@@ -69,27 +72,29 @@ describe('inventory mapping and query policy do not reapply a raw-role building 
 });
 
 describe('inventory writes retain record authority after removing the secondary legacy clamp', () => {
-  it('allows an explicitly granted B operation while checking both ends of a transfer against the current catalog specialty', async () => {
+  it('allows an explicitly granted B operation while checking both ends against the current ledger specialty', async () => {
     const actor = principal('create');
-    const gateway = { getRecord: jest.fn(async () => catalog()), createRecord: jest.fn(), updateRecord: jest.fn() };
+    const stock = (specialty: string) => raw('recNativeLedger', { 物品类别号: 'SYNTHETIC', 楼栋: 'B楼', '所属专业/设备/所持人': specialty, 名称: '合成物品', 计数单位: '个' });
+    const gateway = { searchRecords: jest.fn(async () => [stock('配电')]), createRecord: jest.fn(), updateRecord: jest.fn() };
     const service = new InventoryMovementCommandService({} as never, gateway as never);
-    Object.assign(service, { resolveSource: async () => ({ appToken: 'synthetic' }), resolveCoreTables: () => ({ catalogTableId: 'synthetic-catalog' }) });
-    const request: InventoryMovementCreateRequest = { type: 'borrow', building: 'B楼', destinationBuilding: 'A楼', catalogRecordId: 'recCatalog', sku: 'SYNTHETIC', quantity: 1, occurredAt: '2026-10-27T00:00:00.000Z' };
+    Object.assign(service, { resolveSource: async () => ({ appToken: 'synthetic' }), resolveInventoryTableId: () => 'synthetic-ledger' });
+    const request: InventoryMovementCreateRequest = { type: 'borrow', building: 'B楼', destinationBuilding: 'A楼', catalogRecordId: 'recNativeLedger', inventoryRecordId: 'recNativeLedger', sku: 'SYNTHETIC', quantity: 1, occurredAt: '2026-10-27T00:00:00.000Z' };
     expect(assertInventoryMovementScope(actor, request)).toBe(request);
     await expect(service.assertProfessionalRequest(actor, request)).resolves.toBeUndefined();
-    await expect(service.createMovement({ ...request, destinationBuilding: 'C楼' }, actor)).rejects.toBeInstanceOf(ForbiddenException);
-    gateway.getRecord.mockResolvedValue(catalog('B楼', '暖通'));
+    await expect(service.assertProfessionalRequest(actor, { ...request, destinationBuilding: 'C楼' })).rejects.toBeInstanceOf(ForbiddenException);
+    gateway.searchRecords.mockResolvedValue([stock('暖通')]);
     await expect(service.assertProfessionalRequest(actor, request)).rejects.toBeInstanceOf(ForbiddenException);
     expect(gateway.createRecord).not.toHaveBeenCalled(); expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
-  it('accepts B outbound only after real service catalog/request checks, and rejects wrong action or mismatched requested building before reservation', async () => {
+  it('accepts B outbound only after native ledger checks and rejects wrong action or mismatched building before reservation', async () => {
     const actor = principal('create');
-    const gateway = { getRecord: jest.fn(async () => catalog()), createRecord: jest.fn() };
+    const gateway = { listRecords: jest.fn(async () => []), getRecord: jest.fn(async () => catalog()), createRecord: jest.fn() };
     const ledger = { reserve: jest.fn(async (entry: Record<string, any>) => ({ created: false, entry: { ...entry, task: { ...entry.task, status: 'running' } } })) };
     const service = new InventoryOutboundWorkflowService({} as never, gateway as never, {} as never, {} as never, {} as never, undefined, ledger as never);
-    Object.assign(service, { resolveConfig: async () => ({ appToken: 'synthetic', catalogTableId: 'synthetic-catalog' }) });
+    Object.assign(service, { resolveConfig: async () => ({ appToken: 'synthetic', inventoryTableId: 'synthetic-inventory', outboundTableId: 'synthetic-outbound' }) });
     const request: InventoryOutboundMovementCreateRequest = { type: 'outbound', clientMutationId: 'synthetic-outbound-1', building: 'B楼', catalogRecordId: 'recCatalog', sku: 'SYNTHETIC', quantity: 1, occurredAt: '2026-10-27T00:00:00.000Z', applicantOpenId: 'ou_synthetic_applicant', reason: '合成测试' };
     await expect(service.acceptPending(request, actor, 'synthetic-session-fingerprint')).resolves.toMatchObject({ accepted: true, status: 'running' });
+    expect(gateway.getRecord).toHaveBeenCalledWith('synthetic', 'synthetic-inventory', 'recCatalog', '库存台账');
     ledger.reserve.mockClear();
     await expect(service.acceptPending({ ...request, building: 'C楼' }, actor, 'synthetic-session-fingerprint')).rejects.toBeInstanceOf(ForbiddenException);
     const readOnlyExtra = principal('read'); readOnlyExtra.permissionContext = { module: 'inventory', action: 'create' }; readOnlyExtra.permissionRequirements = [{ module: 'inventory', action: 'create' }];

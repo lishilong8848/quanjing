@@ -60,11 +60,13 @@ export function classifyBusinessRequest(target: string, method: string, force = 
   }
   if (route.kind !== 'business') return { kind: route.kind, declared: true, route };
   if (!route.permission) return { kind: 'denied', declared: true, route, reason: 'missing-business-permission' };
-  const original = { ...route.permission };
+  const borrowLookup = verb === 'GET' && parsed.query.getAll('type').length === 1 && parsed.query.get('type') === 'borrow' &&
+    ['/api/inventory-management/movement-options', '/api/inventory-management/applicant-search'].includes(route.path);
+  const original: BusinessPermissionContext = borrowLookup ? { module: 'inventory', action: 'borrow' } : { ...route.permission };
   if (route.selectorPermissions) {
     return { kind: 'business', declared: true, route, permission: original, permissions: [], candidatePermissions: route.selectorPermissions };
   }
-  if(route.selectorActions){
+  if(route.selectorActions && !borrowLookup){
     const refreshing=verb==='GET' && !!route.refreshQueries?.length && (force || route.refreshQueries.some(key=>parsed.query.getAll(key).some(value=>!['','0','false'].includes(value.trim().toLowerCase()))));
     return {kind:'business',declared:true,route,permission:original,permissions:refreshing?[{module:original.module,action:'refresh'}]:[],candidatePermissions:route.selectorActions.map(action=>({module:original.module,action}))};
   }

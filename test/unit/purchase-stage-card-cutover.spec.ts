@@ -398,20 +398,21 @@ describe('purchase staged card cutover', () => {
       notificationWarnings: [], filesRemoved: false,
     };
     receipt.fingerprint = webReceiptFingerprint(receipt);
-    await store.acceptWebReceipt(recordId, receipt, authorize);
-    const task = (await store.takeNextNotification(now + 12_000, 60_000, ['web_receipt_command']))!;
+    const queued = await store.acceptWebReceipt(recordId, receipt, authorize);
+    const receiptStart = Math.max(now + 12_000, Date.parse(queued.createdAt));
+    const task = (await store.takeNextNotification(receiptStart, 60_000, ['web_receipt_command']))!;
     const accepted = await store.readAcceptedFulfillmentCommand({ notificationKey: task.key, claimToken: task.claimToken }, recordId, 'receive', '');
     const receive = await store.claimCommand({
-      ...args, key: 'receive:' + recordId, action: 'receive', startedAt: new Date(now + 12_001).toISOString(),
+      ...args, key: 'receive:' + recordId, action: 'receive', startedAt: new Date(receiptStart + 1).toISOString(),
     }, authorize, accepted.proof);
     await store.beginPlatformCommandDispatch(receive.entry.key, receive.entry.fingerprint, receive.entry.platformAttemptId!);
-    await store.recordCommand({ ...receive.entry, completedAt: new Date(now + 12_002).toISOString() });
-    await store.completeNotification(task.key, task.claimToken, {}, now + 12_003);
+    await store.recordCommand({ ...receive.entry, completedAt: new Date(receiptStart + 2).toISOString() });
+    await store.completeNotification(task.key, task.claimToken, {}, receiptStart + 3);
     await store.enqueueNotifications([{
       businessEventId: 'inventory-inbound-completed-resolution:' + recordId, recordId, kind: 'inventory_inbound_completed_resolution', recipientOpenId: 'system',
-    }], now + 12_004);
-    const resolution = (await store.takeNextNotification(now + 12_005, 60_000, ['inventory_inbound_completed_resolution']))!;
-    await store.completeInboundCompletedResolutionAndEnqueueNotifications(resolution.key, resolution.claimToken, [], now + 12_006);
+    }], receiptStart + 4);
+    const resolution = (await store.takeNextNotification(receiptStart + 5, 60_000, ['inventory_inbound_completed_resolution']))!;
+    await store.completeInboundCompletedResolutionAndEnqueueNotifications(resolution.key, resolution.claimToken, [], receiptStart + 6);
 
     const cutoverAt = now + 360_000;
     const source = { ...record, status: '物品签收已入库', approvalActionId: eventId, approvalSource: '程序卡片',

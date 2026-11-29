@@ -7,7 +7,10 @@ import {
   Logger,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import { BusinessException } from '../interfaces/exception.interface';
+import {
+  BusinessException,
+  PurchaseApplicationValidationException,
+} from '../interfaces/exception.interface';
 import {
   HTTP_STATUS_TO_RESPONSE_CODE_MAP,
   ResponseCode,
@@ -105,6 +108,9 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         message,
         ...(writeDisposition ? { writeDisposition } : {}),
         ...(latestImpact ? { latestImpact } : {}),
+        ...(exception instanceof PurchaseApplicationValidationException
+          ? { issues: exception.issues }
+          : {}),
         error: {
           code: HTTP_STATUS_TO_RESPONSE_CODE_MAP[httpStatus],
           message,

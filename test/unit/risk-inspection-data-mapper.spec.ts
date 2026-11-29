@@ -408,6 +408,7 @@ describe('risk inspection data mapper', () => {
           创建时间: '2026-06-03T01:00:00.000Z',
         }),
         record('cross-a-2', {
+          年度: '2026年',
           月份: ['6'],
           楼栋: ['南通A楼'],
           类型: '演练',
@@ -420,6 +421,7 @@ describe('risk inspection data mapper', () => {
           整改率: [1],
         }),
         record('cross-c-1', {
+          年度: '2026',
           月份: '6',
           楼栋: '南通C楼',
           类型: '变更',
@@ -432,6 +434,7 @@ describe('risk inspection data mapper', () => {
           整改率: [0.63636],
         }),
         record('cross-c-may', {
+          年度: 2026,
           月份: '5',
           楼栋: '南通C楼',
           类型: '其他',
@@ -444,6 +447,7 @@ describe('risk inspection data mapper', () => {
           整改率: [0.75],
         }),
         record('cross-a-may-closed', {
+          年度: '2026',
           月份: '5',
           楼栋: '南通A楼',
           类型: '其他',
@@ -453,6 +457,7 @@ describe('risk inspection data mapper', () => {
           整改情况: '已更新',
         }),
         record('cross-c-july-open', {
+          年度: '2026',
           月份: '7',
           楼栋: '南通C楼',
           类型: '其他',
@@ -499,7 +504,7 @@ describe('risk inspection data mapper', () => {
     expect(result.issues[0]).toMatchObject({
       id: 'cross-a-1',
       building: 'A楼',
-      month: '6月',
+      month: '2026年6月',
       tag: '消防安全',
       type: '其他',
       description: '消防通道堆物',
@@ -508,7 +513,7 @@ describe('risk inspection data mapper', () => {
     });
     expect(result.options).toEqual({
       buildings: ['A楼', 'C楼'],
-      months: ['7月', '6月', '5月'],
+      months: ['2026年7月', '2026年6月', '2026年5月'],
       types: ['其他', '演练', '变更'],
     });
     expect(JSON.stringify(result)).not.toContain('hidden-open-id');
@@ -551,10 +556,12 @@ describe('risk inspection data mapper', () => {
     const result = mapCrossInspectionDashboard(
       [
         record('historical-closed', {
+          年度: '2026',
           月份: '5',
           整改情况: '已销项',
         }),
         record('current-open', {
+          年度: '2026',
           月份: '6',
           整改情况: '',
         }),
@@ -570,6 +577,68 @@ describe('risk inspection data mapper', () => {
       monthlyTotal: 1,
       closureRate: 50,
     });
+  });
+
+  test('does not report a closure rate or an unresolved status for an unavailable linked detail', () => {
+    const records = [
+      record('linked', {
+        年度: '2026', 月份: '12月', 楼栋: 'A楼', 类型: '演练',
+        演练: ['recLinkedDetail'], 整改情况: '已填写措施',
+      }),
+      record('legacy', { 年度: '2026', 月份: '12月', 楼栋: 'B楼', 整改情况: '已处理' }),
+    ];
+    const options = { syncedAt: '2027-01-15T00:00:00.000Z', month: '2026-12' };
+    const missing = mapCrossInspectionDashboard(records, options);
+    expect(missing.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
+    expect(missing.summary).toMatchObject({ historyTotal: 2, monthlyTotal: 2, closureRate: null });
+    expect(missing.buildingRectification.map(({ rate }) => rate)).toEqual([null, 100]);
+    expect(missing.warnings).toEqual([expect.stringContaining('1 项整改状态待核对')]);
+    expect(mapCrossInspectionDashboard(records, { ...options, month: '2027-01' }).legacyIssues).toEqual([]);
+
+    const ready = mapCrossInspectionDashboard(records, {
+      ...options,
+      details: new Map([['drill:recLinkedDetail', record('recLinkedDetail', {
+        整改措施: '已填写措施', 整改完成: false, 整改复核: false,
+      })]]),
+    });
+    expect(ready.issues[0].status).toBe('pending');
+    expect(ready.summary.closureRate).toBe(50);
+    expect(ready.buildingRectification.map(({ rate }) => rate)).toEqual([0, 100]);
+
+    const ambiguous = mapCrossInspectionDashboard([
+      record('ambiguous', {
+        ...records[0].fields, 演练: ['recLinkedDetail', 'recAlternativeDetail'],
+      }),
+    ], {
+      ...options,
+      details: new Map([
+        ['drill:recLinkedDetail', record('recLinkedDetail', { 整改完成: true, 整改复核: true })],
+        ['drill:recAlternativeDetail', record('recAlternativeDetail', { 整改完成: true, 整改复核: true })],
+      ]),
+    });
+    expect(ambiguous.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
+    expect(ambiguous.summary.closureRate).toBeNull();
+  });
+
+  test('uses Shanghai calendar periods across years and skips records whose year cannot be determined', () => {
+    const records = [
+      record('last-year-january', { 年度: '2026', 月份: '1月' }),
+      record('last-month', { 年度: '2026年', 月份: '12月', 创建时间: '2027-01-02T12:00:00Z' }),
+      record('last-month-filed-in-january', { 月份: '12月', 创建时间: '2027-01-02T12:00:00Z' }),
+      record('this-january', { 月份: '1月', 创建时间: '2026-12-31T16:01:00Z' }),
+      record('undated', { 月份: '1月' }),
+      record('next-month', { 年度: '2027', 月份: '2月' }),
+    ];
+    const options = { syncedAt: '2026-12-31T16:01:00.000Z' };
+    const result = mapCrossInspectionDashboard(records, options);
+    expect(result.selectedMonth).toBe('2027年1月');
+    expect(result.summary).toMatchObject({ historyTotal: 6, monthlyTotal: 1, legacyTotal: 3 });
+    expect(result.legacyIssues.map(({ id }) => id)).toEqual([
+      'last-year-january', 'last-month', 'last-month-filed-in-january',
+    ]);
+    expect(result.options.months).toEqual(['2027年2月', '2027年1月', '2026年12月', '2026年1月']);
+    expect(result.warnings).toEqual([expect.stringContaining('1 项问题缺少可核对的年月')]);
+    expect(mapCrossInspectionDashboard(records, { ...options, month: '2026-01' }).summary.monthlyTotal).toBe(1);
   });
 
   test('maps the three Base guide tables into one searchable guide contract', () => {

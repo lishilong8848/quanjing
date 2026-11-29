@@ -6,6 +6,7 @@ import React, {
   useMemo,
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
+import { ErrorBoundary } from 'react-error-boundary';
 import { useNavigate } from 'react-router-dom';
 import { logger } from '@lark-apaas/client-toolkit/logger';
 import { useAccess } from '@/access/AccessProvider';
@@ -92,8 +93,6 @@ import {
   ClipboardList,
   X,
 } from 'lucide-react';
-import ReactECharts from 'echarts-for-react';
-import type { EChartsOption } from 'echarts';
 import {
   getMonthlySchedules,
   getScheduleSnapshotRevision,
@@ -636,6 +635,7 @@ const SEALING_INFO_CACHE_TTL_MS = 5 * 60 * 1000;
 const SEALING_INFO_REVALIDATE_INTERVAL_MS = 60 * 1000;
 const EMERGENCY_DUTY_REVALIDATE_INTERVAL_MS = 60 * 1000;
 const SCHEDULE_SNAPSHOT_REVALIDATE_INTERVAL_MS = 15 * 1000;
+const SCHEDULE_SECONDARY_READ_MAX_WAIT_MS = 2_000;
 const TODAY_FOCUS_REFRESH_EVENT = 'today-focus-checklist-refresh';
 
 interface LoadSchedulesOptions {
@@ -643,6 +643,7 @@ interface LoadSchedulesOptions {
   preserveExistingOnError?: boolean;
   signal?: AbortSignal;
   additionalDateKeys?: readonly string[];
+  refreshDateKeys?: readonly string[];
 }
 const PERSONNEL_MOVEMENT_TYPES: PersonnelMovementType[] = [
   '差旅',
@@ -1549,96 +1550,6 @@ function processHourlyWeatherData(
     }));
 }
 
-function buildTemperatureTrendOption(
-  hourlyData: HourlyWeather[],
-  compact = false,
-): EChartsOption {
-  const temperatures = hourlyData
-    .map((item) => item.temp)
-    .filter((value) => Number.isFinite(value));
-  const minTemp =
-    temperatures.length > 0 ? Math.floor(Math.min(...temperatures) - 2) : 0;
-  const maxTemp =
-    temperatures.length > 0 ? Math.ceil(Math.max(...temperatures) + 2) : 45;
-
-  return {
-    tooltip: {
-      trigger: 'axis',
-      formatter: '{b}: {c}℃',
-      textStyle: { fontSize: 10 },
-      confine: true,
-    },
-    grid: {
-      left: compact ? 8 : 20,
-      right: compact ? 12 : 18,
-      top: compact ? 24 : 34,
-      bottom: compact ? 16 : 26,
-    },
-    xAxis: {
-      type: 'category',
-      data: hourlyData.map((item) => item.time),
-      axisLine: { show: true, lineStyle: { color: '#e5e7eb' } },
-      axisTick: { show: false },
-      axisLabel: {
-        fontSize: compact ? 9 : 10,
-        color: '#64748b',
-        interval: compact ? 1 : 0,
-      },
-      boundaryGap: false,
-    },
-    yAxis: {
-      type: 'value',
-      min: minTemp,
-      max: maxTemp,
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: {
-        show: false,
-        fontSize: compact ? 9 : 10,
-        color: 'transparent',
-        formatter: '{value}°',
-        margin: 4,
-      },
-      splitLine: {
-        show: true,
-        lineStyle: { color: '#eef2ff', type: 'dashed' },
-      },
-    },
-    series: [
-      {
-        type: 'line',
-        data: hourlyData.map((item) => item.temp),
-        smooth: 0.35,
-        symbol: 'circle',
-        symbolSize: compact ? 5 : 6,
-        lineStyle: { color: '#2563eb', width: compact ? 2 : 3 },
-        itemStyle: { color: '#2563eb', borderColor: '#ffffff', borderWidth: 2 },
-        label: {
-          show: true,
-          position: 'top',
-          formatter: '{c}°',
-          fontSize: compact ? 9 : 10,
-          color: '#2563eb',
-          distance: compact ? 6 : 8,
-        },
-        areaStyle: {
-          color: {
-            type: 'linear',
-            x: 0,
-            y: 0,
-            x2: 0,
-            y2: 1,
-            colorStops: [
-              { offset: 0, color: 'rgba(37,99,235,0.18)' },
-              { offset: 1, color: 'rgba(20,184,166,0.03)' },
-            ],
-          },
-        },
-      },
-    ],
-  };
-}
-
 function renderAlignedDutyName(name: string, index: number): React.ReactNode {
   const chars = Array.from(name);
   if (chars.length >= 1 && chars.length <= 3) {
@@ -2054,6 +1965,46 @@ interface HourlyWeather {
   aqi: string;
 }
 
+const LazyWeatherTemperatureChart = React.lazy(() =>
+  import('./WeatherTemperatureChart'),
+);
+
+function WeatherChartSlot({
+  points,
+  onStateChange,
+}: {
+  points: readonly HourlyWeather[];
+  onStateChange?: (state: 'ready' | 'error') => void;
+}) {
+  const onReady = useCallback(() => onStateChange?.('ready'), [onStateChange]);
+  if (points.length === 0) {
+    return <p className="grid h-full place-items-center text-xs text-slate-500">暂无逐小时趋势</p>;
+  }
+  return (
+    <ErrorBoundary
+      onError={() => onStateChange?.('error')}
+      fallback={
+        <p className="grid h-full place-items-center text-xs text-slate-500" role="status">
+          气温图表暂不可用
+        </p>
+      }
+    >
+      <React.Suspense
+        fallback={
+          <p className="grid h-full place-items-center text-xs text-slate-500" role="status">
+            正在绘制气温趋势…
+          </p>
+        }
+      >
+        <LazyWeatherTemperatureChart
+          points={points}
+          onReady={onReady}
+        />
+      </React.Suspense>
+    </ErrorBoundary>
+  );
+}
+
 // 天气组件
 function WeatherWidget({
   weatherSnapshot,
@@ -2077,9 +2028,10 @@ function WeatherWidget({
     return Math.round(tw * 10) / 10;
   };
 
-  const hourlyData = hourlyWeather?.hourly
-    ? processHourlyWeatherData(hourlyWeather.hourly)
-    : [];
+  const hourlyData = useMemo(
+    () => hourlyWeather?.hourly ? processHourlyWeatherData(hourlyWeather.hourly) : [],
+    [hourlyWeather?.hourly],
+  );
 
   useEffect(() => {
     onLoadStateChange(weatherSnapshot.screenshotReadiness);
@@ -2263,11 +2215,7 @@ function WeatherWidget({
 
               {/* 折线图 - 确保在卡片内 */}
               <div className="h-[120px] w-full overflow-hidden">
-                <ReactECharts
-                  option={buildTemperatureTrendOption(hourlyData, true)}
-                  theme="ud"
-                  style={{ height: '100%', width: '100%' }}
-                />
+                <WeatherChartSlot points={hourlyData} />
               </div>
             </div>
 
@@ -2318,14 +2266,21 @@ function WeatherTrendPanel({
   const [typhoonDialogOpen, setTyphoonDialogOpen] = useState(false);
   const { capabilities, role } = useAccess();
   const canManageMonthlySchedule = capabilities.canEdit;
+  const [chartState, setChartState] =
+    useState<DutyOverviewScreenshotLoadState>('loading');
+  const hourlyData = useMemo(
+    () => hourlyWeather?.hourly ? processHourlyWeatherData(hourlyWeather.hourly) : [],
+    [hourlyWeather?.hourly],
+  );
+  const weatherTrendReadiness =
+    weatherSnapshot.screenshotReadiness === 'ready' && hourlyData.length > 0
+      ? chartState
+      : weatherSnapshot.screenshotReadiness;
 
   useEffect(() => {
-    onLoadStateChange(weatherSnapshot.screenshotReadiness);
-  }, [onLoadStateChange, weatherSnapshot.screenshotReadiness]);
+    onLoadStateChange(weatherTrendReadiness);
+  }, [onLoadStateChange, weatherTrendReadiness]);
 
-  const hourlyData = hourlyWeather?.hourly
-    ? processHourlyWeatherData(hourlyWeather.hourly)
-    : [];
   const weatherReady =
     weather && weather.code === '200' && weather.now?.temp !== '--';
   const typhoonPathButton = (
@@ -2488,11 +2443,7 @@ function WeatherTrendPanel({
 
         <div className="h-[96px] rounded-lg border border-white/80 bg-white/85 p-1.5">
           {hourlyData.length > 0 ? (
-            <ReactECharts
-              option={buildTemperatureTrendOption(hourlyData, true)}
-              theme="ud"
-              style={{ height: '100%', width: '100%' }}
-            />
+            <WeatherChartSlot points={hourlyData} onStateChange={setChartState} />
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-slate-400">
               暂无逐小时趋势
@@ -3537,12 +3488,10 @@ function TodayEngineersOnDuty({
       lastObservedLocalSnapshotRefreshTokenRef.current;
     lastObservedLocalSnapshotRefreshTokenRef.current =
       localSnapshotRefreshToken;
-    const preserveExistingOnError = shouldPreserveLocalSnapshotData(
-      localSnapshotRefresh,
-      false,
-    );
     const cacheKey = `${dateStr}|workday:${isLongWhiteWorkday}`;
     const cached = longWhiteScheduleCache.get(cacheKey);
+    const preserveExistingOnError = Boolean(cached) ||
+      shouldPreserveLocalSnapshotData(localSnapshotRefresh, false);
     const now = Date.now();
 
     if (cached) {
@@ -3878,6 +3827,27 @@ function TodayEngineersOnDuty({
   );
 }
 
+function ScheduleTodayAttendance({
+  enabled,
+  canManualSync,
+  canViewCorrectionEvidence,
+}: {
+  enabled: boolean;
+  canManualSync: boolean;
+  canViewCorrectionEvidence: boolean;
+}) {
+  const attendance = useTodayAttendanceSnapshot(enabled);
+  return (
+    <div className="mb-6" data-screenshot-extra="true">
+      <TodayAttendanceAnomalyList
+        {...attendance}
+        canManualSync={canManualSync}
+        canViewCorrectionEvidence={canViewCorrectionEvidence}
+      />
+    </div>
+  );
+}
+
 function MonthlySchedulePageContent() {
   const navigate = useNavigate();
   const access = useAccess();
@@ -3910,7 +3880,6 @@ function MonthlySchedulePageContent() {
   );
   const weatherSnapshot = useWeatherSnapshot();
   const canReadAttendance = canUsePageAction(access, 'attendance', 'read', role !== 'guest');
-  const todayAttendance = useTodayAttendanceSnapshot(canReadAttendance);
   const weatherGuardRegistrationEnabled =
     weatherSnapshot.warningStatus !== 'error' &&
     weatherSnapshot.warningSnapshot?.features?.registrationEnabled === true;
@@ -4400,6 +4369,42 @@ function MonthlySchedulePageContent() {
   const exceptionFollowUpsLoading = calendarFollowUps.loading;
   useEffect(() => {setCalendarFollowUpMonth(selectedDate);}, [selectedDate]);
   const isScreenshotMode = getIsScreenshotMode();
+  const [firstScheduleReadScope, setFirstScheduleReadScope] =
+    useState<typeof scheduleReadScope | null>(null);
+  const hasSelectedMonthCache = monthlyScheduleCache.has(
+    `${selectedYear}-${selectedDate.getMonth() + 1}`,
+  );
+  const canStartScheduleSecondaryReads =
+    !access.isLoading && (
+      isScreenshotMode ||
+      !canReadMonthlySchedule ||
+      firstScheduleReadScope === scheduleReadScope ||
+      hasSelectedMonthCache
+    );
+  const canLoadTodayAttendance = canReadAttendance && canStartScheduleSecondaryReads;
+  useEffect(() => {
+    if (
+      access.isLoading ||
+      isScreenshotMode ||
+      !canReadMonthlySchedule ||
+      firstScheduleReadScope === scheduleReadScope
+    ) return;
+    if (hasSelectedMonthCache) {
+      setFirstScheduleReadScope(scheduleReadScope);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFirstScheduleReadScope(scheduleReadScope);
+    }, SCHEDULE_SECONDARY_READ_MAX_WAIT_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    access.isLoading,
+    canReadMonthlySchedule,
+    firstScheduleReadScope,
+    hasSelectedMonthCache,
+    isScreenshotMode,
+    scheduleReadScope,
+  ]);
   const scheduleLoadSeqRef = useRef(0);
   const snapshotRefreshCoordinatorRef = useRef<ScheduleSnapshotRefreshCoordinator | null>(null);
   const manualLocalReadPendingRef = useRef(false);
@@ -4823,11 +4828,15 @@ function MonthlySchedulePageContent() {
         );
       const cachedSchedules = readWindow();
       const now = Date.now();
+      const refreshMonths = options.refreshDateKeys
+        ? new Set(options.refreshDateKeys.map(getScheduleMonthKey))
+        : null;
       const monthsToFetch = monthsForWindow.filter((item) => {
         const cached = monthlyScheduleCache.get(item.key);
-        return (
-          !cached || now - cached.fetchedAt >= MONTHLY_SCHEDULE_CACHE_TTL_MS
-        );
+        if (!cached) return true;
+        return refreshMonths
+          ? refreshMonths.has(item.key)
+          : now - cached.fetchedAt >= MONTHLY_SCHEDULE_CACHE_TTL_MS;
       });
 
       if (
@@ -4890,18 +4899,33 @@ function MonthlySchedulePageContent() {
 
         const results = await Promise.allSettled(
           monthRequests.map(async (item) => {
-            const result = await getMonthlySchedulesWithInFlightDeduplication(
-              item.year,
-              item.month,
-            );
-            if (showProgressively && acceptMonth(item, result.schedules || [])) {
-              setSchedules(readWindow());
-              if (item.key === selectedMonthKey) setLoading(false);
+            try {
+              const result = await getMonthlySchedulesWithInFlightDeduplication(
+                item.year,
+                item.month,
+              );
+              if (showProgressively && acceptMonth(item, result.schedules || [])) {
+                setSchedules(readWindow());
+                if (item.key === selectedMonthKey) setLoading(false);
+              }
+              return result;
+            } finally {
+              if (item.key === selectedMonthKey && isCurrentLoad()) {
+                setFirstScheduleReadScope(scheduleReadScope);
+              }
             }
-            return result;
           }),
         );
         if (!isCurrentLoad()) return false;
+        // A failed scoped refresh keeps the previous window coherent for other views.
+        if (
+          refreshMonths && options.preserveExistingOnError &&
+          (results.length !== monthsToFetch.length ||
+            results.some((result) => result.status === 'rejected'))
+        ) {
+          setScreenshotSectionState('schedules', 'error');
+          return false;
+        }
 
         results.forEach((result, index) => {
           const monthInfo = monthRequests[index];
@@ -4917,9 +4941,9 @@ function MonthlySchedulePageContent() {
           }
         });
 
-        const hasCompleteScheduleWindow = monthsForWindow.every((item) =>
-          monthlyScheduleCache.has(item.key),
-        );
+        const hasCompleteScheduleWindow =
+          (!refreshMonths || successfulFetchCount === monthsToFetch.length) &&
+          monthsForWindow.every((item) => monthlyScheduleCache.has(item.key));
         if (!options.preserveExistingOnError || hasCompleteScheduleWindow) {
           setSchedules(readWindow());
         }
@@ -4963,7 +4987,7 @@ function MonthlySchedulePageContent() {
   const loadSchedulesRef = useRef(loadSchedules);
   loadSchedulesRef.current = loadSchedules;
 
-  const invalidateScheduleLoads = useCallback((discardInFlight = true) => {
+  const invalidateScheduleLoads = useCallback((refreshDateKeys?: readonly string[]) => {
     scheduleLoadSeqRef.current += 1;
     for (const [
       monthKey,
@@ -4971,8 +4995,20 @@ function MonthlySchedulePageContent() {
     ] of scheduleMonthRequestGenerationRef.current.entries()) {
       scheduleMonthRequestGenerationRef.current.set(monthKey, generation + 1);
     }
-    if (discardInFlight) monthlyScheduleReadInFlight.clear();
+    for (const dateKey of refreshDateKeys ?? []) {
+      const key = getScheduleMonthKey(dateKey);
+      if (key) monthlyScheduleReadInFlight.delete(key);
+    }
   }, [monthlyScheduleReadInFlight]);
+
+  const expireRollingLongWhiteScheduleCache = useCallback((dateKeys: readonly string[]) => {
+    const months = new Set(dateKeys.map((dateKey) => dateKey.slice(0, 7)));
+    for (const [key, cached] of longWhiteScheduleCache) {
+      if (months.has(key.slice(0, 7))) {
+        longWhiteScheduleCache.set(key, { ...cached, fetchedAt: 0 });
+      }
+    }
+  }, [longWhiteScheduleCache]);
 
   const revalidateLocalScheduleSnapshot = useCallback(
     async (signal: AbortSignal): Promise<boolean> => {
@@ -4980,24 +5016,26 @@ function MonthlySchedulePageContent() {
       const scheduleSnapshotDateKeys = getScheduleSnapshotRevalidationDateKeys(
         schedulesRef.current,
       );
-      invalidateScheduleLoads();
-      monthlyScheduleCache.clear();
-      longWhiteScheduleCache.clear();
+      const refreshDateKeys = getAdjacentScheduleMonthDateKeys(businessDateKey);
+      invalidateScheduleLoads(refreshDateKeys);
       const loaded = await loadSchedulesRef.current({
         additionalDateKeys: scheduleSnapshotDateKeys,
+        refreshDateKeys,
         silent: true,
         preserveExistingOnError: true,
         signal,
       });
       if (signal.aborted || !loaded) return false;
+      expireRollingLongWhiteScheduleCache(refreshDateKeys);
       setLocalSnapshotRefreshToken((token) => token + 1);
       return true;
     },
-    [invalidateScheduleLoads, longWhiteScheduleCache, monthlyScheduleCache],
+    [businessDateKey, expireRollingLongWhiteScheduleCache, invalidateScheduleLoads],
   );
 
   useEffect(() => {
     if (!canReadMonthlySchedule || isScreenshotMode || access.isLoading) return undefined;
+    if (!canStartScheduleSecondaryReads) return undefined;
 
     const snapshotRefreshCoordinator = createScheduleSnapshotRefreshCoordinator(
       {
@@ -5038,7 +5076,7 @@ function MonthlySchedulePageContent() {
         snapshotRefreshCoordinatorRef.current = null;
       }
       // Leave ordinary reads available to the next mount of this same scope.
-      invalidateScheduleLoads(false);
+      invalidateScheduleLoads();
       window.clearInterval(refreshInterval);
       window.removeEventListener('focus', checkScheduleSnapshotRevision);
       document.removeEventListener(
@@ -5049,6 +5087,7 @@ function MonthlySchedulePageContent() {
   }, [
     canReadMonthlySchedule,
     access.isLoading,
+    canStartScheduleSecondaryReads,
     invalidateScheduleLoads,
     isScreenshotMode,
     revalidateLocalScheduleSnapshot,
@@ -6743,28 +6782,28 @@ function MonthlySchedulePageContent() {
     try {
       const revision = invalidate ? await getScheduleSnapshotRevision(signal).catch(() => null) : null;
       if (cancelled()) return { schedules: false, sealings: false, cancelled: true };
-      if (invalidate) {
-        invalidateScheduleLoads();
-        getAdjacentScheduleMonthDateKeys(businessDateKey).forEach((dateKey) => {
-          const key = getScheduleMonthKey(dateKey);
-          if (key) monthlyScheduleCache.delete(key);
-        });
-        longWhiteScheduleCache.clear();
-      }
+      const refreshDateKeys = getAdjacentScheduleMonthDateKeys(businessDateKey);
+      if (invalidate) invalidateScheduleLoads(refreshDateKeys);
       const [scheduleLoaded, sealingInfoLoaded] = await Promise.all([
-        loadSchedulesRef.current({ preserveExistingOnError: true, silent: true, signal }),
+        loadSchedulesRef.current({
+          preserveExistingOnError: true,
+          refreshDateKeys,
+          silent: true,
+          signal,
+        }),
         loadSealingInfo(),
       ]);
       if (cancelled()) return { schedules: false, sealings: false, cancelled: true };
       if (scheduleLoaded) {
         if (revision?.available && revision.token) snapshotRefreshCoordinatorRef.current?.recordApplied(revision.token);
+        expireRollingLongWhiteScheduleCache(refreshDateKeys);
         setLocalSnapshotRefreshToken((token) => token + 1);
       }
       return { schedules: scheduleLoaded, sealings: sealingInfoLoaded };
     } finally {
       manualLocalReadPendingRef.current = false;
     }
-  }, [businessDateKey, scheduleReadScope, monthlyScheduleCache, longWhiteScheduleCache, invalidateScheduleLoads, loadSealingInfo]);
+  }, [businessDateKey, scheduleReadScope, invalidateScheduleLoads, expireRollingLongWhiteScheduleCache, loadSealingInfo]);
   const localSync = useLocalScheduleSync(principalFingerprint, canRefreshMonthlySchedule && !access.isLoading, refreshAfterLocalSync);
   const manualSyncing = localSync.state.busy;
   const handleManualSync = useCallback(() => {
@@ -11268,15 +11307,13 @@ function MonthlySchedulePageContent() {
             }
           />}
 
-          {canReadAttendance && <>
-          <div className="mb-6" data-screenshot-extra="true">
-            <TodayAttendanceAnomalyList
-              {...todayAttendance}
+          {canReadAttendance && (
+            <ScheduleTodayAttendance
+              enabled={canLoadTodayAttendance}
               canManualSync={role === 'admin'}
               canViewCorrectionEvidence={role === 'admin'}
             />
-          </div>
-          </>}
+          )}
 
           {/* 今日长白班在岗一览 */}
           {canReadPersonnelSchedule && !access.isLoading && (

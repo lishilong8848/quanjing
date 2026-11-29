@@ -142,6 +142,8 @@ export default function OperationsToolsManagementPage() {
     refreshInFlight = useRef(false);
   const [selectedMonth, setSelectedMonth] = useState('');
   const month = selectedMonth || today.slice(0, 7);
+  const searchLabel =
+    section === 'overview' ? '搜索工具或办理进展' : '搜索工具、型号、位置';
   const scope = access.effectiveAuthorization
     ? businessBuildingsForAction(access, { module: 'tools', action: 'read' })
     : accessBuildings(access);
@@ -360,8 +362,8 @@ export default function OperationsToolsManagementPage() {
           <label className="tools-search">
             <Search aria-hidden="true" />
             <Input
-              aria-label="搜索工具、型号、位置"
-              placeholder="搜索工具、型号、位置"
+              aria-label={searchLabel}
+              placeholder={searchLabel}
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />
@@ -584,7 +586,7 @@ export default function OperationsToolsManagementPage() {
                     ['编号', selectedFlow.code || selectedFlow.id],
                     ['楼栋', selectedFlow.building],
                     ['办理类型', selectedFlow.recordType],
-                    ['当前阶段', selectedFlow.status],
+                    ['办理进展', selectedFlow.status],
                     ['计划办理日期', selectedFlow.date],
                     ['实际日期', selectedFlow.actualDate],
                     ['检测结论', selectedFlow.reason],

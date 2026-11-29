@@ -1,4 +1,9 @@
 require('reflect-metadata');
+Object.assign(process.env, {
+  FEISHU_APP_ID: 'cli_stocktake_fixture',
+  FEISHU_PURCHASE_INVENTORY_APP_TOKEN: 'stocktake_fixture',
+  FEISHU_PURCHASE_EXECUTION_TABLE_ID: 'tblStocktakeFixture',
+});
 require('ts-node').register({
   transpileOnly: true,
   compilerOptions: {
@@ -16,6 +21,7 @@ require('tsconfig-paths').register({
 const start = Date.now();
 const { Test } = require('@nestjs/testing');
 const { Global, Module } = require('@nestjs/common');
+const { UnifiedAccessModule } = require('../../server/common/access/unified-access.module.ts');
 class TestDatabaseModule {}
 Global()(TestDatabaseModule);
 Module({
@@ -33,13 +39,16 @@ const timeout = setTimeout(() => {
 }, 15000);
 (async () => {
   const mod = await Test.createTestingModule({
-    imports: [TestDatabaseModule, InventoryManagementModule],
+    imports: [TestDatabaseModule, UnifiedAccessModule, InventoryManagementModule],
   }).compile();
   process.stdout.write(`DI_PHASE=resolved elapsedMs=${Date.now() - start}\n`);
   for (const [file, name] of [
+    ['inventory-borrow-return.service', 'InventoryBorrowReturnService'],
+    ['inventory-borrow-notice.service', 'InventoryBorrowNoticeService'],
     ['inventory-stocktake.service', 'InventoryStocktakeService'],
     ['inventory-stocktake.source', 'InventoryStocktakeSource'],
     ['inventory-stocktake.store', 'InventoryStocktakeStore'],
+    ['inventory-stocktake-photo.service', 'InventoryStocktakePhotoService'],
     ['inventory-stocktake.controller', 'InventoryStocktakeController'],
     [
       'inventory-stocktake-generation.service',
@@ -115,6 +124,8 @@ const timeout = setTimeout(() => {
   const runtime = await Test.createTestingModule({
     controllers: [InventoryStocktakeController],
     providers: [
+      require('../../server/modules/inventory-management/inventory-stocktake-photo.service.ts').InventoryStocktakePhotoService,
+      { provide: require('../../server/modules/inventory-management/inventory-inbound-photo.service.ts').InventoryInboundPhotoService, useValue: {} },
       InventoryStocktakeService,
       InventoryStocktakeGenerationService,
       InventoryStocktakeBulkService,

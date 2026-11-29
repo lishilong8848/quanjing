@@ -93,6 +93,11 @@ const shanghaiHourFormatter = new Intl.DateTimeFormat('en-GB', {
   hourCycle: 'h23',
 });
 
+const compactKpiFormatter = new Intl.NumberFormat('zh-CN', {
+  notation: 'compact',
+  maximumFractionDigits: 2,
+});
+
 export function resolveShanghaiOnDutyLeadShift(
   now: Date = new Date(),
 ): OnDutyShift {
@@ -110,10 +115,10 @@ function orderShifts<T extends { shift: OnDutyShift }>(
   });
 }
 
-function formatNumber(value: number, digits: number): string {
+function formatNumber(value: number, digits: number, maxDigits = digits): string {
   return new Intl.NumberFormat('zh-CN', {
     minimumFractionDigits: digits,
-    maximumFractionDigits: digits,
+    maximumFractionDigits: maxDigits,
     useGrouping: true,
   }).format(value);
 }
@@ -294,9 +299,15 @@ export function buildTopKpis(
       };
     }
 
+    const useCompactValue = Math.abs(value) >= 10_000;
     return {
       ...template,
-      value: formatNumber(value, format.valueDigits),
+      value: useCompactValue
+        ? compactKpiFormatter.format(value)
+        : formatNumber(value, format.valueDigits),
+      exactValue: useCompactValue
+        ? formatNumber(value, format.valueDigits, 20)
+        : undefined,
       ...compareMetric(value, metric.previousValue, date, format),
     };
   });

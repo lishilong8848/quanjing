@@ -22,13 +22,17 @@ export class PurchaseManagerApprovalScheduler
   private readonly logger = new Logger(PurchaseManagerApprovalScheduler.name);
   private timer: NodeJS.Timeout | null = null;
   private runInProgress = false;
+  private removeWebOrderListener?: () => void;
+  private webReceipts?: Promise<void>;
 
   constructor(private readonly service: PurchaseManagerApprovalService) {}
 
   async onModuleInit(): Promise<void> {
     return runHotfixInitialization(this, async () => {
       if (!this.service.isEnabled() || this.timer) return;
+      this.removeWebOrderListener = this.service.onWebOrderCompleted?.(() => this.wakeWebOrders());
       this.timer = setInterval(() => {
+        this.wakeWebOrders();
         void this.poll();
       }, readPollIntervalMs());
       this.timer.unref?.();
@@ -37,9 +41,18 @@ export class PurchaseManagerApprovalScheduler
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.removeWebOrderListener?.();
     await cancelHotfixInitialization(this);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    await this.webReceipts;
+  }
+
+  private wakeWebOrders(): void {
+    if (!this.timer || this.webReceipts || !this.service.runWebOrderReceiptTasks) return;
+    this.webReceipts = this.service.runWebOrderReceiptTasks().catch(() => {
+      this.logger.warn('网页下单签收卡等待下一轮核对');
+    }).finally(() => { this.webReceipts = undefined; });
   }
 
   async run(): Promise<PurchaseManagerApprovalTaskRunResult> {

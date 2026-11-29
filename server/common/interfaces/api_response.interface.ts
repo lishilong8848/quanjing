@@ -1,5 +1,6 @@
 import type { LeaveRequestImpact } from '@shared/leave-request-impact';
 import type { OvertimeRequestImpact } from '@shared/overtime-request-impact';
+import type { PurchaseApplicationValidationIssue } from '@shared/purchase-application.interface';
 
 // 错误统一响应
 export interface ApiErrorResponse {
@@ -11,6 +12,8 @@ export interface ApiErrorResponse {
   writeDisposition?: 'definitely-not-written' | 'unknown-result';
   /** 服务端重新计算并校验过的请休假排班影响 */
   latestImpact?: LeaveRequestImpact | OvertimeRequestImpact;
+  /** 采购申请中需要修改的字段 */
+  issues?: PurchaseApplicationValidationIssue[];
   /** 错误详情 */
   error: {
     /** 错误代码 */

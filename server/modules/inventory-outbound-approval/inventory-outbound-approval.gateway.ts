@@ -109,16 +109,17 @@ export class InventoryOutboundApprovalGateway {
     recipientOpenId: string,
     card: Record<string, unknown>,
     deliveryUuid: string,
-    stocktakeReminderId?: string,
+    reminderId?: string,
   ): Promise<string> {
     const recipient = requireOpenId(recipientOpenId);
     const uuid = requireRfcUuid(deliveryUuid);
     const content = serializeInteractiveCard(card);
-    const errorMessage = stocktakeReminderId ? '发送库存盘点卡片失败' : '发送出库审批卡片失败';
+    const isBorrow = reminderId?.startsWith('borrow:');
+    const errorMessage = isBorrow ? '发送库存借调卡片失败' : reminderId ? '发送库存盘点卡片失败' : '发送出库审批卡片失败';
     const token = await this.getTenantAccessToken();
     let response: { data?: unknown };
     try {
-      response = await observedCardPost(this.httpService.axiosRef, stocktakeReminderId ? 'inventory-stocktake' : 'inventory-outbound',
+      response = await observedCardPost(this.httpService.axiosRef, isBorrow ? 'inventory-borrow' : reminderId ? 'inventory-stocktake' : 'inventory-outbound',
         'https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=open_id',
         {
           receive_id: recipient,
@@ -127,7 +128,7 @@ export class InventoryOutboundApprovalGateway {
           uuid,
         },
         requestConfig(token),
-        stocktakeReminderId,
+        reminderId,
       );
     } catch (error) {
       throw normalizeFeishuHttpError(error, errorMessage);

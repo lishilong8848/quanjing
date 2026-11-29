@@ -1,12 +1,20 @@
 import { BadRequestException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import type { LeaveShiftAssignmentSelection } from './leave-workflow.types';
+import type {
+  LeaveShiftAssignmentSelection,
+  LeaveSubstitutePageNavigation,
+  LeaveSubstitutePageState,
+} from './leave-workflow.types';
 import { LEAVE_BACKFILL_V2_FIELD_PREFIX, leaveBackfillFieldName } from './leave-workflow.form-fields';
+import { decodeLeaveSubstitutePageDraft, LEAVE_SUBSTITUTE_PAGE_DRAFT_MAX_BYTES } from './leave-substitute-page-payload';
 
 export const LEAVE_SHIFT_MAPPING_MAX_FIELDS = 64;
 export const LEAVE_SHIFT_MAPPING_MAX_DECODED_BYTES = 16 * 1024;
 const LEAVE_SHIFT_FIELD_PREFIX = 'leave_shift_substitute_';
 const LEAVE_BACKFILL_FIELD_PREFIX = 'leave_shift_backfill_';
+const SHIFT_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}__\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u;
+const ORIGINAL_POST_SIGNATURE_PATTERN = /^[a-f0-9]{64}$/u;
+const PAGE_VIEW_KEY_PATTERN = /^[A-Za-z0-9_-]{22}$/u;
 
 export interface LeaveApprovalCardAction {
   kind: 'approval';
@@ -22,6 +30,7 @@ export interface LeaveApprovalCardAction {
   substituteRequired?: boolean;
   shiftSelections?: LeaveShiftAssignmentSelection[];
   rejectionReason?: string;
+  pageViewKey?: string;
 }
 
 export interface LeaveSubstituteUpdateCardAction {
@@ -33,6 +42,8 @@ export interface LeaveSubstituteUpdateCardAction {
   expectedRevision: number;
   substitutePersonRecordId?: string;
   shiftSelections?: LeaveShiftAssignmentSelection[];
+  pagedSubstitution?: true;
+  pageViewKey?: string;
 }
 
 export interface LeaveAdjustmentNoChangeAction {
@@ -44,7 +55,7 @@ export interface LeaveAdjustmentNoChangeAction {
   expectedRevision: number;
 }
 
-export interface LeaveCardViewAction {
+export interface LeaveCardViewAction extends LeaveSubstitutePageNavigation {
   kind: 'view';
   eventId: string;
   actorOpenId: string;
@@ -53,6 +64,7 @@ export interface LeaveCardViewAction {
     | 'rejection'
     | 'approval'
     | 'substitute_review'
+    | 'substitute_page'
     | 'substitute_required'
     | 'substitute_not_required';
   recordId: string;
@@ -61,17 +73,19 @@ export interface LeaveCardViewAction {
   stageVersion: number;
   shiftSelections?: LeaveShiftAssignmentSelection[];
   substituteRequired?: boolean;
+  pageViewKey?: string;
 }
 
-export interface LeaveAdjustmentViewAction {
+export interface LeaveAdjustmentViewAction extends LeaveSubstitutePageNavigation {
   kind: 'adjustment_view';
   eventId: string;
   actorOpenId: string;
   messageId: string;
   recordId: string;
   expectedRevision: number;
-  view: 'review' | 'selection';
+  view: 'review' | 'selection' | 'substitute_page';
   shiftSelections?: LeaveShiftAssignmentSelection[];
+  pageViewKey?: string;
 }
 
 export type LeaveCardAction =
@@ -133,6 +147,25 @@ export function parseLeaveLongConnectionCardAction(
   const value = requireObject(action.value, '非请休假审批卡片回调');
   if (value.workflowType !== 'leave') {
     throw new BadRequestException('非请休假审批卡片回调');
+  }
+  if (value.action === 'substitute_page' || value.action === 'finish_substitute_page') {
+    return finishParsedAction(event, parseSubstitutePageAction(action, value));
+  }
+  if (value.action === 'retry_substitute_review' || value.action === 'retry_substitute_adjustment') {
+    if (value.version !== 1 || !isRecordId(value.recordId)) throw new BadRequestException('替班核对重试参数无效');
+    const draft = requireObject(value.retryDraft, '替班核对重试内容无效');
+    const count = Object.keys(draft).filter(name => name.startsWith(LEAVE_SHIFT_FIELD_PREFIX)).length;
+    const shiftSelections = count ? parseShiftSelections(draft, { expectedCount: count, required: true }) : [];
+    if (value.action === 'retry_substitute_adjustment') {
+      if (!Number.isSafeInteger(value.expectedRevision) || value.expectedRevision < 0 || (!count && Object.keys(draft).length)) {
+        throw new BadRequestException('替班调整重试参数无效');
+      }
+      return finishParsedAction(event, { kind: 'adjustment_view' as const, view: count ? 'review' as const : 'selection' as const, recordId: value.recordId, expectedRevision: value.expectedRevision, shiftSelections });
+    }
+    if (!count || value.applicationKey !== `leave:${value.recordId}` || (value.stageKey !== 'supervisor' && value.stageKey !== 'manager') ||
+        !Number.isSafeInteger(value.stageVersion) || value.stageVersion < 1) throw new BadRequestException('替班核对重试参数无效');
+    return finishParsedAction(event, { kind: 'view' as const, view: 'substitute_review' as const, recordId: value.recordId,
+      applicationKey: value.applicationKey, stageKey: value.stageKey, stageVersion: value.stageVersion, shiftSelections });
   }
   if (value.action === 'return_to_substitute_adjustment') {
     if (value.version !== 1 || !isRecordId(value.recordId) || !Number.isSafeInteger(value.expectedRevision) || value.expectedRevision < 0) throw new BadRequestException('替班调整导航无效');
@@ -199,6 +232,105 @@ export function parseLeaveLongConnectionCardAction(
       ? { substituteRequired: value.substituteRequired }
       : {}),
   });
+}
+
+function parseSubstitutePageAction(action: Record<string, any>, value: Record<string, any>) {
+  const { recordId, applicationKey, stageKey, stageVersion, expectedRevision, pageViewKey } = value;
+  if (
+    value.version !== 1 || !isRecordId(recordId) || applicationKey !== `leave:${recordId}` ||
+    (stageKey !== 'supervisor' && stageKey !== 'manager') || !Number.isSafeInteger(stageVersion) || stageVersion < 1 ||
+    (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0))
+  ) throw new BadRequestException('替班分页卡片阶段无效');
+  if (pageViewKey !== undefined && (typeof pageViewKey !== 'string' || !PAGE_VIEW_KEY_PATTERN.test(pageViewKey))) {
+    throw new BadRequestException('替班分页卡片视图无效');
+  }
+
+  const pageView = pageViewKey === undefined ? {} : { pageViewKey };
+  const pageState = parseSubstitutePageState(value.pageState);
+  let form = action.form_value === undefined ? {} : requireObject(action.form_value, '替班分页表单无效');
+  let command = value.command;
+  let finish = value.action === 'finish_substitute_page';
+  if (command === 'perform' && !finish) {
+    const choice = form.leave_page_candidate;
+    if (Object.keys(form).length !== 1 || typeof choice !== 'string') {
+      throw new BadRequestException('请选择要办理的替班操作');
+    }
+    const destination = /^page:(substitute|backfill|summary):(\d{1,8}):(\d{1,8})$/u.exec(choice);
+    if (destination) {
+      pageState.step = destination[1] as LeaveSubstitutePageState['step'];
+      pageState.shiftIndex = Number(destination[2]);
+      pageState.candidatePage = Number(destination[3]);
+      command = undefined;
+      form = {};
+    } else if (choice === 'finish') {
+      finish = true;
+      command = undefined;
+      form = {};
+    } else if (choice.startsWith('person:') && pageState.step !== 'summary') {
+      command = pageState.step === 'backfill' ? 'choose_backfill' : 'choose_substitute';
+      form = { leave_page_candidate: choice.slice('person:'.length) };
+    } else {
+      throw new BadRequestException('替班分页操作无效');
+    }
+  }
+  const scope = { recordId, applicationKey, stageKey, stageVersion };
+  const adjustment = expectedRevision !== undefined;
+  if (finish) {
+    if (pageState.step !== 'summary' || !pageState.draft.length || command !== undefined || Object.keys(form).length) {
+      throw new BadRequestException('请在替班核对页提交已完成的安排');
+    }
+    return adjustment
+      ? { kind: 'substitute_update' as const, recordId, expectedRevision, shiftSelections: pageState.draft, pagedSubstitution: true as const, ...pageView }
+      : { kind: 'approval' as const, action: 'approve' as const, ...scope, substituteRequired: true, shiftSelections: pageState.draft, ...pageView };
+  }
+
+  const navigation: LeaveSubstitutePageNavigation = { pageState };
+  if (command !== undefined) {
+    const expectedStep = command === 'choose_substitute' ? 'substitute' : command === 'choose_backfill' ? 'backfill' : undefined;
+    if (pageState.step !== expectedStep || Object.keys(form).length !== 1 || !isRecordId(form.leave_page_candidate)) {
+      throw new BadRequestException('请选择当前页的可用人员');
+    }
+    navigation.pageCommand = command;
+    navigation.pageCandidate = form.leave_page_candidate;
+  } else if (Object.keys(form).length) {
+    throw new BadRequestException('替班分页表单包含未知字段');
+  }
+  return adjustment
+    ? { kind: 'adjustment_view' as const, view: 'substitute_page' as const, recordId, expectedRevision, ...navigation, ...pageView }
+    : { kind: 'view' as const, view: 'substitute_page' as const, ...scope, ...navigation, ...pageView };
+}
+
+function parseSubstitutePageState(value: unknown): LeaveSubstitutePageState {
+  const { step, shiftIndex, candidatePage, draft } = requireObject(value, '替班分页信息无效');
+  const decoded = typeof draft === 'string' ? decodeLeaveSubstitutePageDraft(draft, LEAVE_SUBSTITUTE_PAGE_DRAFT_MAX_BYTES) : draft;
+  if (
+    (step !== 'substitute' && step !== 'backfill' && step !== 'summary') ||
+    !Number.isSafeInteger(shiftIndex) || shiftIndex < 0 || !Number.isSafeInteger(candidatePage) || candidatePage < 0 ||
+    // Even the shortest valid selection takes more than 64 bytes after normalization.
+    !Array.isArray(decoded) || decoded.length > LEAVE_SUBSTITUTE_PAGE_DRAFT_MAX_BYTES / 64
+  ) throw new BadRequestException('替班分页信息无效');
+
+  const selections: LeaveShiftAssignmentSelection[] = [];
+  const keys = new Set<string>();
+  for (const item of decoded) {
+    const { shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature } = requireObject(item, '逐班次替班草稿无效');
+    if (
+      typeof shiftKey !== 'string' || !SHIFT_KEY_PATTERN.test(shiftKey) || keys.has(shiftKey) || !isRecordId(substitutePersonRecordId) ||
+      (originalPostSignature !== undefined && (typeof originalPostSignature !== 'string' || !ORIGINAL_POST_SIGNATURE_PATTERN.test(originalPostSignature))) ||
+      (backfillPersonRecordId !== undefined && (!isRecordId(backfillPersonRecordId) || backfillPersonRecordId === substitutePersonRecordId || !originalPostSignature))
+    ) throw new BadRequestException('逐班次替班草稿无效');
+    keys.add(shiftKey);
+    selections.push({
+      shiftKey,
+      substitutePersonRecordId,
+      ...(backfillPersonRecordId ? { backfillPersonRecordId } : {}),
+      ...(originalPostSignature ? { originalPostSignature } : {}),
+    });
+  }
+  if (Buffer.byteLength(JSON.stringify(selections), 'utf8') > LEAVE_SUBSTITUTE_PAGE_DRAFT_MAX_BYTES) {
+    throw new BadRequestException('逐班次替班草稿内容超出限制');
+  }
+  return { step, shiftIndex, candidatePage, draft: selections };
 }
 
 function parseSubstituteDecisionFormAction(
@@ -496,9 +628,7 @@ function parseShiftSelections(
       throw new BadRequestException('逐班次替班表单内容超出限制');
     }
     if (
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}__\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(
-        selection.shiftKey,
-      ) ||
+      !SHIFT_KEY_PATTERN.test(selection.shiftKey) ||
       !isRecordId(selection.substitutePersonRecordId)
     ) {
       throw new BadRequestException('逐班次替班选择无效');
@@ -524,7 +654,7 @@ function parseShiftSelections(
     const primary = decoded.find((selection) => selection.shiftKey === shiftKey);
     const backupId = String(rawValue || '').trim();
     decodedBytes += Buffer.byteLength(JSON.stringify(identity), 'utf8') + Buffer.byteLength(backupId, 'utf8');
-    if (decodedBytes > LEAVE_SHIFT_MAPPING_MAX_DECODED_BYTES || backupShiftKeys.has(shiftKey) || !primary || primary.substitutePersonRecordId !== primaryId || !/^[a-f0-9]{64}$/u.test(signature) || !isRecordId(backupId) || backupId === primaryId) throw new BadRequestException('原岗补位选择无效');
+    if (decodedBytes > LEAVE_SHIFT_MAPPING_MAX_DECODED_BYTES || backupShiftKeys.has(shiftKey) || !primary || primary.substitutePersonRecordId !== primaryId || !ORIGINAL_POST_SIGNATURE_PATTERN.test(signature) || !isRecordId(backupId) || backupId === primaryId) throw new BadRequestException('原岗补位选择无效');
     backupShiftKeys.add(shiftKey);
     primary.backfillPersonRecordId = backupId;
     primary.originalPostSignature = signature;
@@ -549,10 +679,17 @@ function finishParsedAction<T extends Record<string, unknown>>(
     messageId: context.open_message_id,
     ...value,
   } as const;
+  // A new click with the same selections may retry failed validation. The original Feishu
+  // event still maps to the same admission. Only hash the transport token as a fallback.
+  const validationAttempt = (value.kind === 'approval' && value.action === 'approve') ||
+      (value.kind === 'substitute_update' && value.pagedSubstitution === true)
+    ? [event.event_id, event.token].find(item => typeof item === 'string' && item.length > 0 && item.length <= 256)
+    : undefined;
   return {
     ...parsed,
     eventId: `ws_leave_${createHash('sha256')
       .update(JSON.stringify(parsed))
+      .update(validationAttempt ? JSON.stringify(validationAttempt) : '')
       .digest('hex')}`,
   };
 }

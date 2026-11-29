@@ -566,28 +566,28 @@ describe('cross-inspection issue overview', () => {
   it('defaults the independent overview month to the previous Shanghai month', () => {
     expect(
       getDefaultCrossOverviewMonth(
-        ['7月', '6月', '5月'],
-        '7月',
+        ['2026年7月', '2026年6月', '2026年5月'],
+        '2026年7月',
         new Date('2026-07-20T03:00:00.000Z'),
       ),
-    ).toBe('6月');
+    ).toBe('2026年6月');
     expect(
       getDefaultCrossOverviewMonth(
-        ['1月', '12月'],
-        '1月',
+        ['2026年12月', '2026年1月', '2025年12月'],
+        '2026年1月',
         new Date('2026-01-08T03:00:00.000Z'),
       ),
-    ).toBe('12月');
+    ).toBe('2025年12月');
   });
 
   it('falls back to the selected source month when the previous month is unavailable', () => {
     expect(
       getDefaultCrossOverviewMonth(
-        ['7月', '5月'],
-        '7月',
+        ['2026年7月', '2026年5月'],
+        '2026年7月',
         new Date('2026-07-20T03:00:00.000Z'),
       ),
-    ).toBe('7月');
+    ).toBe('2026年7月');
   });
 
   it('builds the overview chart from the chosen month only', () => {
@@ -605,6 +605,12 @@ describe('cross-inspection issue overview', () => {
         rate: 100,
       },
     ]);
+  });
+
+  it('keeps the issue count and suppresses the rate until linked details can be checked', () => {
+    const unavailable = crossIssue('overview-unavailable', { building: 'A楼', month: '6月', status: 'unknown' });
+    expect(buildCrossBuildingRectification([...issues, unavailable], '6月')[0])
+      .toEqual({ building: 'A楼', issueCount: 3, completedCount: 1, rate: null });
   });
 });
 

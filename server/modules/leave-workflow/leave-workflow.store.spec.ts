@@ -70,15 +70,91 @@ describe('LeaveWorkflowStore', () => {
     expect((await read)?.lastError).toBe('new business state');
   });
 
-  it('normalizes only the requested application on reads but validates all records on mutations', async () => {
+  it('reuses previously validated history on single-application writes while normalizing the requested record', async () => {
     await store.acceptApplication(application());
     await store.acceptApplication({ ...application(), recordId: 'rec_leave_2', clientMutationId: 'other-request' });
+    await store.listApplications();
     const normalize = jest.spyOn(store as any, 'normalizeApplicationForRead');
     await store.getApplication('rec_leave_1');
     expect(normalize.mock.calls.map(([entry]) => (entry as { recordId: string }).recordId)).toEqual(['rec_leave_1']);
     normalize.mockClear();
     await store.patchApplication('rec_leave_1', { lastError: 'write-check' });
-    expect(normalize.mock.calls.map(([entry]) => (entry as { recordId: string }).recordId).sort()).toEqual(['rec_leave_1', 'rec_leave_2']);
+    expect(normalize.mock.calls.map(([entry]) => (entry as { recordId: string }).recordId)).toEqual(['rec_leave_1']);
+  });
+
+  it('reads a single application and stage action without processing unrelated action history', async () => {
+    const source = application();
+    await store.acceptApplication(source);
+    const file = join(directory, 'ledger.json');
+    const ledger = JSON.parse(await readFile(file, 'utf8'));
+    ledger.actions.push({ recordId: 'rec_other', shiftAssignments: [{}] });
+    ledger.actions.push({ recordId: source.recordId, stageKey: 'supervisor', stageVersion: 2, shiftAssignments: [{}] });
+    ledger.actions.push({ recordId: source.recordId, stageKey: 'supervisor', stageVersion: 1, rejectionReason: ' 原因 ' });
+    const original = JSON.stringify(ledger);
+    await writeFile(file, original, 'utf8');
+
+    await expect(store.getApplication(source.recordId)).resolves.toMatchObject({ recordId: source.recordId });
+    await expect(store.getApplication('rec_missing')).resolves.toBeNull();
+    await expect(store.getStageAction(source.recordId, 'supervisor', 1)).resolves.toMatchObject({ rejectionReason: '原因' });
+    await expect(store.getStageAction(source.recordId, 'manager', 1)).resolves.toBeNull();
+    await expect(store.patchApplication(source.recordId, { lastError: 'must not commit' })).rejects.toThrow('替班安排班次标识无效');
+    expect(await readFile(file, 'utf8')).toBe(original);
+  });
+
+  it('compresses only candidate copies when enabled and expands the current file for older readers when disabled', async () => {
+    const envKey = 'LEAVE_WORKFLOW_COMPACT_CANDIDATES';
+    const previous = process.env[envKey];
+    const file = join(directory, 'ledger.json');
+    const source = application();
+    const people = Array.from({ length: 160 }, (_, index) => ({
+      personRecordId: `rec_candidate_${index}`, openId: `ou_candidate_${index}`,
+      name: `候选人员 ${index}`, position: '运维值班', buildings: ['A楼'],
+    }));
+    const snapshot = { ...source.snapshot, applicantPersonRecordId: 'rec_applicant', applicantNotificationOpenIds: [],
+      substituteCandidates: people, candidateSets: [{ shiftKey: 'shift_synthetic', candidates: people,
+        twoLevelCandidates: people.slice(0, 16).map(person => ({ person, originalGroups: [], backfillCandidates: people.slice(16) })) }] };
+    try {
+      delete process.env[envKey];
+      const classic = new LeaveWorkflowStore(file);
+      await classic.acceptApplication({ ...source, snapshot });
+      const classicBytes = await readFile(file);
+      expect(JSON.parse(classicBytes.toString()).applications[0].snapshot).not.toHaveProperty('candidatePoolV1');
+
+      process.env[envKey] = 'true';
+      const compact = new LeaveWorkflowStore(file);
+      expect((await compact.getApplication(source.recordId))?.snapshot).toEqual((await classic.getApplication(source.recordId))?.snapshot);
+      const updated = await compact.patchApplication(source.recordId, { lastError: '审批状态同步' });
+      const compactBytes = await readFile(file);
+      const persisted = JSON.parse(compactBytes.toString());
+      expect(persisted.version).toBe(4);
+      expect(persisted.applications[0].snapshot).toHaveProperty('candidatePoolV1');
+      expect(persisted.tasks).toEqual(JSON.parse(classicBytes.toString()).tasks);
+      expect(compactBytes.length).toBeLessThan(classicBytes.length / 3);
+      console.info(`Leave candidate storage fixture: ${classicBytes.length} bytes → ${compactBytes.length} bytes`);
+      expect(await new LeaveWorkflowStore(file).getApplication(source.recordId)).toEqual(updated);
+
+      delete process.env[envKey];
+      const expand = new LeaveWorkflowStore(file);
+      await expand.onModuleInit();
+      const restored = JSON.parse(await readFile(file, 'utf8'));
+      expect(restored.applications).toEqual([updated]);
+      expect(restored.tasks).toEqual(persisted.tasks);
+    } finally {
+      if (previous === undefined) delete process.env[envKey];
+      else process.env[envKey] = previous;
+    }
+  });
+
+  it('leaves a compact ledger with invalid candidate references untouched', async () => {
+    const file = join(directory, 'ledger.json');
+    await store.acceptApplication(application());
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    stored.applications[0].snapshot.candidatePoolV1 = [{ personRecordId: 'rec_sub', name: '某候选人', openId: 'ou_sub' }];
+    stored.applications[0].snapshot.substituteCandidates = [8];
+    const damaged = JSON.stringify(stored);
+    await writeFile(file, damaged, 'utf8');
+    await expect(store.patchApplication(application().recordId, { lastError: 'must not commit' })).rejects.toThrow('候选人引用无效');
+    expect(await readFile(file, 'utf8')).toBe(damaged);
   });
 
   it('reuses exact-input normalization without sharing mutable application state', async () => {
@@ -176,7 +252,7 @@ describe('LeaveWorkflowStore', () => {
   it('does not retain a parsed ledger over the snapshot memory limit', async () => {
     await store.acceptApplication(application());
     const file = join(directory, 'ledger.json'), ledger = JSON.parse(await readFile(file, 'utf8'));
-    ledger.unusedMetadata = 'x'.repeat(16 * 1024 * 1024 + 1);
+    ledger.unusedMetadata = 'x'.repeat(32 * 1024 * 1024 + 1);
     await writeFile(file, JSON.stringify(ledger), 'utf8');
     expect(await store.getApplication('rec_leave_1')).not.toBeNull();
     expect((store as any).ledgerReadCache).toBeNull();

@@ -11,9 +11,9 @@ export class FeishuCardCopyFanout implements CardCopyObserver {
     }));
   }
   async delivered(event: PrimaryCardDelivery): Promise<void> { await this.each(observer => observer.delivered(event)); }
-  async reserveUpdate(messageId: string): Promise<unknown> {
+  async reserveUpdate(messageId: string, defer?: boolean): Promise<unknown> {
     const rows: Array<{ observer: CardCopyObserver; operation: unknown }> = [];
-    await this.each(async observer => { const operation = await observer.reserveUpdate(messageId); if (operation) rows.push({ observer, operation }); });
+    await this.each(async observer => { const operation = await observer.reserveUpdate(messageId, defer); if (operation) rows.push({ observer, operation }); });
     if (!rows.length) return undefined;
     const token = {}; this.reservations.set(token, rows); return token;
   }
@@ -32,10 +32,11 @@ export class FeishuCardCopyFanout implements CardCopyObserver {
       try { await action(observer, operation); } catch { this.diagnostic('CARD_COPY_RECIPIENT_UPDATE_FAILED'); }
     }));
   }
-  isCopyMessage(messageId: string): boolean {
-    for (const observer of this.observers) {
-      try { if (observer.isCopyMessage(messageId)) return true; } catch { this.diagnostic('CARD_COPY_RECIPIENT_LOOKUP_FAILED'); }
-    }
-    return false;
+  async isCopyMessage(messageId: string): Promise<boolean> {
+    const copies = await Promise.all(this.observers.map(async observer => {
+      try { return await observer.isCopyMessage(messageId); }
+      catch { this.diagnostic('CARD_COPY_RECIPIENT_LOOKUP_FAILED'); return false; }
+    }));
+    return copies.some(Boolean);
   }
 }

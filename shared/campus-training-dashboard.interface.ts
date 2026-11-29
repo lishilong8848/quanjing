@@ -92,12 +92,14 @@ export interface TrainingAssessmentDetail {
   score: number | null;
   signedIn: boolean | null;
   status: TrainingAssessmentStatus;
+  plannedOnly?: true;
 }
 
 export interface TrainingParticipantDetail {
   id: string;
   name: string;
   building: string;
+  trainingExempt?: true;
   totalCourses: number;
   passedCourses: number;
   failedCourses: number;
@@ -118,6 +120,22 @@ export interface ActiveTrainingCoursePlanDetail {
   completedAt: string | null;
 }
 
+export interface TrainingAttendanceProgress {
+  building: string;
+  signedIn: number;
+  expected: number;
+  coursesWithoutRoster: number;
+}
+
+export interface TrainingAssessmentProgress {
+  building: string;
+  passed: number;
+  failed: number;
+  pending: number;
+  absent: number;
+  coursesWithoutRoster: number;
+}
+
 export interface TrainingSharingSessionDetail {
   id: string;
   month: string;
@@ -135,7 +153,10 @@ export interface TrainingSharingSessionDetail {
 
 export interface TrainingDashboardDetails {
   assessmentPassScore: number;
+  participationRolesUnavailable?: true;
   activeCoursePlans: ActiveTrainingCoursePlanDetail[];
+  attendanceProgress?: TrainingAttendanceProgress[];
+  assessmentProgress?: TrainingAssessmentProgress[];
   participants: TrainingParticipantDetail[];
   newHires: NewHirePlan[];
   sharingSessions: TrainingSharingSessionDetail[];

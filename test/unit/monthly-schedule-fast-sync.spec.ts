@@ -26,9 +26,10 @@ describe('monthly schedule fast sync', () => {
     const handlerSource = pageSource.slice(start, end);
 
     expect(handlerSource).toContain('useLocalScheduleSync(');
-    expect(handlerSource).toContain('longWhiteScheduleCache.clear()');
+    expect(handlerSource).toContain('expireRollingLongWhiteScheduleCache(refreshDateKeys)');
     expect(handlerSource).toContain('getAdjacentScheduleMonthDateKeys(businessDateKey)');
-    expect(handlerSource).toContain('monthlyScheduleCache.delete(key)');
+    expect(handlerSource).toContain('invalidateScheduleLoads(refreshDateKeys)');
+    expect(handlerSource).not.toContain('monthlyScheduleCache.delete(key)');
     expect(handlerSource).not.toContain('monthlyScheduleCache.clear()');
     expect(handlerSource).not.toContain('yearlySealingCache.clear()');
     expect(handlerSource).toContain('preserveExistingOnError: true');

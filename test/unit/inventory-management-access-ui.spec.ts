@@ -34,7 +34,7 @@ describe('inventory management building access', () => {
     expect(controller).toContain('assertPurchaseInboundScope');
   });
 
-  it('exposes movement deletion only to system and scoped inventory administrators', () => {
+  it('checks the delete action, the legacy fallback and the source building for movement deletion', () => {
     const page = readFileSync(
       join(root, 'client/src/pages/InventoryManagement/index.tsx'),
       'utf8',
@@ -49,7 +49,7 @@ describe('inventory management building access', () => {
 
     expect(page).toContain('resolveInventoryMovementDeletionAccess');
     expect(page).toContain(
-      'canDeleteMovements={movementDeletionAccess.canDelete}',
+      "canDeleteMovements={canUsePageAction(principal, 'inventory', 'delete', movementDeletionAccess.canDelete",
     );
     expect(page).toContain(
       'movementDeletionBuilding={movementDeletionAccess.building}',

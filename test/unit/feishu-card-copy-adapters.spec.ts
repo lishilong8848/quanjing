@@ -3,6 +3,7 @@
 jest.mock('node:http', () => ({ ...jest.requireActual('node:http'), request: () => { throw new Error('Unexpected native outbound HTTP'); }, get: () => { throw new Error('Unexpected native outbound HTTP'); } }));
 jest.mock('node:https', () => ({ ...jest.requireActual('node:https'), request: () => { throw new Error('Unexpected native outbound HTTPS'); }, get: () => { throw new Error('Unexpected native outbound HTTPS'); } }));
 jest.mock('../../server/common/feishu-card-copy/transport', () => ({
+  ...jest.requireActual('../../server/common/feishu-card-copy/transport'),
   observedCardPost: jest.fn((http, _source, url, body, config) => http.post(url, body, config)),
   observedCardPatch: jest.fn((http, _source, url, body, config) => http.patch(url, body, config)),
   observedCardTokenUpdate: jest.fn((http, _source, url, body, config) => http.post(url, body, config)),
@@ -64,8 +65,11 @@ describe('explicit card transport adapters', () => {
     const { instance, http } = stub(type as any);
     await expect(send(instance)).resolves.toBe(messageId);
     expect(observedCardPost).toHaveBeenCalledTimes(1);
-    expect(observedCardPost).toHaveBeenCalledWith(http, source, expect.stringContaining('/im/v1/messages'), expect.objectContaining({ receive_id: source === 'daily-patrol' ? 'oc_synthetic' : recipient, msg_type: 'interactive', content: JSON.stringify(card) }), expect.any(Object));
-    const [, , url, body, config] = (observedCardPost as jest.Mock).mock.calls[0];
+    const [actualHttp, actualSource, url, body, config] = (observedCardPost as jest.Mock).mock.calls[0];
+    expect(actualHttp).toBe(http);
+    expect(actualSource).toBe(source);
+    expect(url).toContain('/im/v1/messages');
+    expect(body).toMatchObject({ receive_id: source === 'daily-patrol' ? 'oc_synthetic' : recipient, msg_type: 'interactive', content: JSON.stringify(card) });
     expect(http.post).toHaveBeenCalledWith(url, body, config);
     expect(config.headers.Authorization).toBe('Bearer synthetic-token');
     expect(http.post).toHaveBeenCalledTimes(1);
@@ -128,7 +132,7 @@ describe('transport registration and explicit source coverage', () => {
     } finally { unregister(); }
   });
 
-  it('every currently declared interactive IM sender in runtime modules uses the explicit adapter', () => {
+  it('uses explicit adapters for copied IM cards and keeps file publication delivery scoped to its recipients', () => {
     const root = resolve(__dirname, '../../server/modules');
     const expected = [
       'purchase-inventory/purchase-workflow.gateway.ts', 'inventory-outbound-approval/inventory-outbound-approval.gateway.ts',
@@ -137,6 +141,7 @@ describe('transport registration and explicit source coverage', () => {
       'bitable-sync/today-operations-anomaly.gateway.ts', 'duty-schedule/daily-operations-patrol.gateway.ts',
       'duty-schedule/attendance-automation-feishu.gateway.ts', 'duty-schedule/duty-screenshot.service.ts',
       'weather-warning/weather-warning-notification.service.ts', 'ali-monthly-report/ali-monthly-report.service.ts',
+      'file-publication/file-publication.gateway.ts',
     ].sort();
     const detected: string[] = [];
     function visit(directory: string) {
@@ -146,8 +151,11 @@ describe('transport registration and explicit source coverage', () => {
         else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.spec.ts')) {
           const source = readFileSync(full, 'utf8');
           if (source.includes('/im/v1/messages') && /['"]interactive['"]/.test(source)) {
-            detected.push(relative(root, full).replace(/\\/g, '/'));
-            expect(source).toMatch(/observedCardPost\(this\.httpService\.axiosRef,/);
+            const file = relative(root, full).replace(/\\/g, '/');
+            detected.push(file);
+            if (file === 'file-publication/file-publication.gateway.ts') {
+              expect(source).not.toContain('observedCardPost');
+            } else expect(source).toMatch(/observedCardPost\(this\.httpService\.axiosRef,/);
           }
         }
       }
@@ -166,20 +174,42 @@ describe('readonly-copy callback boundaries', () => {
     expect(await router.handle({ copy: true })).toMatchObject({ toast: { type: 'error', content: expect.stringContaining('只读') } });
     expect(dispatch).not.toHaveBeenCalled(); expect(observeCardCallbackResult).not.toHaveBeenCalled();
   });
-  it('HTTP callback rejects explicit copied payload before any workflow method', () => {
-    const workflow = { acceptApprovalCardAction: jest.fn() };
-    const controller: any = new PurchaseWorkflowCallbackController({} as never, undefined, undefined, undefined, workflow as never);
-    (isReadonlyCopyCallback as jest.Mock).mockReturnValue(true);
-    expect(() => controller.handlePurchaseCardCallback({ rawBody: Buffer.from('{"copy":true}') })).toThrow('只读');
-    expect(workflow.acceptApprovalCardAction).not.toHaveBeenCalled(); expect(observeCardCallbackResult).not.toHaveBeenCalled();
+  it('keeps a slow readonly lookup inside the callback timing budget', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(currentHotfixActivation(), 'isAcceptingNewWork').mockReturnValue(true);
+    const router: any = new FeishuCardActionRouter({} as never, {} as never, {} as never, {} as never, {} as never, {} as never, {} as never);
+    const dispatch = jest.spyOn(router, 'dispatch');
+    let finishLookup!: (copied: boolean) => void;
+    (isReadonlyCopyCallback as jest.Mock).mockReturnValue(new Promise<boolean>(resolve => { finishLookup = resolve; }));
+    try {
+      const response = router.handle({ copy: true });
+      await jest.advanceTimersByTimeAsync(950);
+      expect(await response).toMatchObject({ toast: { type: 'warning', content: expect.stringContaining('处理时间较长') } });
+      finishLookup(true);
+      await jest.advanceTimersByTimeAsync(0);
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('HTTP callback denies both parsed and raw copied message identities before running the workflow', async () => {
+    const workflow = jest.fn();
+    const controller: any = new PurchaseWorkflowCallbackController({} as never);
+    const original = { kind: 'manager_action', messageId: 'om_original' };
+    const copy = { context: { open_message_id: 'om_copy' } };
+    (isReadonlyCopyCallback as jest.Mock).mockImplementation(payload =>
+      Promise.resolve(payload?.messageId === 'om_copy' || payload === copy));
+    await expect(controller.execute(performance.now(), { ...original, messageId: 'om_copy' }, workflow)).rejects.toThrow('只读');
+    await expect(controller.execute(performance.now(), original, workflow, copy)).rejects.toThrow('只读');
+    expect(workflow).not.toHaveBeenCalled(); expect(observeCardCallbackResult).not.toHaveBeenCalled();
   });
   it('HTTP post-auth execution observes original legal results but never a rejected operation', async () => {
     const controller: any = new PurchaseWorkflowCallbackController({} as never);
     const identity = { kind: 'manager_action', eventId: 'synthetic-event', messageId }, result = { toast: { type: 'info', content: 'accepted' }, card: { type: 'raw', data: card } };
-    await expect(controller.execute(identity, async () => result)).resolves.toBe(result);
+    await expect(controller.execute(performance.now(), identity, async () => result)).resolves.toBe(result);
     expect(observeCardCallbackResult).toHaveBeenCalledWith('purchase', identity, result);
     jest.clearAllMocks(); const denied = new Error('synthetic unauthorized');
-    await expect(controller.execute({ ...identity, eventId: 'second-event' }, async () => { throw denied; })).rejects.toBe(denied);
+    await expect(controller.execute(performance.now(), { ...identity, eventId: 'second-event' }, async () => { throw denied; })).rejects.toBe(denied);
     expect(observeCardCallbackResult).not.toHaveBeenCalled();
   });
 });

@@ -277,7 +277,187 @@ describe('BitableSyncService approved leave schedule sync', () => {
       else process.env.FEISHU_APP_SECRET = env.secret;
     }
   });
+
+  it('writes only approved exact shifts across month-end without rebuilding their actual rosters', async () => {
+    const overnight = { record_id: 'recOvernight001', fields: { 班次: '夜班', 排班日期: '2026-08-31', '值班人员（实际）程序修改': '申请人' } };
+    const { service, row, other, read, write, scope, verifiedApproval } = createMovementFixture([overnight]);
+    scope.request.scheduleRecordIds.push(overnight.record_id);
+    verifiedApproval.requests[0].impactedScheduleRecordIds.push(overnight.record_id);
+
+    await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).resolves.toEqual({ nonDutyRecords: 0, scheduleRecords: 2 });
+    expect(row.fields).toMatchObject({
+      '请假人员（请假表）': '其他请假人、申请人',
+      '替班人员（请假表）': '手工替班人',
+      '差旅人员': '其他差旅人',
+      '值班人员（实际）程序修改': '手工值班人',
+    });
+    expect(overnight.fields).toMatchObject({ '请假人员（请假表）': '申请人', '值班人员（实际）程序修改': '' });
+    expect(other.fields['值班人员（实际）程序修改']).toBe('申请人');
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls.every(([, , ids]) => ids.every((id) => scope.request.scheduleRecordIds.includes(id)))).toBe(true);
+    expect(approvalSource.refreshVerifiedLeaveApprovalSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes travel into its own column and retains a valid approved substitute', async () => {
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture();
+    scope.request.isBusinessTravel = true;
+    Object.assign(verifiedApproval.requests[0], { isBusinessTravel: true, substituteStaff: ['替班人'] });
+    const assignments = [{ shiftKey: 'night', scheduleRecordIds: [row.record_id], substituteName: '替班人' }];
+    await service.syncApprovedLeaveScheduleSnapshot(assignments, scope);
+    expect(row.fields).toMatchObject({
+      '请假人员（请假表）': '其他请假人',
+      '替班人员（请假表）': '手工替班人、替班人',
+      '差旅人员': '其他差旅人、申请人',
+      '值班人员（实际）程序修改': '手工值班人 替班人',
+    });
+    await service.syncApprovedLeaveScheduleSnapshot(assignments, scope);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces an old substitute but preserves names backed by other approvals', async () => {
+    const { service, row, scope, verifiedApproval } = createMovementFixture();
+    scope.request.previousAssignments = ['旧替班', '同时替另一人'].map((substituteName) => ({ scheduleRecordIds: [row.record_id], substituteName }));
+    Object.assign(row.fields, {
+      '替班人员（请假表）': '手工替班人、旧替班、同时替另一人',
+      '值班人员（实际）程序修改': '手工值班人、旧替班、同时替另一人',
+    });
+    verifiedApproval.requests[0].substituteStaff = ['新替班'];
+    verifiedApproval.requests.push({
+      ...verifiedApproval.requests[0], recordId: 'recOtherApproval', leaveStaff: ['其他请假人'], substituteStaff: ['同时替另一人'],
+    });
+    await service.syncApprovedLeaveScheduleSnapshot([{ shiftKey: 'night', scheduleRecordIds: [row.record_id], substituteName: '新替班' }], scope);
+    expect(row.fields).toMatchObject({
+      '替班人员（请假表）': '手工替班人、同时替另一人、新替班',
+      '值班人员（实际）程序修改': '手工值班人 同时替另一人 新替班',
+    });
+  });
+
+  it('does not write before approval and retries only the physical field missing from a partial readback', async () => {
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture();
+    const [request] = verifiedApproval.requests;
+    verifiedApproval.requests = [];
+    await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).rejects.toThrow('审批来源');
+    expect(write).not.toHaveBeenCalled();
+    verifiedApproval.requests = [request];
+    write.mockImplementationOnce(async (_url, body) => {
+      row.fields['值班人员（实际）程序修改'] = String(body.records[0].fields['值班人员（实际）程序修改']);
+      return { data: { code: 0 } };
+    });
+    await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).rejects.toThrow('人员字段回读不一致');
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+    expect(write.mock.calls[1][1].records[0].fields).toEqual({ '请假人员（请假表）': '其他请假人、申请人' });
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+    expect(write).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a stale approval revision or a substitute belonging only to another request', async () => {
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture();
+    const [request] = verifiedApproval.requests;
+    scope.request.revision = 1;
+    await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).rejects.toThrow('审批来源');
+    request.assignmentRevision = 1;
+    verifiedApproval.requests.push({ ...request, recordId: 'recOtherApproval', leaveStaff: ['其他请假人'], substituteStaff: ['替班人'] });
+    await expect(service.syncApprovedLeaveScheduleSnapshot(
+      [{ shiftKey: 'night', scheduleRecordIds: [row.record_id], substituteName: '替班人' }], scope,
+    )).rejects.toThrow('已审批替班人员');
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('waits for per-shift approval details before applying different substitutes on two shifts', async () => {
+    const night = rawRow('recNight072', '2026-08-31', '夜班');
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture([night]);
+    scope.request.scheduleRecordIds.push(night.record_id);
+    const [request] = verifiedApproval.requests;
+    request.impactedScheduleRecordIds.push(night.record_id);
+    request.substituteStaff = ['晚班替班', '白班替班'];
+    const assignments = [
+      { shiftKey: 'night', scheduleRecordIds: [night.record_id], substituteName: '晚班替班' },
+      { shiftKey: 'white', scheduleRecordIds: [row.record_id], substituteName: '白班替班' },
+    ];
+    await expect(service.syncApprovedLeaveScheduleSnapshot(assignments, scope)).rejects.toThrow('逐班替班明细');
+    expect(write).not.toHaveBeenCalled();
+    request.shiftDetails = assignments.map((item) => ({
+      shiftKey: item.shiftKey, scheduleRecordIds: item.scheduleRecordIds,
+      substituteStaff: [item.substituteName], revision: 0,
+    }));
+    await service.syncApprovedLeaveScheduleSnapshot(assignments, scope);
+    expect(row.fields['替班人员（请假表）']).toBe('手工替班人、白班替班');
+    expect(night.fields).toMatchObject({ '替班人员（请假表）': '晚班替班', '值班人员（实际）程序修改': '晚班替班' });
+  });
+
+  it('keeps legacy requests without source schedule IDs on their existing actual-only write path', async () => {
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture();
+    Object.assign(verifiedApproval.requests[0], {
+      impactedScheduleRecordIds: [],
+      startAt: '2026-09-01T09:00',
+      endAt: '2026-09-01T18:00',
+    });
+    row.fields['请假人员（请假表）'] = '申请人';
+    await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).resolves.toEqual({ nonDutyRecords: 0, scheduleRecords: 1 });
+    expect(write.mock.calls[0][1].records[0].fields).toEqual({ '值班人员（实际）程序修改': '原计划人员' });
+  });
+
+  it('retains planned teammates when the actual column is uninitialized', async () => {
+    const { service, row, scope } = createMovementFixture();
+    Reflect.deleteProperty(row.fields, '值班人员（实际）程序修改');
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+    expect(row.fields['值班人员（实际）程序修改']).toBe('原计划人员');
+  });
+
+  it('keeps typed travel and approved substitute effective on the legacy roster without writing new columns', async () => {
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture([], 'tblLegacySchedule');
+    scope.request.isBusinessTravel = true;
+    Object.assign(verifiedApproval.requests[0], { isBusinessTravel: true, substituteStaff: ['替班人'] });
+    await service.syncApprovedLeaveScheduleSnapshot(
+      [{ shiftKey: 'night', scheduleRecordIds: [row.record_id], substituteName: '替班人' }], scope,
+    );
+    expect(write.mock.calls[0][1].records[0].fields).toEqual({ '值班人员（实际）程序修改': '手工值班人 替班人' });
+  });
 });
+
+function createMovementFixture(
+  extra: Array<{ record_id: string; fields: Record<string, unknown> }> = [],
+  scheduleTableId = 'tblRV9KeWFh9xCkm',
+) {
+  const row = {
+    record_id: 'recSchedule001',
+    fields: {
+      排班日期: '2026-09-01',
+      班次: '长白班',
+      '人员（文本）': '申请人 原计划人员',
+      '请假人员（请假表）': '其他请假人',
+      '替班人员（请假表）': '手工替班人',
+      '差旅人员': '其他差旅人',
+      '值班人员（实际）程序修改': '申请人 手工值班人',
+    },
+  };
+  const other = rawRow('recOther001', '2026-09-01', '夜班');
+  const rows = [row, other, ...extra];
+  const scope = {
+    applicantName: '申请人', startAt: '2026-08-31T21:30:00+08:00', endAt: '2026-09-01T18:00:00+08:00',
+    request: { recordId: 'recLeave001', scheduleRecordIds: [row.record_id], isBusinessTravel: false, revision: 0, previousAssignments: [] as Array<{ scheduleRecordIds: string[]; substituteName: string }> },
+  };
+  const verifiedApproval: approvalSource.LeaveApprovalSnapshot = { verified: true, requests: [{
+    recordId: scope.request.recordId, platformManaged: true,
+    impactedScheduleRecordIds: [row.record_id], leaveStaff: [scope.applicantName], substituteStaff: [],
+    building: '', team: '', shift: '', startAt: scope.startAt, endAt: scope.endAt,
+  }] };
+  jest.spyOn(approvalSource, 'refreshVerifiedLeaveApprovalSnapshot').mockResolvedValue(verifiedApproval);
+  jest.spyOn(bitableRead, 'getTenantAccessToken').mockResolvedValue('fixture-token');
+  jest.spyOn(bitableRead, 'invalidateBitableRecordCache').mockImplementation(() => undefined);
+  const read = jest.spyOn(bitableRead, 'fetchBitableRecordsByIds').mockImplementation(async (_http, source, ids) =>
+    source.tableId === scheduleTableId ? structuredClone(rows.filter((record) => ids.includes(record.record_id))) : []);
+  const write = jest.fn(async (_url: string, body: { records: Array<{ record_id: string; fields: Record<string, unknown> }> }) => {
+    for (const update of body.records) Object.assign(rows.find((item) => item.record_id === update.record_id)!.fields, update.fields);
+    return { data: { code: 0 } };
+  });
+  const service = Object.assign(createService(), {
+    SCHEDULE_APP_TOKEN: 'app_fixture', SCHEDULE_TABLE_ID: scheduleTableId,
+    NON_DUTY_APP_TOKEN: 'app_fixture', NON_DUTY_TABLE_ID: 'tbl_fixture',
+    httpService: { axiosRef: { post: write } },
+  }) as BitableSyncService;
+  return { service, row, other, read, write, scope, verifiedApproval };
+}
 
 function rawRow(id: string, date: string, shift: string) {
   return { record_id: id, fields: {

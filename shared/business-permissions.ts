@@ -1,13 +1,14 @@
 import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal, type BuildingAdminBuilding } from './access-control.interface';
 import { normalizeProfessionalScope, PROFESSIONAL_SPECIALTIES, type ProfessionalSpecialty } from './professional-access';
 import { roleBuildingOptions, validBuildingScope } from './building-access';
-import { effectivePagePaths, PAGE_ACCESS_ROLES, RETIRED_EXHAUST_VALVE_PAGE, validPagePaths } from './page-access';
+import { CROSS_INSPECTION_PAGE, effectivePagePaths, PAGE_ACCESS_ROLES, RETIRED_EXHAUST_VALVE_PAGE, validPagePaths } from './page-access';
+import { isSiteMemberSessionAccountId, SITE_MEMBER_BACKUP_ACCOUNT_ID } from './site-member-backup';
 import type { AuthorizationBasePolicy, AuthorizationOverrides, EffectiveAuthorization } from './authorization-profile';
 import { PERMISSION_ROUTE_CLASSIFICATIONS } from './permission-route-classification';
 
 export const BUSINESS_ACTION_LABELS = {
   read: '查看', create: '新增', update: '修改', delete: '删除', approve: '审批',
-  order: '下单', receive: '收货', confirm: '确认', export: '导出/下载', refresh: '刷新数据', notify:'手动通知',
+  order: '下单', receive: '收货', borrow: '借调', confirm: '确认', export: '导出/下载', refresh: '刷新数据', notify:'手动通知',
 } as const;
 export type BusinessAction = keyof typeof BUSINESS_ACTION_LABELS;
 const reading = ['read', 'export', 'refresh'] as const;
@@ -28,7 +29,7 @@ export const BUSINESS_PERMISSION_CATALOG = [
   { id: 'patrol', label: '巡检管理', page: '/equipment-patrol-dashboard', scoped: true, actions: reading },
   { id: 'exhaust_valves', label: '排气阀定位', page: '/exhaust-valve-map', scoped: true, actions: reading },
   { id: 'purchase', label: '采购管理', page: '/purchase-inventory-management', scoped: true, actions: [...editing, 'approve', 'order', 'receive','notify'] },
-  { id: 'inventory', label: '库存与出入库', page: '/inventory-management', scoped: true, actions: [...editing, 'confirm','notify'] },
+  { id: 'inventory', label: '库存与出入库', page: '/inventory-management', scoped: true, actions: [...editing, 'borrow', 'confirm','notify'] },
   { id: 'stocktake', label: '库存盘点', page: '/inventory-management', scoped: true, actions: [...editing, 'confirm'] },
   { id: 'tools', label: '运维工具', page: '/operations-tools-management', scoped: true, actions: reading },
   { id: 'contracts', label: '合同管理', page: '/contract-management', scoped: true, actions: [...editing, 'confirm','notify'] },
@@ -216,6 +217,22 @@ function evaluateBusinessPermission(principal:PolicyPrincipal, target:BusinessPe
   const definition = BUSINESS_PERMISSION_CATALOG.find(item => item.id === target.module);
   if (!definition || !(definition.actions as readonly string[]).includes(target.action) ||
     (!validated && principal.personalRules !== undefined && !validPersonalRules(principal.personalRules))) return { allowed: false, source: 'none' };
+  if (target.module === 'inventory' && target.action === 'borrow') {
+    const profile = principal.effectiveAuthorization;
+    if (profile && !validated && !validEffectiveAuthorization(profile,principal.role==='admin')) return {allowed:false,source:'none'};
+    const rules = profile ? [...profile.overrides.rules, ...profile.baseline.rules, ...(profile.baseline.grantSnapshots || []).flatMap(g =>
+      [...g.baseline.rules, ...g.overrides.rules, ...(g.overrideLayers || []).flatMap(layer=>layer.rules)])] : principal.personalRules || [];
+    const borrowRules = rules.filter(r => r.module === 'inventory' && r.actions.includes('borrow'));
+    // Re-use the prior create decision at points without a separately configured borrow rule.
+    const bs = normalizedBusinessBuildings(target.building), ss = validTargetSpecialties(target.specialty);
+    if (borrowRules.length && bs.length && ss.length && bs.length * ss.length > 1) {
+      const results = bs.flatMap(building=>ss.map(specialty=>evaluateBusinessPermission(principal,{...target,building,specialty},true)));
+      return results.find(r=>!r.allowed) || results[0];
+    }
+    if (!borrowRules.some(rule=>ruleMatches(rule,target) || denyCouldMatch(rule,target))) {
+      target = { ...target, action:'create' };
+    }
+  }
   if (principal.effectiveAuthorization) return decideAuthorizationProfile(principal, target,validated);
   const rules = principal.personalRules || [];
   const matching = rules.filter(rule => ruleMatches(rule, target));
@@ -327,9 +344,17 @@ export function businessModulesForPage(path: string): BusinessModule[] {
   const first = businessModuleForPage(path);
   return first ? BUSINESS_PERMISSION_CATALOG.filter(item => item.page === businessModuleDefinition(first).page).map(item => item.id) : [];
 }
+export function hasPersonalCrossInspectionPage(principal: AccessPrincipal): boolean {
+  const denied = principal.effectiveAuthorization?.overrides?.denyPages;
+  return principal.role === 'site_member' && !principal.requiresPasswordChange &&
+    isSiteMemberSessionAccountId(principal.accountId) && principal.accountId !== SITE_MEMBER_BACKUP_ACCOUNT_ID &&
+    !(Array.isArray(denied) && denied.includes(CROSS_INSPECTION_PAGE));
+}
 export function personalPermissionPagePaths(principal: AccessPrincipal, inherited: readonly string[]): string[] {
   const profile=principal.effectiveAuthorization;
   const decide=createBusinessPermissionEvaluator(principal);
+  const personalMember = hasPersonalCrossInspectionPage(principal);
+  const inheritedPages = principal.role === 'site_member' ? inherited.filter(page => page !== CROSS_INSPECTION_PAGE) : inherited;
   if (profile) {
     if (!validEffectiveAuthorization(profile,principal.role==='admin')) return [];
     if(principal.role==='admin')return effectivePagePaths('admin');
@@ -338,13 +363,18 @@ export function personalPermissionPagePaths(principal: AccessPrincipal, inherite
       const modules=BUSINESS_PERMISSION_CATALOG.filter(item=>item.page===page);
       if(modules.some(item=>hasPermissionSomewhere(decide,{module:item.id,action:'read'})))result.add(page);else result.delete(page);
     }
+    if (principal.role === 'site_member') {
+      if (personalMember) result.add(CROSS_INSPECTION_PAGE);
+      else result.delete(CROSS_INSPECTION_PAGE);
+    }
     for(const page of profile.overrides.denyPages)result.delete(page);
     result.delete('/system-configuration');
     result.delete(RETIRED_EXHAUST_VALVE_PAGE);
     return [...result];
   }
-  if (!principal.personalRules?.length) return inherited.filter(page => page !== RETIRED_EXHAUST_VALVE_PAGE);
-  const result = new Set(inherited);
+  const result = new Set(inheritedPages);
+  if (personalMember) result.add(CROSS_INSPECTION_PAGE);
+  if (!principal.personalRules?.length) return [...result].filter(page => page !== RETIRED_EXHAUST_VALVE_PAGE);
   for (const page of new Set(BUSINESS_PERMISSION_CATALOG.map(item => item.page))) {
     const definitions = BUSINESS_PERMISSION_CATALOG.filter(item => item.page === page);
     if (!definitions.some(item => principal.personalRules!.some(rule => rule.module === item.id && rule.actions.includes('read')))) continue;

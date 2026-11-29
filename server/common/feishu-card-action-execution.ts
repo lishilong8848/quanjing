@@ -1,13 +1,19 @@
 import { HttpException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 
-const DEADLINE_MS = 2_500;
+export const CARD_ACTION_RESPONSE_BUDGET_MS = 950;
 export const CARD_ACTION_PROCESSING_RESPONSE = {
   toast: {
     type: 'warning' as const,
     content: '处理时间较长，请勿重复点击，稍后查看卡片状态',
   },
 };
+
+export function deferFeishuCardWork(task: () => Promise<unknown>, reportFailure: (error: unknown) => void): void {
+  setImmediate(() => {
+    void Promise.resolve().then(task).catch(reportFailure);
+  });
+}
 
 export class FeishuCardActionDeadlineError extends ServiceUnavailableException {
   constructor() {
@@ -26,6 +32,7 @@ export interface FeishuCardActionTiming {
 }
 
 export interface FeishuCardActionExecutionOptions<T> {
+  receivedAt?: number;
   /** Receives no payload; callers may log only their fixed business/action labels. */
   onTiming?: (timing: FeishuCardActionTiming) => void;
   /** A late error must not turn into a second business attempt. */
@@ -42,7 +49,7 @@ export class FeishuCardActionExecution<T> {
   ) {}
 
   async run(identity: object, execute: () => Promise<T>, options: FeishuCardActionExecutionOptions<T> = {}): Promise<T> {
-    const waitingAt = performance.now();
+    const waitingAt = options.receivedAt ?? performance.now();
     const key = fingerprint(identity);
     let entry = this.pending.get(key);
     if (!entry) {
@@ -93,7 +100,7 @@ export class FeishuCardActionExecution<T> {
             entry!.timedOut = true;
             try { options.onTiming?.({ outcome: 'timed_out', elapsedMs: Math.round(performance.now() - waitingAt) }); } catch { /* Diagnostics only. */ }
             reject(new FeishuCardActionDeadlineError());
-          }, DEADLINE_MS);
+          }, Math.max(0, CARD_ACTION_RESPONSE_BUDGET_MS - (performance.now() - waitingAt)));
         }),
       ]);
     } finally {

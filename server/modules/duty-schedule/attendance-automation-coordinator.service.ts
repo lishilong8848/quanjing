@@ -54,6 +54,7 @@ import { AttendanceDailySummaryStore } from './attendance-daily-summary.store';
 import { DailyOperationsPatrolService } from './daily-operations-patrol.service';
 import { buildAttendanceMorningBrief } from './attendance-morning-brief.card';
 import { TrainingDashboardService } from '../bitable-sync/training-dashboard.service';
+import { MonthlyOperationsAssessmentService } from '../bitable-sync/monthly-operations-assessment.service';
 import { TodayOperationsAlarmService } from '../bitable-sync/today-operations-alarm.service';
 import {
   excludesApprovedLeave,
@@ -237,6 +238,7 @@ export class AttendanceAutomationCoordinatorService {
     private readonly trainingDashboardService?: TrainingDashboardService,
     @Optional()
     private readonly alarmService?: TodayOperationsAlarmService,
+    private readonly monthlyAssessment?: MonthlyOperationsAssessmentService,
   ) {}
 
   run(run: AttendanceAutomationRun): Promise<unknown> {
@@ -1283,9 +1285,9 @@ export class AttendanceAutomationCoordinatorService {
             }),
           )
         : { recordIds: [], followUpCardId: undefined };
-    const trainingParticipation =
+    const [trainingParticipation, alarmDashboard, monthEndProgress] = await Promise.all([
       Number(run.date.slice(8, 10)) >= 25
-        ? await this.trainingDashboardService
+        ? this.trainingDashboardService
             ?.getMonthlyPatrolParticipation(run.date.slice(0, 7))
             .catch((error) => {
               this.logger.warn(
@@ -1293,8 +1295,10 @@ export class AttendanceAutomationCoordinatorService {
               );
               return undefined;
             })
-        : undefined;
-    const alarmDashboard = await this.readMorningAlarmDashboard(archiveDate);
+        : undefined,
+      this.readMorningAlarmDashboard(archiveDate),
+      this.readMonthEndProgress(run.date),
+    ]);
     const alarmDetailsUrl = new URL(buildAttendancePageUrl('/alarm-tag-anomalies'));
     alarmDetailsUrl.searchParams.set('date', archiveDate);
     const card = buildAttendanceMorningBrief({
@@ -1306,6 +1310,7 @@ export class AttendanceAutomationCoordinatorService {
       dashboardUrl: buildAttendancePageUrl('/today-operations-panorama'),
       patrol,
       trainingParticipation,
+      monthEndProgress,
       archiveRecordCount: summary.archiveRecordCount,
       followUpCardId: followUp.followUpCardId,
       alarmTagAnomalies: alarmDashboard?.sourceStatus === 'fresh' ? {
@@ -1328,6 +1333,17 @@ export class AttendanceAutomationCoordinatorService {
       `09:30 考勤与巡视简报群发完成：date=${run.date}, archiveDate=${archiveDate}, deliveries=1`,
     );
     return { reportDate: run.date, archiveDate, sent: 1 };
+  }
+
+  private async readMonthEndProgress(reportDate: string) {
+    if (Number(reportDate.slice(8)) < 25) return undefined;
+    try {
+      if (!this.monthlyAssessment) throw new Error('月度考核数据源未配置');
+      return await this.monthlyAssessment.getMonthEndProgress(reportDate);
+    } catch {
+      this.logger.warn(`月末排查与演练进度读取失败：date=${reportDate}`);
+      return { risk: ['读取失败，待核对'], drill: ['读取失败，待核对'] };
+    }
   }
 
   private async readMorningAlarmDashboard(date: string) {

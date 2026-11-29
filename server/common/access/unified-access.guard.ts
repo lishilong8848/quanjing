@@ -8,13 +8,15 @@ import {
 } from '@nestjs/common';
 import { effectivePagePaths, pageApiBinding } from '../../../shared/page-access';
 import { isSiteMemberSessionAccountId, SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../../shared/site-member-backup';
-import { businessModuleDefinition, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
+import { businessModuleDefinition, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
 import { classifyBusinessRequest } from '../../../shared/business-request-permission';
+import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
-import type {
-  AccessPrincipal,
-  AccessRole,
+import {
+  BUILDING_ADMIN_BUILDINGS,
+  type AccessPrincipal,
+  type AccessRole,
 } from '@shared/access-control.interface';
 import {
   AdminOnlyMetadataKey,
@@ -110,6 +112,8 @@ const INVENTORY_ADMIN_EXACT_REQUESTS = new Set([
   'GET /api/inventory-management/stocktake/people',
   'GET /api/inventory-management/stocktake/overview',
   'GET /api/inventory-management/stocktake/sheet',
+  'GET /api/inventory-management/stocktake/photo',
+  'POST /api/inventory-management/stocktake/photo',
   'GET /api/inventory-management/stocktake/export',
   'GET /api/inventory-management/stocktake/sync-status',
   'GET /api/inventory-management/stocktake/bulk-status',
@@ -131,6 +135,7 @@ const INVENTORY_ADMIN_EXACT_REQUESTS = new Set([
   'GET /api/purchase-inventory/applicant-search',
   'POST /api/inventory-management/storage-locations',
   'POST /api/inventory-management/movements',
+  'POST /api/inventory-management/borrows',
   'POST /api/inventory-management/inbound-photos',
   'POST /api/inventory-management/movements/deletions',
   'POST /api/inventory-management/ledger-deletions',
@@ -248,9 +253,21 @@ export class UnifiedAccessGuard implements CanActivate {
 
     if (path.startsWith('/api/access/configuration')) return principal.role === 'admin' && !principal.impersonation;
 
-    const classification = classifyBusinessRequest(path, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
+    const permissionPath = request.method === 'GET' && request.query?.type === 'borrow' ? path + '?type=borrow' : path;
+    const classification = classifyBusinessRequest(permissionPath, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
     const business = classification.permission;
     if (business) principal.permissionContext = business;
+    if (principal.role === 'site_member' && classification.route?.protection === 'cross-issue-member-building-scope') {
+      if (!renewed || !hasPersonalCrossInspectionPage(principal) ||
+        this.hasHandlerMetadata(AdminOnlyMetadataKey, context) || hasPageReadSideEffect(request)) return false;
+      const profile = principal.effectiveAuthorization;
+      if (profile && !validEffectiveAuthorization(profile)) return false;
+      if (business?.action === 'read') return true;
+      // A building-specific denial is checked against the actual old and proposed rows by the service.
+      const decide = createBusinessPermissionEvaluator(principal);
+      return BUILDING_ADMIN_BUILDINGS.some(building => PROFESSIONAL_SPECIALTIES.some(specialty =>
+        decide({ module: 'risk', action: 'update', building, specialty }).source !== 'deny'));
+    }
     const scopedBusiness = isProfessionalBusinessPrincipal(principal);
     if (business) {
       if (!principal.effectiveAuthorization && scopedBusiness) {
@@ -264,7 +281,7 @@ export class UnifiedAccessGuard implements CanActivate {
     if (isAuthorizedCampusOperationsScreenshotRequest(request, path, now)) return true;
 
     if (!principal.effectiveAuthorization && request.method === 'GET' && path === '/api/inventory-management/applicant-search') {
-      return hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'create' });
+      return hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: request.query?.type === 'borrow' ? 'borrow' : 'create' });
     }
 
     if (principal.effectiveAuthorization && principal.role !== 'admin') {
@@ -853,6 +870,8 @@ function canInventoryAdministratorAccess(
   const normalizedMethod = String(method || '').toUpperCase();
   return (
     INVENTORY_ADMIN_EXACT_REQUESTS.has(`${normalizedMethod} ${path}`) ||
+    ((normalizedMethod === 'GET' || normalizedMethod === 'POST') &&
+      /^\/api\/inventory-management\/borrows\/rec[A-Za-z0-9_-]{1,125}\/return$/.test(path)) ||
     (normalizedMethod === 'POST' &&
       INVENTORY_ADMIN_OUTBOUND_CONFIRM_PATH.test(path)) ||
     (normalizedMethod === 'GET' &&

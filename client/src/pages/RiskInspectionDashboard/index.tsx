@@ -16,6 +16,7 @@ import {
   ChevronRight,
   ClipboardList,
   ClipboardCheck,
+  ClipboardPenLine,
   Clock3,
   LayoutDashboard,
   LoaderCircle,
@@ -23,6 +24,7 @@ import {
   ShieldCheck,
   Shuffle,
 } from 'lucide-react';
+import { toast } from 'sonner';
 import {
   Cell,
   Pie,
@@ -77,6 +79,7 @@ import {
   type RiskDashboardFilters,
 } from './model';
 import { CrossInspectionView } from './CrossInspectionView';
+import { CrossIssueEditorDialog } from './CrossIssueEditorDialog';
 import { AliMonthlyQualityView } from './AliMonthlyQualityView';
 import {
   CrossIssueListDialog,
@@ -96,6 +99,7 @@ import {
 import {
   createAliIssueDetail,
   createCrossIssueDetail,
+  type CrossIssueEditTarget,
   type RiskDetailPayload,
 } from './detail-model';
 import { RiskDetailDialog } from './RiskDetailDialog';
@@ -115,6 +119,7 @@ type LoadStatus = 'idle' | 'loading' | 'ready' | 'error';
 
 interface RiskInspectionDashboardProps {
   standaloneQuality?: boolean;
+  standaloneCrossInspection?: boolean;
 }
 
 const METRICS = [
@@ -966,13 +971,14 @@ function formatSourceTime(data: {
 
 export default function RiskInspectionDashboard({
   standaloneQuality = false,
+  standaloneCrossInspection = false,
 }: RiskInspectionDashboardProps) {
   const access = useAccess();
   const canRefreshRisk = canUsePageAction(access, 'risk', 'refresh', true);
   const canRefreshQuality = canUsePageAction(access, 'quality', 'refresh', true);
   const { scale, viewportWidth, viewportHeight } = useFixedStage();
   const [activeView, setActiveView] = useState<DashboardView>(
-    standaloneQuality ? 'monthly-quality' : 'inspection',
+    standaloneQuality ? 'monthly-quality' : standaloneCrossInspection ? 'cross-inspection' : 'inspection',
   );
   const [filters, setFilters] =
     useState<RiskDashboardFilters>(DEFAULT_RISK_FILTERS);
@@ -996,6 +1002,9 @@ export default function RiskInspectionDashboard({
   const [qualityMonth, setQualityMonth] = useState('');
   const [qualityItem, setQualityItem] = useState('all');
   const [detail, setDetail] = useState<RiskDetailPayload | null>(null);
+  const [crossEditor, setCrossEditor] = useState<CrossIssueEditTarget | 'create' | null>(null);
+  const crossIssueToEdit = detail?.crossIssueToEdit;
+  const crossReadRevision = useRef(0);
   const [metricListKey, setMetricListKey] = useState<AliMetricListKey | null>(
     null,
   );
@@ -1048,20 +1057,23 @@ export default function RiskInspectionDashboard({
 
   const loadCross = useCallback(
     async (options: { refresh?: boolean } = {}) => {
-      setCrossStatus((current) => (crossData ? current : 'loading'));
+      const revision = ++crossReadRevision.current;
+      setCrossStatus((current) => (current === 'ready' ? current : 'loading'));
       setCrossError('');
       try {
         const nextData = await getRiskInspectionCrossDashboard({
           refresh: options.refresh && canRefreshRisk,
         });
+        if (revision !== crossReadRevision.current) return;
         setCrossData(nextData);
         setCrossStatus('ready');
       } catch {
+        if (revision !== crossReadRevision.current) return;
         setCrossError('无法读取交叉互查互纠多维表，请检查网络或飞书应用权限。');
-        setCrossStatus(crossData ? 'ready' : 'error');
+        setCrossStatus((current) => (current === 'ready' ? current : 'error'));
       }
     },
-    [crossData, canRefreshRisk],
+    [canRefreshRisk],
   );
 
   const loadQuality = useCallback(
@@ -1109,10 +1121,10 @@ export default function RiskInspectionDashboard({
   );
 
   useEffect(() => {
-    if (!standaloneQuality && aliStatus === 'idle') {
+    if (!standaloneQuality && !standaloneCrossInspection && aliStatus === 'idle') {
       void loadAli();
     }
-  }, [aliStatus, loadAli, standaloneQuality]);
+  }, [aliStatus, loadAli, standaloneCrossInspection, standaloneQuality]);
 
   useEffect(() => {
     if (isCrossInspection && crossStatus === 'idle') {
@@ -1174,6 +1186,9 @@ export default function RiskInspectionDashboard({
     : isCrossInspection
       ? crossError
       : aliError;
+  const crossSourceWarning = isCrossInspection && crossData
+    ? crossError || crossData.warnings.join(' · ')
+    : '';
   const activeMetricDefinition = METRICS.find(
     ({ key }) => key === metricListKey,
   );
@@ -1184,7 +1199,7 @@ export default function RiskInspectionDashboard({
   return (
     <main
       className="risk-inspection-dashboard"
-      aria-label={standaloneQuality ? '质量评估看板' : '风险排查看板'}
+      aria-label={standaloneQuality ? '质量评估看板' : standaloneCrossInspection ? '现场交叉互查互纠' : '风险排查看板'}
     >
       <div
         className="risk-inspection-frame"
@@ -1240,7 +1255,7 @@ export default function RiskInspectionDashboard({
               </div>
             </div>
 
-            {!standaloneQuality ? (
+            {!standaloneQuality && !standaloneCrossInspection ? (
               <div
                 className="risk-view-switch"
                 role="tablist"
@@ -1278,6 +1293,12 @@ export default function RiskInspectionDashboard({
                 className="risk-dashboard-filters"
                 aria-label="交叉互查全局操作"
               >
+                {crossData?.canManageIssues && (
+                  <Button type="button" className="risk-cross-register-button" onClick={() => setCrossEditor('create')}>
+                    <ClipboardPenLine aria-hidden="true" />
+                    问题登记
+                  </Button>
+                )}
                 <Button
                   type="button"
                   variant="outline"
@@ -1463,11 +1484,13 @@ export default function RiskInspectionDashboard({
               {isCrossInspection
                 ? CROSS_METRIC_DEFINITIONS.map(
                     ({ key, label, icon: Icon, tone }) => {
-                      const rawValue = crossData?.summary[key] || 0;
+                      const rawValue = crossData?.summary[key] ?? null;
                       const value =
-                        key === 'closureRate'
-                          ? `${rawValue.toFixed(1).replace(/\.0$/u, '')}%`
-                          : rawValue.toLocaleString();
+                        rawValue === null
+                          ? '—'
+                          : key === 'closureRate'
+                            ? `${rawValue.toFixed(1).replace(/\.0$/u, '')}%`
+                            : rawValue.toLocaleString();
                       const openDetail = () => {
                         setCrossIssueListSelection(null);
                         setCrossMetricListKey(key);
@@ -1715,7 +1738,7 @@ export default function RiskInspectionDashboard({
 
           <div
             className={`risk-dashboard-footer${
-              activeData?.sourceStatus === 'stale' ? ' risk-source-warning' : ''
+              activeData?.sourceStatus === 'stale' || crossSourceWarning ? ' risk-source-warning' : ''
             }`}
             aria-live="polite"
           >
@@ -1726,13 +1749,13 @@ export default function RiskInspectionDashboard({
                   ? '缓存数据 · '
                   : '飞书数据 · '}
                 更新于 {formatSourceTime(activeData)} ·
-                {isMonthlyQuality && qualityRefreshing
+                {crossSourceWarning || (isMonthlyQuality && qualityRefreshing
                   ? '正在同步最新数据'
                   : isMonthlyQuality && qualityError
                     ? qualityError
                     : activeData.sourceStatus === 'stale'
                       ? activeData.warnings[0]
-                      : '筛选同步影响图表与问题清单'}
+                      : '筛选同步影响图表与问题清单')}
               </>
             ) : (
               activeError || '正在连接飞书多维表'
@@ -1764,7 +1787,24 @@ export default function RiskInspectionDashboard({
         }}
         onOpenIssue={(issue) => setDetail(createCrossIssueDetail(issue))}
       />
-      <RiskDetailDialog detail={detail} onClose={() => setDetail(null)} />
+      {crossEditor ? (
+        <CrossIssueEditorDialog
+          target={crossEditor === 'create' ? undefined : crossEditor}
+          onClose={() => setCrossEditor(null)}
+          onSaved={() => {
+            toast.success(crossEditor === 'create' ? '问题已登记' : '问题已更新');
+            setCrossEditor(null);
+            setDetail(null);
+            void loadCross();
+          }}
+        />
+      ) : (
+        <RiskDetailDialog
+          detail={detail}
+          onClose={() => setDetail(null)}
+          onEdit={crossIssueToEdit ? () => setCrossEditor(crossIssueToEdit) : undefined}
+        />
+      )}
     </main>
   );
 }

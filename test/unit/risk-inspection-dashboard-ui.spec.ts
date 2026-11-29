@@ -20,6 +20,7 @@ describe('risk inspection dashboard UI', () => {
     expect(appSource).toMatch(
       /path="\/risk-inspection-dashboard"[\s\S]{0,200}?key="risk-inspection-dashboard"/,
     );
+    expect(appSource).toMatch(/path=\{CROSS_INSPECTION_PAGE\}[\s\S]{0,180}?standaloneCrossInspection/);
     expect(appSource).toContain('path="/quality-assessment"');
     expect(appSource).toMatch(
       /path="\/quality-assessment"[\s\S]{0,200}?key="quality-assessment"/,
@@ -144,9 +145,9 @@ describe('risk inspection dashboard UI', () => {
       "type DashboardView = 'inspection' | 'cross-inspection' | 'monthly-quality'",
     );
     expect(pageSource).toContain('standaloneQuality = false');
-    expect(pageSource).toContain(
-      "standaloneQuality ? 'monthly-quality' : 'inspection'",
-    );
+    expect(pageSource).toContain("standaloneQuality ? 'monthly-quality' : standaloneCrossInspection ? 'cross-inspection' : 'inspection'");
+    expect(pageSource).toContain("!standaloneQuality && !standaloneCrossInspection && aliStatus === 'idle'");
+    expect(pageSource).toContain('{!standaloneQuality && !standaloneCrossInspection ? (');
     expect(pageSource).toContain('aria-label="切换风险排查看板"');
     expect(pageSource).toContain("setActiveView('inspection')");
     expect(pageSource).toContain("setActiveView('cross-inspection')");
@@ -269,8 +270,7 @@ describe('risk inspection dashboard UI', () => {
     expect(legacySource).toMatch(
       /data\.legacyIssues\s*\.filter\(\(issue\) =>\s*issue\.description\.includes\(query\.trim\(\)\)\)/s,
     );
-    expect(legacySource).toContain('暂无历史遗留未解决问题');
-    expect(legacySource).toContain('历史问题均已完成整改闭环');
+    expect(legacySource).toContain('暂无已核对的历史遗留未解决问题');
     expect(legacySource).toContain('未找到匹配的历史遗留问题');
     expect(legacySource).toContain('请尝试调整搜索关键词');
     expect(legacySource).not.toContain('当前筛选条件');

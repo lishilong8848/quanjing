@@ -13,6 +13,20 @@ function profile(rules: PersonalPermissionRule[], overrides: PersonalPermissionR
 }
 
 describe('business page action inputs', () => {
+  it('requires the borrowing grant at the source record independently of inbound and outbound creation', () => {
+    const E = { building: 'E楼', specialty: '电气' };
+    const user = profile([rule('inventory', ['read', 'borrow'], { buildings: ['E楼'], specialties: ['电气'] })]);
+    expect(canUseInventoryAction(user, 'borrow')).toBe(true);
+    expect(canUseInventoryAction(user, 'borrow', E)).toBe(true);
+    expect(canUseInventoryAction(user, 'create', E)).toBe(false);
+    expect(canUseInventoryAction(user, 'borrow', { ...E, building: 'D楼' })).toBe(false);
+    expect(canUseInventoryAction(user, 'borrow', { ...E, specialty: '暖通' })).toBe(false);
+    const existing = rule('inventory', ['read', 'create']);
+    expect(canUseInventoryAction(profile([existing]), 'borrow', E)).toBe(true);
+    const denied = profile([existing], [rule('inventory', ['borrow'], { effect: 'deny' })]);
+    expect(canUseInventoryAction(denied, 'borrow', E)).toBe(false);
+    expect(canUseInventoryAction(denied, 'create', E)).toBe(true);
+  });
   it('preserves the existing legacy gate when no profile exists', () => {
     const old: AccessPrincipal = { role: 'editor', purchaseBuilding: null };
     expect(canUsePageAction(old, 'construction', 'create', false)).toBe(false);

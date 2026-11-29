@@ -80,6 +80,7 @@ function pageLoader(
     setScreenshotSectionState: jest.fn(),
     setLoading: jest.fn(),
     setSchedules: jest.fn(),
+    setFirstScheduleReadScope: jest.fn(),
     scheduleLoadSeqRef: { current: 0 },
     monthlyScheduleCache: scope.cache,
     monthlyScheduleReadInFlight: scope.inFlight,
@@ -96,9 +97,12 @@ function pageLoader(
   const start = pageSource.indexOf('  const loadSchedules = useCallback(');
   const end = pageSource.indexOf('  const loadSchedulesRef =', start);
   const invalidateStart = pageSource.indexOf('  const invalidateScheduleLoads =', end);
-  const invalidateEnd = pageSource.indexOf('  const revalidateLocalScheduleSnapshot =', invalidateStart);
-  const windowStart = pageSource.indexOf('function getScheduleWindowMonths(');
-  const windowEnd = pageSource.indexOf('\nfunction ', windowStart + 1);
+  const invalidateEnd = pageSource.indexOf('  const expireRollingLongWhiteScheduleCache =', invalidateStart);
+  const windowStart = pageSource.indexOf('function getScheduleMonthKey(');
+  const windowEnd = pageSource.indexOf(
+    '\nfunction ',
+    pageSource.indexOf('function getScheduleWindowMonths(') + 1,
+  );
   expect(start).toBeGreaterThan(-1);
   expect(end).toBeGreaterThan(start);
   expect(invalidateStart).toBeGreaterThan(end);
@@ -124,6 +128,7 @@ function pageLoader(
   ).outputText;
   const load = runInNewContext(compiled, context) as (options?: {
     additionalDateKeys?: string[];
+    refreshDateKeys?: readonly string[];
     preserveExistingOnError?: boolean;
     signal?: AbortSignal;
   }) => Promise<boolean>;
@@ -140,9 +145,12 @@ function pageLoader(
     useState: (initial: () => unknown) => [initial()],
   }) as MonthlyScheduleResponse['schedules'];
   const invalidate = runInNewContext(
-    `${pageSource.slice(invalidateStart, invalidateEnd)}\ninvalidateScheduleLoads;`,
+    transpileModule(
+      `${windowSource}\n${pageSource.slice(invalidateStart, invalidateEnd)}\ninvalidateScheduleLoads;`,
+      { compilerOptions: { module: ModuleKind.CommonJS, target: ScriptTarget.ES2022 } },
+    ).outputText,
     context,
-  ) as (discardInFlight?: boolean) => void;
+  ) as (refreshDateKeys?: readonly string[]) => void;
   return { context, load, read, scope, readInitialSchedules, invalidate };
 }
 
@@ -283,6 +291,54 @@ describe('fixed three-month schedule coverage', () => {
     expect(read).toHaveBeenCalledTimes(4);
   });
 
+  it('renews only the rolling month rows and retains an already loaded historical selection', async () => {
+    const { context, load, read, scope } = pageLoader();
+    context.selectedDate = new Date(2025, 0, 15);
+    await expect(load()).resolves.toBe(true);
+    const historic = scope.cache.get('2025-1')!;
+    historic.fetchedAt = 1;
+    read.mockClear();
+
+    await expect(load({
+      preserveExistingOnError: true,
+      refreshDateKeys: getAdjacentScheduleMonthDateKeys(context.businessDateKey),
+    })).resolves.toBe(true);
+
+    expectRequestedMonths(read.mock.calls, [[2026, 9], [2026, 10], [2026, 11]]);
+    expect(scope.cache.get('2025-1')).toBe(historic);
+  });
+
+  it('keeps all usable cached months and retries the revision after one rolling month read fails', async () => {
+    let temporarilyUnavailable = false;
+    const { context, load, read, scope } = pageLoader(
+      '2026-10-15',
+      (_year, month) => month === 9 && temporarilyUnavailable
+        ? Promise.reject(new Error('synthetic September read failure'))
+        : undefined,
+    );
+    context.selectedDate = new Date(2025, 0, 15);
+    await expect(load()).resolves.toBe(true);
+    const previous = [...scope.cache];
+    const options = {
+      preserveExistingOnError: true,
+      refreshDateKeys: getAdjacentScheduleMonthDateKeys(context.businessDateKey),
+    };
+    temporarilyUnavailable = true;
+    read.mockClear();
+    context.setSchedules.mockClear();
+
+    await expect(load(options)).resolves.toBe(false);
+    expectRequestedMonths(read.mock.calls, [[2026, 9], [2026, 10], [2026, 11]]);
+    expect(context.setSchedules).not.toHaveBeenCalled();
+    for (const [month, cached] of previous) {
+      expect(scope.cache.get(month)).toBe(cached);
+    }
+
+    temporarilyUnavailable = false;
+    await expect(load(options)).resolves.toBe(true);
+    expect(context.setSchedules).toHaveBeenCalledTimes(1);
+  });
+
   it.each<[Date, number[][]]>([
     [
       new Date(2025, 0, 1),
@@ -365,12 +421,29 @@ describe('fixed three-month schedule coverage', () => {
     await flushReadyReads();
     expect(context.setSchedules).toHaveBeenLastCalledWith(october.schedules);
     expect(context.setLoading).toHaveBeenLastCalledWith(false);
+    expect(context.setFirstScheduleReadScope).toHaveBeenCalledWith(scope);
     expect(context.setScreenshotSectionState).toHaveBeenLastCalledWith('schedules', 'loading');
     expect(finished).not.toHaveBeenCalled();
     release();
     await pending;
     expect(finished).toHaveBeenCalledWith(true);
     expect(context.setScreenshotSectionState).toHaveBeenLastCalledWith('schedules', 'ready');
+  });
+
+  it('releases secondary reads when the selected month fails even while adjacent reads continue', async () => {
+    let releaseAdjacent!: () => void;
+    const slow = new Promise<void>((resolve) => { releaseAdjacent = resolve; });
+    const { context, load, scope } = pageLoader('2026-10-15', (_year, month) =>
+      month === 10 ? Promise.reject(new Error('synthetic selected month failure')) : slow,
+    );
+    const settled = jest.fn();
+    const pending = load().then(settled);
+    await flushReadyReads();
+    expect(context.setFirstScheduleReadScope).toHaveBeenCalledWith(scope);
+    expect(settled).not.toHaveBeenCalled();
+    releaseAdjacent();
+    await pending;
+    expect(settled).toHaveBeenCalledWith(false);
   });
 
   it.each(['screenshot', 'snapshot recovery'] as const)(
@@ -455,17 +528,18 @@ describe('fixed three-month schedule coverage', () => {
     expect(read).toHaveBeenCalledTimes(3);
   });
 
-  it('joins still-pending same-scope reads on reentry while a real refresh rejects obsolete results', async () => {
+  it('restarts rolling in-flight reads while preserving a shared historical read', async () => {
     let release!: () => void;
     const slow = new Promise<void>((resolve) => { release = resolve; });
     const { context, load, read, invalidate } = pageLoader('2026-10-15', slow);
+    context.selectedDate = new Date(2025, 0, 15);
     const previous = load();
-    invalidate(false);
-    const reopened = load();
-    expect(read).toHaveBeenCalledTimes(3);
     invalidate();
+    const reopened = load();
+    expect(read).toHaveBeenCalledTimes(4);
+    invalidate(getAdjacentScheduleMonthDateKeys(context.businessDateKey));
     const authoritative = load();
-    expect(read).toHaveBeenCalledTimes(6);
+    expect(read).toHaveBeenCalledTimes(7);
     release();
     await expect(previous).resolves.toBe(false);
     await expect(reopened).resolves.toBe(false);

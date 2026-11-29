@@ -48,23 +48,150 @@ describe('two-level leave service flow', () => {
     expect(sync.getCachedLeaveRequestImpactSchedules).not.toHaveBeenCalled();
     expect((await store.getApplication(data().application.recordId))?.status).toBe('supervisor_pending');
   });
+  it('locally authorizes navigation before directory reads and preserves the original selections if reading fails', async () => {
+    const application = (await store.getApplication(data().application.recordId))!;
+    await store.patchApplication(application.recordId, { snapshot: { ...application.snapshot, candidateSets: [] } });
+    sync.getCachedActivePersonnelDirectory.mockRejectedValueOnce(new Error('synthetic source offline'));
+    const input = { ...viewInput(), stageKey: 'supervisor' as const, view: 'substitute_review' as const, shiftSelections: [data().selection] };
+    await expect(service.prepareApprovalCardNavigation({ ...input, messageId: 'om_wrong' })).rejects.toThrow('审批消息与已投递卡片不匹配');
+    const continueNavigation = await service.prepareApprovalCardNavigation(input);
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+    expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+    await continueNavigation();
+    const [messageId, card] = gateway.patchInteractiveCard.mock.calls[0];
+    expect(messageId).toBe(input.messageId);
+    expect(JSON.stringify(card)).toContain('本次已选人员已保留');
+    const retry = card.body.elements.find((element: any) => element.text?.content === '重试');
+    const parsed = parseLeaveLongConnectionCardAction({ event_type: 'card.action.trigger', operator: { open_id: input.actorOpenId },
+      context: { open_message_id: messageId }, action: { tag: 'button', value: retry.behaviors[0].value } });
+    expect(parsed).toMatchObject({ kind: 'view', view: 'substitute_review', shiftSelections: input.shiftSelections });
+    expect(await store.getStageAction(application.recordId, 'supervisor', 1)).toBeNull();
+  });
 
-  it.each([false, true])('keeps the real card callback responsive with cold ledger state and queued background I/O (large=%s)', async large => {
+  const clickApproval = () => ({ ...viewInput(), eventId: 'evt_synthetic_deferred', action: 'approve' as const,
+    shiftSelections: [data().selection] });
+
+  async function runQueuedValidation(workflow: LeaveWorkflowService, ledger = store) {
+    for (let step = 0; step < 10; step++) {
+      const task = await ledger.takeNextTask();
+      if (!task) break;
+      if (task.kind === 'validate_stage_approval') {
+        await (workflow as any).processTask(task, new Date());
+        await ledger.completeTask(task.key, task.claimToken);
+        return;
+      }
+      await ledger.completeTask(task.key, task.claimToken);
+    }
+    throw new Error('Missing persisted approval validation');
+  }
+
+  it('persists one pending confirmation while current candidates are slow and rechecks after restart', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const readDirectory = sync.getCachedActivePersonnelDirectory.getMockImplementation();
+    sync.getCachedActivePersonnelDirectory.mockImplementation(async () => { await gate; return readDirectory(); });
+    const action = clickApproval();
+    const [accepted, repeated] = await Promise.all([
+      service.acceptApprovalAction(action, { deferSubstituteValidation: true }),
+      service.acceptApprovalAction({ ...action, eventId: 'evt_transport_retry' }, { deferSubstituteValidation: true }),
+    ]);
+    expect(accepted).toMatchObject({ claimed: true, validationPending: 'own' });
+    expect(repeated).toMatchObject({ claimed: false, validationPending: 'own' });
+    expect(JSON.stringify(accepted.card)).toContain('替班安排核验中');
+    expect(JSON.stringify(accepted.card)).not.toMatch(/behaviors|form_action_type|请休假申请已通过/);
+    expect(await store.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toBeNull();
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+    const recovered = new LeaveWorkflowStore(join(directory, 'canonical-ledger.json'), join(directory, 'ledger.json'));
+    await recovered.onModuleInit();
+    expect((await recovered.listTasks()).filter(task => task.kind === 'validate_stage_approval')).toHaveLength(1);
+    const worker = new LeaveWorkflowService(recovered, gateway as never, sync, detail, { canUseFeishuBusinessIdentity: () => true } as never);
+    const running = runQueuedValidation(worker, recovered);
+    release();
+    await running;
+    expect(await recovered.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toMatchObject({ eventId: action.eventId });
+  });
+
+  it('rechecks the current actor after accepting and avoids approval if access was revoked', async () => {
+    const action = clickApproval();
+    const canUseFeishuBusinessIdentity = jest.fn().mockReturnValue(true);
+    const worker = new LeaveWorkflowService(store, gateway as never, sync, detail, { canUseFeishuBusinessIdentity } as never);
+    await worker.acceptApprovalAction(action, { deferSubstituteValidation: true });
+    canUseFeishuBusinessIdentity.mockReturnValue(false);
+    await runQueuedValidation(worker);
+    expect(await store.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toBeNull();
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+    const [messageId, card] = gateway.patchInteractiveCard.mock.calls[0];
+    expect(messageId).toBe(action.messageId);
+    expect(JSON.stringify(card)).not.toContain('form_action_type');
+  });
+
+  it('reopens the original card if current data makes a queued confirmation invalid and writes no decision', async () => {
+    const action = clickApproval();
+    await service.acceptApprovalAction(action, { deferSubstituteValidation: true });
+    rows = [];
+    await runQueuedValidation(service);
+    expect(await store.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toBeNull();
+    expect((await store.getApplication(action.recordId))?.status).toBe('supervisor_pending');
+    const [messageId, card] = gateway.patchInteractiveCard.mock.calls[0];
+    expect(messageId).toBe(action.messageId);
+    expect(JSON.stringify(card)).toContain('当前排班已变化');
+    const edit = card.body.elements.find((element: any) => element.text?.content === '返回修改');
+    expect(edit).toBeDefined();
+    const navigation = parseLeaveLongConnectionCardAction({ event_type: 'card.action.trigger', operator: { open_id: action.actorOpenId },
+      context: { open_message_id: messageId }, action: { tag: 'button', value: edit.behaviors[0].value } });
+    expect(navigation).toMatchObject({ kind: 'view', view: 'substitute_page', pageState: { draft: action.shiftSelections } });
+    if (navigation.kind !== 'view') throw new Error('Expected substitute page navigation');
+    const update = await service.prepareApprovalCardNavigation(navigation);
+    await update();
+    expect(gateway.patchInteractiveCard.mock.calls[1][0]).toBe(action.messageId);
+    expect(JSON.stringify(gateway.patchInteractiveCard.mock.calls[1][1])).toContain('form_action_type');
+    expect(await store.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toBeNull();
+  });
+
+  it('does not admit a wrong message and does not replay a queued confirmation over a legal rejection', async () => {
+    const action = clickApproval();
+    await expect(service.acceptApprovalAction({ ...action, messageId: 'om_invalid_message' }, { deferSubstituteValidation: true }))
+      .rejects.toThrow('请休假审批动作与已投递卡片不匹配');
+    await service.acceptApprovalAction(action, { deferSubstituteValidation: true });
+    const rejected = await service.acceptApprovalAction({ ...action, eventId: 'evt_valid_rejection', action: 'reject', rejectionReason: 'TEST 原因' });
+    expect(rejected.claimed).toBe(true);
+    const persisted = await store.getStageAction(action.recordId, action.stageKey, action.stageVersion);
+    expect(persisted?.action).toBe('reject');
+    const queue = (await store.listTasks()).find(task => task.kind === 'validate_stage_approval')!;
+    await (service as any).processTask(queue, new Date());
+    expect(await store.getStageAction(action.recordId, action.stageKey, action.stageVersion)).toEqual(persisted);
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+  });
+
+  it.each([{ large: false, noSubstitute: false }, { large: true, noSubstitute: false }, { large: true, noSubstitute: true }])(
+    'keeps the real card callback responsive with queued background I/O (large=$large noSubstitute=$noSubstitute)', async ({ large, noSubstitute }) => {
     const file = join(directory, 'ledger.json');
+    if (noSubstitute) {
+      const app = (await store.getApplication(data().application.recordId))!;
+      await store.patchApplication(app.recordId, { snapshot: {
+        ...app.snapshot, building: 'H楼', substituteDecisionRequired: true, substituteDecisionMade: false,
+      } });
+      await store.setPendingStage(app.recordId, { key: 'manager', version: 1, approverOpenIds: ['ou_manager'] });
+      await store.recordStageCardDelivery(app.recordId, { recipientOpenId: 'ou_manager', messageId: 'om_manager_no_substitute',
+        businessKey: `leave:${app.recordId}:stage:manager:1:ou_manager` });
+    }
     if (large) {
       const ledger = JSON.parse(await readFile(file, 'utf8')), base = ledger.applications[0];
       const people = Array.from({ length: 160 }, (_, i) => ({ personRecordId: `rec_background_${i}`, name: `TEST_${i}`, openId: `ou_background_${i}`, position: '运维值班员', buildings: ['C楼'] }));
-      ledger.applications.push(...Array.from({ length: 236 }, (_, i) => ({ ...base, key: `leave:rec_historical_${i}`, recordId: `rec_historical_${i}`, clientMutationId: `historical_${i}`, snapshot: { ...base.snapshot, substituteCandidates: people, candidateSets: [{ shiftKey: data().selection.shiftKey, candidates: people }] }, stageCards: [] })));
+      ledger.applications.push(...Array.from({ length: 455 }, (_, i) => ({ ...base, key: `leave:rec_historical_${i}`, recordId: `rec_historical_${i}`, clientMutationId: `historical_${i}`, snapshot: { ...base.snapshot, substituteCandidates: people, candidateSets: [{ shiftKey: data().selection.shiftKey, candidates: people }] }, stageCards: [] })));
       await writeFile(file, JSON.stringify(ledger), 'utf8');
     }
     const ledgerBytes = Buffer.byteLength(await readFile(file, 'utf8'));
-    if (large) expect(ledgerBytes).toBeGreaterThan(9_000_000);
+    if (large) expect(ledgerBytes).toBeGreaterThan(17_700_000);
     store = new LeaveWorkflowStore(file);
     service = new LeaveWorkflowService(store, gateway as never, sync, detail, { canUseFeishuBusinessIdentity: () => true } as never);
     const activation = currentHotfixActivation(); activation.completeBootstrap(); await activation.refresh();
     const unused = { isEnabled: () => false } as never;
     const router = new FeishuCardActionRouter(unused, service, unused, unused, unused, unused, unused, undefined, { canUseFeishuBusinessIdentity: () => true } as never);
     const wake = jest.spyOn(service, 'runPendingTasks').mockResolvedValue({ processed: 0, failed: 0 });
+    const normalize = jest.spyOn(store as any, 'normalizeApplicationForRead');
+    sync.getCachedActivePersonnelDirectory.mockImplementation(() => new Promise(() => {}));
+    sync.getCachedLeaveRequestImpactSchedules.mockImplementation(() => new Promise(() => {}));
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const active = (store as any).enqueue(() => gate, false);
@@ -75,7 +202,11 @@ describe('two-level leave service flow', () => {
         await new Promise<void>(resolve => setTimeout(resolve, 500));
       }, false));
     const selection = data().selection;
-    const payload = { event_type: 'card.action.trigger', event_id: 'evt_queued', operator: { open_id: 'ou_supervisor' }, context: { open_message_id: 'om_test_two_level' }, action: { tag: 'button', name: 'leave_approve_submit:rec_leave_two_level:supervisor:1:g1:r1', form_value: {
+    const payload = noSubstitute ? {
+      event_type: 'card.action.trigger', event_id: 'evt_queued', operator: { open_id: 'ou_manager' },
+      context: { open_message_id: 'om_manager_no_substitute' }, action: { tag: 'button',
+        name: 'leave_substitute_decision_submit:rec_leave_two_level:manager:1', form_value: { leave_substitute_requirement: 'not_required' } },
+    } : { event_type: 'card.action.trigger', event_id: 'evt_queued', operator: { open_id: 'ou_supervisor' }, context: { open_message_id: 'om_test_two_level' }, action: { tag: 'button', name: 'leave_approve_submit:rec_leave_two_level:supervisor:1:g1:r1', form_value: {
       [`leave_shift_substitute_${Buffer.from(selection.shiftKey).toString('base64url')}`]: primary.personRecordId,
       [`leave_shift_backfill_${Buffer.from(JSON.stringify([selection.shiftKey, primary.personRecordId, selection.originalPostSignature])).toString('base64url')}`]: backup.personRecordId,
     } } };
@@ -83,23 +214,31 @@ describe('two-level leave service flow', () => {
     const request = router.handle(payload);
     release();
     const response = await request, elapsedMs = performance.now() - start;
+    const normalizedRecordIds = [...new Set(normalize.mock.calls.map(([application]: any[]) => application.recordId))];
+    expect(normalizedRecordIds).toEqual([data().application.recordId]);
     await Promise.all([active, ...background]);
     const replay = await router.handle({ ...payload, event_id: 'evt_queued_retry' });
-    const action = await store.getStageAction(data().application.recordId, 'supervisor', 1);
-    expect(action).not.toBeNull();
+    const action = await store.getStageAction(data().application.recordId, noSubstitute ? 'manager' : 'supervisor', 1);
+    if (noSubstitute) expect(action).toMatchObject({ action: 'approve', substituteRequired: false, shiftAssignments: [] });
+    else expect(action).toBeNull();
     expect(replay.card?.type).toBe('raw');
-    expect((JSON.parse(await readFile(file, 'utf8'))).actions).toHaveLength(1);
-    expect(elapsedMs).toBeLessThan(large ? 2500 : 1500);
+    const jobs = await store.listTasks();
+    expect(jobs.filter(task => task.kind === 'validate_stage_approval')).toHaveLength(noSubstitute ? 0 : 1);
+    expect(jobs.filter(task => task.kind === 'apply_stage_action')).toHaveLength(noSubstitute ? 1 : 0);
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+    expect(sync.getCachedLeaveRequestImpactSchedules).not.toHaveBeenCalled();
+    expect(elapsedMs).toBeLessThan(1000);
     expect(response.toast.type).toBe('info');
     expect(response.card?.type).toBe('raw');
     expect(JSON.stringify(response.card)).not.toContain('form_action_type');
     expect(JSON.stringify(response.card)).toContain('"disabled":true');
-    if (process.env.NT_LEAVE_RESPONSE_REPORT) await writeFile(process.env.NT_LEAVE_RESPONSE_REPORT + (large ? '.large.json' : ''), JSON.stringify({
+    if (process.env.NT_LEAVE_RESPONSE_REPORT) await writeFile(process.env.NT_LEAVE_RESPONSE_REPORT + (noSubstitute ? '.no-substitute.json' : large ? '.large.json' : ''), JSON.stringify({
       elapsedMs, ledgerBytes, coldStore: true, warning: response.toast.content.includes('处理时间较长'), rawCard: response.card?.type === 'raw',
-      acceptedExactlyOnce: true, queuedBackgroundOperations: 6, simulatedIoPerOperationMs: 500,
-      realNetworkCalls: 0,
+      admissionPersistedExactlyOnce: true, queuedBackgroundOperations: 6, simulatedIoPerOperationMs: 500,
+      normalizedApplicationRows: normalizedRecordIds.length, realNetworkCalls: 0,
     }, null, 2), { flag: 'wx' });
     wake.mockRestore();
+    normalize.mockRestore();
   }, 15000);
   it('logs bounded approval timing only after the durable decision without exposing event or reason', async () => {
     const log = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
@@ -119,13 +258,13 @@ describe('two-level leave service flow', () => {
     const file = join(directory, 'ledger.json'), ledger = JSON.parse(await readFile(file, 'utf8'));
     const base = ledger.applications[0];
     const people = Array.from({ length: 160 }, (_, index) => ({ personRecordId: `rec_perf_person_${index}`, name: `TEST_${index}`, openId: `ou_perf_${index}`, position: '运维值班员', buildings: ['C楼'] }));
-    ledger.applications = Array.from({ length: 237 }, (_, index) => ({ ...base, key: `leave:rec_perf_${index}`, recordId: `rec_perf_${index}`, clientMutationId: `perf_client_${index}`,
+    ledger.applications = Array.from({ length: 456 }, (_, index) => ({ ...base, key: `leave:rec_perf_${index}`, recordId: `rec_perf_${index}`, clientMutationId: `perf_client_${index}`,
       snapshot: index < 10 ? base.snapshot : { ...base.snapshot, substituteCandidates: people, candidateSets: [{ shiftKey: data().selection.shiftKey, candidates: people }] },
       stageCards: [{ ...base.stageCards[0], messageId: `om_perf_${index}`, businessKey: `leave:rec_perf_${index}:stage:supervisor:1:ou_supervisor` }],
     }));
     ledger.tasks = Array.from({ length: 1543 }, (_, index) => ({ key: `perf_task_${index}`, businessKey: `perf_task_${index}`, recordId: 'rec_perf_0', kind: 'route_application', payload: {}, status: 'completed', attempts: 1, createdAt: base.createdAt, updatedAt: base.updatedAt, nextAttemptAt: base.createdAt, leaseUntil: '', claimToken: '', completedAt: base.updatedAt, lastError: '' }));
     const text = JSON.stringify(ledger), bytes = Buffer.byteLength(text);
-    expect(bytes).toBeGreaterThan(9_000_000);
+    expect(bytes).toBeGreaterThan(17_700_000);
     await writeFile(file, text, 'utf8');
     await store.getApplication('rec_perf_0');
     const activation = currentHotfixActivation(); activation.completeBootstrap(); await activation.refresh();
@@ -135,7 +274,6 @@ describe('two-level leave service flow', () => {
     const timingLog = jest.spyOn((service as any).logger, 'log').mockImplementation(() => undefined);
     const raw: number[] = [], selection = data().selection;
     for (let index = 0; index < 10; index++) {
-      await writeFile(file, text, 'utf8');
       const payload = { event_type: 'card.action.trigger', event_id: `evt_perf_${index}`, operator: { open_id: 'ou_supervisor' }, context: { open_message_id: `om_perf_${index}` }, action: { tag: 'button', name: `leave_approve_submit:rec_perf_${index}:supervisor:1:g1:r1`, form_value: {
         [`leave_shift_substitute_${Buffer.from(selection.shiftKey).toString('base64url')}`]: primary.personRecordId,
         [`leave_shift_backfill_${Buffer.from(JSON.stringify([selection.shiftKey, primary.personRecordId, selection.originalPostSignature])).toString('base64url')}`]: backup.personRecordId,
@@ -143,12 +281,13 @@ describe('two-level leave service flow', () => {
       const start = performance.now(), response = await router.handle(payload); raw.push(performance.now() - start);
       expect(response.toast.type).toBe('info'); expect(response.card?.type).toBe('raw');
       expect(JSON.stringify(response.card)).not.toContain('form_action_type');
-      expect(await store.getStageAction(`rec_perf_${index}`, 'supervisor', 1)).not.toBeNull();
+      expect(response.toast.content).toBe('已提交，正在核验替班安排');
     }
+    expect((await store.listTasks()).filter(task => task.kind === 'validate_stage_approval')).toHaveLength(10);
     const sorted = [...raw].sort((a,b) => a-b), p95 = sorted[Math.ceil(raw.length * 0.95) - 1];
-    expect(p95).toBeLessThan(2500);
+    expect(p95).toBeLessThan(1000);
     const output = process.env.NT_XJ_ROUTER_PERF_REPORT;
-    if (output) await writeFile(output, JSON.stringify({ syntheticOnly: true, node: process.version, bytes, applications: 237, baseTasks: 1543, warmup: 'one full ledger read', samples: 10, stateResetBeforeEachSample: true, rawMs: raw, p95Ms: p95, deadlineMs: 2500, realNetworkCalls: 0, realMessagesSent: 0, backgroundOutboxIsolated: true, limitation: 'Ten independent valid approvals; fixture reset outside measured callback. Real Router/Service/Store on local synthetic cached directory/roster; not actual WS transport, cloud latency or mobile presentation.' }, null, 2), { flag: 'wx' });
+    if (output) await writeFile(output, JSON.stringify({ syntheticOnly: true, node: process.version, bytes, applications: 456, baseTasks: 1543, warmup: 'one full ledger read', samples: 10, stateResetBeforeEachSample: false, rawMs: raw, p95Ms: p95, deadlineMs: 1000, realNetworkCalls: 0, realMessagesSent: 0, backgroundOutboxIsolated: true, limitation: 'Ten back-to-back durable validation receipts, using real Router/Service/Store and a local synthetic ledger.' }, null, 2), { flag: 'wx' });
     background.mockRestore(); timingLog.mockRestore();
   }, 60_000);
   it('falls back to fresh local candidates when an old snapshot lacks two-level choices', async () => {
@@ -274,6 +413,9 @@ describe('two-level leave service flow', () => {
       context: { open_message_id: 'om_test_two_level' },
     };
     const primaryField = `leave_shift_substitute_${Buffer.from(data().selection.shiftKey).toString('base64url')}`;
+    let settleReview!: (card: any) => void;
+    const reviewPatched = new Promise<any>(resolve => { settleReview = resolve; });
+    gateway.patchInteractiveCard.mockImplementationOnce(async (_id, card) => { settleReview(card); });
     const review = await router.handle({
       ...event,
       action: {
@@ -284,13 +426,15 @@ describe('two-level leave service flow', () => {
     });
     expect(review.toast.type).toBe('info');
     expect(await store.getStageAction(recordId, 'supervisor', 1)).toBeNull();
-    const patched = gateway.patchInteractiveCard.mock.calls[0][1];
+    const patched = await reviewPatched;
     const confirm = patched.body.elements.find((element: { text?: { content: string } }) => element.text?.content === '确认审批');
     const final = { ...event, action: { tag: 'button', value: confirm.behaviors[0].value } };
     const wrongCard = await router.handle({ ...final, context: { open_message_id: 'om_unrelated' } });
     expect(wrongCard.toast.type).toBe('error');
     expect(await store.getStageAction(recordId, 'supervisor', 1)).toBeNull();
-    expect((await router.handle({ ...final, event_id: 'test-reviewed-final' })).toast.type).toBe('info');
+    expect((await router.handle({ ...final, event_id: 'test-reviewed-final' })).toast.content).toBe('已提交，正在核验替班安排');
+    expect(await store.getStageAction(recordId, 'supervisor', 1)).toBeNull();
+    await runQueuedValidation(service);
     expect((await router.handle({ ...final, event_id: 'test-reviewed-final-retry' })).toast).toEqual({
       type: 'warning',
       content: '该申请已处理或正在处理',
@@ -421,8 +565,7 @@ describe('two-level leave service flow', () => {
     expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(2);
     expect(gateway.patchInteractiveCard.mock.calls[1][1]).toMatchObject({ header: { title: { content: '请休假申请已通过' } } });
   });
-  it('patches the original card after a callback deadline without a second click', async () => {
-    const initial = await store.takeNextTask(); await store.completeTask(initial!.key, initial!.claimToken);
+  it('acknowledges before a deliberately slow check and patches the original card without a second click', async () => {
     const activation = currentHotfixActivation(); activation.completeBootstrap(); await activation.refresh();
     const directoryResult = await sync.getCachedActivePersonnelDirectory();
     let release!: (value: any) => void;
@@ -432,7 +575,12 @@ describe('two-level leave service flow', () => {
     let finish!: () => void;
     const finished = new Promise<void>(resolve => { finish = resolve; });
     const run = service.runPendingTasks.bind(service);
-    jest.spyOn(service, 'runPendingTasks').mockImplementation(async now => { try { return await run(now, 1); } finally { finish(); } });
+    jest.spyOn(service, 'runPendingTasks').mockImplementation(async now => {
+      try { await runQueuedValidation(service); return await run(now, 1); } finally { finish(); }
+    });
+    service.setTaskWakeHandler(() => {
+      setImmediate(() => { void service.runPendingTasks(); });
+    });
     const unused = { isEnabled: () => false } as never;
     const router = new FeishuCardActionRouter(unused, service, unused, unused, unused, unused, unused, undefined, { canUseFeishuBusinessIdentity: () => true } as never);
     const selection = data().selection;
@@ -442,17 +590,17 @@ describe('two-level leave service flow', () => {
     } } };
     jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] });
     try {
-      const response = router.handle(payload);
+      const response = await router.handle(payload);
+      expect(response).toMatchObject({ toast: { type: 'info', content: '已提交，正在核验替班安排' }, card: { type: 'raw' } });
       await reachedDirectory;
       await jest.advanceTimersByTimeAsync(2501);
-      expect(await response).toMatchObject({ toast: { type: 'warning' } });
       expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
       release(directoryResult);
       await finished;
       expect(gateway.patchInteractiveCard).toHaveBeenCalledWith('om_test_two_level', expect.any(Object));
       expect(JSON.stringify(gateway.patchInteractiveCard.mock.calls[0][1])).not.toContain('form_action_type');
       expect(await store.getStageAction(data().application.recordId, 'supervisor', 1)).not.toBeNull();
-    } finally { jest.useRealTimers(); }
+    } finally { service.setTaskWakeHandler(null); jest.useRealTimers(); }
   });
   it('approves a substitute with a long-white original post without backfill despite an older saved candidate snapshot', async () => {
     rows[1] = { ...rows[1], team: '长白', shift: '长白' };
@@ -523,12 +671,18 @@ describe('two-level leave service flow', () => {
     const payload = { event_type: 'card.action.trigger', operator: { open_id: 'ou_supervisor' }, context: { open_message_id: 'om_test_two_level' }, action: { tag: 'button', name: `leave_substitute_review_update_submit:${data().application.recordId}:0:g1:r0`, form_value: { [`leave_shift_substitute_${Buffer.from(data().selection.shiftKey).toString('base64url')}`]: primary.personRecordId } } };
     expect(parseLeaveLongConnectionCardAction(payload)).toMatchObject({ kind: 'adjustment_view', expectedRevision: 0, shiftSelections: [{ shiftKey: data().selection.shiftKey, substitutePersonRecordId: primary.personRecordId }] });
   });
-  it.each(['selection', 'review'] as const)('preserves a nonzero adjustment revision in the real service %s view', async (view) => {
+  it.each(['selection', 'review'] as const)('preserves a nonzero adjustment revision in a deferred %s view', async (view) => {
     const recordId = data().application.recordId;
     const current = (await store.getApplication(recordId))!;
     await store.patchApplication(recordId, { status: 'approved', snapshot: { ...current.snapshot, assignmentRevision: 3, shiftAssignments: data().assignments } });
     await store.recordSubstituteAdjustmentCardDelivery(recordId, { recipientOpenId: 'ou_supervisor', messageId: 'om_test_adjustment_revision', businessKey: `leave:${recordId}:substitute-adjustment:3:ou_supervisor` });
-    const card = await service.renderSubstituteAdjustmentCardView({ recordId, actorOpenId: 'ou_supervisor', messageId: 'om_test_adjustment_revision', expectedRevision: 3, view, shiftSelections: [data().selection] });
+    const input = { recordId, actorOpenId: 'ou_supervisor', messageId: 'om_test_adjustment_revision', expectedRevision: 3, view, shiftSelections: [data().selection] };
+    await expect(service.prepareSubstituteAdjustmentNavigation({ ...input, expectedRevision: 2 })).rejects.toThrow('该替班调整卡片已失效或无处理权限');
+    const update = await service.prepareSubstituteAdjustmentNavigation(input);
+    expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
+    await update();
+    const [messageId, card] = gateway.patchInteractiveCard.mock.calls[0];
+    expect(messageId).toBe(input.messageId);
     const prefix = view === 'review' ? 'leave_substitute_update_submit' : 'leave_substitute_review_update_submit';
     const required = view === 'review' ? 1 : 0;
     expect(JSON.stringify(card)).toContain(`${prefix}:${recordId}:3:g1:r${required}`);

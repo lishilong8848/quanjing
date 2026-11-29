@@ -9,7 +9,12 @@ import {
   Query,
   Req,
   Optional,
+  Header,
+  StreamableFile,
+  UploadedFile,
+  UseInterceptors,
 } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import type { WarehouseBuilding } from '../../../shared/inventory-management.interface';
@@ -26,6 +31,8 @@ import { InventoryStocktakeService } from './inventory-stocktake.service';
 import { InventoryStocktakeGenerationService } from './inventory-stocktake-generation.service';
 import { InventoryStocktakeResultsSync } from './inventory-stocktake-results.sync';
 import { InventoryStocktakeBulkService } from './inventory-stocktake-bulk.service';
+import { STOCKTAKE_PHOTO_MAX_BYTES } from '../../../shared/inventory-stocktake.interface';
+import { InventoryStocktakePhotoService, type StocktakePhotoTarget, type StocktakePhotoUpload } from './inventory-stocktake-photo.service';
 type StocktakeRequest = Request & {
   accessPrincipal?: AccessPrincipal;
   accessPrincipalFingerprint?: string;
@@ -46,7 +53,26 @@ export class InventoryStocktakeController {
     private readonly generation: InventoryStocktakeGenerationService,
     @Optional() private readonly sync?: InventoryStocktakeResultsSync,
     private readonly bulk?: InventoryStocktakeBulkService,
+    private readonly photos?: InventoryStocktakePhotoService,
   ) {}
+  @ProfessionalScoped()
+  @Post('photo')
+  @UseInterceptors(FileInterceptor('file', { limits: { files: 1, fields: 6, parts: 8, fieldSize: 512, fileSize: STOCKTAKE_PHOTO_MAX_BYTES } }))
+  uploadPhoto(@Req() req: StocktakeRequest, @Body() body: StocktakePhotoUpload, @UploadedFile() file: Express.Multer.File) {
+    const { principal, actor } = identity(req);
+    return this.photos!.upload(body, file, principal, actor);
+  }
+
+  @ProfessionalScoped()
+  @Get('photo')
+  @Header('Cache-Control', 'private, no-store')
+  @Header('X-Content-Type-Options', 'nosniff')
+  async readPhoto(@Req() req: StocktakeRequest, @Query() target: StocktakePhotoTarget,
+    @Query('id') id: string, @Query('variant') variant = 'original') {
+    const bytes = await this.photos!.read(target, id, variant, identity(req).principal);
+    return new StreamableFile(bytes, { type: 'image/jpeg', length: bytes.length });
+  }
+
   @ProfessionalScoped()
   @Get('people') searchPeople(
     @Req() req: StocktakeRequest,

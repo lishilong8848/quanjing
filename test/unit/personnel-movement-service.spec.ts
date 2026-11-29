@@ -170,6 +170,66 @@ describe('personnel movement handling', () => {
     jest.clearAllMocks();
   });
 
+  function createManualTravelService(approval: Record<string, unknown> = {}) {
+    const service = createService();
+    service.fetchScheduleFieldMetasWithFallback = jest.fn(async () => [
+      { field_id: 'fldTravel', field_name: '差旅人员', type: 1 },
+      { field_id: 'fldProgram', field_name: '值班人员（实际）程序修改', type: 1 },
+    ]);
+    service.fetchFeishuScheduleRecords = jest.fn(async () => [{
+      record_id: 'target-shift',
+      fields: {
+        fldZSaDbGf: '2026-06-22',
+        差旅人员: '李四 赵六',
+        '值班人员（实际）程序修改': '张三',
+        __systemLeaveApprovalVerified: true,
+        ...approval,
+      },
+    }]);
+    service.syncLocalDutyStaffActual = jest.fn(async () => undefined);
+    return service;
+  }
+
+  it.each([
+    ['revoke', { __systemApprovedTravelStaff: ['李四'] }, '请从原审批单调整'],
+    ['adjust', { __systemApprovedTravelStaff: ['李四'] }, '请从原审批单调整'],
+    ['revoke', { __systemLeaveApprovalVerified: false }, '审批暂未核验'],
+  ] as const)('guards %s against unverified or workflow-owned travel', async (action, approval, message) => {
+    const service = createManualTravelService(approval);
+    const request = { staffName: '李四', recordIds: ['target-shift'] };
+    const result = action === 'adjust'
+      ? service.adjustTravelStaff({
+          ...request,
+          originalStartDate: '2026-06-22',
+          originalEndDate: '2026-06-23',
+          startDate: '2026-06-23',
+          endDate: '2026-06-23',
+        })
+      : service.revokeTravelStaff({ ...request, startDate: '2026-06-22', endDate: '2026-06-22' });
+
+    await expect(result).rejects.toThrow(message);
+    expect(service.updateScheduleTextFields).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [[], '张三 李四'],
+    [['李四'], '张三'],
+  ])('restores only staff without an overlapping approval after manual travel is revoked', async (approvedLeave, expectedActual) => {
+    const service = createManualTravelService({ __systemApprovedLeaveStaff: approvedLeave });
+
+    await expect(service.revokeTravelStaff({
+      staffName: '李四',
+      recordIds: ['target-shift'],
+      startDate: '2026-06-22',
+      endDate: '2026-06-22',
+    })).resolves.toMatchObject({ success: true, updated: 1 });
+
+    expect(service.updateScheduleTextFields).toHaveBeenCalledWith('target-shift', [
+      { field: expect.objectContaining({ field_name: '差旅人员' }), value: '赵六' },
+      { field: expect.objectContaining({ field_name: '值班人员（实际）程序修改' }), value: expectedActual },
+    ], 'tenant-token');
+  });
+
   it('preserves travel metadata inferred from record fields when the remote field list is unavailable', async () => {
     const service = createService();
     const fetchWithFallback = (DutyScheduleService.prototype as any)
@@ -407,14 +467,15 @@ describe('personnel movement handling', () => {
         record_id: 'target-row',
         fields: {
           fldZSaDbGf: '2026-06-22',
-          fldJi5bxBG: '张三 李四',
+          fldJi5bxBG: '张三 李四 赵六',
           fld4xMPICY: '张三',
           fldZnstUS3: '王五',
           __systemLeaveApprovalVerified: true,
           __systemApprovedLeaveStaff: '张三',
           __systemApprovedSubstituteStaff: '王五',
+          __systemApprovedTravelStaff: ['赵六'],
           差旅人员: '李四',
-          '值班人员（实际）程序修改': '张三 李四',
+          '值班人员（实际）程序修改': '张三 李四 赵六',
         },
       },
     ]);
@@ -488,6 +549,37 @@ describe('personnel movement handling', () => {
       'scheduleTable',
       'tenant-token',
     );
+  });
+
+  it('keeps the approved travel substitute on the correct schedule row on refresh', async () => {
+    const service = createService();
+    service.fetchFeishuScheduleRecords = jest.fn(async () => [{
+      record_id: 'leave-and-travel',
+      fields: {
+        fldZSaDbGf: '2026-07-03',
+        fldJi5bxBG: '张三 李四 赵六',
+        fld4xMPICY: '张三',
+        __systemLeaveApprovalVerified: true,
+        __systemApprovedLeaveStaff: ['张三'],
+        __systemApprovedTravelStaff: ['李四'],
+        __systemApprovedSubstituteStaff: ['王五'],
+        __systemApprovedLeaveAssignments: [
+          { requestRecordId: 'leave', leaveStaffName: '张三', substituteStaff: [] },
+          { requestRecordId: 'travel', leaveStaffName: '李四', substituteStaff: ['王五'], isBusinessTravel: true },
+        ],
+        '值班人员（实际）程序修改': '张三 李四 赵六',
+      },
+    }]);
+
+    await service.refreshProgramModifiedDutyStaffFromRules({
+      source: 'manual-sync',
+      startDate: '2026-07-03',
+      endDate: '2026-07-03',
+    });
+
+    expect(service.batchUpdateScheduleTextField).toHaveBeenCalledWith([
+      { record_id: 'leave-and-travel', fields: { '值班人员（实际）程序修改': '赵六 王五' } },
+    ], 'scheduleApp', 'scheduleTable', 'tenant-token');
   });
 
   it('restores the original shift when an earlier program override is no longer needed', async () => {

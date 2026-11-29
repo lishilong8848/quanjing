@@ -6,6 +6,15 @@ import type { PurchaseApplicationApplicant } from './purchase-application.interf
 
 export type StocktakeReason = 'random' | 'movement';
 export type StocktakeScope = 'sample' | 'review';
+export const STOCKTAKE_PHOTO_LIMIT = 6;
+export const STOCKTAKE_PHOTO_MAX_BYTES = 10 * 1024 * 1024;
+export type StocktakePhotoSource = 'camera' | 'album' | 'paste' | 'drop';
+export interface StocktakePhoto {
+  id: string;
+  source: StocktakePhotoSource;
+  uploadedAt: string;
+  uploadedBy: string;
+}
 export interface StocktakeSyncState {
   clientMutationId?: string;
   version: number;
@@ -45,6 +54,7 @@ export interface StocktakeDraft {
   note: string;
 }
 export interface StocktakeLine extends StocktakeDraft {
+  photos?: StocktakePhoto[];
   sync?: StocktakeSyncState;
   lastUndoneAt?: string | null;
   inventory: InventoryManagementItem;

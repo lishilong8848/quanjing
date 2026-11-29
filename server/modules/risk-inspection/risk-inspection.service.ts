@@ -1,5 +1,8 @@
-import { businessAuthorizationIdentityKey, businessAuthorizationSnapshot, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { businessAuthorizationIdentityKey, businessAuthorizationSnapshot, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { canAccessBuilding, buildingScopeKey } from '../../../shared/building-access';
+import { AccessConfigurationDirectory } from '../../common/access/access-configuration.directory';
+import { normalizeAccessDisplayName } from '../../common/access/access-display-name';
+import { matchesSelfServicePersonnelIdentity } from '../../common/access/self-service-applicant';
 import { assertProfessionalBitableRecord, assertProfessionalRecordScope, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import {
@@ -54,6 +57,8 @@ import {
 import { mapMonthlyAlarmOverview } from './monthly-alarm-overview.mapper';
 import { QualityFollowUpTaskStore, type QualityFollowUpTask } from './quality-follow-up-task.store';
 import { qualitySupplementalText } from '../../../shared/quality-supplemental';
+import { canEditCrossIssue, canManageCrossIssues, canReadCrossIssueAsMember, crossIssuePermissionBuilding, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
+import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueKind, crossIssueLinks, crossIssuePeople } from './cross-issue-editor';
 
 const ALI_TABLE_NAME = '现场风险检查-Ali';
 const CROSS_TABLE_NAME = '交叉互查互纠';
@@ -94,6 +99,15 @@ const MONTHLY_ALARM_OVERVIEW_SOURCE_URL =
   'https://vnet.feishu.cn/wiki/SOwsw315aiBJjgkl48ccoxIPntc?table=tblqTFdVQNjRWKOK&view=vew8OzP7Nc';
 const CROSS_DEFAULT_SOURCE_URL =
   'https://vnet.feishu.cn/base/E8bybwfd6a3kAKsBPmCc2WA0nch?table=tblskUG3o7nbJAoJ&view=vewRaApGY9';
+
+function configuredCrossIssueSource(): boolean {
+  try {
+    const source = parseFeishuBitableLink(readEnv('FEISHU_RISK_INSPECTION_CROSS_SOURCE_URL') || CROSS_DEFAULT_SOURCE_URL);
+    return source.appToken === CROSS_ISSUE_APP_TOKEN && source.tableId === CROSS_ISSUE_SUMMARY_TABLE;
+  } catch {
+    return false;
+  }
+}
 const LOCAL_MONTHLY_REPORT_CONFIG =
   'D:\\ai\\codex\\阿里月报下载及邮件发送\\config.json';
 const STALE_WARNING =
@@ -149,10 +163,26 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
   private lastGoodMonthlyAlarmRecords: BitableRecordItem[] | null = null;
   private lastGoodMonthlyAlarmReadAt: string | null = null;
 
+  private readonly crossIssueWriter: CrossIssueWriter;
+
   constructor(
     private readonly httpService: HttpService,
     @Optional() private readonly qualityTaskStore?: QualityFollowUpTaskStore,
-  ) {}
+    @Optional() private readonly personnelDirectory?: AccessConfigurationDirectory,
+  ) {
+    this.crossIssueWriter = new CrossIssueWriter(httpService, resolveRiskInspectionAuth, async () => {
+      const directory = await this.loadActivePersonnelDirectory();
+      const known = (this.lastGoodCrossRecords || []).flatMap(record => crossIssuePeople(record.fields?.['问题提交人']));
+      const active = (directory?.personnel || []).filter(person => person.openId)
+        .map(person => ({ value: person.openId, label: person.name }));
+      return [...known, ...active];
+    }, configuredCrossIssueSource, record => {
+      if (!this.lastGoodCrossRecords) return;
+      const index = this.lastGoodCrossRecords.findIndex(item => item.record_id === record.record_id);
+      if (index >= 0) this.lastGoodCrossRecords[index] = record;
+      else this.lastGoodCrossRecords.push(record);
+    });
+  }
 
   onModuleInit(): void {
     if (!this.qualityTaskStore) return;
@@ -678,6 +708,45 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     const month = normalizeCrossMonth(query.month);
     const syncedAt = new Date().toISOString();
 
+    const enabled = configuredCrossIssueSource();
+    const memberOnly = principal?.role === 'site_member' && !hasBusinessPermissionSomewhere(principal, { module: 'risk', action: 'read' });
+    const issuePrincipal = enabled || memberOnly ? this.resolveCrossIssuePrincipal(principal).catch(() => undefined) : undefined;
+    const map = async (records: BitableRecordItem[], refresh: boolean) => {
+      const actor = await issuePrincipal;
+      const rows = records.map(record => ({
+        ...record, building: crossIssuePermissionBuilding(record.fields?.['楼栋']),
+      }));
+      const scoped = memberOnly ? rows.filter(record => canReadCrossIssueAsMember(actor, record.building, record))
+        : scopeProfessionalBitableRecords(principal, rows);
+      const rectification = enabled ? await this.readCrossRectification(scoped, refresh) : undefined;
+      if (memberOnly && rectification) {
+        for (const [key, detail] of rectification.details) {
+          const building = crossIssuePermissionBuilding(detail.fields?.['飞检楼栋']);
+          if (!canReadCrossIssueAsMember(actor, building, detail)) rectification.details.delete(key);
+        }
+      }
+      const unavailableDetails = new Set<string>();
+      const visible = memberOnly ? scoped.map(record => {
+        const kind = crossIssueKind(extractDisplayText(record.fields?.['类型']));
+        const links = kind ? crossIssueLinks(record.fields?.[CROSS_ISSUE_SOURCES[kind].label]) : [];
+        if (!links.length || links.length === 1 && rectification?.details.has(`${kind}:${links[0]}`)) return record;
+        if (record.record_id) unavailableDetails.add(record.record_id);
+        // The aggregate formula can mirror the linked detail even when the detail was hidden.
+        const { 整改情况: _rectification, ...fields } = record.fields || {};
+        return { ...record, fields };
+      }) : scoped;
+      const dashboard = mapCrossInspectionDashboard(visible, {
+        month, syncedAt, details: rectification?.details,
+        canEdit: record => enabled && !unavailableDetails.has(record.record_id || '') && canEditCrossIssue(actor, record),
+      });
+      const warnings = [...dashboard.warnings];
+      if (memberOnly && !actor?.crossIssueMemberBuildings?.length) warnings.push('暂无法核对当前账号的在职楼栋，请稍后重试或联系管理员。');
+      return {
+        ...dashboard,
+        canManageIssues: enabled && canManageCrossIssues(actor),
+        warnings,
+      };
+    };
     try {
       const records = await this.fetchRecords(
         readEnv('FEISHU_RISK_INSPECTION_CROSS_SOURCE_URL') ||
@@ -687,22 +756,69 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         false,
       );
       this.lastGoodCrossRecords = records;
-      return mapCrossInspectionDashboard(scopeProfessionalBitableRecords(principal, records), { month, syncedAt });
+      return await map(records, isForceRefresh(query.refresh));
     } catch {
       if (this.lastGoodCrossRecords) {
+        const dashboard = await map(this.lastGoodCrossRecords, false);
         return {
-          ...mapCrossInspectionDashboard(scopeProfessionalBitableRecords(principal, this.lastGoodCrossRecords), {
-            month,
-            syncedAt,
-          }),
+          ...dashboard,
           sourceStatus: 'stale',
-          warnings: [STALE_WARNING],
+          warnings: [STALE_WARNING, ...dashboard.warnings],
         };
       }
       throw new ServiceUnavailableException(
         '交叉互查互纠数据暂时不可用，请稍后重试。',
       );
     }
+  }
+
+  async getCrossIssueEditor(kind: string, recordId: string | undefined, principal?: AccessPrincipal, targetKind?: string) {
+    return this.crossIssueWriter.editor(kind, recordId, await this.resolveCrossIssuePrincipal(principal), targetKind);
+  }
+
+  async saveCrossIssue(kind: string, recordId: string | undefined, input: { values?: unknown; revision?: unknown; clientMutationId?: unknown; targetKind?: unknown }, principal?: AccessPrincipal) {
+    return this.crossIssueWriter.save(kind, recordId, input, await this.resolveCrossIssuePrincipal(principal));
+  }
+
+  private async resolveCrossIssuePrincipal(principal?: AccessPrincipal): Promise<CrossIssuePrincipal | undefined> {
+    if (principal?.role !== 'site_member') return principal;
+    if (principal.requiresPasswordChange || !/^(?:feishu-|local-external-)[a-f0-9]{64}$/u.test(principal.accountId || '')) return undefined;
+    const snapshot = await this.personnelDirectory?.read().catch(() => {
+      throw new ServiceUnavailableException('人员楼栋暂时无法核对，请稍后重试');
+    });
+    const authority = snapshot?.personnelAuthority;
+    if (!snapshot?.personnelComplete || !snapshot.activeMembersComplete || !authority || authority.source.appId !== snapshot.appId) return undefined;
+    const matches = authority.people.filter(person => matchesSelfServicePersonnelIdentity(principal, {
+      ...authority.source, recordId: person.recordId, openId: person.openId,
+    }));
+    const [person] = matches;
+    const feishuLogin = principal.accountId?.startsWith('feishu-');
+    if (matches.length !== 1 || person.type === 'duty_account' || !person.active || !person.buildings.length ||
+      person.name !== normalizeAccessDisplayName(principal.displayName) ||
+      !snapshot.activeMembers?.some(member => member.passwordAccountId === person.id && (!feishuLogin || !!member.openId && member.openId === person.openId)) ||
+      !snapshot.employmentState?.entries.some(entry => entry.personnelIdentity === person.id && entry.inactive === false &&
+        (!feishuLogin || entry.openId === person.openId))) return undefined;
+    const crossIssueMemberPage = hasPersonalCrossInspectionPage(principal);
+    return { ...principal, crossIssueMemberBuildings: person.buildings, crossIssueMemberPage };
+  }
+
+  private async readCrossRectification(records: BitableRecordItem[], forceRefresh: boolean) {
+    const used = new Set(records.flatMap(record => {
+      const kind = crossIssueKind(extractDisplayText(record.fields?.['类型']));
+      return kind && crossIssueLinks(record.fields?.[CROSS_ISSUE_SOURCES[kind].label]).length ? [kind] : [];
+    }));
+    const groups = await Promise.allSettled([...used].map(async kind => {
+      const source = CROSS_ISSUE_SOURCES[kind];
+      const rows = await fetchBitableRecords(this.httpService, {
+        appToken: CROSS_ISSUE_APP_TOKEN, tableId: source.tableId, tableName: source.label + '问题整改',
+        fieldNames: ['飞检楼栋', '整改措施', '整改完成', '整改复核'], cacheTtlMs: CACHE_TTL_MS, forceRefresh,
+        strict: true, auth: resolveRiskInspectionAuth(),
+      });
+      return rows.map(row => [kind + ':' + row.record_id, row] as const);
+    }));
+    return {
+      details: new Map(groups.flatMap(result => result.status === 'fulfilled' ? result.value : [])),
+    };
   }
 
   async getCrossGuides(
@@ -1088,8 +1204,8 @@ function normalizeAliMonth(value: string | undefined): string {
 function normalizeCrossMonth(value: string | undefined): string | undefined {
   const month = value?.trim();
   if (!month) return undefined;
-  if (!/^(?:[1-9]|1[0-2])月$/u.test(month)) {
-    throw new BadRequestException('month 必须使用 N月 格式');
+  if (!/^(?:(?:[1-9]|1[0-2])月|\d{4}-(?:0[1-9]|1[0-2])|\d{4}年(?:[1-9]|1[0-2])月)$/u.test(month)) {
+    throw new BadRequestException('month 必须使用 YYYY-MM 或 YYYY年M月 格式');
   }
   return month;
 }

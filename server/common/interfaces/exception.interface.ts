@@ -1,5 +1,6 @@
 // 业务异常类
-import { HttpStatus } from '@nestjs/common';
+import { BadRequestException, HttpStatus } from '@nestjs/common';
+import type { PurchaseApplicationValidationIssue } from '@shared/purchase-application.interface';
 import { RESPONSE_CODE_TO_HTTP_STATUS_MAP, ResponseCode } from '../constants/api_response_code';
 
 export class BusinessException extends Error {
@@ -15,5 +16,14 @@ export class BusinessException extends Error {
   }
   getHttpStatus(): HttpStatus {
     return RESPONSE_CODE_TO_HTTP_STATUS_MAP[this.code];
+  }
+}
+
+export class PurchaseApplicationValidationException extends BadRequestException {
+  constructor(
+    message: string,
+    public readonly issues: PurchaseApplicationValidationIssue[],
+  ) {
+    super({ message, issues });
   }
 }

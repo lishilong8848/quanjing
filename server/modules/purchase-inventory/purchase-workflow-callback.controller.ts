@@ -1,5 +1,5 @@
 import { AccessConfigurationService, useConfiguredCardAuthorizationSnapshots } from '../../common/access/access-configuration.service';
-import { isReadonlyCopyCallback, observeCardCallbackResult } from '../../common/feishu-card-copy/transport';
+import { isReadonlyCopyCallback, observeCardCallbackResult, originalCardMessageId } from '../../common/feishu-card-copy/transport';
 import { assertFeishuBusinessIdentity } from '../../common/access/feishu-business-identity';
 import {
   BadRequestException,
@@ -30,12 +30,13 @@ import {
 import { PurchaseManagerApprovalService } from './purchase-manager-approval.service';
 import {
   parsePurchaseCardCallback,
+  PURCHASE_ORDER_ACCEPTANCE_PENDING,
   type PurchaseCardCallbackConfig,
   type PurchaseCardCallbackInput,
 } from './purchase-workflow-callback';
 import { PurchaseWorkflowStore } from './purchase-workflow.store';
-import { PurchaseWorkflowService } from './purchase-workflow.service';
-import { FeishuCardActionExecution, FeishuCardActionDeadlineError, CARD_ACTION_PROCESSING_RESPONSE } from '../../common/feishu-card-action-execution';
+import { PurchaseApprovalSourcePendingError, PurchaseWorkflowService } from './purchase-workflow.service';
+import { FeishuCardActionExecution, FeishuCardActionDeadlineError, CARD_ACTION_PROCESSING_RESPONSE, deferFeishuCardWork } from '../../common/feishu-card-action-execution';
 import type { FeishuCardActionResponse } from '../overtime-workflow/overtime-workflow.card-action.consumer';
 import { cardActionDiagnosticName } from '../../common/feishu-card-action-diagnostics';
 import { FeishuCardCallbackFeedbackService } from '../../common/feishu-card-callback-feedback.service';
@@ -69,17 +70,15 @@ export class PurchaseWorkflowCallbackController {
   @Post('purchase-card')
   @HttpCode(HttpStatus.OK)
   handlePurchaseCardCallback(@Req() request: RawBodyRequest<Request>) {
+    const receivedAt = performance.now();
     const rawBody = request.rawBody;
     if (!rawBody?.length) {
       throw new BadRequestException('回调原始请求体不能为空');
     }
-    // A registered copied-message identity is a deny-only shortcut. All original
-    // callbacks still pass their existing signature, actor and business checks.
     let rawPayload: unknown;
     try { rawPayload = JSON.parse(rawBody.toString('utf8')); } catch { /* Existing parser reports malformed input. */ }
-    if (isReadonlyCopyCallback(rawPayload)) {
-      throw new ForbiddenException('此卡片为只读同步副本，请在原卡片办理');
-    }
+    const execute = (identity: object, operation: () => Promise<CallbackResponse>) =>
+      this.execute(receivedAt, identity, operation, rawPayload);
 
     if (this.overtimeWorkflowService?.isEnabled()) {
       const overtimeResult = parseOvertimeCardCallback(
@@ -94,7 +93,7 @@ export class PurchaseWorkflowCallbackController {
         return { challenge: overtimeResult.challenge };
       }
       if (overtimeResult.kind === 'overtime_action') {
-        return this.execute(overtimeResult, () => this.claimOvertimeCardAction(overtimeResult));
+        return execute(overtimeResult, () => this.claimOvertimeCardAction(overtimeResult));
       }
     }
 
@@ -116,7 +115,7 @@ export class PurchaseWorkflowCallbackController {
       if (!isPurchaseWorkflowProgramEnabled()) {
         throw new ServiceUnavailableException('采购工作流程序未启用');
       }
-      return this.execute(result, () => this.claimCardAction(result));
+      return execute(result, () => this.claimCardAction(result));
     }
 
     if (!isPurchaseManagerApprovalEnabled()) {
@@ -126,55 +125,65 @@ export class PurchaseWorkflowCallbackController {
       throw new ServiceUnavailableException('采购经理审批服务不可用');
     }
     if (result.kind === 'lifecycle_page_action') {
-      return this.execute(result, async () => {
+      return execute(result, async () => {
         const outcome = await this.managerApprovalService!.handleLifecyclePage(result);
         return { toast: { type: 'info' as const, content: outcome.queued ? '正在切换页面' : '切换请求已处理' } };
       });
     }
     if (result.kind === 'lifecycle_form_action') {
-      return this.execute(result, async () => {
+      return execute(result, async () => {
         const response = await this.managerApprovalService!.handleLifecycleForm(result);
-        if (response.claimed) void this.managerApprovalService!.runAcceptedTasks().catch(error => {
-          this.logger.error(`采购全流程操作已受理，后台处理失败：${safeErrorMessage(error)}`);
-        });
+        if (response.claimed) this.wakePurchaseWorker('采购全流程操作');
         return { toast: response.claimed ? { type: 'info' as const, content: '操作已受理，正在后台同步' }
           : { type: 'warning' as const, content: '该申请已处理或正在处理' }, card: toFeishuRawCardUpdate(response.card) };
       });
     }
     if (result.kind === 'manager_batch_action') {
-      return this.execute(result, () => this.handleManagerBatchCardAction(result, request.res));
+      return execute(result, () => this.handleManagerBatchCardAction(result, request.res));
     }
     if (result.kind === 'purchase_batch_fulfillment_action') {
-      return this.execute(result, () => this.handlePurchaseBatchFulfillmentCardAction(result, request.res));
+      return execute(result, () => this.handlePurchaseBatchFulfillmentCardAction(result, request.res));
     }
-    return this.execute(result, () => this.handleManagerCardAction(result, request.res));
+    return execute(result, () => this.handleManagerCardAction(result, request.res));
   }
 
-  private async execute(identity: object, operation: () => Promise<CallbackResponse>): Promise<CallbackResponse> {
-    const receivedAt = performance.now();
-    if (isReadonlyCopyCallback(identity)) throw new ForbiddenException('此卡片为只读同步副本，请在原卡片办理');
+  private async execute(receivedAt: number, identity: object, operation: () => Promise<CallbackResponse>, rawPayload?: unknown): Promise<CallbackResponse> {
     const kind = (identity as { kind?: string }).kind === 'overtime_action' ? 'overtime' : 'purchase';
-    const phases = { guardMs: Math.round(performance.now() - receivedAt), businessMs: null as number | null, mirrorMs: null as number | null };
+    const phases = { guardMs: null as number | null, businessMs: null as number | null, toast: null as CallbackResponse['toast']['type'] | null };
+    const rawMessageId = originalCardMessageId(rawPayload);
+    const distinctRawMessage = rawMessageId && rawMessageId !== originalCardMessageId(identity);
+    const executionIdentity = distinctRawMessage ? { ...identity, rawMessageId } : identity;
+    let readonlyCopy = false;
     try {
-      return await this.execution.run(identity, async () => {
+      return await this.execution.run(executionIdentity, async () => {
+        readonlyCopy = await isReadonlyCopyCallback(identity) ||
+          Boolean(distinctRawMessage && await isReadonlyCopyCallback(rawPayload));
+        phases.guardMs = Math.round(performance.now() - receivedAt);
+        if (readonlyCopy) throw new ForbiddenException('此卡片为只读同步副本，请在原卡片办理');
         const businessAt = performance.now();
         const result = await operation().finally(() => { phases.businessMs = Math.round(performance.now() - businessAt); });
-        const mirrorAt = performance.now();
-        await observeCardCallbackResult(kind, identity, result);
-        phases.mirrorMs = Math.round(performance.now() - mirrorAt);
+        phases.toast = result.toast.type;
+        void observeCardCallbackResult(kind, identity, result);
         return result;
       }, {
-        onLateFailure: error => this.callbackFeedback?.enqueueLateFailure(identity, kind, error),
+        receivedAt,
+        onLateFailure: error => readonlyCopy ? undefined : this.callbackFeedback?.enqueueLateFailure(identity, kind, error),
         onLateResult: result => result.toast.type === 'error'
           ? this.callbackFeedback?.enqueueLateFailure(identity, kind, new Error('CARD_CALLBACK_LATE_ERROR')) : undefined,
         onTiming: timing => {
-          if (timing.elapsedMs >= 500 || timing.outcome !== 'completed') {
-            this.logger.warn(`卡片回调耗时 ${JSON.stringify({ transport: 'http', workflow: kind, action: cardActionDiagnosticName(identity), ...phases, ...timing, totalMs: Math.round(performance.now() - receivedAt) })}`);
-          }
+          const totalMs = Math.round(performance.now() - receivedAt);
+          const message = `卡片回调耗时 ${JSON.stringify({ transport: 'http', workflow: kind, action: cardActionDiagnosticName(identity), ...phases, ...timing, totalMs })}`;
+          setImmediate(() => {
+            if (totalMs >= 500 || timing.outcome !== 'completed') this.logger.warn(message);
+            else this.logger.log(message);
+          });
         },
       });
     } catch (error) {
-      if (error instanceof FeishuCardActionDeadlineError) return CARD_ACTION_PROCESSING_RESPONSE;
+      if (error instanceof FeishuCardActionDeadlineError) {
+        return cardActionDiagnosticName(identity) === 'submit_order' && !('lifecycle' in identity)
+          ? PURCHASE_ORDER_ACCEPTANCE_PENDING : CARD_ACTION_PROCESSING_RESPONSE;
+      }
       throw error;
     }
   }
@@ -194,9 +203,8 @@ export class PurchaseWorkflowCallbackController {
           messageId: result.messageId,
         }));
       if (claim.claimed) {
-        void this.overtimeWorkflowService!.runPendingTasks().catch((error) => {
-          this.logger.error(`加班审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`);
-        });
+        deferFeishuCardWork(() => this.overtimeWorkflowService!.runPendingTasks(),
+          error => this.logger.error(`加班审批已受理，后台同步失败：${safeErrorMessage(error)}`));
       }
       return claim.claimed
         ? {
@@ -242,6 +250,9 @@ export class PurchaseWorkflowCallbackController {
           };
       return { ...response, ...(claim.card ? { card: toFeishuRawCardUpdate(claim.card) } : {}) };
     } catch (error) {
+      if (error instanceof PurchaseApprovalSourcePendingError) {
+        return { toast: { type: 'warning' as const, content: error.message } };
+      }
       if (error instanceof ForbiddenException) throw error;
       throw new ServiceUnavailableException('采购审批回调暂时不可用');
     }
@@ -259,9 +270,7 @@ export class PurchaseWorkflowCallbackController {
       this.scheduleManagerCardViewPatch(result.messageId, result.operatorOpenId, false, httpResponse);
       return { toast: { type: 'info' as const, content: '请填写驳回原因' } };
     }
-    void this.managerApprovalService!.runAcceptedTasks().catch((error) => {
-      this.logger.error(`采购审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`);
-    });
+    this.wakePurchaseWorker('采购审批');
     return {
       toast: { type: 'info' as const, content: '审批操作已受理' },
       card: toFeishuRawCardUpdate(card),
@@ -291,16 +300,17 @@ export class PurchaseWorkflowCallbackController {
       result.action === 'approve_item_building_self' ||
       result.action === 'submit_item_reject'
     ) {
-      void this.managerApprovalService!.runAcceptedTasks().catch((error) => {
-        this.logger.error(
-          `采购批次审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-        );
-      });
+      this.wakePurchaseWorker('采购批次审批');
     }
     return {
       toast: { type: 'info' as const, content: '审批操作已受理' },
       card: toFeishuRawCardUpdate(card),
     };
+  }
+
+  private wakePurchaseWorker(operation: string): void {
+    deferFeishuCardWork(() => this.managerApprovalService!.runAcceptedTasks(),
+      error => this.logger.error(`${operation}已受理，后台同步失败：${safeErrorMessage(error)}`));
   }
 
   private scheduleManagerCardViewPatch(messageId: string, actorOpenId: string, batch: boolean, response?: RawBodyRequest<Request>['res']): void {
@@ -331,16 +341,11 @@ export class PurchaseWorkflowCallbackController {
       return { toast:{type:outcome.status === 'failed' ? 'error' as const : 'info' as const,content:outcome.status === 'ready' ? '请在当前私聊发送图片' : outcome.status === 'failed' ? '上传权限核验失败，请重试' : '正在核验上传权限'} };
     }
     if (result.lifecycle && (result.action === 'return_purchase_list' || result.action === 'return_receipt_list')) throw new ServiceUnavailableException('采购全流程返回操作暂不可用');
-    const response = await (this.managerApprovalService!.handlePurchaseBatchFulfillmentCardAction(
-        result,
-      ));
-    if (response.claimed) {
-      void this.managerApprovalService!.runAcceptedTasks().catch((error) => {
-        this.logger.error(
-          `采购履约操作已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-        );
-      });
-    }
+    const response = result.action === 'submit_order' && !result.lifecycle
+      ? await this.managerApprovalService!.handlePurchaseBatchFulfillmentCardAction(result, true)
+      : await this.managerApprovalService!.handlePurchaseBatchFulfillmentCardAction(result);
+    if ('orderReceipt' in response) return { toast: response.orderReceipt };
+    if (response.claimed) this.wakePurchaseWorker('采购履约操作');
     const isNavigation =
       result.action === 'open_order' ||
       result.action === 'return_purchase_list' ||

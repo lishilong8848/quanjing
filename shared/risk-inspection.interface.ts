@@ -129,10 +129,13 @@ export type CrossRectificationStatus =
   | 'closed'
   | 'pending'
   | 'unresolved'
-  | 'verification';
+  | 'verification'
+  | 'unknown';
 
 export interface CrossInspectionIssue {
   id: string;
+  sourceKind?: CrossIssueKind;
+  canEdit?: boolean;
   building: string;
   month: string;
   tag: string;
@@ -148,16 +151,17 @@ export interface CrossBuildingRectification {
   building: string;
   issueCount: number;
   completedCount: number;
-  rate: number;
+  rate: number | null;
 }
 
 export interface CrossInspectionDashboard {
+  canManageIssues?: boolean;
   selectedMonth: string;
   summary: {
     historyTotal: number;
     monthlyTotal: number;
     legacyTotal: number;
-    closureRate: number;
+    closureRate: number | null;
   };
   buildingRectification: CrossBuildingRectification[];
   legacyIssues: CrossInspectionIssue[];
@@ -171,6 +175,31 @@ export interface CrossInspectionDashboard {
   syncedAt: string;
   sourceStatus: RiskSourceStatus;
   warnings: string[];
+}
+
+export type CrossIssueKind = 'drill' | 'other' | 'change';
+export type CrossIssueFieldValue = string | string[] | number | boolean | null;
+
+export interface CrossIssueEditField {
+  key: string;
+  label: string;
+  type: 'text' | 'textarea' | 'select' | 'multiselect' | 'number' | 'date' | 'person' | 'checkbox';
+  required?: boolean;
+  options?: Array<{ value: string; label: string }>;
+}
+
+export interface CrossIssueEditor {
+  kind: CrossIssueKind;
+  fields: CrossIssueEditField[];
+  values: Record<string, CrossIssueFieldValue>;
+  revision?: string;
+}
+
+export interface CrossIssueSaveInput {
+  values: Record<string, CrossIssueFieldValue>;
+  revision?: string;
+  targetKind?: CrossIssueKind;
+  clientMutationId: string;
 }
 
 export type CrossInspectionGuideSource = 'system' | 'ali' | 'environment';

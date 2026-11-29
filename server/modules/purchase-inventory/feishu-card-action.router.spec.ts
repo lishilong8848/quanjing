@@ -2,6 +2,8 @@ import { BadRequestException } from '@nestjs/common';
 import { FeishuCardActionRouter as ActualFeishuCardActionRouter } from './feishu-card-action.router';
 import { withSyntheticBusinessIdentity } from '../../../test/unit/synthetic-business-identity.fixture';
 import { currentHotfixActivation } from '../../common/hotfix-runtime-activation';
+import { registerCardCopyObserver } from '../../common/feishu-card-copy/transport';
+import { encodeLeaveSubstitutePageDraft } from '../leave-workflow/leave-substitute-page-payload';
 const FeishuCardActionRouter = withSyntheticBusinessIdentity(ActualFeishuCardActionRouter, 8);
 type FeishuCardActionRouter = ActualFeishuCardActionRouter;
 
@@ -321,6 +323,7 @@ describe('FeishuCardActionRouter', () => {
     acceptApprovalAction: jest.Mock;
     acceptSubstituteUpdateAction: jest.Mock;
     renderApprovalCardView: jest.Mock;
+    prepareApprovalCardNavigation: jest.Mock;
     patchApprovalCardView: jest.Mock;
     runPendingTasks: jest.Mock;
   };
@@ -367,6 +370,7 @@ describe('FeishuCardActionRouter', () => {
       runPendingTasks: jest.fn().mockResolvedValue({ processed: 1, failed: 0 }),
     };
     leave = {
+      prepareApprovalCardNavigation: jest.fn(),
       isEnabled: jest.fn(() => true),
       acceptApprovalAction: jest.fn().mockResolvedValue({
         claimed: true,
@@ -451,6 +455,38 @@ describe('FeishuCardActionRouter', () => {
     );
   }
 
+  it('does not hold a durable stage-order receipt behind a slow read-only copy update', async () => {
+    jest.useFakeTimers();
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const reserve = jest.fn(async () => { await hold; return {}; });
+    const unregister = registerCardCopyObserver({
+      reserveUpdate: reserve, updated: async () => {}, delivered: async () => {},
+      isCopyMessage: () => false, diagnostic: () => {},
+    });
+    const payload = {
+      ...purchaseBatchReceiptSubmitPayload(),
+      action: { tag: 'button', name: 'purchase_batch_order_submit:purchase-application-task-1:rec_purchase_receipt_01',
+        form_value: { actual_quantity: '3', actual_amount: '838.35', order_note: '' } },
+    };
+    const router = createRouter();
+    try {
+      manager.handlePurchaseBatchFulfillmentCardAction.mockResolvedValueOnce({ claimed: true, card: resolvedCard('同步中') });
+      const slow = router.handle(payload);
+      await expect(slow).resolves.toMatchObject({ toast: { type: 'info' }, card: rawCardUpdate('同步中') });
+      expect(reserve).toHaveBeenCalledWith(payload.context.open_message_id, true);
+      release();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(reserve).toHaveBeenCalledTimes(1);
+      const orderReceipt = { type: 'info', content: '下单已受理，正在后台同步' };
+      manager.handlePurchaseBatchFulfillmentCardAction.mockResolvedValueOnce({ orderReceipt });
+      const fresh = await router.handle(payload);
+      expect(fresh).toEqual({ toast: orderReceipt });
+      expect(reserve).toHaveBeenCalledTimes(1);
+      expect(manager.handlePurchaseBatchFulfillmentCardAction).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'submit_order' }), true);
+    } finally { release(); unregister(); }
+  });
+
   it.each(['leave', 'overtime'] as const)('reports a late %s failure once without replaying approval or pushing a success', async workflow => {
     jest.useFakeTimers();
     let reject!: (error: Error) => void;
@@ -517,21 +553,38 @@ describe('FeishuCardActionRouter', () => {
 
       const replay = router.handle({ ...payload, event_id: 'evt_second_click' });
       const card = resolvedCard('durably-accepted');
+      if (workflow === 'purchase-order') {
+        const orderReceipt = { type: 'info', content: '下单已受理，正在后台同步' };
+        finish({ orderReceipt });
+        await expect(replay).resolves.toEqual({ toast: orderReceipt });
+        expect(accept).toHaveBeenCalledTimes(1);
+        expect(worker).not.toHaveBeenCalled();
+        return;
+      }
       finish(workflow === 'purchase-approval' || workflow === 'purchase-single' ? card : { claimed: true, card });
       await expect(replay).resolves.toMatchObject({ card: { type: 'raw', data: card } });
       expect(accept).toHaveBeenCalledTimes(1);
-      if (worker) expect(worker).toHaveBeenCalledTimes(1);
+      if (worker) {
+        expect(worker).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+        expect(worker).toHaveBeenCalledTimes(1);
+      }
     },
   );
 
   it('isolates simultaneous actors, messages and decisions while sharing only identical in-flight requests', async () => {
     let finish!: (value: unknown) => void;
-    leave.acceptApprovalAction.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    leave.acceptApprovalAction.mockImplementation(() => new Promise((resolve) => {
+      finish = resolve;
+      start();
+    }));
     const router = createRouter();
     const payload = leavePayload();
     const first = router.handle(payload);
     const replay = router.handle({ ...payload, event_id: 'retry_same_action' });
-    await Promise.resolve();
+    await started;
     expect(leave.acceptApprovalAction).toHaveBeenCalledTimes(1);
     finish({ claimed: true, card: resolvedCard('accepted') });
     await Promise.all([first, replay]);
@@ -541,6 +594,7 @@ describe('FeishuCardActionRouter', () => {
     await router.handle(leavePayload('reject'));
     await router.handle(payload);
     expect(leave.acceptApprovalAction).toHaveBeenCalledTimes(5);
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(leave.runPendingTasks).toHaveBeenCalledTimes(1);
   });
 
@@ -556,6 +610,7 @@ describe('FeishuCardActionRouter', () => {
     await jest.advanceTimersByTimeAsync(0);
     await expect(router.handle(leavePayload())).resolves.toMatchObject({ card: rawCardUpdate('leave-resolved') });
     expect(leave.acceptApprovalAction).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
     expect(leave.runPendingTasks).toHaveBeenCalledTimes(1);
   });
 
@@ -618,6 +673,8 @@ describe('FeishuCardActionRouter', () => {
       card: rawCardUpdate('inventory-outbound-syncing'),
     });
     expect(inventoryOutbound.handleCardAction).toHaveBeenCalledWith(payload);
+    expect(inventoryOutbound.runPending).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(inventoryOutbound.runPending).toHaveBeenCalledTimes(1);
     expect(overtime.acceptApprovalAction).not.toHaveBeenCalled();
     expect(purchaseStore.claimCardAction).not.toHaveBeenCalled();
@@ -707,6 +764,7 @@ describe('FeishuCardActionRouter', () => {
     expect(anomaly.renderCardView).toHaveBeenCalledWith(
       expect.objectContaining({ anomalyEventId, messageId }),
     );
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(anomaly.patchCardView).toHaveBeenCalledWith(
       messageId,
       resolvedCard('anomaly-form'),
@@ -746,6 +804,7 @@ describe('FeishuCardActionRouter', () => {
         action: 'approve',
         eventId: expect.stringMatching(/^ws_leave_[a-f0-9]{64}$/u),
       }),
+      { deferSubstituteValidation: true },
     );
     expect(overtime.acceptApprovalAction).not.toHaveBeenCalled();
   });
@@ -768,10 +827,34 @@ describe('FeishuCardActionRouter', () => {
         substitutePersonRecordId: 'rec_leave_substitute',
         eventId: expect.stringMatching(/^ws_leave_[a-f0-9]{64}$/u),
       }),
+      { deferSubstituteValidation: true },
     );
     expect(purchaseStore.claimCardAction).not.toHaveBeenCalled();
     expect(manager.handleManagerCardAction).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(leave.runPendingTasks).toHaveBeenCalledTimes(1);
+  });
+
+  it('recognizes a paged leave form, acknowledges it, and schedules only the original card update', async () => {
+    const update = jest.fn(async () => undefined);
+    leave.prepareApprovalCardNavigation.mockResolvedValue(update);
+    const payload = leavePayload();
+    const pageState = { step: 'substitute', shiftIndex: 0, candidatePage: 1, draft: [] };
+    const action = {
+      ...payload.action,
+      name: 'leave_page_choose',
+      form_value: { leave_page_candidate: 'rec_candidate' },
+      value: { ...payload.action.value, action: 'substitute_page', command: 'choose_substitute',
+        pageState: { ...pageState, draft: encodeLeaveSubstitutePageDraft([]) } },
+    };
+    await expect(createRouter().handle({ ...payload, action })).resolves.toEqual({ toast: { type: 'info', content: '正在更新替班安排' } });
+    expect(leave.prepareApprovalCardNavigation).toHaveBeenCalledWith(expect.objectContaining({
+      view: 'substitute_page', pageState, pageCandidate: 'rec_candidate', messageId: 'om_leave_ws_01',
+    }));
+    expect(leave.acceptApprovalAction).not.toHaveBeenCalled();
+    expect(purchaseStore.claimCardAction).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(update).toHaveBeenCalledTimes(1);
   });
 
   it('passes a long-white no-substitute decision through to the workflow', async () => {
@@ -791,6 +874,7 @@ describe('FeishuCardActionRouter', () => {
         action: 'approve',
         substituteRequired: false,
       }),
+      { deferSubstituteValidation: true },
     );
   });
 
@@ -809,6 +893,7 @@ describe('FeishuCardActionRouter', () => {
       messageId: payload.context.open_message_id,
       view: 'substitute_required',
     });
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(leave.patchApprovalCardView).toHaveBeenCalledWith(
       expect.objectContaining({ messageId: payload.context.open_message_id, view: 'substitute_required' }),
       resolvedCard('leave-substitute-decision'),
@@ -840,6 +925,7 @@ describe('FeishuCardActionRouter', () => {
         messageId: payload.context.open_message_id,
         view,
       });
+      await new Promise<void>((resolve) => setImmediate(resolve));
       expect(leave.patchApprovalCardView).toHaveBeenCalledWith(
         expect.objectContaining({ messageId: payload.context.open_message_id, view }),
         resolvedCard('leave-substitute-decision'),
@@ -887,6 +973,7 @@ describe('FeishuCardActionRouter', () => {
     );
     expect(leave.acceptApprovalAction).not.toHaveBeenCalled();
     expect(purchaseStore.claimCardAction).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(leave.runPendingTasks).toHaveBeenCalledTimes(1);
   });
 
@@ -960,6 +1047,7 @@ describe('FeishuCardActionRouter', () => {
         messageId: 'om_manager_batch_ws_01',
       }),
     );
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(1);
     expect(manager.runPendingTasks).not.toHaveBeenCalled();
     expect(manager.handleManagerCardAction).not.toHaveBeenCalled();
@@ -981,6 +1069,7 @@ describe('FeishuCardActionRouter', () => {
         rejectionReason: '测试驳回',
       }),
     );
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(1);
     expect(manager.runPendingTasks).not.toHaveBeenCalled();
   });
@@ -995,6 +1084,8 @@ describe('FeishuCardActionRouter', () => {
         toast: { type: 'info', content: '审批操作已受理' },
         card: rawCardUpdate('manager-batch-card'),
       });
+      expect(manager.runAcceptedTasks).not.toHaveBeenCalled();
+      await new Promise<void>(resolve => setImmediate(resolve));
       expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(1);
       expect(manager.runPendingTasks).not.toHaveBeenCalled();
     } finally {
@@ -1049,6 +1140,7 @@ describe('FeishuCardActionRouter', () => {
     expect(
       manager.patchPurchaseBatchFulfillmentCardView,
     ).not.toHaveBeenCalled();
+    await new Promise<void>(resolve => setImmediate(resolve));
     expect(manager.runAcceptedTasks).toHaveBeenCalledTimes(1);
   });
 

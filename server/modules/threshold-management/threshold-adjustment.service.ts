@@ -143,7 +143,7 @@ export class ThresholdAdjustmentService
       .filter(e => !isProfessionalBusinessPrincipal(principal) || canManageProfessionalRecord(principal, e.adjustment.before.profession, e.adjustment.before.building, { module: 'thresholds', action: 'read' }))
       .map((e) => e.adjustment);
   }
-  submit(input: ThresholdAdjustmentInput, principal: AccessPrincipal) {
+  async submit(input: ThresholdAdjustmentInput, principal: AccessPrincipal) {
     if (
       !input ||
       !/^threshold-[A-Za-z0-9_-]{8,140}$/.test(input.clientMutationId || '') ||
@@ -264,7 +264,7 @@ export class ThresholdAdjustmentService
       managers,
       syncState: 'pending' as const,
     };
-    const entry = this.ledger.reserve({
+    const entry = await this.ledger.reserve({
       adjustment,
       fingerprint,
       actorId: principal.accountId!,
@@ -275,7 +275,7 @@ export class ThresholdAdjustmentService
     this.kick();
     return entry.adjustment;
   }
-  retry(id: string, principal: AccessPrincipal) {
+  async retry(id: string, principal: AccessPrincipal) {
     const entry = this.ledger.get(id);
     assertProfessionalRecordScope({ ...principal, permissionContext: { module: 'thresholds', action: 'update' } }, entry?.adjustment.before.profession, entry?.adjustment.before.building);
     if (
@@ -291,7 +291,7 @@ export class ThresholdAdjustmentService
       }
       this.sync.kick();
     }
-    const next = this.ledger.change(id, (e) => {
+    const next = await this.ledger.change(id, (e) => {
       e.nextAttemptAt = undefined;
       e.attempts = 0;
       e.adjustment.error = undefined;
@@ -311,15 +311,14 @@ export class ThresholdAdjustmentService
       );
     }
     assertFeishuBusinessIdentity(this.accessConfiguration, input.actorOpenId);
-    const entry = this.ledger.get(input.id);
     const eventId = `ws_threshold_${createHash('sha256').update(JSON.stringify(input)).digest('hex')}`;
     if (input.role === 'engineer') {
-      const result = this.ledger.confirm({
+      const result = await this.ledger.confirm({
         ...input,
         eventId,
         completed: input.action === 'complete',
       });
-      this.kick();
+      setImmediate(() => this.kick());
       return {
         claimed: result.claimed,
         card: thresholdAdjustmentCard(
@@ -328,34 +327,35 @@ export class ThresholdAdjustmentService
         ),
       };
     }
-    if (
-      !entry ||
-      !entry.adjustment.stages.some(
-        (s) => s.role === input.role && s.approver.openId === input.actorOpenId,
-      ) ||
-      !entry.messages.some(
-        (m) =>
-          m.kind === 'approval' &&
-          m.openId === input.actorOpenId &&
-          m.messageId === input.messageId,
-      )
-    )
-      throw new ForbiddenException('人员、审批阶段或消息不匹配');
     if (['open_reject', 'return'].includes(input.action)) {
+      const entry = this.ledger.get(input.id);
+      if (
+        !entry ||
+        !entry.adjustment.stages.some(
+          (s) => s.role === input.role && s.approver.openId === input.actorOpenId,
+        ) ||
+        !entry.messages.some(
+          (m) =>
+            m.kind === 'approval' &&
+            m.openId === input.actorOpenId &&
+            m.messageId === input.messageId,
+        )
+      )
+        throw new ForbiddenException('人员、审批阶段或消息不匹配');
       this.scheduleNavigation(input);
       return {
         claimed: false,
         toast: input.action === 'open_reject' ? '正在打开驳回表单' : '正在返回审批',
       };
     }
-    const result = this.ledger.decide({
+    const result = await this.ledger.decide({
       ...input,
       role: input.role,
       eventId,
       action: input.action as 'approve' | 'reject',
     });
     this.navigation.delete(input.messageId);
-    this.kick();
+    setImmediate(() => this.kick());
     return {
       claimed: result.claimed,
       card: thresholdAdjustmentCard(result.entry.adjustment, input.actorOpenId),
@@ -365,7 +365,9 @@ export class ThresholdAdjustmentService
     const marker = {};
     this.navigation.set(input.messageId, marker);
     const previous = this.navigationUpdates.get(input.messageId) || Promise.resolve();
+    const afterResponse = new Promise<void>(resolve => setImmediate(resolve));
     const task = previous.catch(() => undefined).then(async () => {
+      await afterResponse;
       if (this.stopped || this.navigation.get(input.messageId) !== marker) return;
       assertFeishuBusinessIdentity(this.accessConfiguration, input.actorOpenId);
       const current = this.ledger.get(input.id);
@@ -394,7 +396,7 @@ export class ThresholdAdjustmentService
         }
         return;
       }
-      const failed = this.ledger.change(input.id, entry => {
+      const failed = await this.ledger.change(input.id, entry => {
         entry.adjustment.error = '表单切换失败，请重新点击原按钮';
         entry.adjustment.revision++;
         entry.adjustment.syncState = 'error';
@@ -421,7 +423,7 @@ export class ThresholdAdjustmentService
         try {
           await this.gateway.readContext();
           for (const entry of await this.gateway.recover())
-            this.ledger.recover(entry);
+            await this.ledger.recover(entry);
           this.recovered = true;
           this.recoveryError = '';
         } catch {
@@ -454,12 +456,12 @@ export class ThresholdAdjustmentService
           continue;
         if (
           entry.attempts >= 6 ||
-          !this.ledger.claim(entry.adjustment.id, this.owner)
+          !(await this.ledger.claim(entry.adjustment.id, this.owner))
         )
           continue;
         try {
           await this.process(entry.adjustment.id);
-          this.ledger.change(entry.adjustment.id, (e) => {
+          await this.ledger.change(entry.adjustment.id, (e) => {
             if (e.lease?.owner === this.owner) e.lease = undefined;
             e.attempts = 0;
             e.nextAttemptAt = undefined;
@@ -467,7 +469,7 @@ export class ThresholdAdjustmentService
         } catch (error) {
           const message =
             error instanceof Error ? error.message : '阈值审批同步失败';
-          this.ledger.change(entry.adjustment.id, (e) => {
+          await this.ledger.change(entry.adjustment.id, (e) => {
             e.attempts++;
             e.nextAttemptAt =
               Date.now() + Math.min(60000, 2000 * 2 ** e.attempts);
@@ -481,7 +483,7 @@ export class ThresholdAdjustmentService
           } catch {
             this.logger.warn('阈值审批错误回执暂未同步，已保留重试任务');
           } finally {
-            this.ledger.change(entry.adjustment.id, (e) => {
+            await this.ledger.change(entry.adjustment.id, (e) => {
               if (e.lease?.owner === this.owner) e.lease = undefined;
             });
           }
@@ -492,7 +494,7 @@ export class ThresholdAdjustmentService
     }
   }
   private async process(id: string) {
-    this.ledger.change(id, (e) => {
+    await this.ledger.change(id, (e) => {
       if (e.adjustment.error && e.adjustment.state !== 'conflict') {
         e.adjustment.error = undefined;
         e.adjustment.revision++;
@@ -515,13 +517,13 @@ export class ThresholdAdjustmentService
         )
           continue;
         const uuid = messageUuid(id, 'approval', person.openId);
-        this.maintainClaim(id);
+        await this.maintainClaim(id);
         const messageId = await this.messages.sendInteractiveCard(
           person.openId,
           thresholdAdjustmentCard(entry.adjustment, person.openId),
           uuid,
         );
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.messages.push({
             openId: person.openId,
             messageId,
@@ -533,7 +535,7 @@ export class ThresholdAdjustmentService
         });
         await this.syncBase(id);
       }
-      this.ledger.change(id, (e) => {
+      await this.ledger.change(id, (e) => {
         if (e.adjustment.state === 'routing') {
           e.adjustment.state = 'pending';
           e.adjustment.revision++;
@@ -542,7 +544,7 @@ export class ThresholdAdjustmentService
     }
     entry = this.ledger.get(id)!;
     if (entry.adjustment.state === 'approved')
-      this.ledger.change(id, (e) => {
+      await this.ledger.change(id, (e) => {
         e.adjustment.state = 'awaiting_completion';
         e.adjustment.execution = {
           round: 1,
@@ -565,14 +567,14 @@ export class ThresholdAdjustmentService
             )
         )
           continue;
-        this.maintainClaim(id);
+        await this.maintainClaim(id);
         const uuid = messageUuid(id, 'approval-result', person.openId),
           messageId = await this.messages.sendInteractiveCard(
             person.openId,
             thresholdAdjustmentCard(a, person.openId),
             uuid,
           );
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.messages.push({
             openId: person.openId,
             messageId,
@@ -593,13 +595,13 @@ export class ThresholdAdjustmentService
           `confirmation-${a.execution!.round}`,
           a.engineer.openId,
         );
-        this.maintainClaim(id);
+        await this.maintainClaim(id);
         const messageId = await this.messages.sendInteractiveCard(
           a.engineer.openId,
           thresholdAdjustmentCard(a, a.engineer.openId, undefined, true),
           uuid,
         );
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.messages.push({
             openId: a.engineer.openId,
             messageId,
@@ -620,7 +622,7 @@ export class ThresholdAdjustmentService
       const a = entry.adjustment;
       if (!entry.adjustment.execution?.replies.some((r) => r.completed))
         throw new ConflictException('缺少工程师完成确认，禁止更新阈值');
-      this.ledger.change(id, (e) => {
+      await this.ledger.change(id, (e) => {
         if (e.adjustment.state === 'confirmed') {
           e.adjustment.state = 'applying';
           e.adjustment.revision++;
@@ -647,7 +649,7 @@ export class ThresholdAdjustmentService
             throw new ConflictException('设备参数同步已取消');
           if (sync?.state !== 'success') return;
         }
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.adjustment.appliedRecord = result.record!;
           e.adjustment.state = 'completed';
           e.adjustment.error = undefined;
@@ -655,7 +657,7 @@ export class ThresholdAdjustmentService
         });
       } catch (error) {
         if (!(error instanceof ConflictException)) throw error;
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.adjustment.state = 'conflict';
           e.adjustment.error = '阈值在审批期间已变化，本申请未生效，请重新申请';
           e.adjustment.revision++;
@@ -682,7 +684,7 @@ export class ThresholdAdjustmentService
         !current.adjustment.execution.replies.some(
           (r) => r.messageId === receipt.messageId,
         );
-      this.maintainClaim(id);
+      await this.maintainClaim(id);
       await this.messages.patchInteractiveCard(
         receipt.messageId,
         thresholdAdjustmentCard(
@@ -692,7 +694,7 @@ export class ThresholdAdjustmentService
           confirmationEnabled,
         ),
       );
-      this.ledger.change(id, (e) => {
+      await this.ledger.change(id, (e) => {
         const message = e.messages.find(
           (m) => m.messageId === receipt.messageId,
         )!;
@@ -717,14 +719,14 @@ export class ThresholdAdjustmentService
           this.ledger.get(id)!.messages.some((m) => m.openId === person.openId)
         )
           continue;
-        this.maintainClaim(id);
+        await this.maintainClaim(id);
         const uuid = messageUuid(id, 'result', person.openId),
           messageId = await this.messages.sendInteractiveCard(
             person.openId,
             thresholdAdjustmentCard(a, person.openId),
             uuid,
           );
-        this.ledger.change(id, (e) => {
+        await this.ledger.change(id, (e) => {
           e.messages.push({
             openId: person.openId,
             messageId,
@@ -735,7 +737,7 @@ export class ThresholdAdjustmentService
         });
       }
     }
-    this.ledger.change(id, (e) => {
+    await this.ledger.change(id, (e) => {
       if (e.adjustment.syncState !== 'success') {
         e.adjustment.syncState = 'success';
         e.adjustment.revision++;
@@ -745,19 +747,19 @@ export class ThresholdAdjustmentService
     await this.syncBase(id, true);
   }
   private async syncBase(id: string, force = false) {
-    this.maintainClaim(id);
+    await this.maintainClaim(id);
     const entry = this.ledger.get(id)!;
     if (!force && entry.cloudRevision === entry.adjustment.revision) return;
     const recordId = await this.gateway.sync(entry);
-    this.ledger.change(id, (e) => {
+    await this.ledger.change(id, (e) => {
       e.cloudRecordId = recordId;
       e.cloudRevision = entry.adjustment.revision;
     });
   }
-  private maintainClaim(id: string) {
+  private async maintainClaim(id: string) {
     if (this.stopped)
       throw new ConflictException('审批服务正在关闭，待办已保留');
-    this.ledger.change(id, (e) => {
+    await this.ledger.change(id, (e) => {
       if (e.lease?.owner !== this.owner)
         throw new ConflictException('审批同步任务已由其他进程接管');
       e.lease.until = Date.now() + 180000;

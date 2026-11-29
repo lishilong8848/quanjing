@@ -2,6 +2,7 @@ import { mapZhihangProgress } from '../../server/modules/bitable-sync/monthly-op
 import {
   delayLabel,
   filterProgress,
+  isUpcomingProgress,
   progressAttention,
   progressScope,
 } from '../../client/src/pages/MonthlyOperations/progress-model';
@@ -94,6 +95,60 @@ describe('智航变更进展', () => {
       progressScope(rows, '2026-10-01', '2026-10-31', 'C楼').map((r) => r.id),
     ).toEqual(['a']);
     expect(progressScope(rows, '2026-10-01', '2026-10-31', 'B楼')).toEqual([]);
+  });
+  it('当前月将未结束的跨月计划按开始时间排在本期记录之后', () => {
+    const start = '2026-11-01';
+    const end = '2026-11-30';
+    const november = Date.parse('2026-11-30T23:00:00+08:00');
+    const december = Date.parse('2026-12-03T09:00:00+08:00');
+    const rows = mapZhihangProgress([
+      record('future-active', {
+        工单号: 'ORDER-DECEMBER',
+        楼栋: [],
+        状态: '实施中',
+        当前状态: '未开始',
+        当前节点: '撰写实施结果',
+        计划开始: december,
+        计划结束: december + 86400000,
+      }),
+      record('next', {
+        当前状态: '未开始',
+        计划开始: november,
+        计划延期开始: Date.parse('2026-12-01T00:30:00+08:00'),
+        计划延期结束: Date.parse('2026-12-01T10:00:00+08:00'),
+      }),
+      record('current', {
+        当前状态: '未开始',
+        计划开始: november,
+        计划结束: november,
+      }),
+      record('closed', { 状态: '已取消', 计划开始: december }),
+      record('ended', { 当前状态: '已结束', 计划开始: december }),
+      record('executed', { 实际结束: november, 计划开始: december }),
+      record('undated', { 当前状态: '未开始', 计划开始: null }),
+    ]).records;
+    const current = progressScope(rows, start, end, 'all', false, true);
+    expect(current.map((row) => row.id)).toEqual([
+      'current',
+      'next',
+      'future-active',
+    ]);
+    expect(
+      current.filter((row) => isUpcomingProgress(row, end)).map((row) => row.id),
+    ).toEqual(['next', 'future-active']);
+    expect(filterProgress(current, 'all', 'order-december')[0]).toMatchObject({
+      status: '实施中',
+      executionStatus: '未开始',
+      actualEnd: null,
+      plannedStart: new Date(december).toISOString(),
+    });
+    expect(
+      progressScope(rows, start, end, 'C楼', false, true).map((row) => row.id),
+    ).toEqual(['current', 'next']);
+    expect(progressScope(rows, start, end, 'all').map((row) => row.id)).toEqual([
+      'current',
+    ]);
+    expect(progressScope(rows, start, end, 'all', true)).toHaveLength(rows.length);
   });
   it('摘要、筛选共用关注口径，支持交叠状态和工单搜索', () => {
     const rows = mapZhihangProgress([

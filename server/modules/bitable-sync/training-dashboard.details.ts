@@ -2,13 +2,17 @@ import type {
   ActiveTrainingCoursePlanDetail,
   NewHirePlan,
   TrainingAssessmentDetail,
+  TrainingAssessmentProgress,
   TrainingAssessmentStatus,
+  TrainingAttendanceProgress,
   TrainingDashboardDetails,
   TrainingParticipantDetail,
   TrainingSharingSessionDetail,
   TrainingSummary,
 } from '../../../shared/campus-training-dashboard.interface';
 import type { BitableRecordItem } from '../../common/feishu/bitable-direct-read';
+import { isPersonnelEngineerPosition } from '../../common/access/engineer-personnel';
+import type { ActivePersonnelDirectoryEntry } from './active-personnel-directory';
 import type { TrainingDashboardSources } from './training-dashboard.mapper';
 
 const DEFAULT_PASS_SCORE = 80;
@@ -29,11 +33,19 @@ interface MutableAssessment {
   score: number | null;
   signedIn: boolean | null;
   status: TrainingAssessmentStatus;
+  plannedOnly?: true;
+}
+
+interface MonthlyTrainingScore {
+  building: string;
+  people: PersonIdentity[];
+  assessment: MutableAssessment;
 }
 
 interface MutableParticipant {
   name: string;
   building: string;
+  trainingExempt?: true;
   assessments: Map<string, MutableAssessment>;
 }
 
@@ -44,6 +56,8 @@ interface MutableCoursePlan {
   status: string;
   assignedParticipantKeys: Set<string>;
   actualParticipantKeys: Set<string>;
+  attendanceRoster: Map<string, PersonIdentity> | null;
+  assessmentRoster: Map<string, PersonIdentity> | null;
   completedAt: string | null;
 }
 
@@ -68,18 +82,21 @@ export function mapTrainingDashboardDetails(
   summary: TrainingSummary,
   newHirePlans: NewHirePlan[],
   passScore = DEFAULT_PASS_SCORE,
+  personnel: readonly ActivePersonnelDirectoryEntry[] = [],
 ): TrainingDashboardDetails {
   const assessmentPassScore = normalizePassScore(passScore);
-  const activeCoursePlans = mapActiveCoursePlans(
-    sources.activePlans,
-    sources.activeScores,
-    month,
-  );
-  const participants = mapMonthlyParticipants(
+  const scoreRows = readMonthlyTrainingScores(
     sources.activeScores,
     month,
     assessmentPassScore,
   );
+  const {
+    plans: activeCoursePlans,
+    attendanceProgress,
+    assessmentProgress,
+    participantScores,
+  } = mapActiveCoursePlans(sources.activePlans, scoreRows, month);
+  const participants = mapMonthlyParticipants(participantScores, personnel);
   const newHires = newHirePlans.filter((plan) =>
     plan.joinedAt?.startsWith(`${month}-`),
   );
@@ -116,6 +133,8 @@ export function mapTrainingDashboardDetails(
   return {
     assessmentPassScore,
     activeCoursePlans,
+    attendanceProgress,
+    assessmentProgress,
     participants,
     newHires,
     sharingSessions,
@@ -135,7 +154,7 @@ export function mapTrainingDashboardDetails(
       reconciliationNote(
         '本月参与培训人员',
         summary.monthlyParticipants,
-        participants.length,
+        participants.filter((participant) => participant.assessments.some((assessment) => !assessment.plannedOnly)).length,
       ),
       reconciliationNote(
         '本月新人培训',
@@ -216,13 +235,13 @@ function progressCompletionReconciliationNote(
 
 function mapActiveCoursePlans(
   planRecords: BitableRecordItem[],
-  scoreRecords: BitableRecordItem[],
+  scoreRows: MonthlyTrainingScore[],
   selectedMonth: string,
-): ActiveTrainingCoursePlanDetail[] {
+) {
   const selectedYear = selectedMonth.slice(0, 4);
   const grouped = new Map<string, MutableCoursePlan>();
-  const signedInParticipants = mapSignedInParticipantsByCourse(
-    scoreRecords,
+  const { signedInParticipants, courseAssessments } = mapCourseResults(
+    scoreRows,
     selectedMonth,
   );
 
@@ -249,15 +268,27 @@ function mapActiveCoursePlans(
       status: '',
       assignedParticipantKeys: new Set<string>(),
       actualParticipantKeys: new Set<string>(),
+      attendanceRoster: null,
+      assessmentRoster: null,
       completedAt: null,
     };
     const status = asText(fields['培训状态（此格为系统修改）']);
     if (status) item.status = preferCoursePlanStatus(item.status, status);
+    const roster =
+      month === selectedMonth && !isTerminatedCoursePlan(status)
+        ? (item.attendanceRoster ??= new Map<string, PersonIdentity>())
+        : null;
+    const assessmentRoster =
+      roster && !/^(?:已)?(?:免考|无需考核|不参加考核)$/.test(status)
+        ? (item.assessmentRoster ??= new Map<string, PersonIdentity>())
+        : null;
     for (const person of [
       ...extractPeople(fields['在岗员工培训对应人员']),
       ...extractPeople(fields['在岗员工培训对应人员（公式）']),
     ]) {
       item.assignedParticipantKeys.add(participantCountKey(person));
+      roster?.set(person.key, person);
+      assessmentRoster?.set(person.key, person);
     }
     for (const person of extractPeople(fields['实际参与培训人'])) {
       item.actualParticipantKeys.add(participantCountKey(person));
@@ -275,12 +306,31 @@ function mapActiveCoursePlans(
   for (const [key, participantKeys] of signedInParticipants) {
     const item = grouped.get(key);
     if (!item) continue;
-    participantKeys.forEach((participantKey) =>
-      item.actualParticipantKeys.add(participantKey),
-    );
+    for (const participantKey of participantKeys.keys()) {
+      item.actualParticipantKeys.add(participantKey);
+    }
   }
 
-  return [...grouped.values()]
+  const attendanceByBuilding = new Map<string, TrainingAttendanceProgress>();
+  for (const [key, item] of grouped) {
+    if (!item.attendanceRoster) continue;
+    const summary = attendanceByBuilding.get(item.building) ?? {
+      building: item.building,
+      signedIn: 0,
+      expected: 0,
+      coursesWithoutRoster: 0,
+    };
+    const counts = countPlannedAttendance(
+      item.attendanceRoster,
+      signedInParticipants.get(key),
+    );
+    summary.signedIn += counts.signedIn;
+    summary.expected += counts.expected;
+    if (counts.expected === 0) summary.coursesWithoutRoster++;
+    attendanceByBuilding.set(item.building, summary);
+  }
+
+  const plans: ActiveTrainingCoursePlanDetail[] = [...grouped.values()]
     .sort(
       (left, right) =>
         left.month.localeCompare(right.month) ||
@@ -297,33 +347,192 @@ function mapActiveCoursePlans(
       actualParticipants: item.actualParticipantKeys.size,
       completedAt: item.completedAt,
     }));
+  return {
+    plans,
+    attendanceProgress: [...attendanceByBuilding.values()].sort(
+      (left, right) => buildingRank(left.building) - buildingRank(right.building),
+    ),
+    assessmentProgress: countAssessmentsByBuilding(grouped, courseAssessments),
+    participantScores: materializePlannedParticipation(grouped, courseAssessments),
+  };
 }
 
-function mapSignedInParticipantsByCourse(
-  records: BitableRecordItem[],
+interface CourseAssessment {
+  person: PersonIdentity;
+  result: MutableAssessment;
+}
+
+function mapCourseResults(
+  scoreRows: MonthlyTrainingScore[],
   selectedMonth: string,
-): Map<string, Set<string>> {
-  const result = new Map<string, Set<string>>();
-  for (const record of records) {
-    const fields = record.fields || {};
-    if (
-      resolveScoreMonth(fields, selectedMonth) !== selectedMonth ||
-      asBoolean(fields['签到']) !== true
-    ) {
+) {
+  const signedInParticipants = new Map<string, Map<string, PersonIdentity>>();
+  const courseAssessments = new Map<string, Map<string, CourseAssessment>>();
+  for (const { building, people, assessment } of scoreRows) {
+    const key = `${selectedMonth}\u001f${building}\u001f${assessment.course}`;
+    const results =
+      courseAssessments.get(key) ?? new Map<string, CourseAssessment>();
+    for (const person of people) {
+      results.set(person.key, {
+        person,
+        result: chooseAssessment(results.get(person.key)?.result, assessment),
+      });
+    }
+    courseAssessments.set(key, results);
+    if (assessment.signedIn === true) {
+      const present =
+        signedInParticipants.get(key) ?? new Map<string, PersonIdentity>();
+      for (const person of people) present.set(person.key, person);
+      signedInParticipants.set(key, present);
+    }
+  }
+  return { signedInParticipants, courseAssessments };
+}
+
+function countAssessmentsByBuilding(
+  plans: Map<string, MutableCoursePlan>,
+  scores: Map<string, Map<string, CourseAssessment>>,
+): TrainingAssessmentProgress[] {
+  const buildings = new Map<string, TrainingAssessmentProgress>();
+  for (const key of new Set([...scores.keys(), ...plans.keys()])) {
+    const plan = plans.get(key);
+    if (plan && !plan.assessmentRoster) continue;
+    const building = plan?.building ?? key.split('\u001f')[1];
+    const observations = scores.get(key);
+    const scorePeople = [...(observations?.values() ?? [])].map(
+      ({ person }) => person,
+    );
+    const roster = plan?.assessmentRoster;
+    const expectedByName = groupPeopleByName(
+      roster?.size ? roster.values() : scorePeople,
+    );
+    const observedByName = groupPeopleByName(scorePeople);
+    const counts = buildings.get(building) ?? {
+      building,
+      passed: 0,
+      failed: 0,
+      pending: 0,
+      absent: 0,
+      coursesWithoutRoster: 0,
+    };
+    if (!roster?.size) counts.coursesWithoutRoster++;
+    for (const [name, people] of expectedByName) {
+      const assignedIds = people.filter(hasPersonId);
+      const observed = observedByName.get(name) ?? [];
+      const observedIds = observed.filter(hasPersonId);
+      for (const person of assignedIds.length ? assignedIds : people.slice(0, 1)) {
+        let result = observations?.get(person.key)?.result;
+        if (assignedIds.length === 0) {
+          const observedId = observations?.get(observedIds[0]?.key);
+          if (observedIds.length > 1) result = undefined;
+          else if (observedId) result = chooseAssessment(result, observedId.result);
+        } else if (!result && assignedIds.length === 1 && observedIds.length === 0) {
+          result = observations?.get(`name:${name}`)?.result;
+        }
+        counts[result?.status ?? 'absent']++;
+      }
+    }
+    buildings.set(building, counts);
+  }
+  return [...buildings.values()].sort(
+    (left, right) => buildingRank(left.building) - buildingRank(right.building),
+  );
+}
+
+function groupPeopleByName(people: Iterable<PersonIdentity>) {
+  const groups = new Map<string, PersonIdentity[]>();
+  for (const person of people) {
+    const name = normalizePersonName(person.name);
+    const group = groups.get(name) ?? [];
+    group.push(person);
+    groups.set(name, group);
+  }
+  return groups;
+}
+
+function hasPersonId(person: PersonIdentity): boolean {
+  return person.key.startsWith('id:');
+}
+
+function materializePlannedParticipation(
+  plans: Map<string, MutableCoursePlan>,
+  scores: Map<string, Map<string, CourseAssessment>>,
+): MonthlyTrainingScore[] {
+  const rows: MonthlyTrainingScore[] = [];
+  for (const key of new Set([...scores.keys(), ...plans.keys()])) {
+    const [, building, course] = key.split('\u001f');
+    const plan = plans.get(key);
+    const roster = plan?.attendanceRoster;
+    const results = scores.get(key);
+    if (!roster?.size) {
+      for (const { person, result } of results?.values() ?? []) {
+        rows.push({ building, people: [person], assessment: result });
+      }
       continue;
     }
-    const building = normalizeBuilding(fields['楼栋']);
-    const course = asText(fields['课程']);
-    const people = extractPeople(fields['员工']);
-    if (!building || !course || people.length === 0) continue;
-    const key = `${selectedMonth}\u001f${building}\u001f${course}`;
-    const participantKeys = result.get(key) ?? new Set<string>();
-    people.forEach((person) =>
-      participantKeys.add(participantCountKey(person)),
-    );
-    result.set(key, participantKeys);
+    const rosterNames = groupPeopleByName(roster.values());
+    const observedNames = groupPeopleByName([...(results?.values() ?? [])].map(({ person }) => person));
+    const plannedOnly: MutableAssessment = { course, score: null, signedIn: false, status: 'absent', plannedOnly: true };
+    for (const name of new Set([...rosterNames.keys(), ...observedNames.keys()])) {
+      const assigned = rosterNames.get(name) ?? [];
+      const observed = observedNames.get(name) ?? [];
+      const identities = new Map([...assigned, ...observed].filter(hasPersonId).map((person) => [person.key, person]));
+      const textual = results?.get(`name:${name}`);
+      const textResult = textual?.result;
+      if (identities.size <= 1) {
+        const person = [...identities.values()][0] ?? assigned[0] ?? observed[0];
+        const identified = results?.get(person.key)?.result;
+        const result = identified && textResult && identified !== textResult
+          ? chooseAssessment(identified, textResult) : identified ?? textResult;
+        rows.push({
+          building, people: [person],
+          assessment: result ?? plannedOnly,
+        });
+        continue;
+      }
+      for (const person of identities.values()) {
+        const result = results?.get(person.key)?.result;
+        rows.push({
+          building, people: [person],
+          assessment: result ?? plannedOnly,
+        });
+      }
+      if (textual) {
+        rows.push({ building, people: [textual.person], assessment: textual.result });
+      }
+    }
   }
-  return result;
+  return rows;
+}
+
+function countPlannedAttendance(
+  roster: Map<string, PersonIdentity>,
+  signedInPeople?: Map<string, PersonIdentity>,
+) {
+  const signedInByName = groupPeopleByName(signedInPeople?.values() ?? []);
+  let expected = 0;
+  let signedIn = 0;
+  for (const [name, assigned] of groupPeopleByName(roster.values())) {
+    const assignedIds = assigned.filter(hasPersonId);
+    const signIns = signedInByName.get(name) ?? [];
+    const signInsWithId = signIns.filter(hasPersonId);
+    const strongMatches = assignedIds.filter((person) =>
+      signedInPeople?.has(person.key),
+    ).length;
+
+    // The text formula may repeat a roster member already present as a person field.
+    expected += assignedIds.length || 1;
+    if (strongMatches > 0 || assignedIds.length > 1) {
+      signedIn += strongMatches;
+    } else if (
+      signIns.length > 0 &&
+      signInsWithId.length <= (assignedIds.length === 0 ? 1 : 0)
+    ) {
+      // A textual name can resolve one roster slot only when known IDs do not conflict.
+      signedIn++;
+    }
+  }
+  return { expected, signedIn };
 }
 
 function participantCountKey(person: PersonIdentity): string {
@@ -344,42 +553,81 @@ function isTerminatedCoursePlan(status: string): boolean {
   return /终止|取消|作废/.test(status);
 }
 
-function mapMonthlyParticipants(
+function readMonthlyTrainingScores(
   records: BitableRecordItem[],
   selectedMonth: string,
   passScore: number,
-): TrainingParticipantDetail[] {
-  const participants = new Map<string, MutableParticipant>();
-
+): MonthlyTrainingScore[] {
+  const scores: MonthlyTrainingScore[] = [];
   for (const record of records) {
     const fields = record.fields || {};
     if (resolveScoreMonth(fields, selectedMonth) !== selectedMonth) continue;
     const building = normalizeBuilding(fields['楼栋']);
     const course = asText(fields['课程']);
-    const identities = extractPeople(fields['员工']);
-    if (!building || !course || identities.length === 0) continue;
+    const people = extractPeople(fields['员工']);
+    if (!building || !course || people.length === 0) continue;
 
     const score = asNumber(fields['考试分数']);
     const signedIn = asBoolean(fields['签到']);
-    const assessment: MutableAssessment = {
-      course,
-      score,
-      signedIn,
-      status: assessmentStatus(score, signedIn, passScore),
-    };
-
-    for (const identity of identities) {
-      const key = `${identity.key}\u001f${building}`;
-      const participant = participants.get(key) ?? {
-        name: identity.name,
-        building,
-        assessments: new Map<string, MutableAssessment>(),
-      };
-      participant.assessments.set(
+    scores.push({
+      building,
+      people,
+      assessment: {
         course,
-        chooseAssessment(participant.assessments.get(course), assessment),
+        score,
+        signedIn,
+        status: assessmentStatus(score, signedIn, passScore),
+      },
+    });
+  }
+  return scores;
+}
+
+function mapMonthlyParticipants(
+  scores: MonthlyTrainingScore[],
+  personnel: readonly ActivePersonnelDirectoryEntry[],
+): TrainingParticipantDetail[] {
+  const peopleById = new Map<string, ActivePersonnelDirectoryEntry[]>();
+  const peopleByName = new Map<string, ActivePersonnelDirectoryEntry[]>();
+  for (const person of personnel) {
+    const name = normalizePersonName(person.name);
+    const namesakes = peopleByName.get(name) ?? [];
+    namesakes.push(person);
+    peopleByName.set(name, namesakes);
+    for (const id of new Set([person.openId, person.recordId])) {
+      if (!id) continue;
+      const sameId = peopleById.get(id) ?? [];
+      sameId.push(person);
+      peopleById.set(id, sameId);
+    }
+  }
+  const participants = new Map<string, MutableParticipant>();
+  for (const { building, people, assessment } of scores) {
+    for (const identity of people) {
+      const key = `${identity.key}\u001f${building}`;
+      let participant = participants.get(key);
+      if (!participant) {
+        const namesakes = peopleByName.get(normalizePersonName(identity.name)) ?? [];
+        const inBuilding = namesakes.filter(person =>
+          person.buildings.some(code => `${code}楼` === building),
+        );
+        const matches = hasPersonId(identity)
+          ? peopleById.get(identity.key.slice(3)) ?? []
+          : inBuilding.length ? inBuilding : namesakes;
+        const engineer = matches.length === 1 &&
+          isPersonnelEngineerPosition(matches[0].position, matches[0].systemPosition);
+        participant = {
+          name: identity.name,
+          building,
+          ...(engineer ? { trainingExempt: true } : {}),
+          assessments: new Map<string, MutableAssessment>(),
+        };
+        participants.set(key, participant);
+      }
+      participant.assessments.set(
+        assessment.course,
+        chooseAssessment(participant.assessments.get(assessment.course), assessment),
       );
-      participants.set(key, participant);
     }
   }
 
@@ -407,6 +655,7 @@ function mapMonthlyParticipants(
         id: participantId,
         name: participant.name,
         building: participant.building,
+        ...(participant.trainingExempt ? { trainingExempt: true } : {}),
         totalCourses: assessments.length,
         passedCourses: countStatus(assessments, 'passed'),
         failedCourses: countStatus(assessments, 'failed'),

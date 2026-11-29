@@ -1,5 +1,5 @@
 import { reconcileSiteMemberAccounts } from '../../server/common/access/site-member-accounts';
-import { defaultCanAccessPage, effectivePagePaths } from '../../shared/page-access';
+import { CROSS_INSPECTION_PAGE, defaultCanAccessPage, effectivePagePaths, pageApiBinding } from '../../shared/page-access';
 import { capabilitiesForRole, getAccessRoleLabel } from '../../client/src/access/access-policy';
 import type { StoredAccount } from '../../server/common/access/access-configuration.store';
 import { feishuIdentityFingerprint } from '../../server/common/access/feishu-access-approved-grants';
@@ -10,14 +10,18 @@ const id = `feishu-${feishuIdentityFingerprint(appId, person.openId)}`;
 const local: StoredAccount = { id: person.passwordAccountId, kind: 'local', name: person.name, role: 'guest', building: null, enabled: true, deleted: false, version: 1, source: 'configuration', permissionSource: 'personnel', loginMethod: 'personnel-password', personnelActive: true, personnelAppId: appId };
 
 describe('基地成员基础权限', () => {
-  it('只增加排班中心完整读取和今日航图，不能管理其他业务', () => {
+  it('默认开放交叉互查互纠独立页，现场风险检查仍为独立权限', () => {
     expect(defaultCanAccessPage('site_member', '/monthly-schedule')).toBe(true);
     expect(defaultCanAccessPage('site_member', '/today-operations-panorama')).toBe(true);
-    for (const page of ['/monthly-operations', '/construction-management', '/operations-kb', '/contract-management', '/inventory-management', '/system-configuration']) expect(defaultCanAccessPage('site_member', page)).toBe(false);
+    expect(defaultCanAccessPage('site_member', CROSS_INSPECTION_PAGE)).toBe(true);
+    expect(defaultCanAccessPage('guest', CROSS_INSPECTION_PAGE)).toBe(false);
+    for (const page of ['/risk-inspection-dashboard', '/monthly-operations', '/construction-management', '/operations-kb', '/contract-management', '/inventory-management', '/system-configuration']) expect(defaultCanAccessPage('site_member', page)).toBe(false);
+    expect(pageApiBinding('/api/risk-inspection/cross')?.pages).toContain(CROSS_INSPECTION_PAGE);
+    expect(pageApiBinding('/api/risk-inspection/ali')?.pages).not.toContain(CROSS_INSPECTION_PAGE);
     expect(capabilitiesForRole('site_member')).toEqual({ canEdit: false, canDelete: false, canForceRefresh: false, canAccessContracts: false });
     expect(getAccessRoleLabel('site_member', null)).toBe('基地成员');
     expect(effectivePagePaths('site_member', { site_member: ['/nantong-base'] })).toEqual(['/nantong-base']);
-    expect(effectivePagePaths('site_member', { guest: ['/mbti-assessment'] })).toEqual(['/mbti-assessment', '/monthly-schedule', '/today-operations-panorama']);
+    expect(effectivePagePaths('site_member', { guest: ['/mbti-assessment'] })).toEqual(['/mbti-assessment', '/monthly-schedule', '/today-operations-panorama', CROSS_INSPECTION_PAGE]);
   });
   it('两种稳定身份都获得同一角色，不靠同名串联', () => {
     const unrelated = { ...local, id: `local-external-${'2'.repeat(64)}` };

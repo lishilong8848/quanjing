@@ -13,6 +13,7 @@ type PurchaseManagerApprovalService = ActualPurchaseManagerApprovalService;
 import { serializePurchaseBatchFulfillmentCommandContext } from '../../server/modules/purchase-inventory/purchase-batch-fulfillment-card';
 import { serializePurchaseManagerBatchApprovalCardContext } from '../../server/modules/purchase-inventory/purchase-manager-batch-approval-card';
 import type { PurchaseWorkflowGateway } from '../../server/modules/purchase-inventory/purchase-workflow.gateway';
+import { PurchaseWorkflowService } from '../../server/modules/purchase-inventory/purchase-workflow.service';
 import {
   PurchaseWorkflowStore,
   type PurchaseManagerReceiptBatchRecoveryInput,
@@ -204,6 +205,102 @@ describe('purchase requester receipt card Base recovery', () => {
 
     await service.runPendingTasks(20, new Date('2026-09-20T02:10:00.000Z'));
     expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands off a website order after restart without waiting for the receipt list, delivers once and opens the receipt form', async () => {
+    process.env.FEISHU_APP_ID = 'cli_synthetic';
+    const record = pendingReceiptRecord({
+      status: '审批通过（待下单）', purchaseCompleted: false, actualQuantity: null, actualAmount: null,
+    });
+    const gateway = {
+      getExecutionRecord: jest.fn(async () => structuredClone(record)),
+      resolveUser: jest.fn(async () => ({ openId:'ou_purchaser', name:'采购人', positions:['综合管理'], buildings:['H楼'] })),
+      updateExecutionRecord: jest.fn(async () => { Object.assign(record, {
+        status:'下单完成（待签收）', purchaseCompleted:true, actualQuantity:2, actualAmount:19.8, note:'',
+      }); }),
+      ensureManagerApprovalFieldsAsApp: jest.fn(),
+      getExecutionRecordAsApp: jest.fn(async () => structuredClone(record)),
+      listExecutionRecordsAsApp: jest.fn(async (_filter: string): Promise<PurchaseWorkflowRecord[]> => []),
+      updateExecutionRecordAsApp: jest.fn(),
+      sendInteractiveCard: jest.fn(async () => 'om_web_receipt'),
+      updateInteractiveCard: jest.fn(),
+    };
+    const api = gateway as unknown as PurchaseWorkflowGateway;
+    const workflow = new PurchaseWorkflowService(api, store);
+    const session = { accessToken:'synthetic', openId:'ou_purchaser', userName:'采购人', accessRole:'admin' as const };
+    const input = { actualQuantity:2, actualAmount:19.8, paymentAttachmentTokens:[], note:'' };
+    const wake = jest.fn();
+    const unsubscribe = store.onWebOrderCompleted(wake);
+    await workflow.order(record.recordId, session, input);
+    await workflow.order(record.recordId, session, input);
+    expect(gateway.updateExecutionRecord).toHaveBeenCalledTimes(1);
+    expect(wake).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    expect(await store.listWebOrdersAwaitingReceiptCard(1, '')).toHaveLength(1);
+    await store.onModuleDestroy();
+    store = new PurchaseWorkflowStore(ledgerPath);
+    await store.onModuleInit();
+    const worker = new PurchaseManagerApprovalService(api, store);
+    gateway.getExecutionRecordAsApp.mockRejectedValueOnce(new Error('temporary read failure'));
+    const firstAttempt = new Date();
+    await worker.runWebOrderReceiptTasks(firstAttempt);
+    expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+    const retryTime = new Date(firstAttempt.getTime() + 30_001);
+    expect(await store.listWebOrdersAwaitingReceiptCard(1, '', firstAttempt)).toHaveLength(0);
+    expect(await store.listWebOrdersAwaitingReceiptCard(1, '', retryTime)).toHaveLength(1);
+    let releaseScan!: () => void;
+    let markStarted!: () => void;
+    const scanStarted = new Promise<void>(resolve => { markStarted = resolve; });
+    gateway.listExecutionRecordsAsApp.mockImplementationOnce(() => new Promise(resolve => {
+      releaseScan = () => resolve([]); markStarted();
+    }));
+    const slowScan = worker.runPendingTasks(20, firstAttempt);
+    await scanStarted;
+    try {
+      await worker.runWebOrderReceiptTasks(retryTime);
+      expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);
+    } finally { releaseScan(); await slowScan; }
+    await worker.runPendingTasks();
+    expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);
+    expect(gateway.sendInteractiveCard).toHaveBeenCalledWith('ou_requester', expect.any(Object), expect.any(String));
+    expect(await store.listWebOrdersAwaitingReceiptCard(1, '')).toEqual([]);
+    const [card] = await store.listNotifications({kind:'manager_batch_receipt_requested'});
+    const {approvalBatchId} = JSON.parse(card.cardContext);
+    const opened = await worker.handlePurchaseBatchFulfillmentCardAction({
+      kind:'purchase_batch_fulfillment_action', eventId:'evt_web_open', operatorOpenId:'ou_requester',
+      messageId:'om_web_receipt', action:'open_receipt', approvalBatchId, executionRecordId:record.recordId,
+    });
+    expect(JSON.stringify(opened.card)).toContain('签收人');
+    await workflow.onModuleDestroy();
+  });
+
+  it('updates a delivered receipt card when a second web order belongs to the same batch', async () => {
+    process.env.FEISHU_APP_ID = 'cli_synthetic';
+    const first = pendingReceiptRecord(), second = pendingReceiptRecord({recordId:'recSecond'});
+    const batchId = 'purchase-web-two-items';
+    const a = recoveryInput(first, batchId), b = recoveryInput(second, batchId);
+    const context = JSON.parse(a.cardContext);
+    context.items.push(...JSON.parse(b.cardContext).items);
+    await store.recoverManagerReceiptBatchAndEnqueue({
+      ...a, recordIds:[first.recordId, second.recordId], cardContext:serializePurchaseManagerBatchApprovalCardContext(context),
+      items:[...a.items,...b.items], delivered: {messageId:'om_original',deliveryUuid:'',attempts:1,deliveredAt:Date.now()},
+    });
+    const key = 'order:' + second.recordId;
+    await store.recordCommand({
+      key, recordId:second.recordId, action:'order', fingerprint:'synthetic', actorOpenId:second.purchaserOpenId,
+      accessRole:'admin', authenticationMode:'feishu-oauth', completedAt:new Date().toISOString(), notificationWarnings:[],
+      orderNotice:{text:'已下单',recipientOpenIds:[],receiptCardHandoff:{
+        appId:'cli_synthetic',requesterOpenId:second.requesterOpenId,purchaserOpenId:second.purchaserOpenId,
+      }},
+    });
+    await store.recoverManagerReceiptBatchAndEnqueue({...b, webOrderKey:key});
+    await expect(store.recoverManagerReceiptBatchAndEnqueue({...b, webOrderKey:key})).rejects.toThrow('交接记录');
+    expect(await store.listNotifications({kind:'manager_batch_receipt_requested'})).toEqual([
+      expect.objectContaining({messageId:'om_original', status:'completed', attempts:1}),
+    ]);
+    expect(await store.listNotifications({kind:'manager_batch_receipt_refresh'})).toEqual([
+      expect.objectContaining({recordId:second.recordId,recipientOpenId:second.requesterOpenId,status:'pending'}),
+    ]);
   });
 
   it('rehydrates an already delivered Base card after local ledger loss without resending it', async () => {

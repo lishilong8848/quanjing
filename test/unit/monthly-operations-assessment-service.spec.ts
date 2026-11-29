@@ -22,6 +22,48 @@ describe('智航四源只读边界', () => {
       .mockResolvedValue(null);
   });
   afterEach(() => jest.useRealTimers());
+  it('按简报业务日期从25日启用，只读取同一智航多维表的三项必要来源', async () => {
+    const service = new MonthlyOperationsAssessmentService(new HttpService());
+    expect(await service.getMonthEndProgress('2026-11-24')).toBeUndefined();
+    expect(await service.getMonthEndProgress('2026-12-01')).toBeUndefined();
+    expect(fetchBitableRecords).not.toHaveBeenCalled();
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_http, options) => {
+      if (options.tableId !== ASSESSMENT_SOURCES.drill.tableId) throw Error('risk offline');
+      return [{
+        record_id: 'dec', fields: {
+          计划ID: 'd', 计划演练时间: '2026-11-28', 演练年份: '2026', 演练月份: 'Dec',
+          实施区域: 'C楼', 演练状态: '待评估',
+        },
+      }];
+    });
+    const result = await service.getMonthEndProgress('2026-12-25');
+    expect(result?.drill).toEqual([expect.stringContaining('C楼')]);
+    expect(result?.risk).toEqual([expect.stringContaining('暂未核实')]);
+    const sources = jest.mocked(fetchBitableRecords).mock.calls.map(([, options]) => options);
+    expect(sources.map(s => s.tableId).sort()).toEqual([
+      ASSESSMENT_SOURCES.risk.tableId, 'tblNddknaoXp2ASG', ASSESSMENT_SOURCES.drill.tableId,
+    ].sort());
+    for (const source of sources) expect(source).toMatchObject({
+      appToken: 'IrIibPkUOa6udGsMhu2cbOqhnWg', strict: true, allowStale: false,
+    });
+    expect(sources.find(s => s.tableId === 'tblNddknaoXp2ASG')?.fieldNames)
+      .toEqual(expect.arrayContaining(['楼栋', '排查时间', '审核时间']));
+    expect(sources.find(s => s.tableId === ASSESSMENT_SOURCES.drill.tableId)?.fieldNames)
+      .toEqual(expect.arrayContaining(['实施区域', '演练月份', '演练年份', '计划演练时间', '实际演练时间', '创建时间']));
+    expect(readLatestPersistedBitableRecordSnapshot).not.toHaveBeenCalled();
+  });
+  it('演练读取超时仍返回本期风险核对结果，并且清理两项定时器', async () => {
+    const service = new MonthlyOperationsAssessmentService(new HttpService());
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_http, source) =>
+      source.tableId === ASSESSMENT_SOURCES.drill.tableId ? new Promise(() => {}) : []);
+    const task = service.getMonthEndProgress('2026-11-30');
+    await jest.advanceTimersByTimeAsync(35_001);
+    const result = await task;
+    expect(result?.drill).toEqual([expect.stringContaining('暂未核实')]);
+    expect(result?.risk.length).toBeGreaterThan(0);
+    expect(result?.risk).not.toEqual(result?.drill);
+    expect(jest.getTimerCount()).toBe(0);
+  });
   it('其他三表固定投影，巡检全字段只映射业务明细；人员账号附件不会进入响应', async () => {
     const service = new MonthlyOperationsAssessmentService(new HttpService());
     for (const kind of Object.keys(ASSESSMENT_SOURCES)) {

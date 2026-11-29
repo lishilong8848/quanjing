@@ -19,6 +19,11 @@ import { assertLeaveApplicationCoverage } from '../../common/access/personnel-ha
 import {assertFutureManagerRoles,assertFutureManagerTasks,leavePlanHash} from './leave-future-manager-handover';
 import { fixedLeaveNotificationIds, originalLeaveNotificationRoleRecipients } from './leave-workflow.rules';
 import { originalPostSignature, requiredOriginalPostGroups } from './leave-two-level-substitution';
+import {
+  decodeLeaveApplicationCandidateLists,
+  encodeLeaveApplicationCandidateLists,
+  type SerializedLeaveWorkflowSnapshot,
+} from './leave-workflow-candidate-codec';
 import { parseShanghaiLocalDateTime } from '../../../shared/leave-request-impact';
 import type {
   LeaveRequestShiftGroup,
@@ -28,6 +33,7 @@ import type {
   LeaveApprovalPlan,
   LeaveRoutePerson,
   LeaveShiftCandidateSet,
+  LeaveShiftAssignmentSelection,
   LeaveShiftSubstituteAssignment,
   LeaveOriginalPostBackfill,
   LeaveSubstituteCandidate,
@@ -50,7 +56,8 @@ const MAX_RETRY_MS = 30 * 60 * 1_000;
 const MAX_ERROR_LENGTH = 500;
 const NORMALIZATION_CACHE_ENTRIES = 256;
 const NORMALIZATION_CACHE_CHARACTERS = 16 * 1024 * 1024;
-const LEDGER_READ_CACHE_BYTES = 16 * 1024 * 1024;
+// Active per-shift candidate lists can put the leave ledger above 20 MiB.
+const LEDGER_READ_CACHE_BYTES = 32 * 1024 * 1024;
 const PRIMARY_TASK_BURST = 4;
 
 export type LeaveWorkflowStatus =
@@ -70,6 +77,7 @@ export type LeaveWorkflowTaskKind =
   | 'deliver_stage_cards'
   | 'sync_leave_shift_details'
   | 'apply_stage_action'
+  | 'validate_stage_approval'
   | 'sync_stage_action_cards'
   | 'deliver_result_cards'
   | 'deliver_substitute_adjustment_cards'
@@ -242,6 +250,24 @@ interface Ledger {
   tasks: LeaveWorkflowTaskEntry[];
 }
 
+type StoredLeaveApplication = Omit<LeaveWorkflowApplicationEntry, 'snapshot'> & { snapshot: SerializedLeaveWorkflowSnapshot };
+type StoredLeaveLedger = Omit<Partial<Ledger>, 'applications'> & { applications?: StoredLeaveApplication[] };
+type LedgerContents = { parsed: Partial<Ledger>; compactCandidates: boolean };
+
+interface LeaveStageActionReceipt {
+  accepted: boolean;
+  reason: 'accepted' | 'already_processed' | 'invalid_actor' | 'stale_stage';
+  entry: LeaveWorkflowApplicationEntry;
+  action: LeaveWorkflowActionEntry | null;
+  validationPending?: 'own' | 'other';
+}
+
+interface QueuedStageAdmission {
+  decide: (ledger: Ledger) => LeaveStageActionReceipt;
+  resolve: (result: LeaveStageActionReceipt) => void;
+  reject: (error: unknown) => void;
+}
+
 @Injectable()
 export class LeaveWorkflowStore {
   private readonly logger = new Logger(LeaveWorkflowStore.name);
@@ -249,12 +275,15 @@ export class LeaveWorkflowStore {
   private readonly legacyLedgerPath: string;
   private readonly operations: Array<() => Promise<void>> = [];
   private readonly cardOperations: Array<() => Promise<void>> = [];
+  private stageAdmissionBatch: QueuedStageAdmission[] | null = null;
   private drainingOperations = false;
   private cardOperationBurst = 0;
   private readonly normalizedApplications = new Map<string, { source: string; value: LeaveWorkflowApplicationEntry }>();
+  private readonly validatedApplications = new WeakSet<LeaveWorkflowApplicationEntry>();
   private normalizationCacheCharacters = 0;
-  private ledgerReadCache: { path: string; source: Buffer; parsed: Partial<Ledger> } | null = null;
-  private readonly serializedApplications = new WeakMap<LeaveWorkflowApplicationEntry, Buffer>();
+  private ledgerReadCache: (LedgerContents & { path: string; source: Buffer }) | null = null;
+  private readonly serializedApplications = new WeakMap<LeaveWorkflowApplicationEntry, { bytes: Buffer; compactCandidates: boolean }>();
+  private readonly compactCandidateStorage = /^(?:1|true|on|yes)$/iu.test(readEnv('LEAVE_WORKFLOW_COMPACT_CANDIDATES'));
   private primaryTaskBurst = 0;
 
   constructor(
@@ -273,7 +302,7 @@ export class LeaveWorkflowStore {
     return runHotfixInitialization(this, async () => {
       await this.enqueue(async () => {
         await this.mergeLegacyLedger();
-        const ledger = await this.read();
+        const { ledger, compactCandidates } = await this.readPath(this.ledgerPath, undefined, true, true);
         const timestamp = asDate(now).toISOString();
         let changed = false;
         ledger.tasks = ledger.tasks.map((task) => {
@@ -292,12 +321,23 @@ export class LeaveWorkflowStore {
         for (const action of ledger.actions) {
           const application = applications.get(action.recordId);
           const prefix = `leave:${action.recordId}:stage:${action.stageKey}:${action.stageVersion}:`;
-          if (!application?.stageCards.some((card) => card.businessKey.startsWith(prefix))) continue;
+          if (!Array.isArray(application?.stageCards) || !application.stageCards.some((card) => {
+            if (typeof card?.businessKey !== 'string' || !card.businessKey.startsWith(prefix)) return false;
+            try { normalizeDelivery(card); return true; }
+            catch { return false; }
+          })) continue;
           const previousCount = ledger.tasks.length;
           enqueueStageActionCards(ledger, action, true);
           if (ledger.tasks.length !== previousCount) changed = true;
         }
-        if (changed) await this.write(ledger);
+        // Expand using the newest reader before rolling back to a release that cannot read candidate references.
+        if (changed || (compactCandidates && !this.compactCandidateStorage)) await this.write(ledger);
+        const cached = this.ledgerReadCache;
+        if (cached?.path === this.ledgerPath) {
+          for (const application of cached.parsed.applications || []) {
+            if (isApplication(application)) this.encodeApplication(application);
+          }
+        }
       });
     });
   }
@@ -313,7 +353,7 @@ export class LeaveWorkflowStore {
   }): Promise<{ created: boolean; entry: LeaveWorkflowApplicationEntry }> {
     return this.enqueue(async () => {
       const normalized = normalizeApplicationInput(input);
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalized.recordId);
       const existing = ledger.applications.find(
         (entry) =>
           entry.recordId === normalized.recordId ||
@@ -371,10 +411,12 @@ export class LeaveWorkflowStore {
   ): Promise<LeaveWorkflowApplicationEntry | null> {
     const normalizedRecordId = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const entry = (await this.readPath(this.ledgerPath, normalizedRecordId)).ledger.applications.find(
-        (candidate) => candidate.recordId === normalizedRecordId,
+      const applications = (await this.readLedgerContents(this.ledgerPath))?.parsed.applications;
+      if (!Array.isArray(applications)) return null;
+      const entry = applications.find(
+        (candidate) => candidate?.recordId === normalizedRecordId && isApplication(candidate),
       );
-      return entry ? clone(entry) : null;
+      return entry ? clone(this.normalizeApplicationForRead(entry)) : null;
     });
   }
 
@@ -462,12 +504,12 @@ export class LeaveWorkflowStore {
   }
   async getFutureManagerHandover(recordId:string,mutationId:string):Promise<LeaveWorkflowTaskEntry|null>{
     const id=requireRecordId(recordId),key=requireText(mutationId,'未来经理交接业务键无效',160);if(!/^handover-[a-f0-9]{64}$/.test(key))throw new BadRequestException('未来经理交接业务键无效');
-    return this.enqueue(async()=>clone((await this.read()).tasks.find(task=>task.recordId===id&&task.businessKey===`leave:${id}:${key}`&&['verify_future_manager_handover','sync_personnel_handover'].includes(task.kind)&&task.payload.futureManager===true)||null));
+    return this.enqueue(async()=>clone((await this.read({ keepOtherApplications: true })).tasks.find(task=>task.recordId===id&&task.businessKey===`leave:${id}:${key}`&&['verify_future_manager_handover','sync_personnel_handover'].includes(task.kind)&&task.payload.futureManager===true)||null));
   }
   async getPersonnelHandover(recordId:string,mutationId:string):Promise<LeaveWorkflowTaskEntry|null> {
     const id=requireRecordId(recordId),key=requireText(mutationId,'岗位交接业务键无效',160);
     if (!/^handover-[a-f0-9]{64}$/u.test(key)) throw new BadRequestException('岗位交接业务键无效');
-    return this.enqueue(async()=>clone((await this.read()).tasks.find(task=>task.recordId === id && task.businessKey === `leave:${id}:${key}` && task.kind === 'sync_personnel_handover') || null));
+    return this.enqueue(async()=>clone((await this.read({ keepOtherApplications: true })).tasks.find(task=>task.recordId === id && task.businessKey === `leave:${id}:${key}` && task.kind === 'sync_personnel_handover') || null));
   }
 
   async patchApplication(
@@ -495,7 +537,7 @@ export class LeaveWorkflowStore {
   ): Promise<LeaveWorkflowApplicationEntry> {
     const normalizedRecordId = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       const updated: LeaveWorkflowApplicationEntry = {
         ...entry,
@@ -539,7 +581,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedStage = normalizeStage(stage);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       const updated: LeaveWorkflowApplicationEntry = {
         ...entry,
@@ -584,7 +626,7 @@ export class LeaveWorkflowStore {
       256,
     );
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(recordId);
       const entry = findApplication(ledger, recordId);
       const alreadyQueued = ledger.tasks.some(
         (task) => task.businessKey === businessKey,
@@ -636,7 +678,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const stage = normalizeStage(input.stage);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       if (
         entry.currentStage &&
@@ -685,7 +727,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedDelivery = normalizeDelivery(delivery);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       if (
         entry.stageCards.some(
@@ -718,7 +760,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedDelivery = normalizeDelivery(delivery);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       if (
         entry.resultCards.some(
@@ -748,7 +790,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedDelivery = normalizeDelivery(delivery);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       if (
         entry.substituteAdjustmentCards.some(
@@ -781,7 +823,7 @@ export class LeaveWorkflowStore {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedMessageId = requireMessageId(messageId);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.readForApplicationUpdate(normalizedRecordId);
       const entry = findApplication(ledger, normalizedRecordId);
       if (entry.terminalCardMessageIds.includes(normalizedMessageId))
         return clone(entry);
@@ -818,16 +860,13 @@ export class LeaveWorkflowStore {
     },
     now: Date | number = new Date(),
     isCurrentActor?: (application: LeaveWorkflowApplicationEntry, actorOpenId: string) => boolean,
-  ): Promise<{
-    accepted: boolean;
-    reason: 'accepted' | 'already_processed' | 'invalid_actor' | 'stale_stage';
-    entry: LeaveWorkflowApplicationEntry;
-    action: LeaveWorkflowActionEntry | null;
-  }> {
+    pendingSelections?: LeaveShiftAssignmentSelection[],
+  ): Promise<LeaveStageActionReceipt> {
     const normalized = normalizeActionInput(input);
-    return this.enqueue(async () => {
-      const ledger = await this.read();
-      const application = findApplication(ledger, normalized.recordId);
+    const keepOtherApplications = Boolean(pendingSelections) || normalized.action === 'reject';
+    const decide = (ledger: Ledger): LeaveStageActionReceipt => {
+      const target = findApplication(ledger, normalized.recordId);
+      const application = keepOtherApplications ? this.normalizeApplicationForRead(target) : target;
       const replay = ledger.actions.find(
         (item) => item.eventId === normalized.eventId,
       );
@@ -879,12 +918,14 @@ export class LeaveWorkflowStore {
           action: null,
         };
       }
+      const deliveryKey = `leave:${normalized.recordId}:stage:${normalized.stageKey}:${normalized.stageVersion}:${normalized.actorOpenId}`;
       if (
-        application.stageCards.length > 0 &&
+        (pendingSelections || application.stageCards.length > 0) &&
         !application.stageCards.some(
           (item) =>
             item.recipientOpenId === normalized.actorOpenId &&
-            item.messageId === normalized.messageId,
+            item.messageId === normalized.messageId &&
+            (!pendingSelections || item.businessKey === deliveryKey),
         )
       ) {
         throw new ForbiddenException('请休假审批动作与已投递卡片不匹配');
@@ -896,6 +937,28 @@ export class LeaveWorkflowStore {
         application,
         normalized,
       );
+      const groups = application.snapshot.shiftGroups || [];
+      if (pendingSelections && normalized.action === 'approve' && substituteRequired && groups.length) {
+        const { recordId, stageKey, stageVersion, messageId, actorOpenId, eventId } = normalized;
+        const shiftSelections = validatePendingSelections(application, pendingSelections);
+        const prefix = `leave:${recordId}:validate-approval:${stageKey}:${stageVersion}:`;
+        const businessKey = `${prefix}${createHash('sha256').update(eventId).digest('hex')}`;
+        const previous = ledger.tasks.find(task => task.businessKey === businessKey);
+        if (previous && (typeof previous.payload.validationFailure === 'string' || previous.status === 'completed' || previous.status === 'failed')) {
+          throw new BadRequestException('上次替班核验未通过，请查看卡片后重新提交');
+        }
+        const pending = ledger.tasks.find(task => task.businessKey.startsWith(prefix) && ['pending', 'processing'].includes(task.status));
+        if (!pending) {
+          enqueueTask(ledger, { businessKey, recordId, kind: 'validate_stage_approval', payload: {
+            ...normalized, substituteRequired, shiftSelections,
+          } });
+        }
+        const ownReceipt = !pending || (typeof pending.payload.validationFailure !== 'string' &&
+          pending.payload.actorOpenId === actorOpenId && pending.payload.messageId === messageId);
+        return { accepted: !pending, reason: pending ? 'already_processed' : 'accepted', entry: clone(application), action: null,
+          validationPending: ownReceipt ? 'own' : 'other',
+        };
+      }
       const shiftAssignments = resolveActionShiftAssignments(
         application,
         normalized,
@@ -991,13 +1054,50 @@ export class LeaveWorkflowStore {
           stageVersion: normalized.stageVersion,
         },
       });
-      await this.write(ledger);
       return {
         accepted: true,
         reason: 'accepted',
         entry: clone(updated),
         action: clone(action),
       };
+    };
+    if (pendingSelections) return this.admitStageAction(decide);
+    return this.enqueue(async () => {
+      const ledger = await this.read({ keepOtherApplications });
+      const receipt = decide(ledger);
+      if (receipt.accepted) await this.write(ledger);
+      return receipt;
+    });
+  }
+
+  private admitStageAction(decide: QueuedStageAdmission['decide']): Promise<LeaveStageActionReceipt> {
+    return new Promise((resolveAdmission, rejectAdmission) => {
+      if (this.stageAdmissionBatch) {
+        this.stageAdmissionBatch.push({ decide, resolve: resolveAdmission, reject: rejectAdmission });
+        return;
+      }
+      const batch = [{ decide, resolve: resolveAdmission, reject: rejectAdmission }];
+      this.stageAdmissionBatch = batch;
+      void this.enqueue(async () => {
+        const before = await this.read({ keepOtherApplications: true });
+        this.stageAdmissionBatch = null;
+        let ledger = before;
+        const results: Array<{ admission: QueuedStageAdmission; reply: LeaveStageActionReceipt }> = [];
+        for (const admission of batch) {
+          // Validate a separate candidate so an invalid request does not alter other receipts in this write.
+          const candidate = { ...ledger, applications: [...ledger.applications], actions: [...ledger.actions], tasks: [...ledger.tasks] };
+          try {
+            const reply = admission.decide(candidate);
+            if (reply.accepted) ledger = candidate;
+            results.push({ admission, reply });
+          } catch (error) { admission.reject(error); }
+        }
+        if (ledger !== before) await this.write(ledger);
+        for (const { admission, reply } of results) admission.resolve(reply);
+      }).catch(error => {
+        if (this.stageAdmissionBatch === batch) this.stageAdmissionBatch = null;
+        for (const admission of batch) admission.reject(error);
+      });
     });
   }
 
@@ -1008,13 +1108,16 @@ export class LeaveWorkflowStore {
   ): Promise<LeaveWorkflowActionEntry | null> {
     const normalizedRecordId = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const action = (await this.read()).actions.find(
+      const actions = (await this.readLedgerContents(this.ledgerPath))?.parsed.actions;
+      if (!Array.isArray(actions)) return null;
+      const action = actions.find(
         (item) =>
-          item.recordId === normalizedRecordId &&
+          item?.recordId === normalizedRecordId &&
           item.stageKey === stageKey &&
-          item.stageVersion === stageVersion,
+          item.stageVersion === stageVersion &&
+          isAction(item),
       );
-      return action ? clone(action) : null;
+      return action ? clone(normalizeAction(action)) : null;
     });
   }
 
@@ -1031,6 +1134,7 @@ export class LeaveWorkflowStore {
     },
     now: Date | number = new Date(),
     isCurrentActor?: (application: LeaveWorkflowApplicationEntry, actorOpenId: string) => boolean,
+    validation?: { selections: LeaveShiftAssignmentSelection[] } | { task: Pick<LeaveWorkflowTaskEntry, 'key' | 'claimToken'> },
   ): Promise<{
     accepted: boolean;
     reason:
@@ -1040,13 +1144,18 @@ export class LeaveWorkflowStore {
       | 'stale_revision';
     entry: LeaveWorkflowApplicationEntry;
     update: LeaveWorkflowSubstituteUpdateEntry | null;
+    validationPending?: 'own' | 'other';
   }> {
     const normalized = normalizeSubstituteUpdateInput(input);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = validation && 'selections' in validation
+        ? await this.readForApplicationUpdate(normalized.recordId)
+        : await this.read();
       const application = findApplication(ledger, normalized.recordId);
       const replay = ledger.substituteUpdates.find(
-        (item) => item.eventId === normalized.eventId,
+        (item) => item.eventId === normalized.eventId && item.recordId === normalized.recordId &&
+          item.actorOpenId === normalized.actorOpenId && item.messageId === normalized.messageId &&
+          item.expectedRevision === normalized.expectedRevision,
       );
       if (replay) {
         return {
@@ -1086,17 +1195,44 @@ export class LeaveWorkflowStore {
         };
       }
       if (
-        normalized.messageId &&
-        application.substituteAdjustmentCards.length > 0 &&
+        (validation || normalized.messageId && application.substituteAdjustmentCards.length > 0) &&
         !application.substituteAdjustmentCards.some(
           (item) =>
             item.recipientOpenId === normalized.actorOpenId &&
             item.messageId === normalized.messageId &&
             !application.terminalCardMessageIds.includes(item.messageId) &&
-            item.businessKey.includes(`:${normalized.expectedRevision}:`),
+            item.businessKey.includes(`:substitute-adjustment:${normalized.expectedRevision}:`),
         )
       ) {
         throw new ForbiddenException('替班调整动作与已投递卡片不匹配');
+      }
+      const prefix = `leave:${normalized.recordId}:validate-substitute:${currentRevision}:`;
+      const businessKey = `${prefix}${createHash('sha256').update(normalized.eventId).digest('hex')}`;
+      const pending = ledger.tasks.find(task => task.businessKey.startsWith(prefix) &&
+        (task.status === 'pending' || task.status === 'processing'));
+      if (validation && 'task' in validation) {
+        if (pending?.businessKey !== businessKey || pending.status !== 'processing' ||
+            pending.key !== validation.task.key || pending.claimToken !== validation.task.claimToken || pending.payload.validationFailure) {
+          return { accepted: false, reason: 'stale_revision', entry: clone(application), update: null };
+        }
+      } else if (pending) {
+        const own = !pending.payload.validationFailure &&
+          pending.payload.actorOpenId === normalized.actorOpenId && pending.payload.messageId === normalized.messageId;
+        return { accepted: false, reason: 'already_processed', entry: clone(application), update: null,
+          validationPending: own ? 'own' : 'other' };
+      } else if (validation && 'selections' in validation) {
+        if (ledger.tasks.some(task => task.businessKey === businessKey)) {
+          throw new BadRequestException('上次替班调整核验未通过，请查看卡片后重新提交');
+        }
+        const groups = application.snapshot.shiftGroups || [];
+        const shiftSelections = validatePendingSelections(application, validation.selections);
+        if (!groups.length || !shiftSelections.length) throw new BadRequestException('请在替班核对页提交已完成的安排');
+        const { shiftAssignments: _unused, ...receipt } = normalized;
+        // Older workers retry this validation envelope without writing an error to the source table.
+        enqueueTask(ledger, { businessKey, recordId: normalized.recordId, kind: 'validate_stage_approval',
+          payload: { ...receipt, validationType: 'substitute_update', shiftSelections } });
+        await this.write(ledger);
+        return { accepted: true, reason: 'accepted', entry: clone(application), update: null, validationPending: 'own' };
       }
       if (ledger.substituteUpdates.length >= MAX_ACTIONS) {
         throw new ConflictException('替班调整动作台账已满');
@@ -1197,7 +1333,7 @@ export class LeaveWorkflowStore {
   ): Promise<LeaveWorkflowSubstituteUpdateEntry | null> {
     const normalizedRecordId = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const update = (await this.read()).substituteUpdates.find(
+      const update = (await this.read({ keepOtherApplications: true })).substituteUpdates.find(
         (item) =>
           item.recordId === normalizedRecordId && item.revision === revision,
       );
@@ -1206,17 +1342,26 @@ export class LeaveWorkflowStore {
   }
 
   async getOriginalPostBackfillHistory(recordId: string): Promise<LeaveShiftSubstituteAssignment[]> {
+    return (await this.getScheduleAssignmentHistory(recordId)).filter((row) => row.originalPostBackfills?.length);
+  }
+
+  async getScheduleAssignmentHistory(recordId: string): Promise<LeaveShiftSubstituteAssignment[]> {
     const id = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const { ledger } = await this.readPath(this.ledgerPath, id);
       const application = findApplication(ledger, id);
+      const finalStage = application.approvalPlan?.stages.at(-1)?.key;
       const assignments = [
         ...(application.snapshot.shiftAssignments || []),
-        ...ledger.actions.filter((action) => action.recordId === id && action.action === 'approve').flatMap((action) => [...action.previousShiftAssignments, ...action.shiftAssignments]),
+        ...ledger.actions
+          .filter((action) => action.recordId === id && action.action === 'approve' && action.stageKey === finalStage)
+          .flatMap((action) => action.shiftAssignments),
         ...ledger.substituteUpdates.filter((update) => update.recordId === id).flatMap((update) => [...update.previousShiftAssignments, ...update.shiftAssignments]),
       ];
       const history = new Map<string, LeaveShiftSubstituteAssignment>();
-      for (const assignment of assignments) if (assignment.originalPostBackfills?.length) history.set(JSON.stringify([assignment.shiftKey, assignment.substitutePersonRecordId, assignment.originalPostBackfills]), assignment);
+      for (const assignment of assignments) {
+        history.set(JSON.stringify([assignment.shiftKey, assignment.substituteName, assignment.substitutePersonRecordId, assignment.scheduleRecordIds, assignment.originalPostBackfills]), assignment);
+      }
       return clone([...history.values()]);
     });
   }
@@ -1226,7 +1371,7 @@ export class LeaveWorkflowStore {
     leaseMs = DEFAULT_LEASE_MS,
   ): Promise<LeaveWorkflowTaskEntry | null> {
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read({ keepOtherApplications: true });
       const timestamp = asDate(now);
       for (const task of ledger.tasks) {
         if (
@@ -1292,9 +1437,10 @@ export class LeaveWorkflowStore {
     payload?: Record<string, unknown>;
   }): Promise<void> {
     await this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read({ keepOtherApplications: true });
+      const taskCount = ledger.tasks.length;
       enqueueTask(ledger, input);
-      await this.write(ledger);
+      if (ledger.tasks.length !== taskCount) await this.write(ledger);
     }, false);
   }
 
@@ -1312,6 +1458,10 @@ export class LeaveWorkflowStore {
       claimToken: '',
       lastError: '',
     }));
+  }
+
+  async recordValidationFailure(key: string, claimToken: string, validationFailure: string): Promise<boolean> {
+    return this.updateClaimedTask(key, claimToken, task => ({ ...task, payload: { ...task.payload, validationFailure } }));
   }
 
   async rescheduleTask(
@@ -1346,7 +1496,7 @@ export class LeaveWorkflowStore {
   async retryFailedTasks(keys: readonly string[], authorize: () => void): Promise<void> {
     if (!Array.isArray(keys) || keys.length > 1000 || new Set(keys).size !== keys.length || keys.some(key => typeof key !== 'string' || !key || key.length > 1000)) throw new BadRequestException('请休假恢复任务范围无效');
     await this.enqueue(async () => {
-      const ledger = await this.read(), tasks = keys.map(key => ledger.tasks.find(task => task.key === key));
+      const ledger = await this.read({ keepOtherApplications: true }), tasks = keys.map(key => ledger.tasks.find(task => task.key === key));
       if (tasks.some(task => !task)) throw new ConflictException('原请休假任务已变化');
       authorize(); let changed = false;
       for (const task of tasks) {
@@ -1358,7 +1508,7 @@ export class LeaveWorkflowStore {
   }
 
   async listTasks(): Promise<LeaveWorkflowTaskEntry[]> {
-    return this.enqueue(async () => clone((await this.read()).tasks), false);
+    return this.enqueue(async () => clone((await this.read({ keepOtherApplications: true })).tasks), false);
   }
   async personnelHandoverSnapshot(): Promise<{applications:LeaveWorkflowApplicationEntry[];tasks:LeaveWorkflowTaskEntry[]}> {
     return this.enqueue(async()=>{const ledger=await this.read();return clone({applications:ledger.applications,tasks:ledger.tasks});});
@@ -1366,7 +1516,7 @@ export class LeaveWorkflowStore {
 
   async wakePendingTasks(now: Date | number = new Date()): Promise<number> {
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read({ keepOtherApplications: true });
       const timestamp = asDate(now);
       let awakened = 0;
       for (const task of ledger.tasks) {
@@ -1391,18 +1541,19 @@ export class LeaveWorkflowStore {
     key: string,
     claimToken: string,
     update: (task: LeaveWorkflowTaskEntry) => LeaveWorkflowTaskEntry,
-  ): Promise<void> {
+  ): Promise<boolean> {
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read({ keepOtherApplications: true });
       const index = ledger.tasks.findIndex(
         (task) =>
           task.key === key &&
           task.status === 'processing' &&
           task.claimToken === claimToken,
       );
-      if (index < 0) return;
+      if (index < 0) return false;
       ledger.tasks[index] = update(ledger.tasks[index]);
       await this.write(ledger);
+      return true;
     }, false);
   }
 
@@ -1434,52 +1585,68 @@ export class LeaveWorkflowStore {
     }
   }
 
-  private async read(): Promise<Ledger> {
-    return (await this.readPath(this.ledgerPath)).ledger;
+  private async read(options?: { keepOtherApplications: boolean }): Promise<Ledger> {
+    return (await this.readPath(this.ledgerPath, undefined, options?.keepOtherApplications)).ledger;
+  }
+
+  private async readForApplicationUpdate(recordId: string): Promise<Ledger> {
+    return (await this.readPath(this.ledgerPath, recordId, true, true)).ledger;
   }
 
   private async readPath(
     ledgerPath: string,
     applicationRecordId?: string,
-  ): Promise<{ exists: boolean; ledger: Ledger }> {
+    keepOtherApplications = false,
+    validateOtherApplications = false,
+  ): Promise<{ exists: boolean; ledger: Ledger; compactCandidates: boolean }> {
+    const contents = await this.readLedgerContents(ledgerPath);
+    if (!contents) return { exists: false, compactCandidates: false, ledger: emptyLedger() };
+    // Applications are immutable; task leases must remain private to this operation.
+    const parsed = { ...contents.parsed, tasks: clone(contents.parsed.tasks || []) };
+    if (applicationRecordId && !keepOtherApplications && Array.isArray(parsed.applications)) {
+      parsed.applications = parsed.applications.filter(
+        entry => isApplication(entry) && entry.recordId === applicationRecordId,
+      );
+    }
+    return {
+      exists: true,
+      compactCandidates: contents.compactCandidates,
+      ledger: normalizeLedger(parsed, value => {
+        if (!keepOtherApplications || value.recordId === applicationRecordId) return this.normalizeApplicationForRead(value);
+        // An externally modified ledger still receives full validation before an application write.
+        if (validateOtherApplications && !this.validatedApplications.has(value)) this.normalizeApplicationForRead(value);
+        return value;
+      }),
+    };
+  }
+
+  private async readLedgerContents(ledgerPath: string): Promise<LedgerContents | null> {
+    let source: Buffer;
     try {
-      const source = await readFile(ledgerPath);
-      const cached = this.ledgerReadCache;
-      const persisted = cached?.path === ledgerPath && cached.source.equals(source)
-        ? cached.parsed
-        : JSON.parse(source.toString('utf8')) as Partial<Ledger>;
-      this.rememberLedgerRead(ledgerPath, source, persisted);
-      // Applications are immutable; task leases must remain private to this operation.
-      const parsed = { ...persisted, tasks: clone(persisted.tasks || []) };
-      // Single-record reads need not normalize every historical candidate list.
-      // Mutations still read and validate the complete ledger before committing.
-      if (applicationRecordId && Array.isArray(parsed.applications)) {
-        parsed.applications = parsed.applications.filter(
-          entry => isApplication(entry) && entry.recordId === applicationRecordId,
-        );
-      }
-      return {
-        exists: true,
-        ledger: normalizeLedger(parsed, value => this.normalizeApplicationForRead(value)),
-      };
+      source = await readFile(ledgerPath);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT')
-        return {
-          exists: false,
-          ledger: emptyLedger(),
-        };
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
+    const cached = this.ledgerReadCache;
+    if (cached?.path === ledgerPath && cached.source.equals(source)) return cached;
+    const contents = parseLedgerContents(source);
+    this.rememberLedgerRead(ledgerPath, source, contents);
+    return contents;
   }
 
   private normalizeApplicationForRead(value: LeaveWorkflowApplicationEntry): LeaveWorkflowApplicationEntry {
     // 比较完整输入而非mtime；每次读取仍可见外部修改，缓存不持有可变业务对象。
     if (!value.createdAt || !value.updatedAt) return normalizeApplication(value);
     const cached = this.normalizedApplications.get(value.recordId);
-    if (cached?.value === value) return value;
+    if (cached?.value === value) {
+      this.validatedApplications.add(value);
+      return value;
+    }
     const source = JSON.stringify(value);
-    if (cached?.source === source) return cached.value;
-    const normalized = normalizeApplication(value);
+    const normalized = cached?.source === source ? cached.value : normalizeApplication(value);
+    if (Object.isFrozen(value)) this.validatedApplications.add(value);
+    if (cached?.source === source) return normalized;
     if (cached) {
       this.normalizedApplications.delete(value.recordId);
       this.normalizationCacheCharacters -= cached.source.length;
@@ -1494,13 +1661,13 @@ export class LeaveWorkflowStore {
     return normalized;
   }
 
-  private rememberLedgerRead(path: string, source: Buffer, parsed: Partial<Ledger>): void {
+  private rememberLedgerRead(path: string, source: Buffer, contents: LedgerContents): void {
     if (source.byteLength > LEDGER_READ_CACHE_BYTES) {
       this.ledgerReadCache = null;
       return;
     }
-    freezeApplicationRead(parsed);
-    this.ledgerReadCache = { path, source, parsed };
+    freezeApplicationRead(contents.parsed);
+    this.ledgerReadCache = { path, source, ...contents };
   }
 
   private async mergeLegacyLedger(): Promise<void> {
@@ -1516,6 +1683,19 @@ export class LeaveWorkflowStore {
     );
   }
 
+  private encodeApplication(application: LeaveWorkflowApplicationEntry): { bytes: Buffer; compactCandidates: boolean } {
+    const cached = this.serializedApplications.get(application);
+    if (cached !== undefined) return cached;
+    const snapshot = this.compactCandidateStorage ? encodeLeaveApplicationCandidateLists(application.snapshot) : application.snapshot;
+    const compactCandidates = snapshot !== application.snapshot;
+    const encoded = {
+      bytes: Buffer.from(JSON.stringify(compactCandidates ? { ...application, snapshot } : application)),
+      compactCandidates,
+    };
+    if (Object.isFrozen(application)) this.serializedApplications.set(application, encoded);
+    return encoded;
+  }
+
   private async write(ledger: Ledger): Promise<void> {
     await mkdir(dirname(this.ledgerPath), { recursive: true });
     const temporaryPath = `${this.ledgerPath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
@@ -1523,18 +1703,14 @@ export class LeaveWorkflowStore {
       // Reuse immutable UTF-8 bytes, not just JSON strings. Re-encoding the
       // unchanged historical directory on every small commit blocks card replies.
       const { applications, ...fields } = ledger;
-      const encodedApplications = applications.map(application => {
-        const cached = this.serializedApplications.get(application);
-        if (cached !== undefined) return cached;
-        const encoded = Buffer.from(JSON.stringify(application));
-        if (Object.isFrozen(application)) this.serializedApplications.set(application, encoded);
-        return encoded;
-      });
       const comma = Buffer.from(',');
       const parts: Buffer[] = [Buffer.from('{"applications":[')];
-      for (const [index, encoded] of encodedApplications.entries()) {
+      let compactCandidates = false;
+      for (const [index, application] of applications.entries()) {
         if (index > 0) parts.push(comma);
-        parts.push(encoded);
+        const encoded = this.encodeApplication(application);
+        parts.push(encoded.bytes);
+        compactCandidates ||= encoded.compactCandidates;
       }
       parts.push(Buffer.from(`],${JSON.stringify(fields).slice(1)}`));
       const source = Buffer.concat(parts);
@@ -1553,13 +1729,30 @@ export class LeaveWorkflowStore {
         }
       }
       // Publish a snapshot only after the atomic replacement succeeds.
-      this.rememberLedgerRead(this.ledgerPath, source, ledger);
+      this.rememberLedgerRead(this.ledgerPath, source, { parsed: ledger, compactCandidates });
     } catch (error) {
       try { await rm(temporaryPath, { force: true }); }
       catch (cleanupError) { this.logger.warn(`请休假台账临时文件清理失败：${sanitizeError(cleanupError)}`); }
       throw error;
     }
   }
+}
+
+function parseLedgerContents(source: Buffer): LedgerContents {
+  const stored = JSON.parse(source.toString('utf8')) as StoredLeaveLedger;
+  const { applications, ...fields } = stored;
+  let compactCandidates = false;
+  const parsed: Partial<Ledger> = { ...fields };
+  if (Array.isArray(applications)) {
+    parsed.applications = applications.map(application => {
+      if (!isApplication(application)) return application as LeaveWorkflowApplicationEntry;
+      const snapshot = decodeLeaveApplicationCandidateLists(application.snapshot);
+      if (snapshot === application.snapshot) return application as LeaveWorkflowApplicationEntry;
+      compactCandidates = true;
+      return { ...application, snapshot };
+    });
+  }
+  return { parsed, compactCandidates };
 }
 
 function enqueueStageActionCards(ledger: Ledger, action: LeaveWorkflowActionEntry, recovery = false): void {
@@ -1581,7 +1774,7 @@ function taskPriority(task: LeaveWorkflowTaskEntry): number {
   const kind = task.kind;
   if (kind === 'sync_stage_action_cards') return task.payload.recovery === true ? 2 : -1;
   if (kind === 'deliver_result_cards') return 0;
-  return ['route_application', 'deliver_stage_cards', 'apply_stage_action', 'repair_station_chief_route', 'sync_personnel_handover'].includes(kind) ? 0 : 1;
+  return ['route_application', 'deliver_stage_cards', 'apply_stage_action', 'validate_stage_approval', 'repair_station_chief_route', 'sync_personnel_handover'].includes(kind) ? 0 : 1;
 }
 
 function emptyLedger(): Ledger {
@@ -2188,6 +2381,28 @@ function normalizeSubstituteUpdateInput(input: {
   };
 }
 
+function validatePendingSelections(
+  application: LeaveWorkflowApplicationEntry,
+  selections: LeaveShiftAssignmentSelection[],
+): LeaveShiftAssignmentSelection[] {
+  const groups = application.snapshot.shiftGroups || [];
+  const keys = new Set(groups.map(group => group.shiftKey));
+  const submitted = new Set<string>();
+  const normalized = selections.map(({ shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature }) => {
+    if (!keys.has(shiftKey) || submitted.has(shiftKey)) throw new BadRequestException('替班核对包含无效或重复班次');
+    submitted.add(shiftKey);
+    return { shiftKey, substitutePersonRecordId: requireRecordId(substitutePersonRecordId),
+      ...(backfillPersonRecordId ? { backfillPersonRecordId: requireRecordId(backfillPersonRecordId) } : {}),
+      ...(originalPostSignature ? { originalPostSignature: requireText(originalPostSignature, '原岗补位标识无效', 128) } : {}),
+    };
+  });
+  for (const selected of application.snapshot.shiftAssignments || []) {
+    if (selected.substitutePersonRecordId) submitted.add(selected.shiftKey);
+  }
+  if (groups.some(group => !submitted.has(group.shiftKey))) throw new BadRequestException('请为每个班次选择替班人员');
+  return normalized;
+}
+
 function resolveActionSubstitute(
   application: LeaveWorkflowApplicationEntry,
   action: ReturnType<typeof normalizeActionInput>,
@@ -2382,6 +2597,7 @@ function assertTwoLevelApplicantIdentity(application: LeaveWorkflowApplicationEn
 }
 
 function assertAssignmentsAvailable(applications: LeaveWorkflowApplicationEntry[], recordId: string, requested: LeaveShiftSubstituteAssignment[]): void {
+  if (!requested.length) return;
   const posts = (assignments: LeaveShiftSubstituteAssignment[]) => assignments.flatMap((row) => [
     { personRecordId: row.substitutePersonRecordId, openId: row.substituteOpenId, startAt: row.startAt, endAt: row.endAt },
     ...(row.originalPostBackfills || []).map((backup) => ({ personRecordId: backup.substitutePersonRecordId, openId: backup.substituteOpenId, startAt: backup.group.startAt, endAt: backup.group.endAt })),

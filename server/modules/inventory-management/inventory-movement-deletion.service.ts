@@ -1,6 +1,6 @@
 import { cancelHotfixInitialization, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
-import { assertProfessionalBitableRecord, assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
+import { assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -14,6 +14,7 @@ import {
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import type {
   CreateInventoryMovementDeletionRequest,
   InventoryMovementDeletionAcceptedResponse,
@@ -37,6 +38,7 @@ import {
   assertInventoryMovementDeletionScope,
 } from './inventory-access-policy';
 import { InventoryManagementService } from './inventory-management.service';
+import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
 import {
   buildInventoryMovementDeletionRequestFingerprint,
   InventoryMovementDeletionTaskLedgerStore,
@@ -388,7 +390,11 @@ export class InventoryMovementDeletionService
             });
             return;
           }
-          await this.authorizeProfessionalMovement(entry.principal, config.appToken, normalizeSku(fieldText(movement, ['物品类别号'])), extractMovementBuilding(movement));
+          await this.authorizeProfessionalMovement(
+            entry.principal, config.appToken,
+            normalizeSku(fieldText(movement, [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]) || fieldText(movement, ['物品类别号（单选）']) || fieldText(movement, ['物品类别号'])),
+            extractMovementBuilding(movement), movementInventoryRecordId(entry.request.movementType, movement),
+          );
           const building = assertInventoryMovementDeletionScope(
             entry.principal,
             extractMovementBuilding(movement),
@@ -548,7 +554,9 @@ export class InventoryMovementDeletionService
       );
     }
 
-    await this.authorizeProfessionalMovement(entry.principal, config.appToken, recovery.movement.sku, recovery.movement.building);
+    await this.authorizeProfessionalMovement(
+      entry.principal, config.appToken, recovery.movement.sku, recovery.movement.building, recovery.movement.inventoryRecordId,
+    );
     const purchaseState = recovery.purchase;
     let rollbackPlan: PurchaseRollbackPlan | undefined;
     let execution: BitableRecordItem | undefined;
@@ -817,14 +825,24 @@ export class InventoryMovementDeletionService
     });
   }
 
-  private async authorizeProfessionalMovement(principal: AccessPrincipal, appToken: string, sku: string, building: string): Promise<void> {
+  private async authorizeProfessionalMovement(principal: AccessPrincipal, appToken: string, sku: string, building: string, inventoryRecordId?: string): Promise<void> {
     if (!isProfessionalBusinessPrincipal(principal)) return;
-    const tableId = readEnv('FEISHU_WAREHOUSE_CATALOG_TABLE_ID');
+    const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
+    if (inventoryRecordId && tableId && building) {
+      const record = await this.gateway.tryGetRecord(appToken, tableId, inventoryRecordId, '库存台账');
+      if (!record || fieldText(record, ['楼栋']).trim() !== building || isInventoryLedgerPreparationPending(record)) {
+        throw new ForbiddenException('出库关联的库存台账已变化，请重新核对');
+      }
+      assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), building);
+      return;
+    }
     if (!tableId || !sku || !building) assertProfessionalRecordScope(principal, undefined);
-    const catalog = await this.gateway.listRecords({ appToken, tableId, tableName: '物品类别' });
-    const matching = catalog.filter(record => normalizeSku(fieldText(record, ['物品类别号'])) === sku && fieldText(record, ['楼栋']).trim() === building);
-    if (matching.length !== 1) assertProfessionalRecordScope(principal, undefined);
-    assertProfessionalBitableRecord(principal, matching[0]);
+    const ledger = await this.gateway.listRecords({ appToken, tableId, tableName: '库存台账',
+      searchFilter: { conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'is', value: [sku] }] } });
+    const matching = ledger.filter(record => !isInventoryLedgerPreparationPending(record) &&
+      normalizeSku(fieldText(record, ['物品类别号'])) === sku && fieldText(record, ['楼栋']).trim() === building);
+    if (!matching.length) assertProfessionalRecordScope(principal, undefined);
+    matching.forEach((record) => assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), building));
   }
 
   private async resolveWarehouseConfig(): Promise<WarehouseDeletionConfig> {
@@ -963,14 +981,16 @@ function buildRecoveryState(
   purchaseExecutionRecordId: string,
   rollbackPlan?: PurchaseRollbackPlan,
 ): InventoryMovementDeletionRecoveryState {
+  const inventoryRecordId = movementInventoryRecordId(movementType, movement);
   return {
     version: 1,
     phase: rollbackPlan ? 'prepared' : 'delete_started',
     movement: {
       building,
       purchaseExecutionRecordId,
-      sku: normalizeSku(fieldText(movement, ['物品类别号'])),
+      sku: movementRecoverySku(movement),
       quantity: movementQuantity(movementType, movement),
+      ...(inventoryRecordId ? { inventoryRecordId } : {}),
     },
     ...(rollbackPlan
       ? {
@@ -1024,18 +1044,28 @@ function assertRecoveredMovementMatches(
   recovery: InventoryMovementDeletionRecoveryState,
   movement: BitableRecordItem,
 ): void {
+  const inventoryRecordId = movementInventoryRecordId(entry.request.movementType, movement);
   const actual = {
     building: extractMovementBuilding(movement),
     purchaseExecutionRecordId:
       entry.request.movementType === 'inbound'
         ? purchaseExecutionId(movement)
         : '',
-    sku: normalizeSku(fieldText(movement, ['物品类别号'])),
+    sku: movementRecoverySku(movement),
     quantity: movementQuantity(entry.request.movementType, movement),
+    ...(inventoryRecordId ? { inventoryRecordId } : {}),
   };
   if (JSON.stringify(actual) !== JSON.stringify(recovery.movement)) {
     throw new Error('恢复删除时库存变动权威记录已变化，请人工核对');
   }
+}
+
+function movementRecoverySku(movement: BitableRecordItem): string {
+  return normalizeSku(fieldText(movement, [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]) || fieldText(movement, ['物品类别号']));
+}
+
+function movementInventoryRecordId(type: InventoryMovementDeletionType, movement: BitableRecordItem): string {
+  return type === 'outbound' ? fieldText(movement, ['出库库存记录ID']).trim() : '';
 }
 
 function assertRecoveredPurchaseMatches(

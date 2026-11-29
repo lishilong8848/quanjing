@@ -83,6 +83,28 @@ function validRequest(): PurchaseApplicationBatchRequest {
 }
 
 describe('purchase application validation', () => {
+  it.each([
+    ['2026-11-20', 'PAST_DELIVERY_DATE'],
+    ['2026-11-26', 'PAST_DELIVERY_DATE'],
+    ['2027-02-29', 'INVALID_DELIVERY_DATE'],
+    ['2026-11-27', null],
+  ])('validates the delivery date %s by the real calendar and the business date', (date, expectedCode) => {
+    const request = validRequest();
+    request.shared.building = 'D楼';
+    request.shared.expectedDeliveryDate = date;
+
+    const result = validatePurchaseApplication(request, '2026-11-27');
+
+    if (expectedCode === null) {
+      expect(result.value?.shared.expectedDeliveryDate).toBe(date);
+    } else {
+      expect(result.value).toBeNull();
+      expect(result.issues).toEqual([
+        expect.objectContaining({ code: expectedCode, path: 'shared.expectedDeliveryDate' }),
+      ]);
+    }
+  });
+
   it('maps existing and new items to API-compatible Feishu fields', () => {
     const request = validRequest();
     request.items = [existingItem(), newItem()];

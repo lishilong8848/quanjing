@@ -29,8 +29,8 @@ describe('readonly mirror orchestration without application or network', () => {
     expect(payload.receive_id).toBe('ou_copy'); expect(payload.msg_type).toBe('interactive');
     expect(payload.content).toContain('只读抄送'); expect(payload.content).not.toMatch(/never-forward|actorOpenId|recordId|"button"|"value"/);
     expect(Object.keys(store.read().groups)).toHaveLength(1);
-    expect(isReadonlyCopyCallback({ context: { open_message_id: 'om_copy' }, action: { value: { action: 'approve' } } })).toBe(true);
-    expect(isReadonlyCopyCallback({ context: { open_message_id: 'om_original1' } })).toBe(false);
+    await expect(isReadonlyCopyCallback({ context: { open_message_id: 'om_copy' }, action: { value: { action: 'approve' } } })).resolves.toBe(true);
+    await expect(isReadonlyCopyCallback({ context: { open_message_id: 'om_original1' } })).resolves.toBe(false);
   });
   it('does not add a duplicate if the observer also receives an original direct card', async () => {
     await engine.delivered(source('om_original1')); await engine.delivered(source('om_own', 'ou_copy')); await engine.flush();
@@ -89,6 +89,19 @@ describe('readonly mirror orchestration without application or network', () => {
     await observeCardCallbackResult('today-operations', { deliveryMessageId: 'om_original1' }, { card: { type: 'raw', data: final } }); await engine.flush();
     expect(http.patch.mock.calls[0][0].endsWith('/om_copy')).toBe(true);
     expect(http.patch.mock.calls[0][1].content).toContain('审批通过'); expect(http.post).toHaveBeenCalledTimes(1);
+  });
+  it('queues a deferred callback capture ahead of a newer original PATCH', async () => {
+    await engine.delivered(source('om_original1'));
+    const processing = { elements: [{ tag: 'div', text: { tag: 'plain_text', content: '处理中' } }] };
+    const final = { elements: [{ tag: 'div', text: { tag: 'plain_text', content: '审批完成' } }] };
+    const callback = observeCardCallbackResult('leave', { messageId: 'om_original1' }, { card: { type: 'raw', data: processing } });
+    const primary = { patch: jest.fn(async () => success()) };
+    const patched = observedCardPatch(primary as never, 'leave', 'https://open.feishu.cn/open-apis/im/v1/messages/om_original1', { content: JSON.stringify(final) }, {});
+    await Promise.all([callback, patched]);
+    const copy = JSON.stringify(store.getBySource('om_original1')?.readonlyCard);
+    expect(copy).toContain('审批完成');
+    expect(copy).not.toContain('处理中');
+    expect(primary.patch).toHaveBeenCalledTimes(1);
   });
   it('keeps unknown delivery stopped across retries instead of blindly sending twice', async () => {
     http.post.mockRejectedValueOnce(new Error('synthetic timeout'));

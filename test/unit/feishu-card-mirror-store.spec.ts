@@ -33,7 +33,7 @@ describe('isolated readonly card delivery ledger', () => {
     const claim = (await store.claimNext(now))!; expect(claim.operation).toBe('create');
     await store.complete(claim, 'om_mirror', now);
     const restarted = new FeishuCardMirrorStore(file, identity);
-    expect(restarted.isMirrorMessageId('om_mirror')).toBe(true); expect(restarted.isMirrorMessageId('om_source_one')).toBe(false);
+    await expect(restarted.isMirrorMessageId('om_mirror')).resolves.toBe(true); await expect(restarted.isMirrorMessageId('om_source_one')).resolves.toBe(false);
     expect(await restarted.claimNext(now)).toBeNull();
     expect((await restarted.enroll({ sourceMessageId: 'om_source_one', originalRecipientOpenId: 'ou_approver', groupKey: 'changed-key', card: pending(), now }))?.messageId).toBe('om_mirror');
   });
@@ -192,17 +192,17 @@ describe('isolated readonly card delivery ledger', () => {
     await enroll('om_source'); await store.complete((await store.claimNext(now))!, 'om_mirror1', now);
     const restarted = new FeishuCardMirrorStore(file, identity), parse = jest.spyOn(JSON, 'parse');
     try {
-      expect(restarted.isMirrorMessageId('om_mirror1')).toBe(true);
+      await expect(restarted.isMirrorMessageId('om_mirror1')).resolves.toBe(true);
       expect(parse).toHaveBeenCalledTimes(1); parse.mockClear();
       const exposed = restarted.read(); exposed.groups[Object.keys(exposed.groups)[0]].messageId = 'om_not_committed';
-      expect(restarted.isMirrorMessageId('om_not_committed')).toBe(false);
-      expect(restarted.isMirrorMessageId('om_mirror1')).toBe(true);
+      await expect(restarted.isMirrorMessageId('om_not_committed')).resolves.toBe(false);
+      await expect(restarted.isMirrorMessageId('om_mirror1')).resolves.toBe(true);
       expect(parse).not.toHaveBeenCalled();
       const before = statSync(file), bytes = readFileSync(file, 'utf8');
       writeFileSync(file, bytes.replace('om_mirror1', 'om_mirror2')); utimesSync(file, before.atime, before.mtime);
       expect(statSync(file).size).toBe(before.size);
-      expect(restarted.isMirrorMessageId('om_mirror1')).toBe(false);
-      expect(restarted.isMirrorMessageId('om_mirror2')).toBe(true);
+      await expect(restarted.isMirrorMessageId('om_mirror1')).resolves.toBe(false);
+      await expect(restarted.isMirrorMessageId('om_mirror2')).resolves.toBe(true);
       expect(parse).toHaveBeenCalledTimes(1);
     } finally { parse.mockRestore(); }
   });
@@ -211,7 +211,7 @@ describe('isolated readonly card delivery ledger', () => {
     const group = Object.values(snapshot.groups)[0], corrupted = readFileSync(file, 'utf8').replace(group.fingerprint, '0'.repeat(64));
     writeFileSync(file, corrupted); utimesSync(file, before.atime, before.mtime);
     expect(statSync(file).size).toBe(before.size);
-    expect(() => store.isMirrorMessageId('om_any')).toThrow(MirrorStoreError);
+    await expect(store.isMirrorMessageId('om_any')).rejects.toThrow(MirrorStoreError);
     await expect(store.reserveUpdate('om_source')).rejects.toThrow(MirrorStoreError);
     expect(readFileSync(file, 'utf8')).toBe(corrupted);
   });
@@ -230,9 +230,9 @@ describe('isolated readonly card delivery ledger', () => {
     try { await expect(store.complete(claim, 'om_uncommitted', now)).rejects.toThrow('synthetic rename failure'); }
     finally { rename.mockRestore(); }
     expect(readFileSync(file).equals(original)).toBe(true);
-    expect(store.isMirrorMessageId('om_uncommitted')).toBe(false);
+    await expect(store.isMirrorMessageId('om_uncommitted')).resolves.toBe(false);
     expect(store.getBySource('om_source')?.claim?.token).toBe(claim.token);
     await store.complete(claim, 'om_committed', now);
-    expect(store.isMirrorMessageId('om_committed')).toBe(true);
+    await expect(store.isMirrorMessageId('om_committed')).resolves.toBe(true);
   });
 });

@@ -161,6 +161,7 @@ import {
   createEmptyOnlineWorkFormDraft,
   createOnlineWorkFormPeopleFromCrewMembers,
   getOnlineWorkFormTarget,
+  yieldToBrowserForConstructionResponse,
   type OnlineWorkFormCrewMember,
   type OnlineWorkFormDraft,
   type OnlineWorkFormTarget,
@@ -192,6 +193,20 @@ import {
 } from './optimistic-crud';
 
 const LazyOnlineWorkFormDialog = React.lazy(() => import('./online-work-form'));
+function warmOnlineWorkForm() {
+  void import('./online-work-form').catch(() => {
+    // Leave loading errors to the normal route boundary when the form opens.
+  });
+}
+
+function OnlineWorkFormLoading() {
+  return (
+    <div role="status" className="fixed bottom-6 left-1/2 z-[1001] flex -translate-x-1/2 items-center gap-2 whitespace-nowrap rounded-md border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 shadow-lg">
+      <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin text-blue-600" />
+      正在打开在线表单…
+    </div>
+  );
+}
 import {
   createConstructionMutationCoordinator,
   createConstructionRecordAliasRegistry,
@@ -225,16 +240,6 @@ const CREW_ROSTER_TASK_MAX_POLLS = 72;
 const CONSTRUCTION_TASK_STATUS_MAX_CONSECUTIVE_ERRORS = 3;
 const CONSTRUCTION_PROJECT_RENDER_BATCH_SIZE = 12;
 
-function yieldToBrowserForConstructionResponse(): Promise<void> {
-  return new Promise((resolve) => {
-    const finish = () => window.setTimeout(resolve, 0);
-    if (typeof window.requestAnimationFrame === 'function') {
-      window.requestAnimationFrame(finish);
-      return;
-    }
-    finish();
-  });
-}
 const OPTIMISTIC_CONFIRMATION_TIMEOUT_MS = 120_000;
 const OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS = 1500;
 const OPTIMISTIC_CONFIRMATION_MAX_POLLS = 80;
@@ -4055,6 +4060,8 @@ export default function ConstructionManagementPage() {
       return false;
     }
     inFlightMutationKeysRef.current.add(mutationKey);
+    const label = FOLLOWUP_FILE_FIELDS_BY_KEY[fieldKey] || '在线表单';
+    const noticeId = toast.loading(`${label}已生成，正在上传`);
     try {
       const generatedWorkApplication =
         isGeneratedOnlineWorkApplicationField(fieldKey);
@@ -4135,7 +4142,9 @@ export default function ConstructionManagementPage() {
       formData.append('backgroundSync', 'true');
 
       const result = await createConstructionFollowup(formData);
-      const label = FOLLOWUP_FILE_FIELDS_BY_KEY[fieldKey] || '在线表单';
+      if (mountedRef.current && (result.taskId || result.retryTaskId)) {
+        toast.loading(`${label}已受理，正在后台回填`, { id: noticeId });
+      }
       const confirmation = await monitorOptimisticConfirmation({
         taskId: result.taskId || result.retryTaskId,
         maxPolls: OPTIMISTIC_CONFIRMATION_MAX_POLLS,
@@ -4161,23 +4170,27 @@ export default function ConstructionManagementPage() {
         shouldStop: () => !mountedRef.current,
       });
       if (!mountedRef.current || confirmation.status === 'cancelled') {
+        toast.dismiss(noticeId);
         return false;
       }
       if (confirmation.status === 'failed') {
-        toast.error(`${label}后台回填失败：${confirmation.message}`);
+        toast.error(`${label}后台回填失败：${confirmation.message}`, { id: noticeId });
         return false;
       }
       if (confirmation.status === 'unknown') {
         toast.warning(
           `${label}后台状态暂未确认，本地预览已保留：${confirmation.message}`,
+          { id: noticeId },
         );
         return true;
       }
-      toast.success(`${label}已生成 Word，并回填到今天最新跟进记录`);
+      toast.success(`${label}已生成 Word，并回填到今天最新跟进记录`, { id: noticeId });
       return true;
     } catch (err) {
       if (mountedRef.current) {
-        toast.error(getErrorMessage(err, '在线表单回填失败'));
+        toast.error(getErrorMessage(err, '在线表单回填失败'), { id: noticeId });
+      } else {
+        toast.dismiss(noticeId);
       }
       return false;
     } finally {
@@ -11534,6 +11547,8 @@ function FollowupDialog({
               size="sm"
               className="h-8 border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"
               onClick={openWorkApplicationOnlineForm}
+              onPointerEnter={warmOnlineWorkForm}
+              onFocus={warmOnlineWorkForm}
             >
               <PenLine className="h-3.5 w-3.5" />
               在线填表
@@ -11546,6 +11561,8 @@ function FollowupDialog({
               size="sm"
               className="h-8 border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"
               onClick={openEntryTrainingSignInOnlineForm}
+              onPointerEnter={warmOnlineWorkForm}
+              onFocus={warmOnlineWorkForm}
             >
               <PenLine className="h-3.5 w-3.5" />
               在线填表
@@ -12242,40 +12259,36 @@ function FollowupDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <React.Suspense fallback={null}>
-        <LazyOnlineWorkFormDialog
-          target={workApplicationOnlineFormTarget}
-          open={Boolean(workApplicationOnlineFormTarget)}
-          crewMembers={crewMembers}
-          draft={
-            workApplicationOnlineFormTarget
-              ? workApplicationOnlineFormDrafts[
-                  workApplicationOnlineFormTarget.fieldKey
-                ]
-              : undefined
-          }
-          onDraftChange={(fieldKey, draft) =>
-            setWorkApplicationOnlineFormDrafts((current) => ({
-              ...current,
-              [fieldKey]: draft,
-            }))
-          }
-          onGenerateFile={(fieldKey, file, draft) => {
-            setWorkApplicationOnlineFormDrafts((current) => ({
-              ...current,
-              [fieldKey]: draft,
-            }));
-            submitGeneratedOnlineFormOptimistically(fieldKey, file, () =>
-              setWorkApplicationOnlineFormTarget(null),
-            );
-          }}
-          onOpenChange={(nextOpen) => {
-            if (!nextOpen) {
-              setWorkApplicationOnlineFormTarget(null);
+      {workApplicationOnlineFormTarget && (
+        <React.Suspense fallback={<OnlineWorkFormLoading />}>
+          <LazyOnlineWorkFormDialog
+            target={workApplicationOnlineFormTarget}
+            open
+            crewMembers={crewMembers}
+            draft={workApplicationOnlineFormDrafts[workApplicationOnlineFormTarget.fieldKey]}
+            onDraftChange={(fieldKey, draft) =>
+              setWorkApplicationOnlineFormDrafts((current) => ({
+                ...current,
+                [fieldKey]: draft,
+              }))
             }
-          }}
-        />
-      </React.Suspense>
+            onGenerateFile={(fieldKey, file, draft) => {
+              setWorkApplicationOnlineFormDrafts((current) => ({
+                ...current,
+                [fieldKey]: draft,
+              }));
+              submitGeneratedOnlineFormOptimistically(fieldKey, file, () =>
+                setWorkApplicationOnlineFormTarget(null),
+              );
+            }}
+            onOpenChange={(nextOpen) => {
+              if (!nextOpen) {
+                setWorkApplicationOnlineFormTarget(null);
+              }
+            }}
+          />
+        </React.Suspense>
+      )}
     </>
   );
 }
@@ -12333,6 +12346,8 @@ function SpecialWorkTypeMaterialDialog({
           variant="outline"
           size="sm"
           className="h-8 border-emerald-200 bg-emerald-50 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 hover:text-emerald-800"
+          onPointerEnter={warmOnlineWorkForm}
+          onFocus={warmOnlineWorkForm}
           onClick={() => {
             const target = getOnlineWorkFormTarget(
               group.workType,
@@ -12433,38 +12448,36 @@ function SpecialWorkTypeMaterialDialog({
           </DialogFooter>
         </DialogContent>
       </Dialog>
-      <React.Suspense fallback={null}>
-        <LazyOnlineWorkFormDialog
-          target={onlineFormTarget}
-          open={Boolean(onlineFormTarget)}
-          crewMembers={crewMembers}
-          draft={
-            onlineFormTarget
-              ? onlineFormDrafts[onlineFormTarget.fieldKey]
-              : undefined
-          }
-          onDraftChange={(fieldKey, draft) =>
-            setOnlineFormDrafts((current) => ({
-              ...current,
-              [fieldKey]: draft,
-            }))
-          }
-          onGenerateFile={(fieldKey, file, draft) => {
-            setOnlineFormDrafts((current) => ({
-              ...current,
-              [fieldKey]: draft,
-            }));
-            onGeneratedFileSubmit(fieldKey, file, () =>
-              setOnlineFormTarget(null),
-            );
-          }}
-          onOpenChange={(open) => {
-            if (!open) {
-              setOnlineFormTarget(null);
+      {onlineFormTarget && (
+        <React.Suspense fallback={<OnlineWorkFormLoading />}>
+          <LazyOnlineWorkFormDialog
+            target={onlineFormTarget}
+            open
+            crewMembers={crewMembers}
+            draft={onlineFormDrafts[onlineFormTarget.fieldKey]}
+            onDraftChange={(fieldKey, draft) =>
+              setOnlineFormDrafts((current) => ({
+                ...current,
+                [fieldKey]: draft,
+              }))
             }
-          }}
-        />
-      </React.Suspense>
+            onGenerateFile={(fieldKey, file, draft) => {
+              setOnlineFormDrafts((current) => ({
+                ...current,
+                [fieldKey]: draft,
+              }));
+              onGeneratedFileSubmit(fieldKey, file, () =>
+                setOnlineFormTarget(null),
+              );
+            }}
+            onOpenChange={(open) => {
+              if (!open) {
+                setOnlineFormTarget(null);
+              }
+            }}
+          />
+        </React.Suspense>
+      )}
     </>
   );
 }

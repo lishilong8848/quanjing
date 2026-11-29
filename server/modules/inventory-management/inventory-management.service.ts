@@ -55,7 +55,8 @@ const PHOTO_METADATA_FIRST_READ_WAIT_MS = 800;
 const BITABLE_READ_CONFLICT = '数据在读取期间已变更，请重新读取';
 const DISPLAY_READ_RETRY_DELAYS_MS = [250, 800];
 
-const TABLES: Record<InventorySourceKey, { name: string; env: string }> = {
+type WarehouseTableKey = Exclude<InventorySourceKey, 'catalog'>;
+const TABLES: Record<WarehouseTableKey, { name: string; env: string }> = {
   inventory: {
     name: '库存台账',
     env: 'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
@@ -71,10 +72,6 @@ const TABLES: Record<InventorySourceKey, { name: string; env: string }> = {
   borrow: {
     name: '借调填写',
     env: 'FEISHU_WAREHOUSE_BORROW_TABLE_ID',
-  },
-  catalog: {
-    name: '物品类别',
-    env: 'FEISHU_WAREHOUSE_CATALOG_TABLE_ID',
   },
   prices: {
     name: '库房物资价格',
@@ -207,7 +204,7 @@ export class InventoryManagementService
     const entries = await Promise.all(
       (
         Object.entries(TABLES) as Array<
-          [InventorySourceKey, (typeof TABLES)[InventorySourceKey]]
+          [WarehouseTableKey, (typeof TABLES)[WarehouseTableKey]]
         >
       ).map(
         async ([key, table]) =>
@@ -215,12 +212,12 @@ export class InventoryManagementService
       ),
     );
     const sections = Object.fromEntries(entries) as Record<
-      InventorySourceKey,
+      WarehouseTableKey,
       SectionReadResult
     >;
     const sectionStatus = Object.fromEntries(
       (
-        Object.entries(sections) as Array<
+        Object.entries({ ...sections, catalog: sections.inventory }) as Array<
           [InventorySourceKey, SectionReadResult]
         >
       ).map(([key, section]) => [key, section.status]),
@@ -231,7 +228,7 @@ export class InventoryManagementService
       generatedAt: new Date().toISOString(),
       sourceUrl,
       inventory: sections.inventory.records,
-      catalog: sections.catalog.records,
+      catalog: [],
       inbound: sections.inbound.records,
       outbound: sections.outbound.records,
       borrow: sections.borrow.records,
@@ -275,18 +272,13 @@ export class InventoryManagementService
   ): Promise<InventoryItemsResponse> {
     const { appToken } = await this.resolveSource().catch(mapLedgerSourceError);
     const inventoryTable = TABLES.inventory;
-    const catalogTable = TABLES.catalog;
     const inventoryTableId = readEnv(inventoryTable.env);
-    const catalogTableId = readEnv(catalogTable.env);
     if (!inventoryTableId) {
       throw new Error('库存台账未配置');
     }
-    if (!catalogTableId) {
-      throw new Error('物品类别主数据未配置');
-    }
     const photoGeneration = getBitableRecordCacheGeneration(appToken, inventoryTableId);
     const photosRead = this.readInventoryPhotoMetadata(appToken, inventoryTableId, forceRefresh);
-    const [records, catalog] = await this.readDisplaySources([
+    const [records] = await this.readDisplaySources([
       {
         appToken,
         tableId: inventoryTableId,
@@ -294,15 +286,8 @@ export class InventoryManagementService
         cacheTtlMs: CACHE_TTL_MS,
         forceRefresh,
       },
-      {
-        appToken,
-        tableId: catalogTableId,
-        tableName: catalogTable.name,
-        cacheTtlMs: CACHE_TTL_MS,
-        forceRefresh,
-      },
     ]).catch(mapLedgerSourceError);
-    const page = queryInventoryItems(projectInventoryItems(records, catalog, principal), query);
+    const page = queryInventoryItems(projectInventoryItems(records, undefined, principal), query);
     const photos = await photosRead;
     if (!photos || photoGeneration !== getBitableRecordCacheGeneration(appToken, inventoryTableId)) return page;
     return {
@@ -375,13 +360,9 @@ export class InventoryManagementService
     if (!this.photoService || !this.inventoryGateway) throw new ServiceUnavailableException('物品图片服务尚未就绪');
     const { appToken } = await this.resolveSource();
     const tableId = readEnv(TABLES.inventory.env);
-    const catalogTableId = readEnv(TABLES.catalog.env);
-    if (!tableId || !catalogTableId) throw new ServiceUnavailableException('库存台账未配置');
-    const [record, catalog] = await Promise.all([
-      this.inventoryGateway.tryGetRecord(appToken, tableId, recordId, TABLES.inventory.name),
-      this.readSharedRecords({ appToken, tableId: catalogTableId, tableName: TABLES.catalog.name, cacheTtlMs: CACHE_TTL_MS }),
-    ]);
-    const item = record && scopedInventoryItem(record, catalog, principal);
+    if (!tableId) throw new ServiceUnavailableException('库存台账未配置');
+    const record = await this.inventoryGateway.tryGetRecord(appToken, tableId, recordId, TABLES.inventory.name);
+    const item = record && scopedInventoryItem(record, undefined, principal);
     if (!record || !item || !canPerformBusinessAction(principal, {
       module: 'inventory', action: 'read', building: item.building, specialty: item.specialty,
     })) throw new NotFoundException('物品图片不存在');
@@ -410,24 +391,15 @@ export class InventoryManagementService
     const { appToken } = await this.resolveSource();
     const selectedTable = TABLES[query.type];
     const inventoryTableId = readEnv(TABLES.inventory.env);
-    const catalogTableId = readEnv(TABLES.catalog.env);
     const movementTableId = readEnv(selectedTable.env);
     if (!inventoryTableId) throw new Error('库存台账未配置');
-    if (!catalogTableId) throw new Error('物品类别主数据未配置');
     if (!movementTableId) throw new Error(`${selectedTable.name}未配置`);
 
-    const [inventory, catalog, movementRecords] = await this.readDisplaySources([
+    const [inventory, movementRecords] = await this.readDisplaySources([
       {
         appToken,
         tableId: inventoryTableId,
         tableName: TABLES.inventory.name,
-        cacheTtlMs: CACHE_TTL_MS,
-        forceRefresh,
-      },
-      {
-        appToken,
-        tableId: catalogTableId,
-        tableName: TABLES.catalog.name,
         cacheTtlMs: CACHE_TTL_MS,
         forceRefresh,
       },
@@ -440,7 +412,7 @@ export class InventoryManagementService
       },
     ]);
 
-    const rows = projectInventoryMovementRows(movementRecords, query.type, inventory, catalog, principal);
+    const rows = projectInventoryMovementRows(movementRecords, query.type, inventory, [], principal);
     return queryInventoryMovements({ [query.type]: rows }, query);
   }
 
@@ -492,7 +464,7 @@ export class InventoryManagementService
 
   private async readSection(
     appToken: string,
-    table: (typeof TABLES)[InventorySourceKey],
+    table: (typeof TABLES)[WarehouseTableKey],
     forceRefresh: boolean,
   ): Promise<SectionReadResult> {
     const tableId = readEnv(table.env);

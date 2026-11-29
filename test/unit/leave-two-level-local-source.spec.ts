@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { fetchBitableRecords, getBitableRecordCacheGeneration, readLatestPersistedBitableRecordSnapshot, resolveBitableTableIdByName } from '../../server/common/feishu/bitable-direct-read';
 import { enrichScheduleRecordsWithLeaveApproval, fetchLeaveApprovalSnapshot, isResolvedLeaveApprovalCacheScope, readCachedLeaveApprovalSnapshot, refreshVerifiedLeaveApprovalSnapshot, waitForLeaveScheduleCacheRecovery, SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD } from '../../server/common/feishu/leave-approval-source';
+import * as leaveLocalProjection from '../../server/common/feishu/leave-local-projection';
 import { resolveApprovalAwareDutyStaffFromFields } from '../../server/modules/duty-schedule/approved-leave-visibility';
 import { BitableSyncService } from '../../server/modules/bitable-sync/bitable-sync.service';
 import { applicant, backup, fixture, group, primary, replacement } from './fixtures/leave-two-level';
@@ -35,15 +36,23 @@ describe('local-authoritative two-level approval source', () => {
     jest.mocked(readLatestPersistedBitableRecordSnapshot).mockImplementation(async options => ({ records: rows(options.tableName), fetchedAt, expiresAt: fetchedAt + 60_000 }) as never);
   });
   afterEach(async () => { process.env = previous; jest.clearAllMocks(); if (!resolve(directory).startsWith(resolve(tmpdir()) + sep) || !directory.includes('leave-two-level-source-local-owned-')) throw Error('Unsafe cleanup'); await rm(directory, { recursive: true, force: true }); });
-  it('coalesces strict refreshes and requires persisted reads of both approval sources', async () => {
+  it('coalesces strict refreshes and projects both approval sources once after persisted readback', async () => {
     await writeLedger();
-    const first = refreshVerifiedLeaveApprovalSnapshot({} as never);
-    const joined = refreshVerifiedLeaveApprovalSnapshot({} as never);
-    expect(joined).toBe(first);
-    await expect(first).resolves.toMatchObject({ verified: true });
-    const sourceOptions = jest.mocked(fetchBitableRecords).mock.calls.map(([, options]) => options);
-    expect(sourceOptions.map(options => options.tableName)).toEqual(['请休假审批状态', '请假替班班次明细']);
-    expect(sourceOptions.every(options => options.requirePersisted && options.strict)).toBe(true);
+    const loadProjection = jest.spyOn(leaveLocalProjection, 'readLocalLeaveProjection');
+    try {
+      const first = refreshVerifiedLeaveApprovalSnapshot({} as never);
+      expect(refreshVerifiedLeaveApprovalSnapshot({} as never)).toBe(first);
+      await expect(first).resolves.toMatchObject({ verified: true, requests: [
+        expect.objectContaining({ shiftDetails: [expect.objectContaining({ originalPostBackfills: data().assignments[0].originalPostBackfills })] }),
+        expect.objectContaining({ recordId: 'rec_ordinary_history' }),
+      ] });
+      const sourceOptions = jest.mocked(fetchBitableRecords).mock.calls.map(([, options]) => options);
+      expect(sourceOptions.map(options => options.tableName)).toEqual(['请休假审批状态', '请假替班班次明细']);
+      expect(sourceOptions.every(options => options.requirePersisted && options.strict)).toBe(true);
+      expect(readLatestPersistedBitableRecordSnapshot).toHaveBeenCalledTimes(2);
+      expect(loadProjection).toHaveBeenCalledTimes(1);
+      expect(loadProjection.mock.invocationCallOrder[0]).toBeGreaterThan(jest.mocked(readLatestPersistedBitableRecordSnapshot).mock.invocationCallOrder[1]);
+    } finally { loadProjection.mockRestore(); }
   });
 
   it('binds Wiki-resolved main and detail cache scopes before reading each source', async () => {

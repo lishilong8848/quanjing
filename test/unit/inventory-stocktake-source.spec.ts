@@ -33,26 +33,19 @@ describe('stocktake source field adaptation', () => {
     expect(result.items.map(item => item.recordId)).toEqual(['real', 'named', 'nonzero']);
   });
 
-  it('looks up only the requested stock and still revalidates its catalog specialty', async () => {
-    const stock = { record_id: 'stock1', fields: { 物品类别号: 'D1013', 楼栋: 'B楼', 剩余库存: 2 } };
+  it('looks up only the requested stock and revalidates its native ledger specialty', async () => {
+    const stock = { record_id: 'stock1', fields: { 物品类别号: 'D1013', 楼栋: 'B楼', 剩余库存: 2, '所属专业/设备/所持人': '暖通/通用设备' } };
     const gateway = { getRecords: jest.fn().mockResolvedValue([stock]) };
     const source = new InventoryStocktakeSource({} as any, gateway as any);
     jest.spyOn(source as any, 'config').mockResolvedValue({ appToken: 'test', url: '' });
-    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockResolvedValue([
-      { record_id: 'catalog1', fields: { 物品类别号: 'D1013', 楼栋: 'B楼', 专业: '暖通' } },
-    ]);
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockRejectedValue(new Error('no unscoped table reads'));
     const item = { recordId: 'stock1', sku: 'D1013', building: 'B楼', specialty: '暖通' } as const;
     const principal = { role: 'professional_admin', purchaseBuilding: null, specialties: ['暖通'] } as const;
     await expect(source.current(item as any, principal))
       .resolves.toMatchObject({ recordId: 'stock1', quantity: 2, specialty: '暖通' });
     expect(gateway.getRecords).toHaveBeenCalledWith('test', envNames[0], ['stock1'], '库存台账');
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
-      tableId: envNames[1], forceRefresh: true, allowStale: false,
-    }));
-    fetch.mockResolvedValue([
-      { record_id: 'catalog1', fields: { 物品类别号: 'D1013', 楼栋: 'B楼', 专业: '电气' } },
-    ]);
+    expect(fetch).not.toHaveBeenCalled();
+    gateway.getRecords.mockResolvedValue([{ ...stock, fields: { ...stock.fields, '所属专业/设备/所持人': '电气/设备' } }]);
     await expect(source.current(item as any, principal)).rejects.toThrow('超出授权');
   });
 
@@ -116,7 +109,7 @@ describe('stocktake source field adaptation', () => {
   it('limits movement searches to the prior Shanghai month and requires fresh complete reads', async () => {
     await snapshot('B-1F-126仓库-06-3F');
     const calls = jest.mocked(bitable.fetchBitableRecords).mock.calls.map(([, options]) => options);
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(3);
     for (const [tableName, dateField] of [['入库填写', '入库日期'], ['出库填写', '出库时间']]) {
       expect(calls.find((call) => call.tableName === tableName)).toMatchObject({
         forceRefresh: true,
@@ -128,7 +121,7 @@ describe('stocktake source field adaptation', () => {
         ] },
       });
     }
-    expect(calls.filter((call) => !call.filter).map((call) => call.tableName)).toEqual(['库存台账', '物品类别']);
+    expect(calls.filter((call) => !call.filter).map((call) => call.tableName)).toEqual(['库存台账']);
   });
   it('bounds an incomplete snapshot without cancelling a shared source read', async () => {
     jest.useFakeTimers();

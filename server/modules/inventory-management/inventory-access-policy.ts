@@ -167,7 +167,7 @@ export function assertInventoryMovementScope(
     'destinationBuilding' in request ? request.destinationBuilding : undefined;
   if (
     !canAccessBuilding(principal, request?.building) ||
-    (destinationBuilding !== undefined && !canAccessBuilding(principal, destinationBuilding))
+    (request.type !== 'borrow' && destinationBuilding !== undefined && !canAccessBuilding(principal, destinationBuilding))
   ) {
     denyAccess();
   }
@@ -285,7 +285,7 @@ function scopeMovements<TMovement extends InventoryMovementItem>(
 ): TMovement[] {
   return movements.filter(
     (item) =>
-      item.building === building &&
+      item.type === 'borrow' ? item.building === building || item.destinationBuilding === building : item.building === building &&
       (!item.destinationBuilding ||
         item.destinationBuilding === building ||
         item.destinationBuilding === '未配置'),

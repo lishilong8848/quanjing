@@ -99,7 +99,8 @@ describe('PurchaseInboundConfirmationService', () => {
     process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID = TABLES.execution;
     process.env.FEISHU_WAREHOUSE_SOURCE_URL =
       'https://vnet.feishu.cn/base/warehouse-app';
-    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = TABLES.catalog;
+    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = TABLES.catalog;
+    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = 'retired-catalog-must-not-be-read';
     process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = TABLES.inbound;
     (resolveBitableAppToken as jest.Mock).mockImplementation(
       (_http: unknown, options: { tableName: string }) =>
@@ -134,7 +135,7 @@ describe('PurchaseInboundConfirmationService', () => {
         );
         if (!selected) {
           throw new InventoryWorkflowRecordNotFoundError(
-            tableId === TABLES.execution ? '采购执行' : '物品类别',
+            tableId === TABLES.execution ? '采购执行' : '库存台账',
             recordId,
           );
         }
@@ -678,7 +679,7 @@ describe('PurchaseInboundConfirmationService', () => {
       'warehouse-app',
       TABLES.catalog,
       'catalog-b',
-      '物品类别',
+      '库存台账',
     );
     expect(movementCommand.createTrustedInbound).toHaveBeenCalledWith(
       '采购:exec-1',
@@ -731,7 +732,7 @@ describe('PurchaseInboundConfirmationService', () => {
 
     const confirmation = service.confirm(request, ADMIN);
     await expect(confirmation).rejects.toBeInstanceOf(BadRequestException);
-    await expect(confirmation).rejects.toThrow('所选库存物品类别不存在');
+    await expect(confirmation).rejects.toThrow('库存选项已变化');
     expect(movementCommand.createTrustedInbound).not.toHaveBeenCalled();
   });
 
@@ -1284,7 +1285,7 @@ describe('PurchaseInboundConfirmationService', () => {
       expect(fetchBitableRecords).toHaveBeenCalledWith(expect.anything(), {
         appToken: 'warehouse-app',
         tableId: TABLES.catalog,
-        tableName: '物品类别',
+        tableName: '库存台账',
         cacheTtlMs: 4 * 60 * 60 * 1000,
         forceRefresh,
         strict: true,

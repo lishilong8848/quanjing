@@ -28,6 +28,7 @@ import {
   pickField,
 } from '../../common/feishu/bitable-direct-read';
 import type { ActivePersonnelDirectory } from '../bitable-sync/active-personnel-directory';
+import { CROSS_ISSUE_SOURCES, crossIssueKind, crossIssueLinks } from './cross-issue-editor';
 
 interface AliRiskMapperOptions {
   month: string;
@@ -38,10 +39,8 @@ interface AliRiskMapperOptions {
 interface CrossInspectionMapperOptions {
   month?: string;
   syncedAt: string;
-}
-
-interface MappedCrossRecord {
-  issue: CrossInspectionIssue;
+  details?: ReadonlyMap<string, BitableRecordItem>;
+  canEdit?: (record: BitableRecordItem) => boolean;
 }
 
 export type CrossInspectionGuideRecords = Record<
@@ -466,27 +465,26 @@ export function mapCrossInspectionDashboard(
   records: BitableRecordItem[],
   options: CrossInspectionMapperOptions,
 ): CrossInspectionDashboard {
-  const mapped = records.map(mapCrossInspectionRecord);
-  const months = unique(
-    mapped.map(({ issue }) => issue.month).filter(Boolean),
-  ).sort((left, right) => monthNumber(right) - monthNumber(left));
-  const selectedMonth =
-    normalizeMonth(options.month) ||
-    months[0] ||
-    `${new Date().getMonth() + 1}月`;
-  const selectedMonthNumber = monthNumber(selectedMonth);
-  const issues = mapped.map(({ issue }) => issue);
+  const issues = records.map(record => mapCrossInspectionRecord(record, options));
+  const months = unique(issues.map(({ month }) => month).filter(month => crossMonthOrder(month) > 0))
+    .sort((left, right) => crossMonthOrder(right) - crossMonthOrder(left));
+  const [currentYear, currentMonth] = formatShanghaiDate(new Date(options.syncedAt)).split('-').map(Number);
+  const requestedMonth = crossMonthParts(options.month || '');
+  const selectedMonth = crossMonthLabel(requestedMonth?.year || currentYear, requestedMonth?.month || currentMonth);
+  const selectedMonthOrder = crossMonthOrder(selectedMonth);
   const selectedMonthIssues = issues.filter(
     ({ month }) => month === selectedMonth,
   );
-  const legacyIssues = issues.filter(
-    (issue) =>
-      monthNumber(issue.month) < selectedMonthNumber &&
-      issue.status !== 'closed',
-  );
+  const legacyIssues = issues.filter(({ month, status }) => {
+    const period = crossMonthOrder(month);
+    return period > 0 && period < selectedMonthOrder && status !== 'closed' && status !== 'unknown';
+  });
   const closedIssues = issues.filter(
     ({ status }) => status === 'closed',
   ).length;
+  const unknownStatusCount = issues.filter(({ status }) => status === 'unknown').length;
+  const unknownPeriodCount = issues.filter(({ month }) => crossMonthOrder(month) === 0).length;
+  const closureRate = unknownStatusCount ? null : roundOne((closedIssues / Math.max(1, issues.length)) * 100);
 
   return {
     selectedMonth,
@@ -494,12 +492,9 @@ export function mapCrossInspectionDashboard(
       historyTotal: issues.length,
       monthlyTotal: selectedMonthIssues.length,
       legacyTotal: legacyIssues.length,
-      closureRate:
-        issues.length === 0
-          ? 0
-          : roundOne((closedIssues / issues.length) * 100),
+      closureRate,
     },
-    buildingRectification: buildBuildingRectification(mapped, selectedMonth),
+    buildingRectification: buildBuildingRectification(selectedMonthIssues),
     legacyIssues,
     issues,
     options: {
@@ -512,7 +507,10 @@ export function mapCrossInspectionDashboard(
     sourceUpdatedAt: getLatestRecordDateTime(records, ['创建时间', '更新时间']),
     syncedAt: options.syncedAt,
     sourceStatus: 'fresh',
-    warnings: [],
+    warnings: [
+      ...(unknownStatusCount ? [`${unknownStatusCount} 项整改状态待核对，暂无法显示完整销项率。`] : []),
+      ...(unknownPeriodCount ? [`${unknownPeriodCount} 项问题缺少可核对的年月，未纳入按月和历史遗留统计。`] : []),
+    ],
   };
 }
 
@@ -579,23 +577,33 @@ function mapAliRiskIssue(
 
 function mapCrossInspectionRecord(
   record: BitableRecordItem,
-): MappedCrossRecord {
+  options: CrossInspectionMapperOptions,
+): CrossInspectionIssue {
   const fields = record.fields || {};
-  const rectification = extractDisplayText(fields['整改情况']);
-  const issue: CrossInspectionIssue = {
+  const type = extractDisplayText(fields['类型']);
+  const kind = crossIssueKind(type);
+  const links = kind ? crossIssueLinks(fields[CROSS_ISSUE_SOURCES[kind].label]) : [];
+  const detail = kind && links.length === 1 ? options.details?.get(kind + ':' + links[0])?.fields : undefined;
+  const detailUnavailable = links.length > 0 && !detail;
+  const rectification = detailUnavailable ? '' : extractDisplayText(detail ? detail['整改措施'] : fields['整改情况']);
+  const createdAt = extractDateTimeIso(fields['创建时间']) || extractDateTimeIso(record.created_time);
+  const month = crossMonthParts(extractDisplayText(fields['月份']));
+  const recordedYear = /^(\d{4})(?:年)?$/u.exec(extractDisplayText(fields['年度']).trim());
+  const year = Number(recordedYear?.[1]) || month?.year ||
+    (month && createdAt ? crossMonthYearAtCreation(month.month, createdAt) : 0);
+  return {
     id: getRecordId(record),
+    ...(kind && options.canEdit ? { sourceKind: kind, canEdit: links.length <= 1 && options.canEdit(record) } : {}),
     building: normalizeBuilding(extractDisplayText(fields['楼栋'])),
-    month: normalizeMonth(extractDisplayText(fields['月份'])),
+    month: month && year ? crossMonthLabel(year, month.month) : normalizeMonth(extractDisplayText(fields['月份'])),
     tag: extractDisplayText(fields['检查范围']) || '其他',
-    type: extractDisplayText(fields['类型']) || '其他',
+    type: type || '其他',
     description: extractDisplayText(fields['问题']) || '—',
     owner: extractDisplayText(fields['问题提交人']) || '—',
     rectification,
-    status: normalizeCrossStatus(rectification),
-    createdAt: extractDateTimeIso(fields['创建时间']),
+    status: detailUnavailable ? 'unknown' : normalizeCrossStatus(rectification, detail),
+    createdAt,
   };
-
-  return { issue };
 }
 
 function mapCrossInspectionGuide(
@@ -662,17 +670,13 @@ function joinGuideCategories(values: string[]): string {
 }
 
 function buildBuildingRectification(
-  records: MappedCrossRecord[],
-  selectedMonth: string,
+  issues: CrossInspectionIssue[],
 ): CrossBuildingRectification[] {
-  const groups = new Map<string, MappedCrossRecord[]>();
-  for (const record of records) {
-    if (record.issue.month !== selectedMonth || !record.issue.building) {
-      continue;
-    }
-    const current = groups.get(record.issue.building) || [];
-    current.push(record);
-    groups.set(record.issue.building, current);
+  const groups = new Map<string, CrossInspectionIssue[]>();
+  for (const issue of issues) {
+    const current = groups.get(issue.building) || [];
+    current.push(issue);
+    groups.set(issue.building, current);
   }
 
   return [...groups.entries()]
@@ -680,14 +684,14 @@ function buildBuildingRectification(
     .map(([building, buildingRecords]) => {
       const issueCount = buildingRecords.length;
       const completedCount = buildingRecords.filter(
-        ({ issue }) => issue.status === 'closed',
+        ({ status }) => status === 'closed',
       ).length;
 
       return {
         building,
         issueCount,
         completedCount,
-        rate: roundOne((completedCount / Math.max(1, issueCount)) * 100),
+        rate: buildingRecords.some(({ status }) => status === 'unknown') ? null : roundOne((completedCount / issueCount) * 100),
       };
     });
 }
@@ -778,8 +782,32 @@ function normalizeAliStatus(value: string): AliRiskStatus {
   return 'unknown';
 }
 
-function normalizeCrossStatus(value: string): CrossRectificationStatus {
+function normalizeCrossStatus(value: string, detail?: Record<string, unknown>): CrossRectificationStatus {
+  if (detail) {
+    if (detail['整改完成'] === true) return detail['整改复核'] === true ? 'closed' : 'verification';
+    return value.trim() ? 'pending' : 'unresolved';
+  }
   return value.trim() ? 'closed' : 'unresolved';
+}
+
+function crossMonthParts(value: string) {
+  const match = /^(?:(\d{4})[-/年])?(1[0-2]|0?[1-9])月?$/u.exec(value.trim());
+  return match ? { year: Number(match[1]) || undefined, month: Number(match[2]) } : null;
+}
+
+function crossMonthLabel(year: number, month: number): string {
+  return `${year}年${month}月`;
+}
+
+function crossMonthYearAtCreation(month: number, createdAt: string): number {
+  const [year, creationMonth] = formatShanghaiDate(new Date(createdAt)).split('-').map(Number);
+  // A legacy record can be filed after its inspection month, including December work logged in January.
+  return month > creationMonth ? year - 1 : year;
+}
+
+function crossMonthOrder(value: string): number {
+  const period = crossMonthParts(value);
+  return period?.year ? period.year * 12 + period.month : 0;
 }
 
 function normalizeSpecialty(value: string): string {

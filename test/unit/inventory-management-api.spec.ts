@@ -56,6 +56,7 @@ import type {
 } from '../../shared/inventory-management.interface';
 import {
   confirmInventoryOutbound,
+  createInventoryBorrow,
   createInventoryMovement,
   createInventoryMovementDeletion,
   confirmPurchaseInbound,
@@ -83,6 +84,23 @@ import { PurchaseInboundCategoryTaskLedgerStore } from '../../server/modules/inv
 import { PurchaseInboundCategoryTaskService } from '../../server/modules/inventory-management/purchase-inbound-category-task.service';
 
 describe('inventory management api', () => {
+  it('posts a no-return transfer to the borrowing endpoint and checks the typed receipt', async () => {
+    const request = {
+      type: 'borrow' as const, clientMutationId: 'borrow-test-1', building: 'E楼' as const, destinationBuilding: 'D楼' as const,
+      inventoryRecordId: 'recStockE', catalogRecordId: 'recCat', sku: 'A2078', quantity: 8,
+      occurredAt: '2026-11-25T09:59:00.000Z', requiresReturn: false,
+      applicantOpenId: 'ou_applicant', operatorOpenId: 'ou_agent', reason: 'D楼使用',
+    };
+    const receipt = { success: true, recordId: 'recBorrow', type: 'borrow', message: '借调已完成' };
+    jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: receipt });
+    await expect(createInventoryBorrow(request)).resolves.toEqual(receipt);
+    expect(axiosForBackend).toHaveBeenCalledWith(expect.objectContaining({
+      url: '/api/inventory-management/borrows', method: 'POST', data: request,
+    }));
+    expect(request).not.toHaveProperty('expectedReturnAt');
+    jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: { ...receipt, type: 'inbound' } });
+    await expect(createInventoryBorrow(request)).rejects.toThrow('未收到完整借调回执');
+  });
   beforeEach(() => {
     jest.clearAllMocks();
     (axiosForBackend as jest.Mock).mockResolvedValue({ data: {} });
@@ -899,7 +917,7 @@ describe('inventory management movement controller', () => {
     );
     expect(movementCommandService.createMovement).toHaveBeenCalledWith(
       request,
-      principal,
+      { ...principal, permissionContext: { module: 'inventory', action: 'create' } },
     );
   });
 
@@ -1193,7 +1211,7 @@ describe('inventory management asynchronous inbound controller', () => {
 
     expect(inboundTaskService.acceptManual).toHaveBeenCalledWith(
       request,
-      principal,
+      { ...principal, permissionContext: { module: 'inventory', action: 'create' } },
       'principal-fingerprint-inbound-h',
     );
     expect(storageLocationService.resolveSelectedLocation).not.toHaveBeenCalled();

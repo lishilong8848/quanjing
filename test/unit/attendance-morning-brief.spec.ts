@@ -257,6 +257,63 @@ it('monthly training omits the section when every assessment is complete', () =>
   expect(text).not.toContain('月度培训进展');
 });
 
+describe('month-end risk inspection and drill reminders', () => {
+  const progress = {
+    risk: ['A楼　未排查 2 项，待审核 1 项'],
+    drill: ['C楼　完成 1/3 项，剩余 2 项'],
+  };
+  const build = (reportDate: string, monthEndProgress = progress) =>
+    buildAttendanceMorningBrief({ ...input, reportDate, monthEndProgress });
+
+  it.each(['2026-11-24', '2026-12-01'])('omits the progress on business date %s', date => {
+    expect(build(date)).toEqual(buildAttendanceMorningBrief({ ...input, reportDate: date }));
+  });
+
+  it.each(['2026-11-25', '2026-11-30', '2026-12-31'])('lists outstanding work in the dated morning card on %s', date => {
+    const card = build(date);
+    const text = JSON.stringify(card);
+    expect(card.header.title.content).toBe(`南通每日运维巡视同步 · ${date}`);
+    expect(text).toContain(`风险排查与演练推进 · ${date.slice(0, 7)}`);
+    expect(text).toContain(progress.risk[0]);
+    expect(text).toContain(progress.drill[0]);
+    expect(findButton(card, '异常跟进')).toBeDefined();
+  });
+
+  it('omits completed sections and preserves the original card when both are complete', () => {
+    const date = '2026-11-25';
+    expect(build(date, { risk: [], drill: [] })).toEqual(buildAttendanceMorningBrief({ ...input, reportDate: date }));
+    expect(JSON.stringify(build(date, { risk: [], drill: progress.drill }))).not.toContain('**风险排查**');
+    expect(JSON.stringify(build(date, { risk: progress.risk, drill: [] }))).not.toContain('**演练**');
+  });
+
+  it('keeps unavailable data visible alongside known counts and the original attendance details', () => {
+    const text = JSON.stringify(build('2026-11-25', { ...progress, risk: ['风险排查数据待核验'] }));
+    expect(text).toContain('风险排查数据待核验');
+    expect(text).toContain(progress.drill[0]);
+    expect(text).toContain('测试甲');
+  });
+
+  it('keeps the morning brief deliverable at the card-size limit', () => {
+    const date = '2026-11-25';
+    const base = { ...input, reportDate: date };
+    const spareBytes = 30 * 1024 - Buffer.byteLength(JSON.stringify(buildAttendanceMorningBrief(base)));
+    const dashboardUrl = base.dashboardUrl + '?q=' + 'x'.repeat(spareBytes - 3);
+    const card = buildAttendanceMorningBrief({ ...base, dashboardUrl, monthEndProgress: progress });
+    const text = JSON.stringify(card);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(30 * 1024);
+    expect(text).toContain('测试甲');
+    expect(text).toContain('上班');
+    expect(text).toContain(progress.risk[0]);
+    expect(text).toContain(progress.drill[0]);
+    expect(findButton(card, '查看全景看板').behaviors[0].default_url).toBe(dashboardUrl);
+    const longLines = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'].map(place => place + '待核对'.repeat(60));
+    const compact = buildAttendanceMorningBrief({ ...base, dashboardUrl, monthEndProgress: { risk: longLines, drill: longLines } });
+    expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(30 * 1024);
+    expect(JSON.stringify(compact)).toContain('请在「智航考核」查看');
+    expect(findButton(compact, '异常跟进')).toBeDefined();
+  });
+});
+
 function findButton(value: any, label: string): any {
   if (!value || typeof value !== 'object') return undefined;
   if (value.tag === 'button' && value.text?.content === label) return value;

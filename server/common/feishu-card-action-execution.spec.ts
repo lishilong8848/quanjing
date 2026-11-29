@@ -1,5 +1,6 @@
 import { HttpException } from '@nestjs/common';
 import {
+  CARD_ACTION_RESPONSE_BUDGET_MS,
   FeishuCardActionDeadlineError,
   FeishuCardActionExecution,
 } from './feishu-card-action-execution';
@@ -41,7 +42,7 @@ describe('shared Feishu card action execution', () => {
     const timedOut = expect(first).rejects.toBeInstanceOf(
       FeishuCardActionDeadlineError,
     );
-    await jest.advanceTimersByTimeAsync(2501);
+    await jest.advanceTimersByTimeAsync(CARD_ACTION_RESPONSE_BUDGET_MS);
     await timedOut;
     const retry = execution.run({ ...identity, eventId: 'evt_2' }, start);
     job.resolve('accepted');
@@ -50,6 +51,25 @@ describe('shared Feishu card action execution', () => {
     expect(continued).toHaveBeenCalledTimes(1);
     expect(errors).not.toHaveBeenCalled();
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it('includes time already spent parsing and checking the incoming callback', async () => {
+    jest.useFakeTimers();
+    const receivedAt = performance.now();
+    const preparationMs = 210;
+    await jest.advanceTimersByTimeAsync(preparationMs);
+    const job = deferred<string>();
+    const execution = new FeishuCardActionExecution<string>(jest.fn());
+    const onTiming = jest.fn();
+
+    const result = execution.run({ action: 'approve' }, () => job.promise, { receivedAt, onTiming });
+    const timedOut = expect(result).rejects.toBeInstanceOf(FeishuCardActionDeadlineError);
+    await jest.advanceTimersByTimeAsync(CARD_ACTION_RESPONSE_BUDGET_MS - preparationMs - 1);
+    expect(onTiming).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    await timedOut;
+    job.resolve('accepted later');
+    await jest.advanceTimersByTimeAsync(0);
   });
 
   it('bounds distinct in-flight work while allowing an existing action to finish and freeing capacity', async () => {

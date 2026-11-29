@@ -1,6 +1,95 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { runInNewContext } from 'node:vm';
 import { ModuleKind, transpileModule } from 'typescript';
+
+describe('monthly schedule startup read priority', () => {
+  const source = readFileSync(
+    join(process.cwd(), 'client/src/pages/MonthlySchedule/index.tsx'),
+    'utf8',
+  );
+  const gateStart = source.indexOf('const isScreenshotMode = getIsScreenshotMode();');
+  const gateEnd = source.indexOf('const scheduleLoadSeqRef', gateStart);
+  const gateCode = transpileModule([
+    source.match(/const SCHEDULE_SECONDARY_READ_MAX_WAIT_MS = [^;]+;/)![0],
+    source.slice(gateStart, gateEnd),
+    '({canStartScheduleSecondaryReads, canLoadTodayAttendance});',
+  ].join('\n'), { compilerOptions: { module: ModuleKind.CommonJS } }).outputText;
+
+  function gate(options: {
+    cached?: boolean;
+    screenshot?: boolean;
+    canReadSchedule?: boolean;
+    canReadAttendance?: boolean;
+    accessLoading?: boolean;
+  } = {}) {
+    const scope = {};
+    let firstScope: object | null = null;
+    const timeout = jest.fn((_callback: () => void, _delay: number) => 1);
+    const clearTimeout = jest.fn();
+    let dispose: (() => void) | undefined;
+    const render = () => runInNewContext(gateCode, {
+      access: { isLoading: options.accessLoading ?? false },
+      getIsScreenshotMode: () => options.screenshot ?? false,
+      canReadMonthlySchedule: options.canReadSchedule ?? true,
+      canReadAttendance: options.canReadAttendance ?? true,
+      monthlyScheduleCache: new Map(options.cached ? [['2026-10', { schedules: [] }]] : []),
+      selectedYear: 2026,
+      selectedDate: new Date(2026, 9, 15),
+      scheduleReadScope: scope,
+      useState: () => [firstScope, (value: object) => { firstScope = value; }],
+      useEffect: (effect: () => (() => void) | undefined) => { dispose = effect(); },
+      window: { setTimeout: timeout, clearTimeout },
+    }) as { canStartScheduleSecondaryReads: boolean; canLoadTodayAttendance: boolean };
+    return { render, timeout, clearTimeout, dispose: () => dispose?.() };
+  }
+
+  it('waits for the lead request but releases independent reads after two seconds if it hangs', () => {
+    const started = gate();
+    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: false, canLoadTodayAttendance: false });
+    expect(started.timeout).toHaveBeenCalledWith(expect.any(Function), 2_000);
+    started.timeout.mock.calls[0][0]();
+    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: true, canLoadTodayAttendance: true });
+  });
+
+  it.each([
+    { cached: true },
+    { screenshot: true },
+    { canReadSchedule: false },
+  ])('does not wait for a schedule GET when %o', (options) => {
+    const started = gate(options);
+    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: true, canLoadTodayAttendance: true });
+    expect(started.timeout).not.toHaveBeenCalled();
+  });
+
+  it('keeps attendance enabled after a warm entry moves to an uncached month', () => {
+    const options = { cached: true };
+    const started = gate(options);
+    expect(started.render().canLoadTodayAttendance).toBe(true);
+    options.cached = false;
+    expect(started.render().canLoadTodayAttendance).toBe(true);
+    expect(started.timeout).not.toHaveBeenCalled();
+  });
+
+  it('cancels the fallback on unmount and never bypasses attendance permission', () => {
+    const started = gate({ canReadAttendance: false });
+    expect(started.render().canStartScheduleSecondaryReads).toBe(false);
+    started.dispose();
+    expect(started.clearTimeout).toHaveBeenCalledWith(1);
+    const cached = gate({ cached: true, canReadAttendance: false });
+    expect(cached.render()).toEqual({ canStartScheduleSecondaryReads: true, canLoadTodayAttendance: false });
+    const pending = gate({ cached: true, accessLoading: true });
+    expect(pending.render()).toEqual({ canStartScheduleSecondaryReads: false, canLoadTodayAttendance: false });
+    expect(pending.timeout).not.toHaveBeenCalled();
+  });
+
+  it('keeps the attendance polling state in its own panel', () => {
+    const boundary = source.indexOf('function MonthlySchedulePageContent()');
+    expect(source.slice(0, boundary)).toContain('useTodayAttendanceSnapshot(enabled)');
+    expect(source.slice(boundary)).not.toContain('useTodayAttendanceSnapshot(');
+    expect(source.slice(boundary)).toContain('enabled={canLoadTodayAttendance}');
+  });
+});
 
 describe('monthly schedule core runtime', () => {
   it('renders the compact archived attendance panel without calling DingTalk from the page', () => {

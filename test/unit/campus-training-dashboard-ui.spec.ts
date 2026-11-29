@@ -517,14 +517,16 @@ describe('campus training dashboard UI', () => {
     expect(participationSource).not.toContain('参与率');
     expect(participationSource).toContain('<TableHead>楼栋</TableHead>');
     expect(participationSource).toContain('<TableHead>培训完成率</TableHead>');
-    expect(participationSource).toContain(
-      '<TableHead>考核课程达标率</TableHead>',
-    );
-    expect(participationSource).not.toContain(
-      '<TableHead>考核通过率</TableHead>',
-    );
-    expect(participationSource).toContain('item.trainingCompletionRate');
-    expect(participationSource).toContain('item.assessmentPassRate');
+    expect(participationSource).toContain('<TableHead>考核通过率</TableHead>');
+    expect(participationSource).toContain('item.attendance.rate === null');
+    expect(participationSource).toContain('item.attendance.description');
+    expect(participationSource).toContain('item.attendance.rateLabel');
+    expect(participationSource).not.toContain('item.trainingCompletionRate');
+    expect(participationSource).toContain('item.assessment.rate === null');
+    expect(participationSource).toContain('item.assessment.description');
+    expect(participationSource).toContain('item.assessment.rateLabel');
+    expect(participationSource).not.toContain('item.assessmentPassRate');
+    expect(pageSource).toContain('buildParticipationRows(dashboard)');
   });
 
   it('opens one accessible detail dialog from metrics, charts, and data rows', () => {

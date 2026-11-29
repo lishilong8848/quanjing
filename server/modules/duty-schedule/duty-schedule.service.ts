@@ -4,6 +4,7 @@ import type { DutyLocalSyncResult, DutyLocalSyncTaskResponse } from '../../../sh
 import { describeDutyLocalSyncFailure, DutyLocalSyncTasks, validDutyLocalSyncId } from './duty-local-sync.task';
 import { DutyLocalMonthSnapshots, dutyThreeMonthRange } from './duty-local-sync.snapshot';
 import { synchronizeRollingSchedule } from './rolling-schedule-sync';
+import { resolveDutyDailyReportStateFilePath } from './duty-daily-report-state-path';
 import {
   BadGatewayException,
   BadRequestException,
@@ -81,6 +82,9 @@ import {
   readCachedLeaveApprovalSnapshotState,
   refreshVerifiedLeaveApprovalSnapshot,
   LeaveApprovalCacheError,
+  SYSTEM_APPROVED_LEAVE_STAFF_FIELD,
+  SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
+  SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD,
   waitForLeaveScheduleCacheRecovery,
   type LeaveApprovalSnapshot,
 } from '@server/common/feishu/leave-approval-source';
@@ -1555,7 +1559,12 @@ export class DutyScheduleService {
   private isSyncing = false;
   private syncTasks = new Map<string, SyncTask>();
   private currentTaskId: string | null = null; // 同步锁，防止并发同步
-  private readonly localScheduleSyncTasks = new DutyLocalSyncTasks();
+  private readonly localScheduleSyncTasks = new DutyLocalSyncTasks(undefined, undefined,
+    resolveDutyDailyReportStateFilePath({
+      fileName: 'duty-local-sync-tasks.json',
+      configuredDirectory: process.env.DUTY_DAILY_REPORT_STATE_DIR,
+    }),
+  );
   private readonly localMonthSnapshots = new DutyLocalMonthSnapshots();
   private readonly preparedMonthlySchedules = new WeakMap<
     PersistedBitableRecordSnapshot,
@@ -5836,6 +5845,21 @@ export class DutyScheduleService {
         }
 
         const approvedLeave = resolveApprovedLeaveVisibilityFromFields(fields);
+        const assignments = readApprovedLeaveAssignmentsFromFields(fields);
+        const travelSubstitutes = assignments
+          .filter((assignment) => assignment.isBusinessTravel)
+          .flatMap((assignment) => assignment.substituteStaff);
+        const travelSubstituteKeys = new Set(
+          travelSubstitutes.map((name) => this.normalizeDutyPersonNameForCompare(name)),
+        );
+        const leaveSubstituteKeys = new Set(assignments
+          .filter((assignment) => !assignment.isBusinessTravel)
+          .flatMap((assignment) => assignment.substituteStaff)
+          .map((name) => this.normalizeDutyPersonNameForCompare(name)));
+        const leaveSubstitutes = approvedLeave.substituteStaff.filter((name) => {
+          const key = this.normalizeDutyPersonNameForCompare(name);
+          return !travelSubstituteKeys.has(key) || leaveSubstituteKeys.has(key);
+        });
 
         return buildDutyProgramModifiedRefreshItem({
           recordId,
@@ -5844,17 +5868,24 @@ export class DutyScheduleService {
             plannedStaffFieldCandidates,
           ),
           leaveStaff: approvedLeave.leaveStaff,
-          substituteStaff: approvedLeave.substituteStaff,
-          vacancySubstituteStaff: this.getSchedulePersonNamesFromCandidates(
-            fields,
-            ['缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班'],
-          ),
-          travelStaff: this.getSchedulePersonNamesFromCandidates(fields, [
-            '差旅人员',
-            '出差人员',
-            '差旅',
-            '差旅人员信息',
-          ]),
+          substituteStaff: leaveSubstitutes,
+          vacancySubstituteStaff: [
+            ...this.getSchedulePersonNamesFromCandidates(fields, [
+              '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班',
+            ]),
+            ...travelSubstitutes,
+          ],
+          travelStaff: [
+            ...this.getSchedulePersonNamesFromCandidates(fields, [
+              '差旅人员',
+              '出差人员',
+              '差旅',
+              '差旅人员信息',
+            ]),
+            ...this.getSchedulePersonNamesFromCandidates(fields, [
+              SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
+            ]),
+          ],
         });
       })
       .filter(
@@ -5994,19 +6025,28 @@ export class DutyScheduleService {
           throw error;
         });
       });
-    } catch { throw new ServiceUnavailableException('同步请求较多，请稍后重试'); }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'LOCAL_SYNC_TASK_CAPACITY') {
+        throw new ServiceUnavailableException('同步请求较多，请稍后重试');
+      }
+      throw new ServiceUnavailableException('同步回执暂时无法保存，请稍后核对原请求或重试');
+    }
   }
 
   getCurrentDutyLocalSyncTask(requestId?: string): DutyLocalSyncTaskResponse {
     if (requestId !== undefined && !validDutyLocalSyncId(requestId)) throw new BadRequestException('同步请求编号无效');
-    const task = this.localScheduleSyncTasks.current(requestId);
-    if (!task) throw new NotFoundException({ code: 'NOT_FOUND', message: '同步任务不存在或已过期，可使用原请求重新发起' });
-    return task;
+    return this.readDutyLocalSyncTask(() => this.localScheduleSyncTasks.current(requestId));
   }
 
   getDutyLocalSyncTask(taskId: string): DutyLocalSyncTaskResponse {
     if (!validDutyLocalSyncId(taskId)) throw new BadRequestException('同步任务编号无效');
-    const task = this.localScheduleSyncTasks.get(taskId);
+    return this.readDutyLocalSyncTask(() => this.localScheduleSyncTasks.get(taskId));
+  }
+
+  private readDutyLocalSyncTask(read: () => DutyLocalSyncTaskResponse | undefined): DutyLocalSyncTaskResponse {
+    let task: DutyLocalSyncTaskResponse | undefined;
+    try { task = read(); }
+    catch { throw new ServiceUnavailableException('同步回执暂时无法读取，请稍后继续查询'); }
     if (!task) throw new NotFoundException({ code: 'NOT_FOUND', message: '同步任务不存在或已过期，可使用原请求重新发起' });
     return task;
   }
@@ -6893,7 +6933,8 @@ export class DutyScheduleService {
           staffName,
           currentActualText,
           currentTravelText,
-          nextActualText: this.appendDutyPersonName(
+          nextActualText: this.resolveActualStaffAfterManualTravelRemoval(
+            fields,
             currentActualText,
             staffName,
           ),
@@ -6986,6 +7027,11 @@ export class DutyScheduleService {
     const fieldConfig = this.resolveTravelStaffFieldConfig(fieldMetas);
     const tenantAccessToken = await this.getFeishuTenantAccessToken();
     const targets = records
+      .filter((record) => {
+        const scheduleDate = this.extractScheduleDateFromFields(record.fields || {});
+        return scheduleDate && scheduleDate >= startDate && scheduleDate <= endDate &&
+          (selectedRecordIds.size === 0 || selectedRecordIds.has(getRecordId(record)));
+      })
       .map((record) =>
         this.buildTravelStaffMutationTarget(
           record,
@@ -6994,20 +7040,7 @@ export class DutyScheduleService {
           'revoke',
         ),
       )
-      .filter((target): target is TravelStaffMutationTarget => {
-        if (!target) {
-          return false;
-        }
-        if (
-          selectedRecordIds.size > 0 &&
-          !selectedRecordIds.has(target.recordId)
-        ) {
-          return false;
-        }
-        return (
-          target.scheduleDate >= startDate && target.scheduleDate <= endDate
-        );
-      });
+      .filter((target): target is TravelStaffMutationTarget => target !== null);
 
     const { updated, skipped, failed, results, failures } =
       await this.applyTravelStaffMutationTargets(
@@ -14848,20 +14881,70 @@ export class DutyScheduleService {
     }
   }
 
-  async authorizeProfessionalConstruction(principal: AccessPrincipal | undefined, recordId: string, source: 'overview' | 'followup' = 'overview'): Promise<void> {
+  async authorizeProfessionalConstruction(
+    principal: AccessPrincipal | undefined,
+    recordId: string,
+    source: 'overview' | 'followup' = 'overview',
+  ): Promise<void> {
     if (!isProfessionalBusinessPrincipal(principal)) return;
-    if (!/^rec[A-Za-z0-9]+$/.test(recordId || '')) throw new Error('施工记录无效');
-    const config = source === 'overview' ? this.constructionOverviewConfig : this.constructionFollowupConfig;
-    const appToken = await resolveBitableAppToken(this.httpService, config);
-    const token = await this.getFeishuTenantAccessToken();
-    const record = await this.fetchBitableRecordById(appToken, config.tableId, config.tableName, recordId, token);
-    if (source === 'overview') {
-      assertProfessionalBitableRecord(principal, record || undefined);
-    } else {
-      const parents = extractLinkRecordIds(record?.fields['施工总览']);
-      if (!parents.length || parents.length > 20) assertProfessionalRecordScope(principal, undefined);
-      for (const parent of parents) await this.authorizeProfessionalConstruction(principal, parent);
+    return this.checkProfessionalConstructionScope(
+      principal,
+      source === 'overview'
+        ? { constructionRecordId: recordId || '' }
+        : { followupRecordId: recordId || '' },
+    );
+  }
+
+  private async checkProfessionalConstructionScope(
+    principal: AccessPrincipal | undefined,
+    records: { constructionRecordId?: string; followupRecordId?: string },
+  ): Promise<void> {
+    if (!isProfessionalBusinessPrincipal(principal)) {
+      throw new Error('专业主管身份缺失');
     }
+    let tokenRequest: Promise<string> | undefined;
+    const readRecord = async (
+      recordId: string,
+      config: typeof this.constructionOverviewConfig,
+    ) => {
+      if (!/^rec[A-Za-z0-9]+$/.test(recordId || '')) {
+        throw new Error('施工记录无效');
+      }
+      const [appToken, token] = await Promise.all([
+        resolveBitableAppToken(this.httpService, config),
+        (tokenRequest ??= this.getFeishuTenantAccessToken()),
+      ]);
+      return this.fetchBitableRecordById(
+        appToken, config.tableId, config.tableName, recordId, token,
+      );
+    };
+    const projects = new Map<string, Promise<void>>();
+    const authorizeProject = (projectId: string): Promise<void> => {
+      const existing = projects.get(projectId);
+      if (existing) return existing;
+      const check = readRecord(projectId, this.constructionOverviewConfig).then(
+        (record) => assertProfessionalBitableRecord(principal, record || undefined),
+      );
+      projects.set(projectId, check);
+      return check;
+    };
+
+    const checks: Promise<void>[] = [];
+    if (records.constructionRecordId !== undefined) {
+      checks.push(authorizeProject(records.constructionRecordId));
+    }
+    if (records.followupRecordId !== undefined) {
+      checks.push(readRecord(records.followupRecordId, this.constructionFollowupConfig).then(
+        async (record) => {
+          const parents = extractLinkRecordIds(record?.fields['施工总览']);
+          if (!parents.length || parents.length > 20) {
+            assertProfessionalRecordScope(principal, undefined);
+          }
+          for (const parent of parents) await authorizeProject(parent);
+        },
+      ));
+    }
+    await Promise.all(checks);
   }
 
   private readonly professionalConstructionTasks = new Map<string, AccessPrincipal>();
@@ -14895,9 +14978,10 @@ export class DutyScheduleService {
     professionalPrincipal?: AccessPrincipal,
   ): Promise<ConstructionFollowupCreateResponse> {
     if (accessRole === 'professional_admin') {
-      if (!isProfessionalBusinessPrincipal(professionalPrincipal)) throw new Error('专业主管身份缺失');
-      await this.authorizeProfessionalConstruction(professionalPrincipal, request.constructionRecordId);
-      if (request.followupRecordId) await this.authorizeProfessionalConstruction(professionalPrincipal, request.followupRecordId, 'followup');
+      await this.checkProfessionalConstructionScope(professionalPrincipal, {
+        constructionRecordId: request.constructionRecordId || '',
+        followupRecordId: request.followupRecordId || undefined,
+      });
     }
     const result = await this.withConstructionMutationIdempotency(
       'followup',
@@ -15083,9 +15167,10 @@ export class DutyScheduleService {
     professionalPrincipal?: AccessPrincipal,
   ): Promise<ConstructionFollowupCreateResponse> {
     if (accessRole === 'professional_admin') {
-      if (!isProfessionalBusinessPrincipal(professionalPrincipal)) throw new Error('专业主管身份缺失');
-      await this.authorizeProfessionalConstruction(professionalPrincipal, request.constructionRecordId);
-      if (request.followupRecordId) await this.authorizeProfessionalConstruction(professionalPrincipal, request.followupRecordId, 'followup');
+      await this.checkProfessionalConstructionScope(professionalPrincipal, {
+        constructionRecordId: request.constructionRecordId || '',
+        followupRecordId: request.followupRecordId || undefined,
+      });
     }
     if (!this.hasBitableSourceConfig(this.constructionFollowupConfig)) {
       throw new Error(
@@ -15556,6 +15641,9 @@ export class DutyScheduleService {
     professionalPrincipal?: AccessPrincipal,
   ): Promise<string> {
     const now = new Date().toISOString();
+    const initialDelayMs = lastError
+      ? CONSTRUCTION_FOLLOWUP_SUBMIT_RETRY_INITIAL_DELAY_MS
+      : 0;
     const id = `construction-followup-${Date.now()}-${crypto
       .randomBytes(6)
       .toString('hex')}`;
@@ -15564,9 +15652,7 @@ export class DutyScheduleService {
       status: 'pending',
       createdAt: now,
       updatedAt: now,
-      nextRunAt: new Date(
-        Date.now() + CONSTRUCTION_FOLLOWUP_SUBMIT_RETRY_INITIAL_DELAY_MS,
-      ).toISOString(),
+      nextRunAt: new Date(Date.now() + initialDelayMs).toISOString(),
       attempts: 0,
       request: { ...request },
       files: files.map((file) => this.serializeConstructionUploadFile(file)),
@@ -15574,12 +15660,9 @@ export class DutyScheduleService {
       lastError,
       ...(professionalPrincipal ? { professionalPrincipal: businessAuthorizationSnapshot(professionalPrincipal) } : {}),
     };
-    this.ensureQueuedConstructionFollowupSyncTask(task);
     await this.persistQueuedConstructionFollowupSubmitTask(task);
-    this.scheduleQueuedConstructionFollowupSubmitRetry(
-      id,
-      CONSTRUCTION_FOLLOWUP_SUBMIT_RETRY_INITIAL_DELAY_MS,
-    );
+    this.ensureQueuedConstructionFollowupSyncTask(task);
+    this.scheduleQueuedConstructionFollowupSubmitRetry(id, initialDelayMs);
     if (lastError) {
       this.logger.warn(
         `施工跟进提交已进入本地后台队列：task=${id}，原因=${lastError}`,
@@ -15723,7 +15806,7 @@ export class DutyScheduleService {
         this.queuedConstructionFollowupSubmitTimers.delete(id);
         void this.processQueuedConstructionFollowupSubmitTask(id);
       },
-      Math.max(1000, delayMs),
+      delayMs === 0 ? 0 : Math.max(1000, delayMs),
     );
     timer.unref?.();
     this.queuedConstructionFollowupSubmitTimers.set(id, timer);
@@ -21056,12 +21139,38 @@ export class DutyScheduleService {
       nextActualText:
         action === 'add'
           ? this.removeDutyPersonName(currentActualText, staffName)
-          : this.appendDutyPersonName(currentActualText, staffName),
+          : this.resolveActualStaffAfterManualTravelRemoval(
+              fields,
+              currentActualText,
+              staffName,
+            ),
       nextTravelText:
         action === 'add'
           ? this.appendDutyPersonName(currentTravelText, staffName)
           : this.removeDutyPersonName(currentTravelText, staffName),
     };
+  }
+
+  private resolveActualStaffAfterManualTravelRemoval(
+    fields: Record<string, unknown>,
+    currentActualText: string,
+    staffName: string,
+  ): string {
+    if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) {
+      throw new ServiceUnavailableException('请假或差旅审批暂未核验，请稍后重试');
+    }
+    const comparable = this.normalizeDutyPersonNameForCompare(staffName);
+    const includesStaff = (field: string) =>
+      this.getSchedulePersonNamesFromCandidates(fields, [field]).some(
+        (name) => this.normalizeDutyPersonNameForCompare(name) === comparable,
+      );
+    if (includesStaff(SYSTEM_APPROVED_TRAVEL_STAFF_FIELD)) {
+      throw new ConflictException('该班次的差旅来自已通过的请休假审批，请从原审批单调整');
+    }
+    if (includesStaff(SYSTEM_APPROVED_LEAVE_STAFF_FIELD)) {
+      return this.removeDutyPersonName(currentActualText, staffName);
+    }
+    return this.appendDutyPersonName(currentActualText, staffName);
   }
 
   private async applyTravelStaffMutationTargets(

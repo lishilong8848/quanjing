@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstat, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, parse, resolve } from 'node:path';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { createProcessLockOwner, normalizeProcessLockOwner, processLockOwnerMayBeAlive, type ProcessLockOwner } from '../process-lock-owner';
 import { canonicalCardJson, isReadonlyDisplayCard, type SanitizedReadonlyCard } from './readonly-card';
 
@@ -38,6 +40,7 @@ export class FeishuCardMirrorStore {
   private queue: Promise<unknown> = Promise.resolve();
   private persisted = false;
   private validated?: { digest: string; state: MirrorStoreSnapshot; serialized: string; messageIds: Set<string> };
+  private pendingRead?: Promise<ReturnType<FeishuCardMirrorStore['validateBytes']>>;
   private readonly defaults: Required<MirrorStoreOptions>;
   private readonly initialEnabledAt: string;
   constructor(readonly filePath: string, readonly identity: MirrorIdentity, options: MirrorStoreOptions = {}) {
@@ -52,24 +55,42 @@ export class FeishuCardMirrorStore {
   private readValidated() {
     try {
       ordinary(this.filePath);
-      if (!existsSync(this.filePath)) {
-        if (this.persisted) throw problem('LEDGER_MISSING');
-        const state: MirrorStoreSnapshot = { schemaVersion: 1, appId: this.identity.appId, recipientOpenId: this.identity.recipientOpenId, enabledAt: this.initialEnabledAt, revision: 0, groups: {}, sources: {} };
-        return { digest: '', state, serialized: JSON.stringify(state), messageIds: new Set<string>() };
-      }
+      if (!existsSync(this.filePath)) return this.validateBytes();
       this.persisted = true;
       const stat = lstatSync(this.filePath);
       if (!stat.isFile() || stat.size > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
-      const bytes = readFileSync(this.filePath), digest = createHash('sha256').update(bytes).digest('hex');
-      if (bytes.length > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
-      if (this.validated?.digest === digest) {
-        if (this.validated.state.appId !== this.identity.appId || this.validated.state.recipientOpenId !== this.identity.recipientOpenId) throw problem('IDENTITY_MISMATCH');
-        return this.validated;
-      }
-      const state: unknown = JSON.parse(bytes.toString('utf8'));
-      if (!validState(state)) throw problem('LEDGER_INVALID');
-      if (state.appId !== this.identity.appId || state.recipientOpenId !== this.identity.recipientOpenId) throw problem('IDENTITY_MISMATCH');
-      return this.validated = validatedSnapshot(state, digest);
+      return this.validateBytes(readFileSync(this.filePath));
+    } catch (error) { if (error instanceof MirrorStoreError) throw error; throw problem('LEDGER_UNAVAILABLE'); }
+  }
+  private validateBytes(bytes?: Buffer) {
+    if (!bytes) {
+      if (this.persisted) throw problem('LEDGER_MISSING');
+      const state: MirrorStoreSnapshot = { schemaVersion: 1, appId: this.identity.appId, recipientOpenId: this.identity.recipientOpenId, enabledAt: this.initialEnabledAt, revision: 0, groups: {}, sources: {} };
+      return validatedSnapshot(state, '');
+    }
+    if (bytes.length > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const cached = this.validated?.digest === digest ? this.validated : undefined;
+    const state: unknown = cached?.state ?? JSON.parse(bytes.toString('utf8'));
+    if (cached) {
+      if (cached.state.appId !== this.identity.appId || cached.state.recipientOpenId !== this.identity.recipientOpenId) throw problem('IDENTITY_MISMATCH');
+      return cached;
+    }
+    if (!validState(state)) throw problem('LEDGER_INVALID');
+    if (state.appId !== this.identity.appId || state.recipientOpenId !== this.identity.recipientOpenId) throw problem('IDENTITY_MISMATCH');
+    return this.validated = validatedSnapshot(state, digest);
+  }
+  private async readCallbackSnapshot() {
+    try {
+      ordinary(this.filePath);
+      const stat = await lstat(this.filePath).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (!stat) return this.validateBytes();
+      this.persisted = true;
+      if (!stat.isFile() || stat.size > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
+      return this.validateBytes(await readFile(this.filePath));
     } catch (error) { if (error instanceof MirrorStoreError) throw error; throw problem('LEDGER_UNAVAILABLE'); }
   }
   capacity(state = this.read()) {
@@ -81,9 +102,10 @@ export class FeishuCardMirrorStore {
     const state = this.readValidated().state, source = own(state.sources, sourceMessageId);
     return source ? structuredClone(state.groups[source.groupKey]) : null;
   }
-  isMirrorMessageId(messageId: string): boolean {
+  async isMirrorMessageId(messageId: string): Promise<boolean> {
     if (!message(messageId)) return false;
-    return this.readValidated().messageIds.has(messageId);
+    this.pendingRead ??= this.readCallbackSnapshot().finally(() => { this.pendingRead = undefined; });
+    return (await this.pendingRead).messageIds.has(messageId);
   }
   /** A read-only idle check; a racing enqueue is safely picked up by the next poll. Claims still recheck under lock. */
   hasPendingWork(nowValue?: string | Date, groupKey?: string): boolean {
@@ -119,9 +141,9 @@ export class FeishuCardMirrorStore {
       return group;
     });
   }
-  async reserveUpdate(sourceMessageId: string): Promise<MirrorUpdateOperation | null> {
+  async reserveUpdate(sourceMessageId: string, defer = false): Promise<MirrorUpdateOperation | null> {
     if (!message(sourceMessageId)) throw problem('SOURCE_INVALID');
-    if (!own(this.readValidated().state.sources, sourceMessageId)) return null;
+    if (!defer && !own(this.readValidated().state.sources, sourceMessageId)) return null;
     return this.mutate(state => {
       const source = own(state.sources, sourceMessageId);
       if (!source) return null;
@@ -132,7 +154,7 @@ export class FeishuCardMirrorStore {
       const operationId = randomUUID(); source.nextSequence = sequence;
       source.reservations[operationId] = sequence;
       return { sourceMessageId, operationId, sequence };
-    });
+    }, defer ? { sourceMessageId, absent: null } : undefined);
   }
   async cancelUpdate(operation: MirrorUpdateOperation): Promise<void> {
     await this.mutate(state => {
@@ -222,8 +244,18 @@ export class FeishuCardMirrorStore {
       return recovered;
     });
   }
-  private async mutate<T>(change: (state: MirrorStoreSnapshot) => T): Promise<T> {
-    const operation = this.queue.then(() => {
+  private async mutate<T>(
+    change: (state: MirrorStoreSnapshot) => T,
+    deferredReservation?: { sourceMessageId: string; absent: T },
+  ): Promise<T> {
+    const operation = this.queue.then(async () => {
+      // Reserve the callback's place in the same queue before yielding to the
+      // response so a later PATCH cannot be displaced by the older card.
+      if (deferredReservation) {
+        await yieldToEventLoop();
+        const { state } = await this.readCallbackSnapshot();
+        if (!own(state.sources, deferredReservation.sourceMessageId)) return deferredReservation.absent;
+      }
       ordinary(this.filePath); mkdirSync(dirname(this.filePath), { recursive: true });
       const release = acquire(`${this.filePath}.lock`), temporary = `${this.filePath}.${randomUUID()}.tmp`;
       try {

@@ -63,6 +63,7 @@ import {
   enrichScheduleRecordsWithLeaveApproval,
   fetchLeaveApprovalSnapshot,
   isResolvedLeaveApprovalCacheScope,
+  readApprovedLeaveAssignmentsFromFields,
   readCachedLeaveApprovalSnapshot,
   readCachedLeaveApprovalSnapshotState,
   refreshVerifiedLeaveApprovalSnapshot,
@@ -71,6 +72,7 @@ import {
   type LeaveApprovalSnapshot,
   SYSTEM_APPROVED_LEAVE_STAFF_FIELD,
   SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD,
+  SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
   SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD,
   SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD,
 } from '@server/common/feishu/leave-approval-source';
@@ -217,8 +219,38 @@ export interface ApprovedLeaveScheduleSyncScope {
   startAt: string;
   endAt: string;
   substituteName?: string;
+  request?: {
+    recordId: string;
+    scheduleRecordIds: string[];
+    isBusinessTravel: boolean;
+    revision: number;
+    previousAssignments: Array<{ scheduleRecordIds: string[]; substituteName: string }>;
+  };
   releasedOriginalPosts?: Array<{ scheduleRecordIds: string[]; previousPrimaryName: string; previousBackupName: string }>;
 }
+
+const LEAVE_MOVEMENT_SCHEDULE_TABLE = 'tblRV9KeWFh9xCkm';
+const SCHEDULE_LEAVE = '请假人员（请假表）';
+const SCHEDULE_SUBSTITUTE = '替班人员（请假表）';
+const SCHEDULE_TRAVEL = '差旅人员';
+const SCHEDULE_ACTUAL = '值班人员（实际）程序修改';
+type MovementField = typeof SCHEDULE_LEAVE | typeof SCHEDULE_SUBSTITUTE | typeof SCHEDULE_TRAVEL | typeof SCHEDULE_ACTUAL;
+const MOVEMENT_FIELD_IDS: Record<MovementField, string> = {
+  [SCHEDULE_LEAVE]: 'fld4xMPICY',
+  [SCHEDULE_SUBSTITUTE]: 'fldZnstUS3',
+  [SCHEDULE_TRAVEL]: 'fld84KVIN7',
+  [SCHEDULE_ACTUAL]: 'fld2xDxrRH',
+};
+type LeaveMovementScope = {
+  request: NonNullable<ApprovedLeaveScheduleSyncScope['request']>;
+  requestIds: Set<string>;
+  applicantName: string;
+  primaryRecordIds: Set<string>;
+  expectedByRecordId: Map<string, Set<string>>;
+  originalPostExpected: Map<string, { primary: string; backup: string }>;
+  releasedExpected: Map<string, Set<string>>;
+  releasedOriginalPosts: NonNullable<ApprovedLeaveScheduleSyncScope['releasedOriginalPosts']>;
+};
 
 type LeaveRosterKind = 'non-duty' | 'schedule';
 type LeaveRosterRange = { startDate: string; endDate: string };
@@ -3582,10 +3614,12 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    const request = approvalScope?.request;
+    const requestIds = new Set(request?.scheduleRecordIds || []);
+    const requestedIds = [...new Set([...expectedByRecordId.keys(), ...requestIds])];
     const kinds = ['non-duty', 'schedule'] as const;
     const revisions = await Promise.all(kinds.map((kind) => this.readLeaveRosterRevision(kind)));
-    const requestedIds = [...expectedByRecordId.keys()];
-    const [nonDutyRecords, scheduleRecords] = await this.fetchApprovedLeaveScheduleRows(
+    const [nonDutyRecords, scheduleRecords, approval] = await this.fetchApprovedLeaveScheduleRows(
       requestedIds, requestedIds, requestedIds.length ? undefined : { startDate, endDate },
     );
     const loadedRecords = new Map<string, BitableRecordItem>();
@@ -3596,6 +3630,42 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     }
     if (requestedIds.some((id) => !loadedRecords.has(id))) {
       throw new ServiceUnavailableException('请休假审批后排班记录缺失 (readback mismatch)');
+    }
+    let movement: LeaveMovementScope | undefined;
+    if (request) {
+      const verifiedRequest = approval?.verified && approval.requests.find((row) => row.recordId === request.recordId);
+      if (!verifiedRequest || verifiedRequest.unavailableReason || verifiedRequest.invalidAssignmentRevision ||
+          (verifiedRequest.assignmentRevision ?? 0) !== request.revision ||
+          !verifiedRequest.leaveStaff.includes(applicantName)) {
+        throw new ServiceUnavailableException('请休假审批来源与目标班次尚未核对一致');
+      }
+      if (verifiedRequest.platformManaged && verifiedRequest.impactedScheduleRecordIds.length) {
+        if (Boolean(verifiedRequest.isBusinessTravel) !== request.isBusinessTravel ||
+            !sameStringSet(requestIds, new Set(verifiedRequest.impactedScheduleRecordIds))) {
+          throw new ServiceUnavailableException('请休假审批来源与目标班次尚未核对一致');
+        }
+        if (new Set(assignments.map((row) => row.substituteName)).size > 1 &&
+            assignments.some((assignment) => !verifiedRequest.shiftDetails?.some((detail) =>
+              detail.shiftKey === assignment.shiftKey &&
+              detail.substituteStaff.includes(assignment.substituteName) &&
+              assignment.scheduleRecordIds.every((id) => detail.scheduleRecordIds.includes(id)),
+            ))) {
+          throw new ServiceUnavailableException('逐班替班明细尚未核对一致');
+        }
+        movement = {
+          request, requestIds, applicantName, primaryRecordIds, expectedByRecordId,
+          originalPostExpected, releasedExpected, releasedOriginalPosts: approvalScope?.releasedOriginalPosts || [],
+        };
+      }
+      const leaveField = movement && request.isBusinessTravel
+        ? SYSTEM_APPROVED_TRAVEL_STAFF_FIELD : SYSTEM_APPROVED_LEAVE_STAFF_FIELD;
+      for (const id of requestIds) {
+        const record = loadedRecords.get(id);
+        const approvedNames = extractDisplayValues(record?.fields?.[leaveField]).flatMap((name) => this.splitStaffNames(name));
+        if (!approvedNames.includes(applicantName)) {
+          throw new ServiceUnavailableException(`目标班次未核对到已审批人员: ${id}`);
+        }
+      }
     }
     for (const [recordId, expected] of originalPostExpected) {
       const record = loadedRecords.get(recordId);
@@ -3628,7 +3698,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         leaveStaff.includes(applicantName)
       );
     };
-    const affectedRecordIds = new Set(expectedByRecordId.keys());
+    const affectedRecordIds = new Set(requestedIds);
     if (affectedRecordIds.size === 0) {
       [...nonDutyRecords, ...scheduleRecords]
         .filter(isInApprovalScope)
@@ -3642,6 +3712,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         scheduleRecords,
         affectedRecordIds,
         revisions: { 'non-duty': revisions[0], schedule: revisions[1] },
+        movement,
       });
     try {
       const affectedIds = (rows: BitableRecordItem[]) => rows.map(getRecordId).filter((id) => affectedRecordIds.has(id));
@@ -3649,7 +3720,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       const scheduleIds = affectedIds(scheduleRecords);
       const [verifiedNonDutyRecords, verifiedScheduleRecords] =
         expectedActualStaffByRecordId.updated
-          ? await this.fetchApprovedLeaveScheduleRows(nonDutyIds, scheduleIds)
+          ? request
+            ? await this.fetchApprovedLeaveScheduleRows(nonDutyIds, scheduleIds, undefined, approval)
+            : await this.fetchApprovedLeaveScheduleRows(nonDutyIds, scheduleIds)
           : [nonDutyRecords, scheduleRecords];
       if (expectedActualStaffByRecordId.updated &&
           (verifiedNonDutyRecords.length !== nonDutyIds.length || verifiedScheduleRecords.length !== scheduleIds.length)) {
@@ -3673,11 +3746,19 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
           throw new ServiceUnavailableException(`请休假审批后实际排班回读不一致 (readback mismatch): ${recordId}`);
         }
       }
+      for (const [recordId, expected] of expectedActualStaffByRecordId.movementFields) {
+        const record = refreshedRecords.get(recordId);
+        if (!record || record.fields?.[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true ||
+            [...expected].some(([name, names]) => !sameStringSet(this.readMovementField(record.fields || {}, name), names))) {
+          throw new ServiceUnavailableException(`请休假审批后排班人员字段回读不一致 (readback mismatch): ${recordId}`);
+        }
+      }
       for (const [recordId, expectedNames] of expectedByRecordId) {
+        if (expectedActualStaffByRecordId.movementFields.has(recordId)) continue;
         const record = refreshedRecords.get(recordId);
         const actualLeaveStaff = new Set(
           extractDisplayValues(
-            pickField(record?.fields || {}, [SYSTEM_APPROVED_LEAVE_STAFF_FIELD]),
+            pickField(record?.fields || {}, [movement?.request.isBusinessTravel ? SYSTEM_APPROVED_TRAVEL_STAFF_FIELD : SYSTEM_APPROVED_LEAVE_STAFF_FIELD]),
           ).flatMap((name) => this.splitStaffNames(name)),
         );
         const actualNames = new Set(
@@ -3713,7 +3794,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         }
       }
 
-      if (expectedByRecordId.size === 0) {
+      if (requestedIds.length === 0) {
         const scopedRecords = [
           ...verifiedNonDutyRecords,
           ...verifiedScheduleRecords,
@@ -3775,18 +3856,18 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async fetchApprovedLeaveScheduleRows(
-    nonDutyIds: string[], scheduleIds: string[], range?: LeaveRosterRange,
-  ): Promise<[BitableRecordItem[], BitableRecordItem[]]> {
+    nonDutyIds: string[], scheduleIds: string[], range?: LeaveRosterRange, verifiedApproval?: LeaveApprovalSnapshot,
+  ): Promise<[BitableRecordItem[], BitableRecordItem[], LeaveApprovalSnapshot]> {
     const read = (kind: LeaveRosterKind, ids: string[]) => range
       ? this.fetchLeaveRosterRange(kind, range)
       : fetchBitableRecordsByIds(this.httpService, this.scheduleSource(kind), ids);
     const [nonDuty, schedule, approval] = await Promise.all([
       read('non-duty', nonDutyIds),
       read('schedule', scheduleIds),
-      refreshVerifiedLeaveApprovalSnapshot(this.httpService),
+      verifiedApproval || refreshVerifiedLeaveApprovalSnapshot(this.httpService),
     ]);
     const records = enrichScheduleRecordsWithLeaveApproval([...nonDuty, ...schedule], approval);
-    return [records.slice(0, nonDuty.length), records.slice(nonDuty.length)];
+    return [records.slice(0, nonDuty.length), records.slice(nonDuty.length), approval];
   }
 
   private async readLeaveRosterRevision(kind: LeaveRosterKind): Promise<LeaveRosterRevision> {
@@ -3823,15 +3904,95 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  private readMovementField(fields: Record<string, unknown>, name: MovementField): Set<string> {
+    return new Set(extractDisplayValues(fields[name] ?? fields[MOVEMENT_FIELD_IDS[name]])
+      .flatMap((value) => this.splitStaffNames(value)));
+  }
+
+  private planLeaveMovement(
+    recordId: string,
+    fields: Record<string, unknown>,
+    scope: LeaveMovementScope,
+    plannedStaff: string[],
+    effectiveStaff: string[],
+  ): Map<MovementField, Set<string>> {
+    const readNames = (name: string) => extractDisplayValues(fields[name]).flatMap((value) => this.splitStaffNames(value));
+    const approvedLeave = new Set(readNames(SYSTEM_APPROVED_LEAVE_STAFF_FIELD));
+    const approvedTravel = new Set(readNames(SYSTEM_APPROVED_TRAVEL_STAFF_FIELD));
+    const approvedSubstitutes = new Set(readNames(SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD));
+    const leave = this.readMovementField(fields, SCHEDULE_LEAVE);
+    const travel = this.readMovementField(fields, SCHEDULE_TRAVEL);
+    const substitutes = this.readMovementField(fields, SCHEDULE_SUBSTITUTE);
+    const originalPost = scope.originalPostExpected.get(recordId);
+    const restored = scope.releasedExpected.get(recordId);
+    const obsoleteSubstitutes = new Set<string>();
+    const additions = new Set<string>();
+    const removals = new Set<string>();
+    if (scope.requestIds.has(recordId)) {
+      const physicalNames = scope.request.isBusinessTravel ? travel : leave;
+      physicalNames.add(scope.applicantName);
+      const requestedSubstitutes = scope.primaryRecordIds.has(recordId)
+        ? scope.expectedByRecordId.get(recordId) || [] : [];
+      const requestSubstitutes = readApprovedLeaveAssignmentsFromFields(fields)
+        .filter((row) => row.requestRecordId === scope.request.recordId && row.leaveStaffName === scope.applicantName)
+        .flatMap((row) => row.substituteStaff);
+      for (const name of requestedSubstitutes) {
+        if (!requestSubstitutes.includes(name)) {
+          throw new ServiceUnavailableException(`目标班次未核对到已审批替班人员: ${recordId}`);
+        }
+        substitutes.add(name);
+        additions.add(name);
+      }
+      for (const row of scope.request.previousAssignments) {
+        if (row.scheduleRecordIds.includes(recordId) && !approvedSubstitutes.has(row.substituteName)) {
+          obsoleteSubstitutes.add(row.substituteName);
+          substitutes.delete(row.substituteName);
+        }
+      }
+    }
+    const replacements = fields[SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD];
+    if (Array.isArray(replacements)) {
+      for (const row of replacements) {
+        removals.add(row.removedStaff);
+        additions.add(row.addedStaff);
+      }
+    }
+    if (originalPost) {
+      removals.add(originalPost.primary);
+      additions.add(originalPost.backup);
+    }
+    if (restored) {
+      for (const name of restored) additions.add(name);
+      for (const row of scope.releasedOriginalPosts) {
+        if (row.scheduleRecordIds.includes(recordId)) obsoleteSubstitutes.add(row.previousBackupName);
+      }
+    }
+    const vacancySubstitutes = new Set(extractDisplayValues(pickField(fields, [
+      '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班',
+    ])).flatMap((value) => this.splitStaffNames(value)));
+    for (const name of obsoleteSubstitutes) {
+      if (!plannedStaff.includes(name) && !approvedSubstitutes.has(name) &&
+          !vacancySubstitutes.has(name) && !additions.has(name)) removals.add(name);
+    }
+    const actual = new Set([...effectiveStaff, ...additions]);
+    for (const name of [...approvedLeave, ...travel, ...approvedTravel, ...removals]) actual.delete(name);
+    return new Map([
+      [SCHEDULE_LEAVE, leave], [SCHEDULE_SUBSTITUTE, substitutes],
+      [SCHEDULE_TRAVEL, travel], [SCHEDULE_ACTUAL, actual],
+    ]);
+  }
+
   private async syncApprovedLeaveActualStaff(input: {
     nonDutyRecords: BitableRecordItem[];
     scheduleRecords: BitableRecordItem[];
     affectedRecordIds: Set<string>;
     revisions: Record<LeaveRosterKind, LeaveRosterRevision>;
-  }): Promise<{ updated: boolean; names: Map<string, Set<string>>; writes: Array<{
+    movement?: LeaveMovementScope;
+  }): Promise<{ updated: boolean; names: Map<string, Set<string>>; movementFields: Map<string, Map<MovementField, Set<string>>>; writes: Array<{
     kind: LeaveRosterKind; ids: Set<string>; before: LeaveRosterRevision; after: LeaveRosterRevision;
   }> }> {
     const names = new Map<string, Set<string>>();
+    const movementFields = new Map<string, Map<MovementField, Set<string>>>();
     const planSource = (
       records: BitableRecordItem[],
       kind: LeaveRosterKind,
@@ -3859,8 +4020,21 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
           ]),
         ).flatMap((name) => this.splitStaffNames(name));
         const currentStaff = extractDisplayValues(
-          pickDutyStaffActualField(fields),
+          pickField(fields, [SCHEDULE_ACTUAL, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]]) ?? pickDutyStaffActualField(fields),
         ).flatMap((name) => this.splitStaffNames(name));
+        const effectiveStaff = currentStaff.length ? currentStaff : plannedStaff;
+        if (input.movement && tableId === LEAVE_MOVEMENT_SCHEDULE_TABLE) {
+          if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) {
+            throw new ServiceUnavailableException(`请休假审批后排班记录尚未核验: ${recordId}`);
+          }
+          const expected = this.planLeaveMovement(recordId, fields, input.movement, plannedStaff, effectiveStaff);
+          movementFields.set(recordId, expected);
+          const patch = Object.fromEntries([...expected].filter(([name, desired]) =>
+            !sameStringSet(this.readMovementField(fields, name), desired),
+          ).map(([name, desired]) => [name, [...desired].join(name === SCHEDULE_ACTUAL ? ' ' : '、')]));
+          if (Object.keys(patch).length > 0) updates.push({ record_id: recordId, fields: patch });
+          continue;
+        }
         if (plannedStaff.length === 0 && currentStaff.length === 0) continue;
 
         const refresh = buildDutyProgramModifiedRefreshItem({
@@ -3885,9 +4059,11 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
           ).flatMap((name) => this.splitStaffNames(name)),
         });
         const replacements = fields[SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD];
-        const finalText = Array.isArray(replacements) && replacements.length
-          ? resolveApprovalAwareDutyStaffFromFields(fields).dutyStaff.join('、')
-          : refresh.finalText;
+        const finalText = input.movement?.request.isBusinessTravel
+          ? [...this.planLeaveMovement(recordId, fields, input.movement, plannedStaff, effectiveStaff).get(SCHEDULE_ACTUAL)!].join(' ')
+          : Array.isArray(replacements) && replacements.length
+            ? resolveApprovalAwareDutyStaffFromFields(fields).dutyStaff.join('、')
+            : refresh.finalText;
         const expectedNames = new Set(this.splitStaffNames(finalText));
         names.set(recordId, expectedNames);
         if (sameStringSet(new Set(currentStaff), expectedNames)) continue;
@@ -3923,7 +4099,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         this.SCHEDULE_TABLE_ID,
       ),
     ].filter((source) => source.updates.length > 0);
-    if (sources.length === 0) return { updated: false, names, writes: [] };
+    if (sources.length === 0) return { updated: false, names, movementFields, writes: [] };
 
     const tenantAccessToken = await getTenantAccessToken(this.httpService);
     const attemptedSources = new Set<LeaveRosterKind>();
@@ -3973,7 +4149,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       if (result.status === 'rejected') throw result.reason;
       return result.value;
     });
-    return { updated: true, names, writes };
+    return { updated: true, names, movementFields, writes };
   }
 
   /**

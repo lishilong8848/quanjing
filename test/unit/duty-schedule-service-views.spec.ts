@@ -10949,6 +10949,96 @@ describe('DutyScheduleService construction crew ledger views', () => {
     expect(result.message).toContain('后台同步');
   });
 
+  it('starts a new training sign-in backfill as soon as its task is saved and still delays a retry', async () => {
+    jest.useFakeTimers();
+    try {
+      const service = createServiceWithAxios({});
+      const persisted = createDeferred<void>();
+      service.persistQueuedConstructionFollowupSubmitTask = jest
+        .fn(() => persisted.promise);
+      service.processQueuedConstructionFollowupSubmitTask = jest.fn();
+      const request = {
+        clientMutationId: 'training-sign-in-accepted',
+        constructionRecordId: 'recOverview',
+        followupRecordId: 'recFollowup',
+        backgroundSync: 'true',
+        followupMode: 'supplemental',
+      };
+      const buffer = Buffer.from('test-sign-in-list');
+      const uploads = [{
+        fieldname: 'entryTrainingSignInFiles',
+        originalname: '签到表.doc',
+        mimetype: 'application/msword',
+        size: buffer.length,
+        buffer,
+      }];
+
+      const initial = service.createConstructionFollowup(request, uploads, 'admin');
+      const repeated = service.createConstructionFollowup(request, uploads, 'admin');
+      await jest.advanceTimersByTimeAsync(999);
+      expect(service.persistQueuedConstructionFollowupSubmitTask).toHaveBeenCalledTimes(1);
+      expect(service.processQueuedConstructionFollowupSubmitTask).not.toHaveBeenCalled();
+      expect(service.syncTasks.size).toBe(0);
+
+      persisted.resolve();
+      const result = await initial;
+      await expect(repeated).resolves.toEqual(result);
+      expect(result).toMatchObject({ pendingSync: true, attachmentSyncPending: true });
+      expect(service.processQueuedConstructionFollowupSubmitTask).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(service.processQueuedConstructionFollowupSubmitTask).toHaveBeenCalledWith(result.taskId);
+      expect(service.processQueuedConstructionFollowupSubmitTask).toHaveBeenCalledTimes(1);
+
+      const retryTaskId = await service.enqueueConstructionFollowupSubmitTask(
+        request,
+        uploads,
+        'admin',
+        'previous timeout',
+      );
+      await jest.advanceTimersByTimeAsync(4999);
+      expect(service.processQueuedConstructionFollowupSubmitTask).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(service.processQueuedConstructionFollowupSubmitTask).toHaveBeenLastCalledWith(retryTaskId);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('returns a training sign-in receipt with the attachment on disk before external backfill', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'construction-sign-in-'));
+    const service = createServiceWithAxios({});
+    service.getQueuedConstructionFollowupSubmitTaskPath = (id: string) =>
+      join(directory, `${id}.json`);
+    service.scheduleQueuedConstructionFollowupSubmitRetry = jest.fn();
+    service.createConstructionFollowupNow = jest.fn();
+    const buffer = Buffer.alloc(2 * 1024 * 1024, 37);
+
+    try {
+      const result = await service.createConstructionFollowup({
+        clientMutationId: 'local-training-sign-in-receipt',
+        constructionRecordId: 'recOverview',
+        followupRecordId: 'recFollowup',
+        backgroundSync: 'true',
+        followupMode: 'supplemental',
+      }, [{
+        fieldname: 'entryTrainingSignInFiles',
+        originalname: '签到表.doc',
+        mimetype: 'application/msword',
+        size: buffer.length,
+        buffer,
+      }], 'admin');
+      const queued = await service.readQueuedConstructionFollowupSubmitTask(result.taskId);
+      expect(result).toMatchObject({ pendingSync: true, recordId: 'recFollowup' });
+      expect(queued).toMatchObject({ status: 'pending', request: { followupRecordId: 'recFollowup' } });
+      expect(queued.files).toHaveLength(1);
+      expect(Buffer.from(queued.files[0].bufferBase64, 'base64').equals(buffer)).toBe(true);
+      expect(service.scheduleQueuedConstructionFollowupSubmitRetry).toHaveBeenCalledWith(result.taskId, 0);
+      expect(service.createConstructionFollowupNow).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { force: true, recursive: true });
+    }
+  });
+
   it('keeps non-background construction followups on the validated write path', async () => {
     const service = createServiceWithAxios({});
     service.createConstructionFollowupNow = jest.fn(async () => ({

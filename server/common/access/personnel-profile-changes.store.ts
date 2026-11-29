@@ -1,3 +1,4 @@
+import { readApprovalLedger } from '../approval-ledger-io';
 import { PROFILE_CHANGE_PHOTO_MAX_BYTES } from '../../../shared/personnel-profile-change.interface';
 import {
   Injectable,
@@ -87,6 +88,20 @@ export class PersonnelProfileChangesStore {
       const value = JSON.parse(readFileSync(this.path, 'utf8'));
       if (!validState(value)) throw unavailable();
       return value;
+    } catch {
+      throw unavailable();
+    }
+  }
+  async getForCardReview(requestId: string): Promise<StoredProfileChange | undefined> {
+    try {
+      ordinary(this.path);
+      const raw = await readApprovalLedger(this.path, 64 * 1024 * 1024, false);
+      if (raw === undefined && !this.persisted) return undefined;
+      if (raw === undefined) throw unavailable();
+      this.persisted = true;
+      const state: ProfileChangesState = JSON.parse(raw);
+      if (!validState(state)) throw unavailable();
+      return state.requests[requestId];
     } catch {
       throw unavailable();
     }

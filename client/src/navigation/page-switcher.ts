@@ -15,6 +15,7 @@ import {
   PanelsTopLeft,
   Route,
   ScanSearch,
+  Shuffle,
   SlidersHorizontal,
   ShieldCheck,
   ShoppingCart,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 
 import type { AccessRole } from '@shared/access-control.interface';
+import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 
 import { canAccessPage } from '../access/access-policy';
 
@@ -171,6 +173,14 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     description: '管理施工项目、许可与现场过程',
   },
   {
+    key: 'cross-inspection',
+    label: '交叉互查互纠',
+    path: CROSS_INSPECTION_PAGE,
+    icon: Shuffle,
+    domainKey: 'safety',
+    description: '登记互查问题并跟踪整改',
+  },
+  {
     key: 'risk-dashboard',
     label: '风险排查',
     path: '/risk-inspection-dashboard',
@@ -314,8 +324,11 @@ export function getAccessibleSwitcherPages(
   role: AccessRole,
   pagePaths?: readonly string[],
 ): readonly SwitcherPage[] {
+  const hasRiskDashboard = canAccessPage(role, '/risk-inspection-dashboard', pagePaths);
   return PAGE_REGISTRY.filter(
-    (page) => !page.hiddenFromSwitcher && canAccessPage(role, page.path, pagePaths),
+    (page) => !page.hiddenFromSwitcher &&
+      !(page.path === CROSS_INSPECTION_PAGE && hasRiskDashboard) &&
+      canAccessPage(role, page.path, pagePaths),
   );
 }
 

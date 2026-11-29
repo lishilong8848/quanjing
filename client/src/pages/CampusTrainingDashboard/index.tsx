@@ -77,6 +77,7 @@ import {
   buildNewHirePlanListDetail,
   buildOverviewDetail,
   buildParticipationDetail,
+  buildParticipationRows,
   buildProgressDetail,
   buildSharingDetail,
   type TrainingDetail,
@@ -702,7 +703,7 @@ function ParticipationPanel({
   onRowOpen,
   onOpenAll,
 }: {
-  data: readonly TrainingParticipation[];
+  data: ReturnType<typeof buildParticipationRows>;
   onRowOpen: (item: TrainingParticipation) => void;
   onOpenAll: () => void;
 }) {
@@ -725,14 +726,14 @@ function ParticipationPanel({
         />
         <Table
           className="training-data-table training-participation-table"
-          aria-label="本月各楼栋培训完成与考核课程达标情况"
+          aria-label="本月各楼栋培训完成与考核通过情况"
         >
           <TableHeader>
             <TableRow>
               <TableHead>楼栋</TableHead>
               <TableHead>本月参与培训人数</TableHead>
               <TableHead>培训完成率</TableHead>
-              <TableHead>考核课程达标率</TableHead>
+              <TableHead>考核通过率</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -754,30 +755,47 @@ function ParticipationPanel({
                 <TableCell>{item.people}</TableCell>
                 <TableCell>
                   <div className="training-inline-progress">
-                    <ProgressBar
-                      value={item.trainingCompletionRate}
-                      label={item.building + '培训完成率'}
-                    />
-                    <strong>{item.trainingCompletionRate}%</strong>
-                  </div>
-                </TableCell>
-                <TableCell>
-                  <div className="training-inline-progress">
-                    {item.assessmentPassRate === null ? (
+                    {item.attendance.rate === null ? (
                       <span
                         className="training-rate-empty"
-                        aria-label={item.building + '暂无考核课程达标率'}
+                        aria-label={`${item.building}${item.attendance.description}`}
+                        title={item.attendance.description}
                       >
-                        —
+                        {item.attendance.rateLabel}
                       </span>
                     ) : (
                       <>
                         <ProgressBar
-                          value={item.assessmentPassRate}
-                          label={item.building + '考核课程达标率'}
+                          value={item.attendance.rate}
+                          label={`${item.building}培训完成率，${item.attendance.description}`}
+                        />
+                        <strong title={item.attendance.description}>
+                          {item.attendance.rateLabel}
+                        </strong>
+                      </>
+                    )}
+                  </div>
+                </TableCell>
+                <TableCell>
+                  <div className="training-inline-progress">
+                    {item.assessment.rate === null ? (
+                      <span
+                        className="training-rate-empty"
+                        aria-label={`${item.building}${item.assessment.description}`}
+                        title={item.assessment.description}
+                      >
+                        {item.assessment.rateLabel}
+                      </span>
+                    ) : (
+                      <>
+                        <ProgressBar
+                          value={item.assessment.rate}
+                          label={`${item.building}考核通过率，${item.assessment.description}`}
                           tone="success"
                         />
-                        <strong>{item.assessmentPassRate}%</strong>
+                        <strong title={item.assessment.description}>
+                          {item.assessment.rateLabel}
+                        </strong>
                       </>
                     )}
                   </div>
@@ -1277,6 +1295,11 @@ export default function CampusTrainingDashboard({
     };
   }, [dashboard]);
 
+  const participationRows = useMemo(
+    () => (dashboard ? buildParticipationRows(dashboard) : []),
+    [dashboard],
+  );
+
   const frameStyle = compact
     ? undefined
     : {
@@ -1570,7 +1593,7 @@ export default function CampusTrainingDashboard({
                   onOpen={() => setDetail(detailCache.progressDetail)}
                 />
                 <ParticipationPanel
-                  data={dashboard.participation}
+                  data={participationRows}
                   onRowOpen={(item) =>
                     setDetail(
                       detailCache.participationDetails.get(item.building) ??

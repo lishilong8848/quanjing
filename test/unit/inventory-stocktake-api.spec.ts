@@ -11,6 +11,8 @@ import {
   retryStocktakeSync,
   waitStocktakeBulkTask,
   writeStocktakeLine,
+  stocktakePhotoUrl,
+  uploadStocktakePhoto,
 } from '../../client/src/pages/InventoryManagement/inventory-stocktake.api';
 
 describe('stocktake sheet HTTP response', () => {
@@ -18,6 +20,35 @@ describe('stocktake sheet HTTP response', () => {
     typeof axiosForBackend
   >;
   beforeEach(() => jest.clearAllMocks());
+  it('uploads the original file and reuses the same row and request ID on retry after a lost receipt', async () => {
+    const target = { month: '2026-11', building: 'C楼', recordId: 'rec1' };
+    const file = new File(['photo'], 'sample.jpg', { type: 'image/jpeg' });
+    const photo = { id: 'p1', uploadedBy: '核验人', uploadedAt: '2026-11-25T00:30:00Z', source: 'paste' };
+    request.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({ data: photo } as any);
+    await expect(uploadStocktakePhoto(target, file, 'paste', 'same-id')).rejects.toThrow('timeout');
+    await expect(uploadStocktakePhoto(target, file, 'paste', 'same-id')).resolves.toEqual(photo);
+    for (const [config] of request.mock.calls) {
+      expect(config).toMatchObject({ method: 'POST', url: '/api/inventory-management/stocktake/photo' });
+      expect(Object.fromEntries((config.data as FormData).entries())).toEqual({
+        ...target, file, source: 'paste', clientMutationId: 'same-id',
+      });
+    }
+  });
+  it('encodes the exact row and requested size under the platform base path', () => {
+    const previous = process.env.CLIENT_BASE_PATH;
+    try {
+      process.env.CLIENT_BASE_PATH = '/platform/';
+      const target = { month: '2026-11', building: 'C楼', recordId: 'rec&1' };
+      for (const variant of ['thumbnail', 'original'] as const) {
+        const url = new URL(stocktakePhotoUrl(target, 'p1', variant), 'https://example.test');
+        expect(url.pathname).toBe('/platform/api/inventory-management/stocktake/photo');
+        expect(Object.fromEntries(url.searchParams)).toEqual({ ...target, id: 'p1', variant });
+      }
+    } finally {
+      if (previous === undefined) delete process.env.CLIENT_BASE_PATH;
+      else process.env.CLIENT_BASE_PATH = previous;
+    }
+  });
   it('checks a lost save response against the same mutation without posting again', async () => {
     const input = {
       month: '2026-11', building: 'D楼', scope: 'sample', recordId: 'rec1',

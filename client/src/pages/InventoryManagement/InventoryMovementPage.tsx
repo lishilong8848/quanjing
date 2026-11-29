@@ -98,6 +98,7 @@ import {
   type InventoryOutboundSubmission,
 } from './InventoryMovementCreateDialog';
 import { InventoryOutboundConfirmationDialog } from './InventoryOutboundConfirmationDialog';
+import { InventoryBorrowReturnDialog } from './InventoryBorrowReturnDialog';
 import {
   INVENTORY_OUTBOUND_APPROVAL_REFRESH_MS,
   buildInventoryOutboundConfirmationSubmission,
@@ -257,7 +258,7 @@ const TYPE_META: Record<
 const DEFAULT_STATUSES: Record<InventoryMovementType, string[]> = {
   inbound: ['已入库', '添加', '已有'],
   outbound: ['待路由', '待审批', '待库房确认', '已驳回', '已出库'],
-  borrow: ['借调中', '未归还', '已归还'],
+  borrow: ['借调中', '未归还', '已归还', '无需归还'],
 };
 
 interface InventoryMovementPageProps {
@@ -269,6 +270,8 @@ interface InventoryMovementPageProps {
   canDeleteMovements?: boolean;
   movementDeletionBuilding?: WarehouseBuilding | null;
   purchaseExecutionRecordId?: string;
+  borrowRecordId?: string;
+  onBorrowRecordChange?: (recordId: string | null) => void;
   createRequested?: boolean;
   onCreateRequestHandled?: () => void;
 }
@@ -292,6 +295,8 @@ export function InventoryMovementPage({
   canDeleteMovements = false,
   movementDeletionBuilding = null,
   purchaseExecutionRecordId,
+  borrowRecordId,
+  onBorrowRecordChange,
   createRequested = false,
   onCreateRequestHandled,
 }: InventoryMovementPageProps) {
@@ -306,7 +311,7 @@ export function InventoryMovementPage({
   const inboundRecoveryOwner = inventoryInboundRecoveryOwner(principal);
   const inboundQueryPool = useRef(createInventoryInboundQueryPool()).current;
   const inboundRefreshRef = useRef<{ principal: string | null; promise: Promise<unknown>; dirty: boolean } | null>(null);
-  const canCreate = canUseInventoryAction(principal, 'create');
+  const canCreate = canUseInventoryAction(principal, type === 'borrow' ? 'borrow' : 'create');
   const canConfirm = canUseInventoryAction(principal, 'confirm');
   const canRefresh = canUseInventoryAction(principal, 'refresh');
   const canActOnRecord = useCallback((action: BusinessAction, record: { building?: unknown; specialty?: unknown }) => canUseInventoryAction(principal, action, record), [principal]);
@@ -3774,6 +3779,7 @@ export function InventoryMovementPage({
             canDeleteMovement={canDeleteMovement}
             onDeleteAction={openMovementDeletion}
             uncertainOutboundMutationIds={uncertainOutboundMutationIds}
+            onBorrowDetails={onBorrowRecordChange}
           />
         ) : (
           <div className="flex min-h-64 flex-col items-center justify-center p-6 text-center">
@@ -3824,6 +3830,18 @@ export function InventoryMovementPage({
             invalidateInventoryMovementReads();
             if (page !== 1) setPage(1);
             else void loadMovements(true);
+          }}
+        />
+      )}
+      {type === 'borrow' && borrowRecordId && !accessLoading && (
+        <InventoryBorrowReturnDialog
+          key={JSON.stringify([readScope, borrowRecordId])}
+          recordId={borrowRecordId}
+          owner={inboundRecoveryOwner || principalFingerprint || null}
+          onClose={() => onBorrowRecordChange?.(null)}
+          onSaved={() => {
+            invalidateInventoryMovementReads();
+            if (mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint) void loadMovements(false);
           }}
         />
       )}
@@ -4215,6 +4233,7 @@ function MovementRecords({
   onOutboundAction,
   canDeleteMovement,
   onDeleteAction,
+  onBorrowDetails,
   uncertainOutboundMutationIds,
 }: {
   type: InventoryMovementType;
@@ -4226,6 +4245,7 @@ function MovementRecords({
   onOutboundAction: (item: InventoryOutboundMovementItem) => void;
   canDeleteMovement: (item: InventoryMovementItem) => boolean;
   onDeleteAction: (item: InventoryMovementItem) => void;
+  onBorrowDetails?: (recordId: string) => void;
   uncertainOutboundMutationIds: ReadonlySet<string>;
 }) {
   const principal = useAccess();
@@ -4237,7 +4257,7 @@ function MovementRecords({
             <tr>
               <th className="px-5 py-3">物品 / 类别号</th>
               <th className="px-4 py-3">规格型号</th>
-              <th className="px-4 py-3">来源楼栋 / 库位</th>
+              <th className="px-4 py-3">{type === 'borrow' ? '借出 → 借入 / 来源库位' : '来源楼栋 / 库位'}</th>
               <th className="px-4 py-3">业务明细</th>
               <th className="px-4 py-3">责任人员</th>
               <th className="px-4 py-3 text-right">数量</th>
@@ -4306,7 +4326,7 @@ function MovementRecords({
                     </span>
                   </td>
                   <td className="max-w-48 px-4 py-3.5 text-slate-600">
-                    <span className="block truncate">{item.building}</span>
+                    <span className="block">{movementBuildings(item)}</span>
                     <span className="mt-1 block truncate text-xs text-slate-400">
                       {item.location || '库位待配置'}
                     </span>
@@ -4333,6 +4353,7 @@ function MovementRecords({
                   <td className="px-4 py-3.5">
                     <MovementStatus
                       item={item}
+                      onBorrowDetails={onBorrowDetails}
                       pendingSyncUncertain={pendingSyncUncertain}
                     />
                   </td>
@@ -4459,7 +4480,7 @@ function MovementRecords({
               <div className="mt-3 grid gap-2 text-xs text-slate-500">
                 <span className="flex items-center gap-1.5">
                   <MapPin className="h-3.5 w-3.5 text-blue-500" />
-                  {item.building} · {item.location || '库位待配置'}
+                  {movementBuildings(item)} · {item.location || '库位待配置'}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <UserRound className="h-3.5 w-3.5 text-blue-500" />
@@ -4477,6 +4498,7 @@ function MovementRecords({
               <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3">
                 <MovementStatus
                   item={item}
+                  onBorrowDetails={onBorrowDetails}
                   pendingSyncUncertain={pendingSyncUncertain}
                 />
                 <div className="flex items-center gap-2">
@@ -4625,6 +4647,13 @@ function MovementDeletionDialog({
   );
 }
 
+function movementBuildings(item: InventoryMovementItem) {
+  if (item.type !== 'borrow') return item.building;
+  const destination = item.destinationBuilding && item.destinationBuilding !== '未配置'
+    ? item.destinationBuilding : '去向待核对';
+  return `${item.building} → ${destination}`;
+}
+
 function FlowDetail({
   type,
   item,
@@ -4648,14 +4677,14 @@ function FlowDetail({
         <span className="block truncate" title={item.reason}>
           {item.reason || '借调原因待补充'}
         </span>
-        <span
+        {item.expectedReturnAt && item.requiresReturn !== false && <span
           className={cn(
             'mt-1 block truncate text-xs',
             item.overdue ? 'font-semibold text-rose-600' : 'text-amber-600',
           )}
         >
           预计归还：{formatDateTime(item.expectedReturnAt)}
-        </span>
+        </span>}
       </>
     );
   }
@@ -4664,13 +4693,19 @@ function FlowDetail({
 
 function MovementStatus({
   item,
+  onBorrowDetails,
   pendingSyncUncertain = false,
 }: {
   item: InventoryMovementItem;
+  onBorrowDetails?: (recordId: string) => void;
   pendingSyncUncertain?: boolean;
 }) {
+  const noReturn = item.type === 'borrow' && item.requiresReturn === false;
+  const overdue = !noReturn && item.overdue;
   const statusLabel =
-    item.type === 'outbound'
+    noReturn
+      ? '无需归还'
+      : item.type === 'outbound'
       ? formatInventoryOutboundStatusLabel(item.status)
       : formatInventoryMovementStatusLabel(item.type, item.status);
   const approvalRejectionReason =
@@ -4705,8 +4740,9 @@ function MovementStatus({
     <div className="space-y-1">
       <Badge
         className={cn(
-          item.overdue || item.status === '已驳回'
+          overdue || item.status === '已驳回'
             ? 'border-rose-200 bg-rose-50 text-rose-700'
+            : noReturn ? 'border-slate-200 bg-slate-50 text-slate-600'
             : item.type === 'inbound'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
               : item.type === 'borrow'
@@ -4716,7 +4752,7 @@ function MovementStatus({
                   : 'border-blue-200 bg-blue-50 text-blue-700',
         )}
       >
-        {item.overdue ? '已逾期' : statusLabel}
+        {overdue ? '已逾期' : statusLabel}
       </Badge>
       {approvalRejectionReason && (
         <span
@@ -4725,6 +4761,10 @@ function MovementStatus({
         >
           驳回原因：{approvalRejectionReason}
         </span>
+      )}
+      {item.type === 'borrow' && onBorrowDetails && (
+        <button type="button" className="block text-xs font-medium text-blue-700 hover:underline focus-visible:underline"
+          onClick={() => onBorrowDetails(item.recordId)}>归还详情</button>
       )}
     </div>
   );

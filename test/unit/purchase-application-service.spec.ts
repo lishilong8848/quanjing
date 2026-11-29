@@ -30,11 +30,12 @@ jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
   invalidateBitableRecordCache: jest.fn(),
 }));
 
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException, ConflictException, type ArgumentsHost } from '@nestjs/common';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PurchaseApplicationBatchRequest } from '../../shared/purchase-application.interface';
+import { GlobalExceptionFilter } from '../../server/common/filters/exception.filter';
 import {
   fetchBitableRecords,
   invalidateBitableRecordCache,
@@ -464,6 +465,47 @@ describe('PurchaseApplicationService catalog reads', () => {
         '2026-07-10',
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
+    expect(httpService.axiosRef.post).not.toHaveBeenCalled();
+    expect(httpService.axiosRef.get).not.toHaveBeenCalled();
+  });
+
+  it('returns editable date and row errors through the HTTP response before accepting the application', () => {
+    const httpService = { axiosRef: { post: jest.fn(), get: jest.fn() } };
+    const service = testPurchaseApplicationService(httpService as never);
+    const request = validRequest();
+    request.shared.expectedDeliveryDate = '2026-11-20';
+    request.items[1].quantity = 0;
+    const fingerprint = buildPurchaseApplicationSubmissionFingerprint(request, []);
+    const ledgerKey = 'invalid-date-row-fixture';
+    const response = {
+      headersSent: false,
+      status: jest.fn().mockReturnThis(),
+      json: jest.fn(),
+    };
+    const host = {
+      switchToHttp: () => ({
+        getResponse: () => response,
+        getRequest: () => ({ method: 'POST', url: '/api/purchase-inventory/applications' }),
+      }),
+    } as unknown as ArgumentsHost;
+
+    try {
+      service.acceptApplications(
+        request, [], '2026-11-26', ledgerKey, fingerprint, request,
+        TEST_PURCHASE_PRINCIPAL_FINGERPRINT,
+      );
+    } catch (error) {
+      new GlobalExceptionFilter().catch(error, host);
+    }
+
+    expect(response.status).toHaveBeenCalledWith(400);
+    expect(response.json).toHaveBeenCalledWith(expect.objectContaining({
+      success: false,
+      issues: [
+        { code: 'PAST_DELIVERY_DATE', path: 'shared.expectedDeliveryDate', message: '期望交付日期不能早于今天，请重新选择' },
+        { code: 'INVALID_QUANTITY', path: 'quantity', lineId: request.items[1].lineId, message: '采购数量必须为正整数' },
+      ],
+    }));
     expect(httpService.axiosRef.post).not.toHaveBeenCalled();
     expect(httpService.axiosRef.get).not.toHaveBeenCalled();
   });

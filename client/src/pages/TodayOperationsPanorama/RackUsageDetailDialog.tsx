@@ -1,9 +1,9 @@
 import { CalendarDays, RefreshCw, Server, X } from 'lucide-react';
-import { useDeferredValue, useId, useLayoutEffect, useRef } from 'react';
+import { Suspense, useDeferredValue, useId, useLayoutEffect, useRef } from 'react';
 
 import { Button } from '@/components/ui/button';
 
-import { RackUsageDetailChart } from './charts';
+import { RackUsageDetailChart } from './lazy-charts';
 import type { PanoramaRackSummary } from './data';
 
 interface RackUsageDetailDialogProps {
@@ -151,7 +151,9 @@ export function RackUsageDetailDialog({
 
         {hasBuildingData && chartReady ? (
           <div className="today-panorama-rack-usage-chart">
-            <RackUsageDetailChart data={summary.buildingUsages} />
+            <Suspense fallback={<p role="status">正在绘制各楼机柜图表…</p>}>
+              <RackUsageDetailChart data={summary.buildingUsages} />
+            </Suspense>
           </div>
         ) : hasBuildingData ? (
           <div className="today-panorama-rack-usage-empty" role="status">

@@ -254,6 +254,20 @@ export function createOnlineWorkFormPeopleFromCrewMembers(
   );
 }
 
+export function yieldToBrowserForConstructionResponse(): Promise<void> {
+  return new Promise((resolve) => {
+    if (document.visibilityState === 'hidden' || !window.requestAnimationFrame) {
+      window.setTimeout(resolve, 0);
+      return;
+    }
+    const timeout = window.setTimeout(resolve, 80);
+    window.requestAnimationFrame(() => {
+      window.clearTimeout(timeout);
+      window.setTimeout(resolve, 0);
+    });
+  });
+}
+
 export function createOnlineWorkFormPersonFromCrewMember(
   member: OnlineWorkFormCrewMember,
   existingPerson?: OnlineWorkFormPerson,

@@ -1,10 +1,12 @@
 import React, { useEffect } from 'react';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
 import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 
 import RouteAccessGuard from './access/RouteAccessGuard';
 import { GlobalAppShell } from './components/GlobalAppShell';
 import Layout from './components/Layout';
+import { RouteLoadingIndicator } from './components/RouteLoadingIndicator';
 import { getNavigationBrowserTitle } from './navigation/page-switcher';
 import { PURCHASE_APPLICATION_DIRECT_PATH } from './navigation/purchase-application-route';
 import NotFound from './pages/NotFound/NotFound';
@@ -87,24 +89,6 @@ const SystemConfigurationPage = React.lazy(() => import('./pages/SystemConfigura
 const PersonalCenterPage = React.lazy(() => import('./pages/PersonalCenter'));
 const PurchaseLifecycleAttachmentPage = React.lazy(() => import('./pages/PurchaseLifecycleAttachment'));
 const PurchaseLifecyclePaymentUploadPage = React.lazy(() => import('./pages/PurchaseLifecyclePaymentUpload'));
-
-function RouteLoadingFallback() {
-  return (
-    <main
-      className="flex min-h-[50vh] items-center justify-center bg-slate-50 px-4"
-      aria-busy="true"
-    >
-      <p
-        className="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-600 shadow-sm"
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-      >
-        页面加载中…
-      </p>
-    </main>
-  );
-}
 
 const DYNAMIC_IMPORT_ERROR_PATTERNS = [
   /Loading (?:CSS )?chunk \S+ failed/i,
@@ -263,7 +247,7 @@ function RouteContentBoundary() {
       FallbackComponent={RouteContentErrorFallback}
       resetKeys={[location.pathname, location.search, location.hash]}
     >
-      <React.Suspense fallback={<RouteLoadingFallback />}>
+      <React.Suspense fallback={<RouteLoadingIndicator />}>
         <Outlet />
       </React.Suspense>
     </ErrorBoundary>
@@ -452,6 +436,10 @@ const RoutesComponent = () => {
                   element={
                     <RiskInspectionDashboardPage key="risk-inspection-dashboard" />
                   }
+                />
+                <Route
+                  path={CROSS_INSPECTION_PAGE}
+                  element={<RiskInspectionDashboardPage key={CROSS_INSPECTION_PAGE} standaloneCrossInspection />}
                 />
                 <Route
                   path="/quality-assessment"

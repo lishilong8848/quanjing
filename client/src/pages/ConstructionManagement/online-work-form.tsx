@@ -8,6 +8,8 @@ import {
   Save,
   Search,
   Signature,
+  ChevronLeft,
+  ChevronRight,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,6 +34,7 @@ import {
   type OnlineWorkFormKind,
   type OnlineWorkFormPerson,
   type OnlineWorkFormTarget,
+  yieldToBrowserForConstructionResponse,
 } from './online-work-form-model';
 
 export {
@@ -63,12 +66,14 @@ export function OnlineWorkFormDialog({
     fieldKey: string,
     file: File,
     draft: OnlineWorkFormDraft,
-  ) => void | Promise<void>;
+  ) => void;
   onOpenChange: (open: boolean) => void;
 }) {
   const [currentDraft, setCurrentDraft] =
     React.useState<OnlineWorkFormDraft | null>(null);
   const [generating, setGenerating] = React.useState(false);
+  const [generationError, setGenerationError] = React.useState('');
+  const generatingRef = React.useRef(false);
 
   React.useEffect(() => {
     if (!target) {
@@ -140,20 +145,12 @@ export function OnlineWorkFormDialog({
         const exists = current.people.some(
           (person) => person.id === member.recordId,
         );
-        const rawPeople = exists
+        const nextPeople = exists
           ? current.people.filter((person) => person.id !== member.recordId)
           : [
               ...current.people,
-              createOnlineWorkFormPersonFromCrewMember(
-                member,
-                current.people.find((person) => person.id === member.recordId),
-              ),
+              createOnlineWorkFormPersonFromCrewMember(member),
             ];
-        const nextPeople = normalizeOnlineWorkFormPeopleForTarget(
-          target,
-          current.values,
-          rawPeople,
-        );
         return {
           ...current,
           people: nextPeople,
@@ -172,13 +169,9 @@ export function OnlineWorkFormDialog({
       current && target
         ? {
             ...current,
-            people: normalizeOnlineWorkFormPeopleForTarget(
-              target,
-              current.values,
-              createOnlineWorkFormPeopleFromCrewMembers(
-                crewMembers,
-                current.people,
-              ),
+            people: createOnlineWorkFormPeopleFromCrewMembers(
+              crewMembers,
+              current.people,
             ),
             values: {
               ...current.values,
@@ -195,13 +188,9 @@ export function OnlineWorkFormDialog({
         current && target
           ? {
               ...current,
-              people: normalizeOnlineWorkFormPeopleForTarget(
-                target,
-                current.values,
-                createOnlineWorkFormPeopleFromCrewMembers(
-                  members,
-                  current.people,
-                ),
+              people: createOnlineWorkFormPeopleFromCrewMembers(
+                members,
+                current.people,
               ),
               values: {
                 ...current.values,
@@ -258,6 +247,7 @@ export function OnlineWorkFormDialog({
 
   const handleOpenChange = React.useCallback(
     (nextOpen: boolean) => {
+      if (generatingRef.current) return;
       if (!nextOpen) {
         persistDraft();
       }
@@ -267,7 +257,7 @@ export function OnlineWorkFormDialog({
   );
 
   const handleGenerateFile = React.useCallback(async () => {
-    if (!target || !currentDraft) {
+    if (!target || !currentDraft || generatingRef.current) {
       return;
     }
     if (target.kind === 'workApplication' && currentDraft.people.length === 0) {
@@ -286,21 +276,22 @@ export function OnlineWorkFormDialog({
             ),
           }
         : currentDraft.values;
+    generatingRef.current = true;
     setGenerating(true);
-    const nextDraft = {
-      ...currentDraft,
-      people: normalizeOnlineWorkFormPeopleForTarget(
-        target,
-        nextValues,
-        currentDraft.people,
-      ),
-      values: nextValues,
-      updatedAt: new Date().toISOString(),
-    };
+    setGenerationError('');
     try {
-      const file = await createOnlineWorkFormFile(target, nextDraft);
-      await onGenerateFile(target.fieldKey, file, nextDraft);
+      await yieldToBrowserForConstructionResponse();
+      const nextDraft = {
+        ...currentDraft,
+        values: nextValues,
+        updatedAt: new Date().toISOString(),
+      };
+      const file = createOnlineWorkFormFile(target, nextDraft);
+      onGenerateFile(target.fieldKey, file, nextDraft);
+    } catch {
+      setGenerationError('生成附件失败，填写内容已保留，可重新生成。');
     } finally {
+      generatingRef.current = false;
       setGenerating(false);
     }
   }, [currentDraft, onGenerateFile, target]);
@@ -384,6 +375,8 @@ export function OnlineWorkFormDialog({
           </div>
           <button
             type="button"
+            aria-label="关闭在线表单"
+            disabled={generating}
             className="absolute right-4 top-4 rounded-md p-1 text-slate-500 transition hover:bg-slate-100 hover:text-slate-700"
             onClick={() => handleOpenChange(false)}
           >
@@ -395,6 +388,7 @@ export function OnlineWorkFormDialog({
           <div
             className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-slate-50/60 px-6 py-5"
             onWheel={handleContentWheel}
+            inert={generating}
           >
             {target.kind === 'workApplication' ? (
               <WorkApplicationTemplateForm
@@ -647,10 +641,12 @@ export function OnlineWorkFormDialog({
           <div className="min-h-48 bg-slate-50" />
         )}
 
-        <div className="flex shrink-0 justify-end gap-2 border-t border-slate-100 bg-white px-6 py-4">
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-white px-6 py-4">
+          {generationError && <p role="alert" className="mr-auto text-sm text-rose-700">{generationError}</p>}
           <Button
             type="button"
             variant="outline"
+            disabled={generating}
             onClick={() => handleOpenChange(false)}
           >
             取消
@@ -658,6 +654,7 @@ export function OnlineWorkFormDialog({
           <Button
             type="button"
             disabled={!canGenerate || generating}
+            aria-busy={generating}
             className="bg-blue-600 text-white hover:bg-blue-700"
             onClick={handleGenerateFile}
           >
@@ -666,7 +663,7 @@ export function OnlineWorkFormDialog({
             ) : (
               <Save className="h-4 w-4" />
             )}
-            {generating ? '生成中' : '生成并回填附件'}
+            {generating ? '正在生成附件…' : '生成并回填附件'}
           </Button>
         </div>
       </div>
@@ -715,6 +712,12 @@ function TrainingSignInTemplateForm({
   onSelectAllCrewMembers: () => void;
   onClearCrewMembers: () => void;
 }) {
+  const crewPageSize = 30;
+  const [crewPage, setCrewPage] = React.useState(1);
+  const crewPageCount = Math.max(1, Math.ceil(crewMembers.length / crewPageSize));
+  const visibleCrewPage = Math.min(crewPage, crewPageCount);
+  const crewPageStart = (visibleCrewPage - 1) * crewPageSize;
+  const visibleCrewMembers = crewMembers.slice(crewPageStart, crewPageStart + crewPageSize);
   const selectedById = React.useMemo(
     () => new Map(people.map((person) => [person.id, person])),
     [people],
@@ -794,7 +797,7 @@ function TrainingSignInTemplateForm({
               </div>
               <div className="mt-1 text-xs text-slate-500">
                 从同项目施工人员台账选择，已选
-                <span className="mx-1 font-semibold text-blue-700">
+                <span className="mx-1 font-semibold text-blue-700" aria-live="polite">
                   {people.length}/{crewMembers.length}
                 </span>
                 人
@@ -803,6 +806,7 @@ function TrainingSignInTemplateForm({
             <div className="flex items-center gap-2 text-xs">
               <button
                 type="button"
+                aria-label="全选全部签到人员"
                 className="font-semibold text-blue-600 hover:text-blue-700 disabled:text-slate-400"
                 disabled={crewMembers.length === 0}
                 onClick={onSelectAllCrewMembers}
@@ -824,6 +828,31 @@ function TrainingSignInTemplateForm({
               未读取到同项目施工人员台账，请先更新人员名单。
             </div>
           ) : null}
+          {crewPageCount > 1 && (
+            <nav aria-label="签到人员分页" className="flex flex-wrap items-center justify-end gap-3 border-b border-slate-200 px-3 py-2 text-xs text-slate-600">
+              <span>第 {visibleCrewPage} / {crewPageCount} 页</span>
+              <Button
+                type="button"
+                aria-label="上一页"
+                variant="outline"
+                size="icon-sm"
+                disabled={visibleCrewPage <= 1}
+                onClick={() => setCrewPage(visibleCrewPage - 1)}
+              >
+                <ChevronLeft aria-hidden="true" />
+              </Button>
+              <Button
+                type="button"
+                aria-label="下一页"
+                variant="outline"
+                size="icon-sm"
+                disabled={visibleCrewPage >= crewPageCount}
+                onClick={() => setCrewPage(visibleCrewPage + 1)}
+              >
+                <ChevronRight aria-hidden="true" />
+              </Button>
+            </nav>
+          )}
           <div className="overflow-x-auto">
             <table className="min-w-[760px] w-full border-collapse text-sm">
               <thead>
@@ -842,7 +871,7 @@ function TrainingSignInTemplateForm({
                 </tr>
               </thead>
               <tbody>
-                {crewMembers.map((member, index) => {
+                {visibleCrewMembers.map((member, index) => {
                   const selectedPerson = selectedById.get(member.recordId);
                   const selected = Boolean(selectedPerson);
                   return (
@@ -855,13 +884,14 @@ function TrainingSignInTemplateForm({
                       <td className="border-b border-slate-100 px-3 py-2 text-center">
                         <input
                           type="checkbox"
+                          aria-label={`选择${member.name}`}
                           checked={selected}
                           onChange={() => onToggleCrewMember(member)}
                           className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-200"
                         />
                       </td>
                       <td className="border-b border-slate-100 px-3 py-2 text-slate-500">
-                        {index + 1}
+                        {crewPageStart + index + 1}
                       </td>
                       <td className="border-b border-slate-100 px-3 py-2 font-semibold text-slate-800">
                         {member.name}
@@ -894,6 +924,8 @@ function TrainingSignInTemplateForm({
                             {isSignatureImage(selectedPerson.signature) ? (
                               <img
                                 src={selectedPerson.signature}
+                                loading="lazy"
+                                decoding="async"
                                 alt="签字预览"
                                 className="h-8 max-w-[150px] object-contain"
                               />
@@ -2685,24 +2717,32 @@ function SignaturePad({
   onChange: (value: string) => void;
 }) {
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
+  const canvasValueRef = React.useRef('');
   const drawingRef = React.useRef(false);
   const lastPointRef = React.useRef<{ x: number; y: number } | null>(null);
 
   React.useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !value) {
+    if (!canvas || value === canvasValueRef.current) {
       return;
     }
     const context = canvas.getContext('2d');
     if (!context) {
       return;
     }
+    if (!value) {
+      context.clearRect(0, 0, canvas.width, canvas.height);
+      canvasValueRef.current = '';
+      return;
+    }
     const image = new Image();
     image.onload = () => {
       context.clearRect(0, 0, canvas.width, canvas.height);
       context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      canvasValueRef.current = value;
     };
     image.src = value;
+    return () => { image.onload = null; };
   }, [value]);
 
   const drawTo = React.useCallback(
@@ -2741,11 +2781,14 @@ function SignaturePad({
   );
 
   const finishDrawing = React.useCallback(() => {
+    if (!drawingRef.current) return;
     const canvas = canvasRef.current;
     drawingRef.current = false;
     lastPointRef.current = null;
     if (canvas) {
-      onChange(canvas.toDataURL('image/png'));
+      const signature = canvas.toDataURL('image/png');
+      canvasValueRef.current = signature;
+      onChange(signature);
     }
   }, [onChange]);
 
@@ -2756,6 +2799,7 @@ function SignaturePad({
     }
     const context = canvas.getContext('2d');
     context?.clearRect(0, 0, canvas.width, canvas.height);
+    canvasValueRef.current = '';
     onChange('');
   }, [onChange]);
 
@@ -2813,14 +2857,12 @@ function SignaturePad({
 function createOnlineWorkFormFile(
   target: OnlineWorkFormTarget,
   draft: OnlineWorkFormDraft,
-): Promise<File> {
+): File {
   const html = renderOnlineWorkFormHtml(target, draft);
-  return Promise.resolve(
-    new File([createWordDocumentHtml(html)], createOnlineWorkFormFileName(target), {
-      type: 'application/msword',
-      lastModified: Date.now(),
-    }),
-  );
+  return new File([createWordDocumentHtml(html)], createOnlineWorkFormFileName(target), {
+    type: 'application/msword',
+    lastModified: Date.now(),
+  });
 }
 
 function createWordDocumentHtml(html: string): string {
@@ -3108,42 +3150,26 @@ function renderTrainingSignInHtml(
   draft: OnlineWorkFormDraft,
 ): string {
   const values = draft.values;
-  const people = [...draft.people];
-  const rows = Array.from({ length: 20 }, (_, index) => {
-    const left = people[index];
-    const right = people[index + 20];
-    return `
+  const rowsPerSheet = 20;
+  const peoplePerSheet = rowsPerSheet * 2;
+  const sheetCount = Math.max(1, Math.ceil(draft.people.length / peoplePerSheet));
+  const sheets = Array.from({ length: sheetCount }, (_, sheetIndex) => {
+    const offset = sheetIndex * peoplePerSheet;
+    const rows = Array.from({ length: rowsPerSheet }, (_, index) => {
+      const left = draft.people[offset + index];
+      const right = draft.people[offset + index + rowsPerSheet];
+      return `
       <tr>
-        <td class="serial">${index + 1}</td>
+        <td class="serial">${offset + index + 1}</td>
         <td>${escapeHtml(left?.company || '')}</td>
         <td>${left ? renderPersonSignatureHtml(left.signature) : ''}</td>
-        <td class="serial">${index + 21}</td>
+        <td class="serial">${offset + index + rowsPerSheet + 1}</td>
         <td>${escapeHtml(right?.company || '')}</td>
         <td>${right ? renderPersonSignatureHtml(right.signature) : ''}</td>
       </tr>`;
-  }).join('');
-
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <title>${escapeHtml(getOnlineWorkFormTitle(target))}</title>
-  <style>
-    body { margin: 0; background: #fff; color: #000; font-family: SimSun, "Microsoft YaHei", Arial, sans-serif; }
-    .sheet { width: 488pt; margin: 18pt auto 0; background: #fff; padding: 0; }
-    h1 { margin: 0 0 4pt; text-align: center; font-size: 16pt; font-weight: 700; letter-spacing: 0; }
-    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-    td, th { border: 1pt solid #000; padding: 2pt 4pt; height: 22pt; vertical-align: middle; font-size: 10.5pt; line-height: 1.25; font-weight: 400; }
-    th { text-align: center; font-weight: 700; }
-    .label { width: 70pt; text-align: center; font-weight: 700; }
-    .content { height: 50pt; vertical-align: top; white-space: pre-wrap; }
-    .serial { width: 28pt; text-align: center; }
-    .person-signature { display: block; max-width: 84pt; max-height: 20pt; object-fit: contain; margin: 0 auto; }
-    @media print { body { background: #fff; } .sheet { margin: 0 auto; } }
-  </style>
-</head>
-<body>
-  <main class="sheet">
+    }).join('');
+    return `
+  <main class="sheet${sheetIndex ? ' sheet-next' : ''}">
     <h1>培训签到表</h1>
     <table>
       <tr>
@@ -3176,7 +3202,31 @@ function renderTrainingSignInHtml(
       </tr>
       ${rows}
     </table>
-  </main>
+  </main>`;
+  }).join('');
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(getOnlineWorkFormTitle(target))}</title>
+  <style>
+    body { margin: 0; background: #fff; color: #000; font-family: SimSun, "Microsoft YaHei", Arial, sans-serif; }
+    .sheet { width: 488pt; margin: 18pt auto 0; background: #fff; padding: 0; }
+    .sheet-next { page-break-before: always; }
+    h1 { margin: 0 0 4pt; text-align: center; font-size: 16pt; font-weight: 700; letter-spacing: 0; }
+    table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    td, th { border: 1pt solid #000; padding: 2pt 4pt; height: 22pt; vertical-align: middle; font-size: 10.5pt; line-height: 1.25; font-weight: 400; }
+    th { text-align: center; font-weight: 700; }
+    .label { width: 70pt; text-align: center; font-weight: 700; }
+    .content { height: 50pt; vertical-align: top; white-space: pre-wrap; }
+    .serial { width: 28pt; text-align: center; }
+    .person-signature { display: block; max-width: 84pt; max-height: 20pt; object-fit: contain; margin: 0 auto; }
+    @media print { body { background: #fff; } .sheet { margin: 0 auto; } }
+  </style>
+</head>
+<body>
+  ${sheets}
 </body>
 </html>`;
 }
@@ -3320,17 +3370,6 @@ function renderKindRows(
       <tr><td class="label">安全措施</td><td colspan="3" class="measure">${measureRows}</td></tr>`;
   }
   return '';
-}
-
-function normalizeOnlineWorkFormPeopleForTarget(
-  target: OnlineWorkFormTarget,
-  _values: Record<string, string>,
-  people: readonly OnlineWorkFormPerson[],
-): OnlineWorkFormPerson[] {
-  if (target.kind !== 'trainingSignIn') {
-    return [...people];
-  }
-  return people.map((person) => ({ ...person }));
 }
 
 function getRiskDisclosureEligibleCrewMembers(

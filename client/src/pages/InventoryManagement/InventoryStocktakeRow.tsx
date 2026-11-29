@@ -1,5 +1,5 @@
 import { StocktakeDraftJournal, prepareStocktakeLineRetry, settleStocktakeLineDraft, discardEditableStocktakeDraft } from './stocktake-draft-journal';
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useAccess } from '@/access/AccessProvider';
 import { canUseStocktakeAction } from './stocktake-action-access';
 import { Button } from '@/components/ui/button';
@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import type {
   StocktakeLine,
   StocktakeLineRequest,
+  StocktakePhoto,
   StocktakeScope,
 } from '@shared/inventory-stocktake.interface';
 import type { PurchaseApplicationApplicant } from '@shared/purchase-application.interface';
@@ -15,7 +16,8 @@ import {
   StocktakeEmployeePicker,
   type StocktakePeopleSearch,
 } from './StocktakeEmployeePicker';
-import { writeStocktakeLine } from './inventory-stocktake.api';
+import { writeStocktakeLine, type StocktakePhotoTarget } from './inventory-stocktake.api';
+import { StocktakePhotoRow } from './StocktakePhotoRow';
 import {
   parseStocktakeQuantity,
   stocktakeError,
@@ -37,6 +39,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   readOnly,
   searchPeople,
   onSaved,
+  onPhotoSaved,
   onBusy,
   drafts,
 }: {
@@ -46,6 +49,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   readOnly: boolean;
   searchPeople: StocktakePeopleSearch;
   onSaved: (line: StocktakeLine, sheetVersion: number) => void;
+  onPhotoSaved: (target: StocktakePhotoTarget, photo: StocktakePhoto) => void;
   onBusy: (recordId: string, busy: boolean) => void;
   drafts: Map<string, StocktakeLocalDraft>;
 }) {
@@ -59,6 +63,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       (line.actualQuantity === null ? '' : String(line.actualQuantity)),
   );
   const [person, setPerson] = useState(cached ? cached.person : line.confirmer);
+  const [photosBusy, setPhotosBusy] = useState(false);
   const [note, setNote] = useState(cached?.note ?? line.note);
   const [, refreshJournal] = useState(0);
   const [phase, setPhase] = useState<
@@ -114,7 +119,7 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
   const journalIssue = drafts instanceof StocktakeDraftJournal ? drafts.issue(draftKey) : '';
   const bulkPending = scope === 'review' && drafts instanceof StocktakeDraftJournal && Boolean(drafts.readTask(`bulk:review:${month}:${line.inventory.building}`));
   const staleDraft = cached?.baseVersion !== undefined && cached.baseVersion !== line.version && !unresolved;
-  const actionLocked = Boolean(bulkPending) || readOnly || (!canUpdate && !canConfirm) || line.status === 'confirmed' || phase === 'submitting' || (drafts instanceof StocktakeDraftJournal && drafts.recoveryBlocked(draftKey)) || staleDraft;
+  const actionLocked = photosBusy || Boolean(bulkPending) || readOnly || (!canUpdate && !canConfirm) || line.status === 'confirmed' || phase === 'submitting' || (drafts instanceof StocktakeDraftJournal && drafts.recoveryBlocked(draftKey)) || staleDraft;
   const canDiscardStaleDraft = !readOnly && (canUpdate || canConfirm) && !bulkPending && !unresolved && phase !== 'submitting' && !(drafts instanceof StocktakeDraftJournal && drafts.recoveryBlocked(draftKey));
   const locked = Boolean(bulkPending) || unresolved || staleDraft || Boolean(journalIssue) ||
     readOnly || (!canUpdate && !canConfirm) || line.status === 'confirmed' || phase === 'submitting';
@@ -191,13 +196,12 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
       onBusy(line.inventory.recordId, false);
     }
   }
-  return (
-    <article
-      className="stocktake-row"
-      aria-label={`${line.inventory.name}盘点`}
-    >
+  const content = (photoControls?: ReactNode) => (
+    <>
       <div className="stocktake-item">
-        <strong>{line.inventory.name}</strong>
+        <div className={photoControls ? 'stocktake-item-top' : undefined}>
+          <strong title={line.inventory.name}>{line.inventory.name}</strong>{photoControls}
+        </div>
         <small>
           {[line.inventory.sku, line.inventory.specification]
             .filter(Boolean)
@@ -389,6 +393,15 @@ export const InventoryStocktakeRow = memo(function InventoryStocktakeRow({
             ) : null}
           </div>
         )}
-    </article>
+    </>
   );
+  if (scope === 'sample') {
+    return <StocktakePhotoRow
+      target={{ month, building: line.inventory.building, recordId: line.inventory.recordId }}
+      name={line.inventory.name} photos={line.photos} canUpload={!locked && canUpdate}
+      onBusy={busy => { setPhotosBusy(busy); onBusy(`photo:${draftKey}`, busy); }}
+      onPhotoSaved={onPhotoSaved}
+    >{content}</StocktakePhotoRow>;
+  }
+  return <article className="stocktake-row" aria-label={`${line.inventory.name}盘点`}>{content()}</article>;
 });

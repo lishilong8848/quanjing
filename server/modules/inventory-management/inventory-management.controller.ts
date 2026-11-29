@@ -26,6 +26,7 @@ import { BusinessException } from '../../common/interfaces/exception.interface';
 import type {
   CreateInventoryMovementDeletionRequest,
   InventoryMovementCreateRequest,
+  InventoryBorrowMovementCreateRequest,
   InventoryBatchAcceptanceResponse,
   InventoryOutboundMovementCreateRequest,
   InventoryOutboundConfirmRequest,
@@ -37,6 +38,9 @@ import type {
 import { INVENTORY_INBOUND_PHOTO_MAX_BYTES, INVENTORY_INBOUND_PHOTO_MAX_COUNT } from '../../../shared/inventory-management.interface';
 import { InventoryManagementService } from './inventory-management.service';
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
+import { InventoryBorrowService } from './inventory-borrow.service';
+import { InventoryBorrowReturnService } from './inventory-borrow-return.service';
+import type { InventoryBorrowReturnRequest } from '../../../shared/inventory-borrow-return';
 import { InventoryInboundTaskService } from './inventory-inbound-task.service';
 import type { ManualInventoryInboundTaskRequest } from './inventory-inbound-task-ledger.store';
 import { InventoryMovementCommandService } from './inventory-movement-command.service';
@@ -108,6 +112,8 @@ export class InventoryManagementController {
     private readonly inventoryInboundTaskService?: InventoryInboundTaskService,
     @Optional()
     private readonly inventoryInboundPhotoService?: InventoryInboundPhotoService,
+    private readonly borrowService?: InventoryBorrowService,
+    private readonly borrowReturnService?: InventoryBorrowReturnService,
   ) {}
 
   @ProfessionalScoped()
@@ -237,7 +243,8 @@ export class InventoryManagementController {
     @Query('limit') limit = '30',
     @Query('refresh') refresh = '',
   ) {
-    const principal = requirePrincipal(request);
+    const session = requirePrincipal(request);
+    const principal = type === 'borrow' ? movementPrincipal(session, 'borrow') : session;
     return this.movementCommandService.getOptions(
       scopeInventoryMovementOptionsQuery(principal, {
         type: type as InventoryMovementCreateRequest['type'],
@@ -257,11 +264,10 @@ export class InventoryManagementController {
     @Query('query') query = '',
     @Query('limit') limit = '30',
     @Query('self') self = 'false',
+    @Query('type') type = '',
   ) {
     const principal = requirePrincipal(request);
-    if (!hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'create' })) {
-      throw new ForbiddenException('当前账号没有办理出入库权限');
-    }
+    movementPrincipal(principal, type === 'borrow' ? 'borrow' : 'create');
     if (self === 'true') {
       return [await this.applicationService.resolveCurrentApplicant(principal, '')];
     }
@@ -276,7 +282,8 @@ export class InventoryManagementController {
     @Req() accessRequest: AccessRequest,
     @Body() request: InventoryMovementCreateRequest,
   ) {
-    const principal = requirePrincipal(accessRequest);
+    if (request?.type === 'borrow') return this.createBorrow(accessRequest, request);
+    const principal = movementPrincipal(requirePrincipal(accessRequest), 'create');
     if (request?.type === 'outbound') {
       throw new BadRequestException(
         '出库申请请使用异步出库接口 /api/inventory-management/outbounds',
@@ -312,6 +319,31 @@ export class InventoryManagementController {
         );
     }
     return this.movementCommandService.createMovement(scopedRequest, principal);
+  }
+
+  @ProfessionalScoped()
+  @Post('borrows')
+  createBorrow(@Req() accessRequest: AccessRequest, @Body() request: InventoryBorrowMovementCreateRequest) {
+    const principal = movementPrincipal(requirePrincipal(accessRequest), 'borrow');
+    if (request?.type !== 'borrow') throw new BadRequestException('借调请求格式不正确');
+    assertInventoryMovementScope(principal, request);
+    if (!this.borrowService) throw new ServiceUnavailableException('借调服务尚未就绪');
+    return this.borrowService.create(request, principal, requireAccessPrincipalFingerprint(accessRequest));
+  }
+
+  @ProfessionalScoped()
+  @Get('borrows/:recordId/return')
+  getBorrowReturn(@Req() request: AccessRequest, @Param('recordId') recordId: string) {
+    if (!this.borrowReturnService) throw new ServiceUnavailableException('归还办理服务尚未就绪');
+    return this.borrowReturnService.getDetail(recordId, requirePrincipal(request));
+  }
+
+  @ProfessionalScoped()
+  @Post('borrows/:recordId/return')
+  @HttpCode(HttpStatus.OK)
+  submitBorrowReturn(@Req() request: AccessRequest, @Param('recordId') recordId: string, @Body() action: InventoryBorrowReturnRequest) {
+    if (!this.borrowReturnService) throw new ServiceUnavailableException('归还办理服务尚未就绪');
+    return this.borrowReturnService.apply(recordId, action, movementPrincipal(requirePrincipal(request), 'borrow'));
   }
 
   @ProfessionalScoped()
@@ -615,6 +647,14 @@ function streamInventoryPhoto(response: Response, file: { buffer: Buffer; type: 
   response.setHeader('Cache-Control', 'private, no-store');
   response.setHeader('X-Content-Type-Options', 'nosniff');
   return new StreamableFile(file.buffer, { type: file.type });
+}
+
+function movementPrincipal(principal: AccessPrincipal, action: 'create' | 'borrow'): AccessPrincipal {
+  const permissionContext = { module: 'inventory' as const, action };
+  if (!hasBusinessPermissionSomewhere(principal, permissionContext)) {
+    throw new ForbiddenException(action === 'borrow' ? '当前账号没有借调权限' : '当前账号没有办理出入库权限');
+  }
+  return { ...principal, permissionContext };
 }
 
 function requirePrincipal(request: AccessRequest): AccessPrincipal {

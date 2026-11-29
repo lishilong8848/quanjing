@@ -3,7 +3,8 @@ import type { DutyLocalSyncTaskResponse } from '../../shared/duty-local-sync.int
 
 const requestId = '00000000-0000-4000-8000-000000000001', otherId = '00000000-0000-4000-8000-000000000002';
 const clock = Date.parse('2026-10-30T03:00:00.000Z');
-const notFound = { response: { status: 404 } };
+const notFound = { response: { status: 404, data: { success: false, message: '同步任务不存在或已过期，可使用原请求重新发起' } } };
+const routeNotFound = { response: { status: 404, data: { code: 'NOT_FOUND', message: 'Cannot GET /api/duty-schedules/local-sync-tasks/current' } } };
 function task(status: DutyLocalSyncTaskResponse['status'] = 'running', extra: Partial<DutyLocalSyncTaskResponse> = {}): DutyLocalSyncTaskResponse {
   return { taskId: 'task-synthetic', requestId, status, phase: status === 'running' ? 'fetching_sources' : 'completed', startedAt: new Date(clock).toISOString(),
     ...(status === 'succeeded' ? { result: { success: true, total: 3, reset: 0, ruleUpdated: 0, localSynced: 3, failed: 0, durationMs: 3000, message: 'ok', scope: 'three_months' as const } } : {}), ...extra };
@@ -45,12 +46,77 @@ describe('monthly local sync: recoverable single submission', () => {
     const x = setup(); x.ports.current.mockResolvedValue(task() as never); await x.controller.resume();
     expect(x.ports.current).toHaveBeenCalledWith(undefined, expect.any(AbortSignal)); expect(x.ports.create).not.toHaveBeenCalled(); expect(x.state().phase).toBe('running');
   });
+  it('leaves an already applied receipt idle on reopen when there is no new task', async () => {
+    const x = setup(); x.ports.create.mockResolvedValue(task('succeeded'));
+    await x.controller.trigger();
+    x.controller.dispose();
+    const reopened = setup(x.shared);
+    await reopened.controller.resume();
+
+    expect(reopened.ports.get).not.toHaveBeenCalled();
+    expect(reopened.ports.current).toHaveBeenCalledWith(undefined, expect.any(AbortSignal));
+    expect(reopened.ports.create).not.toHaveBeenCalled();
+    expect(reopened.state().phase).toBe('idle');
+  });
+  it('discovers a new running job on reopen while ignoring a previous terminal failure receipt', async () => {
+    const x = setup(); x.ports.create.mockResolvedValue(task('failed'));
+    await x.controller.trigger();
+    x.controller.dispose();
+    const reopened = setup(x.shared);
+    reopened.ports.current.mockResolvedValueOnce(task('running', { taskId: 'task-next', requestId: otherId }) as never);
+    await reopened.controller.resume();
+
+    expect(reopened.ports.get).not.toHaveBeenCalled();
+    expect(reopened.ports.current).toHaveBeenCalledWith(undefined, expect.any(AbortSignal));
+    expect(reopened.state().task?.taskId).toBe('task-next');
+    expect(reopened.ports.create).not.toHaveBeenCalled();
+  });
   it('a current 404 with no recovery stays idle; a lost known task enables only explicit same-request retry', async () => {
     const x = setup(); await x.controller.resume(); expect(x.state().phase).toBe('idle');
     await x.controller.trigger(); x.ports.get.mockRejectedValueOnce(notFound); await x.controller.check();
+    expect(x.ports.current).toHaveBeenLastCalledWith(requestId, expect.any(AbortSignal));
     expect(x.state().phase).toBe('missing'); await jest.advanceTimersByTimeAsync(30_000); expect(x.ports.create).toHaveBeenCalledTimes(1);
     x.ports.create.mockResolvedValueOnce(task('running', { taskId: 'task-after-restart' })); await x.controller.trigger();
     expect(x.ports.create.mock.calls.map(call => call[0])).toEqual([requestId, requestId]); expect(x.state().task?.taskId).toBe('task-after-restart');
+  });
+  it('recovers an active task by the original request after its old task ID returns 404', async () => {
+    const x = setup();
+    await x.controller.trigger();
+    x.ports.get.mockRejectedValueOnce(notFound);
+    x.ports.current.mockResolvedValueOnce(task('running', { taskId: 'task-recovered' }) as never);
+    await x.controller.check();
+
+    expect(x.ports.current).toHaveBeenCalledWith(requestId, expect.any(AbortSignal));
+    expect(x.state()).toMatchObject({ phase: 'running', task: { taskId: 'task-recovered' } });
+    expect(x.ports.create).toHaveBeenCalledTimes(1);
+    x.ports.get.mockResolvedValueOnce(task('succeeded', { taskId: 'task-recovered' }));
+    await x.controller.check();
+    expect(x.ports.get).toHaveBeenLastCalledWith('task-recovered', expect.any(AbortSignal));
+    expect(x.state().phase).toBe('succeeded');
+  });
+  it('keeps a generic route 404 during request-ID fallback unknown and retries only the lookup', async () => {
+    const x = setup();
+    await x.controller.trigger();
+    x.ports.get.mockRejectedValueOnce(notFound);
+    x.ports.current.mockRejectedValueOnce(routeNotFound);
+    await x.controller.check();
+
+    expect(x.state().phase).toBe('unknown');
+    expect(x.ports.create).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(x.state().phase).toBe('running');
+    expect(x.ports.create).toHaveBeenCalledTimes(1);
+  });
+  it('a 404 response to POST triggers read-only reconciliation by original request ID', async () => {
+    const x = setup(); x.ports.create.mockRejectedValueOnce(routeNotFound);
+    await x.controller.trigger();
+    expect(x.state().phase).toBe('unknown');
+    x.ports.current.mockResolvedValueOnce(task() as never);
+    await x.controller.check();
+    expect(x.ports.current).toHaveBeenCalledTimes(1);
+    expect(x.ports.current).toHaveBeenCalledWith(requestId, expect.any(AbortSignal));
+    expect(x.ports.create).toHaveBeenCalledTimes(1);
+    expect(x.state().phase).toBe('running');
   });
   it('same-ID restart retry drops the old task ID so lost acceptance recovers the new task', async () => {
     const x = setup(); await x.controller.trigger(); x.ports.get.mockRejectedValueOnce(notFound); await x.controller.check();
@@ -106,6 +172,31 @@ describe('monthly local sync: recoverable single submission', () => {
   it('does not refresh or clear page data for a confirmed failed task', async () => {
     const x = setup(); x.ports.create.mockResolvedValue(task('failed', { error: { code: 'LOCAL_SYNC_FAILED', message: '源数据未通过校验' } })); await x.controller.trigger();
     expect(x.state()).toMatchObject({ phase: 'failed', message: '源数据未通过校验' }); expect(x.ports.refresh).not.toHaveBeenCalled();
+    x.ports.createId.mockReturnValueOnce(otherId);
+    x.ports.create.mockResolvedValueOnce(task('running', { taskId: 'task-retry', requestId: otherId }));
+    await x.controller.trigger();
+    expect(x.ports.create.mock.calls.map(call => call[0])).toEqual([requestId, otherId]);
+  });
+  it('restores a confirmed restart interruption and only retries it explicitly with the original request', async () => {
+    const x = setup();
+    const interrupted = task('failed', {
+      error: { code: 'LOCAL_SYNC_FAILED', kind: 'interrupted', message: '服务重启' },
+    });
+    await x.controller.trigger();
+    x.controller.dispose();
+    const reopened = setup(x.shared);
+    reopened.ports.get.mockResolvedValueOnce(interrupted);
+    await reopened.controller.resume();
+
+    expect(reopened.state()).toMatchObject({ phase: 'failed', message: expect.stringContaining('服务重启') });
+    await jest.advanceTimersByTimeAsync(65_000);
+    expect(reopened.ports.create).not.toHaveBeenCalled();
+    expect(reopened.ports.refresh).not.toHaveBeenCalled();
+    reopened.ports.create.mockResolvedValueOnce(task('running', { taskId: 'task-restarted' }));
+    await reopened.controller.trigger();
+    expect(reopened.ports.create).toHaveBeenCalledWith(requestId, expect.any(AbortSignal));
+    expect(reopened.ports.createId).not.toHaveBeenCalled();
+    expect(reopened.state()).toMatchObject({ phase: 'running', task: { taskId: 'task-restarted' } });
   });
   it('keeps the same task warning through repeated visibility-style reads until read-only refresh succeeds', async () => {
     const x = setup(); x.ports.create.mockResolvedValue(task('succeeded')); x.ports.get.mockResolvedValue(task('succeeded'));

@@ -19,6 +19,8 @@ import {
 } from '@nestjs/common';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import type { InventoryOutboundMovementCreateRequest } from '../../shared/inventory-management.interface';
+import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula } from '../../shared/inventory-borrow-schema';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../shared/inventory-movement-metadata';
 import type { InventoryOutboundApprovalSnapshot, InventoryOutboundApprovalDecision } from '../../server/modules/inventory-outbound-approval/inventory-outbound-approval.types';
 import {
   fetchBitableRecords,
@@ -33,11 +35,13 @@ const ENV_KEYS = [
   'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
   'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID',
   'FEISHU_WAREHOUSE_CATALOG_TABLE_ID',
+  'FEISHU_WAREHOUSE_BORROW_TABLE_ID',
 ] as const;
 
 const TABLES = {
-  inventory: 'tbl_inventory',
-  outbound: 'tbl_outbound',
+  inventory: 'tblInventory',
+  outbound: 'tblOutbound',
+  borrow: 'tblBorrow',
   catalog: 'tbl_catalog',
 };
 
@@ -61,19 +65,21 @@ const CATALOG: TestRecord = {
 };
 
 const INVENTORY: TestRecord = {
-  record_id: 'inventory-a101',
+  record_id: 'recInventoryA101',
   fields: {
-    物品类别号: 'A101',
-    楼栋: 'A楼',
+    ...CATALOG.fields,
     入库存放位置: 'A-1F-001',
+    '所属专业/设备/所持人': '暖通',
+    库内外: { type: 3, value: ['库内'] },
     剩余库存: 5,
+    [BORROW_FIELDS.ledgerKey]: 'recInventoryA101',
   },
 };
 
 const REQUEST: InventoryOutboundMovementCreateRequest = {
   type: 'outbound',
   clientMutationId: 'outbound-create-1',
-  catalogRecordId: 'catalog-a101',
+  catalogRecordId: INVENTORY.record_id,
   sku: 'A101',
   building: 'A楼',
   quantity: 2,
@@ -93,6 +99,41 @@ const BUILDING_B_ADMIN: AccessPrincipal = {
 };
 const EDITOR: AccessPrincipal = { role: 'editor', purchaseBuilding: null };
 
+function field(fieldName: string, fieldId: string, type: number, formulaExpression?: string) {
+  return { fieldName, fieldId, type, formulaExpression, uiType: '', writable: [1, 2, 3, 18].includes(type) };
+}
+
+const stockFormulaIds = {
+  ledgerTable: TABLES.inventory, borrowTable: TABLES.borrow, outboundTable: TABLES.outbound,
+  ledgerKey: 'fldLedgerKey', inboundTotal: 'fldInTotal', outboundTotal: 'fldOutTotal', initial: 'fldInitial',
+  quantity: 'fldBorrowQty', sourceId: 'fldSource', destinationId: 'fldDestination',
+  outboundLedgerId: 'fldOutLedger', outboundLegacyLink: 'fldOutLink',
+  outboundQuantity: 'fldOutQty', outboundProgramStatus: 'fldOutStatus',
+};
+
+const fieldSchemas: Record<string, ReturnType<typeof field>[]> = {
+  [TABLES.outbound]: [
+    field('出库创建标识', 'fldCreate', 1), field('出库请求指纹', 'fldFingerprint', 1),
+    field('出库确认标识', 'fldConfirm', 1), field('程序出库申请时间', 'fldAppliedAt', 1),
+    field('程序出库申请数量', 'fldAppliedQty', 2),
+    field(NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId, stockFormulaIds.outboundLedgerId, 1),
+    field(NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink, stockFormulaIds.outboundLegacyLink, 18),
+    field(NATIVE_OUTBOUND_STOCK_FIELDS.quantity, stockFormulaIds.outboundQuantity, 2),
+    field(NATIVE_OUTBOUND_STOCK_FIELDS.status, stockFormulaIds.outboundProgramStatus, 1),
+    field(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldOutSku', 1),
+    ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((name, index) => field(name, `fldOutMaterial${index}`, 3)),
+  ],
+  [TABLES.inventory]: [
+    field(BORROW_FIELDS.ledgerKey, stockFormulaIds.ledgerKey, 1), field('初始化库存数量', stockFormulaIds.initial, 2),
+    field('当前累积入库数量', stockFormulaIds.inboundTotal, 19), field('当前累积出库数量', stockFormulaIds.outboundTotal, 19),
+    field('剩余库存', 'fldRemaining', 20, nativeOutboundStockFormula(stockFormulaIds)),
+  ],
+  [TABLES.borrow]: [
+    field(BORROW_FIELDS.sourceId, stockFormulaIds.sourceId, 1), field(BORROW_FIELDS.destinationId, stockFormulaIds.destinationId, 1),
+    field('借调数量', stockFormulaIds.quantity, 2),
+  ],
+};
+
 describe('InventoryOutboundWorkflowService', () => {
   const originalEnv = Object.fromEntries(
     ENV_KEYS.map((key) => [key, process.env[key]]),
@@ -101,6 +142,7 @@ describe('InventoryOutboundWorkflowService', () => {
     createRecord: jest.fn(),
     ensureNumberField: jest.fn().mockResolvedValue(undefined),
     ensureTextField: jest.fn().mockResolvedValue(undefined),
+    getFieldSchemas: jest.fn(),
     getRecord: jest.fn(),
     listRecords: jest.fn(),
     updateRecord: jest.fn(),
@@ -135,6 +177,7 @@ describe('InventoryOutboundWorkflowService', () => {
     process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = TABLES.inventory;
     process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = TABLES.outbound;
     process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = TABLES.catalog;
+    process.env.FEISHU_WAREHOUSE_BORROW_TABLE_ID = TABLES.borrow;
     recordsByTable = {
       [TABLES.catalog]: [cloneRecord(CATALOG)],
       [TABLES.inventory]: [cloneRecord(INVENTORY)],
@@ -150,6 +193,7 @@ describe('InventoryOutboundWorkflowService', () => {
     );
     gateway.ensureNumberField.mockResolvedValue(undefined);
     gateway.ensureTextField.mockResolvedValue(undefined);
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) => fieldSchemas[table]);
     gateway.listRecords.mockImplementation(
       (options: {
         tableId: string;
@@ -212,7 +256,9 @@ describe('InventoryOutboundWorkflowService', () => {
     const fields = gateway.createRecord.mock.calls[0][2];
     expect(Object.keys(fields).sort()).toEqual(
       [
-        '物品类别号',
+        NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId,
+        INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
+        ...INVENTORY_MOVEMENT_ITEM_FIELDS,
         '物品申请人',
         '楼栋',
         '出库原因/出库后使用地点',
@@ -232,18 +278,25 @@ describe('InventoryOutboundWorkflowService', () => {
         程序出库申请时间: '2026-07-12T10:00:00.000Z',
         出库创建标识: 'outbound-create-1',
         出库请求指纹: expect.stringMatching(/^[a-f0-9]{64}$/),
+        [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: INVENTORY.record_id,
+        [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: 'A101',
+        一级分类: '耗材',
+        二级分类: '过滤器',
+        名称: '测试滤芯',
+        '规格型号、设备序列号': 'MERV 8',
+        品牌: '测试品牌',
+        计数单位: '个',
+        '所属专业/设备/所持人': '暖通',
+        库内外: '库内',
       }),
     );
     expect(fields).not.toHaveProperty('出库时间');
     expect(fields).not.toHaveProperty('出库数量');
     expect(fields).not.toHaveProperty('流程');
-    expect(gateway.ensureTextField).toHaveBeenCalledTimes(5);
-    expect(gateway.ensureNumberField).toHaveBeenCalledWith(
-      'app-token',
-      TABLES.outbound,
-      '程序出库申请数量',
-      '出库填写',
-    );
+    expect(fields).not.toHaveProperty('物品类别号');
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    expect(gateway.ensureNumberField).not.toHaveBeenCalled();
+    expect(gateway.getRecord).not.toHaveBeenCalledWith(expect.anything(), TABLES.catalog, expect.anything(), expect.anything());
     expect(result).toMatchObject({
       success: true,
       type: 'outbound',
@@ -280,7 +333,10 @@ describe('InventoryOutboundWorkflowService', () => {
         tableId: TABLES.inventory,
         searchFilter: {
           conjunction: 'and',
-          conditions: [{ field_name: '楼栋', operator: 'is', value: ['A楼'] }],
+          conditions: [
+            { field_name: '楼栋', operator: 'is', value: ['A楼'] },
+            { field_name: '物品类别号', operator: 'is', value: [REQUEST.sku] },
+          ],
         },
       }),
     );
@@ -320,6 +376,86 @@ describe('InventoryOutboundWorkflowService', () => {
 
     expect(gateway.createRecord).not.toHaveBeenCalled();
     expect(approvalService.registerPending).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing native field', 'legacy balance formula', 'changed status literal'])('fails closed without creating any record: %s', async (condition) => {
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) => {
+      if (condition === 'missing native field' && table === TABLES.outbound) {
+        return fieldSchemas[table].filter(({ fieldName }) => fieldName !== NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId);
+      }
+      if (table === TABLES.inventory) {
+        return fieldSchemas[table].map((item) => item.fieldName !== '剩余库存' ? item : ({ ...item,
+          formulaExpression: condition === 'legacy balance formula' ? '0' :
+            item.formulaExpression?.replace('"已出库"', '"已 出库"'),
+        }));
+      }
+      return fieldSchemas[table];
+    });
+    await expect(createService().createPending(REQUEST, ADMIN)).rejects.toBeInstanceOf(BadRequestException);
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+  });
+
+  it.each(['native SKU is absent', 'material is still a lookup', 'trusted select option is absent'])(
+    'stops before the first stock or movement write when %s',
+    async (condition) => {
+      delete recordsByTable[TABLES.inventory][0].fields[BORROW_FIELDS.ledgerKey];
+      gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) => {
+        if (table !== TABLES.outbound) return fieldSchemas[table];
+        if (condition === 'native SKU is absent') {
+          return fieldSchemas[table].filter((item) => item.fieldName !== INVENTORY_MOVEMENT_NATIVE_SKU_FIELD);
+        }
+        return fieldSchemas[table].map((item) => item.fieldName !== '品牌' ? item :
+          condition === 'material is still a lookup' ? { ...item, type: 19, writable: false } :
+            { ...item, optionNames: ['另一品牌'] });
+      });
+      await expect(createService().createPending(REQUEST, ADMIN)).rejects.toBeInstanceOf(BadRequestException);
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      expect(gateway.updateRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not invent blank or multi-value single-select fields and keeps the exact native SKU', async () => {
+    const stock = recordsByTable[TABLES.inventory][0].fields;
+    delete stock.品牌;
+    stock['所属专业/设备/所持人'] = { type: 3, value: ['暖通', '电气'] };
+    stock.库内外 = '';
+    await expect(createService().createPending(REQUEST, ADMIN)).resolves.toMatchObject({ success: true });
+    const fields = gateway.createRecord.mock.calls[0][2];
+    expect(fields[INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]).toBe(REQUEST.sku);
+    expect(fields).not.toHaveProperty('品牌');
+    expect(fields).not.toHaveProperty('所属专业/设备/所持人');
+    expect(fields).not.toHaveProperty('库内外');
+  });
+
+  it('copies the verified stock zone into a native multi-select when the target preserves historical dual zones', async () => {
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) =>
+      (fieldSchemas[table] ?? []).map((item) => item.fieldName === '库内外' ?
+        { ...item, type: 4, writable: true, optionNames: ['库内', '库外'] } : item),
+    );
+    await expect(createService().createPending(REQUEST, ADMIN)).resolves.toMatchObject({ success: true });
+    expect(gateway.createRecord.mock.calls[0][2].库内外).toEqual(['库内']);
+  });
+
+  it('binds an empty inventory record key to its own ID once and reuses the existing outbound marker on retry', async () => {
+    delete recordsByTable[TABLES.inventory][0].fields[BORROW_FIELDS.ledgerKey];
+    const service = createService();
+    const created = await service.createPending(REQUEST, ADMIN);
+    const retry = await service.createPending(REQUEST, ADMIN);
+
+    expect(retry).toMatchObject({ recordId: created.recordId, alreadyProcessed: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledWith('app-token', TABLES.inventory, INVENTORY.record_id,
+      { [BORROW_FIELDS.ledgerKey]: INVENTORY.record_id }, '库存台账');
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not overwrite an inventory key that points to a different stock record', async () => {
+    recordsByTable[TABLES.inventory][0].fields[BORROW_FIELDS.ledgerKey] = 'recOtherInventory';
+    await expect(createService().createPending(REQUEST, ADMIN)).rejects.toThrow('不一致的记账标识');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 
   it('recovers an existing routing record after its inventory location is configured', async () => {
@@ -423,16 +559,16 @@ describe('InventoryOutboundWorkflowService', () => {
   });
 
   it.each([
-    ['link_record_ids', { link_record_ids: [REQUEST.catalogRecordId] }],
-    ['record_ids', { record_ids: [REQUEST.catalogRecordId] }],
+    ['rich text', [{ text: REQUEST.catalogRecordId, type: 'text' }]],
+    ['wrapped rich text', { value: [{ text: REQUEST.catalogRecordId, type: 'text' }] }],
   ])(
-    'accepts the Feishu real link readback shape: %s',
-    async (_label, linkValue) => {
+    'accepts the native inventory record ID readback shape: %s',
+    async (_label, fieldValue) => {
       gateway.getRecord.mockImplementation(
         async (appToken: string, tableId: string, recordId: string) => {
           const record = await readRecord(appToken, tableId, recordId);
           if (tableId === TABLES.outbound) {
-            record.fields['物品类别号'] = [linkValue];
+            record.fields[NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId] = fieldValue;
           }
           return record;
         },
@@ -454,7 +590,7 @@ describe('InventoryOutboundWorkflowService', () => {
     },
   );
 
-  it('rejects a Feishu link readback that contains multiple catalog records', async () => {
+  it('rejects a native stock posting that unexpectedly also has a legacy catalog link', async () => {
     gateway.getRecord.mockImplementation(
       async (appToken: string, tableId: string, recordId: string) => {
         const record = await readRecord(appToken, tableId, recordId);
@@ -471,7 +607,7 @@ describe('InventoryOutboundWorkflowService', () => {
     const service = createService();
 
     await expect(service.createPending(REQUEST, ADMIN)).rejects.toThrow(
-      '出库物品关联与请求不一致',
+      '仍含历史物品类别关联',
     );
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
@@ -497,6 +633,22 @@ describe('InventoryOutboundWorkflowService', () => {
       [`movement:outbound:${created.recordId}`],
       expect.any(Function),
     );
+    expect(operationCoordinator.run).toHaveBeenCalledWith(
+      [`stock:${REQUEST.building}|${REQUEST.sku.toUpperCase()}`], expect.any(Function),
+    );
+  });
+
+  it('waits for an uncertain debit before a new outbound confirmation for that SKU', async () => {
+    const borrows = { hasUnverifiedDebit: jest.fn().mockResolvedValue(true) };
+    const service = createService(undefined, borrows);
+    const created = await service.createPending(REQUEST, ADMIN);
+    approveForWarehouseConfirmation(created.recordId);
+    gateway.updateRecord.mockClear();
+    const confirm = () => service.confirm(created.recordId, { clientMutationId: 'outbound-borrow-test' }, ADMIN);
+    await expect(confirm()).rejects.toThrow('借出数量正在核对');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    borrows.hasUnverifiedDebit.mockResolvedValue(false);
+    expect((await confirm()).movement.status).toBe('已出库');
   });
 
   it.each<[string, unknown]>([
@@ -562,16 +714,19 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(fetchBitableRecords).not.toHaveBeenCalled();
     expect(gateway.getRecord).toHaveBeenCalledWith(
       'app-token',
-      TABLES.catalog,
+      TABLES.inventory,
       REQUEST.catalogRecordId,
-      '物品类别',
+      '库存台账',
     );
     expect(gateway.listRecords).toHaveBeenCalledWith(
       expect.objectContaining({
         tableId: TABLES.inventory,
         searchFilter: {
           conjunction: 'and',
-          conditions: [{ field_name: '楼栋', operator: 'is', value: ['A楼'] }],
+          conditions: [
+            { field_name: '楼栋', operator: 'is', value: ['A楼'] },
+            { field_name: '物品类别号', operator: 'is', value: [REQUEST.sku] },
+          ],
         },
       }),
     );
@@ -1122,7 +1277,7 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(recordsByTable[TABLES.inventory]).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
-          record_id: 'inventory-a101',
+          record_id: INVENTORY.record_id,
           fields: expect.objectContaining({ 剩余库存: 5 }),
         }),
         expect.objectContaining({
@@ -1472,6 +1627,7 @@ describe('InventoryOutboundWorkflowService', () => {
       record_id: 'legacy-outbound-1',
       fields: {
         物品类别号: ['catalog-a101'],
+        '物品类别号（单选）': { type: 1, value: [{ text: REQUEST.sku, type: 'text' }] },
         物品申请人: [{ id: 'ou_applicant' }],
         出库数量: 4,
         楼栋: 'A楼',
@@ -1668,7 +1824,7 @@ describe('InventoryOutboundWorkflowService', () => {
       resourceKeys: readonly string[],
       operation: () => Promise<T>,
     ): Promise<T>;
-  }): InventoryOutboundWorkflowService {
+  }, borrows?: { hasUnverifiedDebit: jest.Mock }): InventoryOutboundWorkflowService {
     const service = new InventoryOutboundWorkflowService(
       { axiosRef: {} } as never,
       gateway as never,
@@ -1679,6 +1835,8 @@ describe('InventoryOutboundWorkflowService', () => {
       undefined,
       undefined,
       operationCoordinator as never,
+      undefined,
+      borrows as never,
     );
     return service;
   }

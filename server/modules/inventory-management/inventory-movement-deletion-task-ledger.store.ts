@@ -75,6 +75,7 @@ export interface InventoryMovementDeletionRecoveryState {
     purchaseExecutionRecordId: string;
     sku: string;
     quantity: number;
+    inventoryRecordId?: string;
   };
   purchase?: {
     executionRecordId: string;
@@ -930,11 +931,13 @@ function normalizeRecoveryState(
     throw new Error('库存删除任务恢复计划无效');
   }
   const phase = clean(value.phase);
+  const inventoryRecordId = clean(value.movement.inventoryRecordId);
   const movement = {
     building: clean(value.movement.building),
     purchaseExecutionRecordId: clean(value.movement.purchaseExecutionRecordId),
     sku: clean(value.movement.sku),
     quantity: Number(value.movement.quantity),
+    ...(inventoryRecordId ? { inventoryRecordId } : {}),
   };
   if (
     !['prepared', 'purchase_rolled_back', 'delete_started'].includes(phase) ||
@@ -943,6 +946,7 @@ function normalizeRecoveryState(
     ) ||
     (movement.purchaseExecutionRecordId &&
       !RECORD_ID_PATTERN.test(movement.purchaseExecutionRecordId)) ||
+    (inventoryRecordId !== '' && !RECORD_ID_PATTERN.test(inventoryRecordId)) ||
     !Number.isFinite(movement.quantity) ||
     movement.quantity < 0
   ) {
@@ -993,6 +997,9 @@ function assertRecoveryMatchesRequest(
   recovery: InventoryMovementDeletionRecoveryState,
   request: CreateInventoryMovementDeletionRequest,
 ): void {
+  if (recovery.movement.inventoryRecordId && request.movementType !== 'outbound') {
+    throw new Error('库存删除任务的出库台账记录标识无效');
+  }
   if (
     request.movementType !== 'inbound' &&
     (recovery.purchase || recovery.movement.purchaseExecutionRecordId)

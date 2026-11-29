@@ -8,6 +8,11 @@ import type {
   TrainingParticipantDetail,
   TrainingSharingSessionDetail,
 } from './model';
+import {
+  formatTrainingParticipationPercent,
+  summarizeTrainingParticipation,
+  trainingParticipationRate,
+} from '@shared/training-participation-progress';
 
 export type TrainingDetailValue = string | number;
 
@@ -52,6 +57,7 @@ const STATUS_LABELS: Record<TrainingAssessmentDetail['status'], string> = {
 const DEFAULT_SOURCE_NOTE =
   '明细来自当前页面已加载的飞书多维表快照，打开弹窗不会重复请求数据。';
 const DEFAULT_EMPTY_MESSAGE = '暂无符合当前统计口径的可追溯明细';
+const PARTICIPATION_ROLES_UNAVAILABLE = '岗位资料暂未核对，比例暂不可用';
 
 function dashboardDetails(
   dashboard: CampusTrainingDashboardResponse,
@@ -69,6 +75,13 @@ function formatPeople(value: number): string {
 
 function formatRate(value: number | null): string {
   return value === null ? '—' : `${value}%`;
+}
+
+function participationRate(completed: number, total: number) {
+  return {
+    rate: trainingParticipationRate(completed, total),
+    rateLabel: formatTrainingParticipationPercent(completed, total),
+  };
 }
 
 function isCompletedCourse(item: ActiveTrainingCoursePlanDetail): boolean {
@@ -112,16 +125,20 @@ function coursePlanRows(
 function participantRows(
   items: readonly TrainingParticipantDetail[],
 ): TrainingDetailValue[][] {
-  return items.map((item) => [
-    item.name || '未命名人员',
-    item.building || '未分配',
-    item.totalCourses,
-    item.passedCourses,
-    item.failedCourses,
-    item.pendingCourses,
-    item.absentCourses,
-    formatNullable(item.averageScore),
-  ]);
+  return items.flatMap((item) => {
+    const plannedCount = item.assessments.filter((assessment) => assessment.plannedOnly).length;
+    if (plannedCount > 0 && plannedCount === item.totalCourses) return [];
+    return [[
+      item.name || '未命名人员',
+      item.building || '未分配',
+      item.totalCourses - plannedCount,
+      item.passedCourses,
+      item.failedCourses,
+      item.pendingCourses,
+      item.absentCourses - plannedCount,
+      formatNullable(item.averageScore),
+    ]];
+  });
 }
 
 function newHireRows(items: readonly NewHirePlan[]): TrainingDetailValue[][] {
@@ -368,6 +385,38 @@ export function buildProgressDetail(
   };
 }
 
+export function buildParticipationRows(
+  dashboard: CampusTrainingDashboardResponse,
+) {
+  const rolesUnavailable = dashboard.details.participationRolesUnavailable;
+  const counts = rolesUnavailable
+    ? undefined
+    : summarizeTrainingParticipation(dashboard.details.participants);
+
+  return dashboard.participation.map((item) => {
+    const { signedIn = 0, passed = 0, total = 0 } = counts?.get(item.building) ?? {};
+    const attendanceDescription = total > 0
+      ? `已签到 ${signedIn} 人次 / 应统计 ${total} 人次`
+      : '暂无应统计的培训人次';
+    const assessmentDescription = total > 0
+      ? `已通过 ${passed} 人次 / 应统计 ${total} 人次`
+      : '暂无应统计的考核人次';
+    return {
+      ...item,
+      attendance: {
+        ...participationRate(signedIn, total),
+        description: rolesUnavailable ? PARTICIPATION_ROLES_UNAVAILABLE : attendanceDescription,
+      },
+      assessment: {
+        passed,
+        expected: total,
+        ...participationRate(passed, total),
+        description: rolesUnavailable ? PARTICIPATION_ROLES_UNAVAILABLE : assessmentDescription,
+      },
+    };
+  });
+}
+
 export function buildParticipationDetail(
   building: string,
   dashboard: CampusTrainingDashboardResponse,
@@ -376,42 +425,46 @@ export function buildParticipationDetail(
   const participants = details.participants.filter(
     (item) => item.building === building,
   );
+  const rolesUnavailable = details.participationRolesUnavailable;
   const rows = participants.flatMap((participant) =>
-    participant.assessments.map((assessment) => [
-      participant.name || '未命名人员',
-      assessment.course || '未命名课程',
-      assessment.signedIn === null
+    participant.assessments.map((assessment) => {
+      const excluded = participant.trainingExempt || assessment.plannedOnly;
+      const attendance = assessment.signedIn === null
         ? '未记录'
-        : assessment.signedIn
-          ? '已签到'
-          : '未签到',
-      formatNullable(assessment.score),
-      STATUS_LABELS[assessment.status],
-    ]),
+        : assessment.signedIn ? '已签到' : '未签到';
+      return [
+        participant.name || '未命名人员',
+        assessment.course || '未命名课程',
+        excluded ? '无需签到' : attendance,
+        formatNullable(assessment.score),
+        assessment.plannedOnly
+          ? '计划内未登记'
+          : participant.trainingExempt ? '工程师免考' : STATUS_LABELS[assessment.status],
+      ];
+    }),
   );
-  const failedCount = participants.reduce(
-    (sum, item) => sum + item.failedCourses,
-    0,
-  );
-  const pendingCount = participants.reduce(
-    (sum, item) => sum + item.pendingCourses,
-    0,
-  );
+  const { total = 0, signedIn = 0, passed = 0, failed = 0, pending = 0, absent = 0 } =
+    (rolesUnavailable ? undefined : summarizeTrainingParticipation(participants).get(building)) ?? {};
+  const formatCount = (count: number) => rolesUnavailable ? '—' : count;
 
   return {
     title: `${building}培训情况`,
     description: `${dashboard.month} 在岗员工逐人逐课程培训明细`,
     sourceNote: reconciliationSourceNote(details, ['本月参与培训人员']),
-    thresholdNote: `卡片中的“考核课程达标率”表示已完成考核课程÷需考核课程；本清单按 ${details.assessmentPassScore} 分阈值判断人员“通过/未通过”，空成绩计为待考核。两者为不同口径。`,
+    thresholdNote: rolesUnavailable
+      ? PARTICIPATION_ROLES_UNAVAILABLE
+      : `培训完成率和考核通过率分别按已签到、通过人次除以应统计人次。工程师和计划内未登记人次无需签到或考核。其余待考核、未签到、未通过人次均计入应统计人次。通过分数为 ${details.assessmentPassScore} 分。`,
     emptyMessage: `暂无${building}人员培训明细`,
     facts: [
       { label: '参与人员', value: formatPeople(participants.length) },
-      { label: '未通过课程', value: failedCount },
-      { label: '待考核课程', value: pendingCount },
-      {
-        label: '未签到课程',
-        value: participants.reduce((sum, item) => sum + item.absentCourses, 0),
-      },
+      { label: '应统计人次', value: formatCount(total) },
+      { label: '已签到人次', value: formatCount(signedIn) },
+      { label: '通过人次', value: formatCount(passed) },
+      { label: '未通过人次', value: formatCount(failed) },
+      { label: '待考核人次', value: formatCount(pending) },
+      { label: '未签到人次', value: formatCount(absent) },
+      { label: '培训完成率', value: formatTrainingParticipationPercent(signedIn, total) },
+      { label: '考核通过率', value: formatTrainingParticipationPercent(passed, total) },
     ],
     table: {
       columns: ['人员', '课程', '签到', '考试分数', '考核状态'],

@@ -8,10 +8,40 @@ import { readEnv } from '../../common/config/external-services.config';
 import {
   fetchBitableRecords,
   readLatestPersistedBitableRecordSnapshot,
+  type FetchBitableRecordsOptions,
 } from '../../common/feishu/bitable-direct-read';
 import { addDays, resourceRange } from './monthly-operations-resources.model';
 import { mapAssessment } from './monthly-operations-assessment.model';
 import { mapOpenRisks } from './monthly-operations-open-risks.model';
+import { monthEndDrillProgress, monthEndRiskProgress, type MonthEndProgress } from './month-end-progress.model';
+
+const ASSESSMENT_APP_TOKEN = 'IrIibPkUOa6udGsMhu2cbOqhnWg';
+function assessmentAuth() {
+  const prefix = [
+    'TODAY_OPERATIONS_KPI_FEISHU',
+    'FEISHU_RISK_INSPECTION',
+    'ALI_MONTHLY_REPORT_FEISHU',
+  ].find((p) => readEnv(p + '_APP_ID') && readEnv(p + '_APP_SECRET'));
+  return prefix
+    ? { appId: readEnv(prefix + '_APP_ID'), appSecret: readEnv(prefix + '_APP_SECRET') }
+    : undefined;
+}
+
+async function readProgressSection(read: Promise<string[]>): Promise<string[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('读取超时')), 35_000);
+      }),
+    ]);
+  } catch {
+    return ['数据暂未核实，请核对智航台账。'];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 export const ASSESSMENT_SOURCES = {
   risk: {
     tableId: 'tblkSEwsxqGKQDIw',
@@ -111,6 +141,34 @@ const RISK_INSPECTION_SOURCE = {
 @Injectable()
 export class MonthlyOperationsAssessmentService {
   constructor(@Inject(HttpService) private readonly http: HttpService) {}
+
+  async getMonthEndProgress(businessDate: string): Promise<MonthEndProgress | undefined> {
+    if (Number(businessDate.slice(8)) < 25) return undefined;
+    const month = businessDate.slice(0, 7);
+    const auth = assessmentAuth();
+    const read = (source: Pick<FetchBitableRecordsOptions, 'tableId' | 'tableName' | 'fieldNames'>) =>
+      fetchBitableRecords(this.http, {
+        ...source, appToken: ASSESSMENT_APP_TOKEN, auth, strict: true, allowStale: false,
+        cacheTtlMs: 300_000,
+      });
+    const [risk, drill] = await Promise.all([
+      readProgressSection(Promise.all([
+        read(ASSESSMENT_SOURCES.risk),
+        read({
+          ...RISK_INSPECTION_SOURCE,
+          fieldNames: ['楼栋', '风险编号', '检查项目', '检查地点', '排查周期', '排查时间', '审核时间'],
+        }),
+      ]).then(([summaries, details]) => monthEndRiskProgress(month, summaries, details))),
+      readProgressSection(read({
+        ...ASSESSMENT_SOURCES.drill,
+        fieldNames: [
+          '计划ID', '计划编号', '最后更新', '计划演练时间', '实际演练时间', '创建时间', '演练年份', '演练月份',
+          '实施区域', '演练状态', '执行状态', '审批状态',
+        ],
+      }).then(plans => monthEndDrillProgress(month, plans))),
+    ]);
+    return { risk, drill };
+  }
   async get(
     kind: unknown,
     start: unknown,
@@ -168,24 +226,14 @@ export class MonthlyOperationsAssessmentService {
       ...ASSESSMENT_SOURCES[key],
       ...(filter ? { filter } : {}),
     };
-    const prefix = [
-      'TODAY_OPERATIONS_KPI_FEISHU',
-      'FEISHU_RISK_INSPECTION',
-      'ALI_MONTHLY_REPORT_FEISHU',
-    ].find((p) => readEnv(p + '_APP_ID') && readEnv(p + '_APP_SECRET'));
-    const auth = prefix
-      ? {
-          appId: readEnv(prefix + '_APP_ID'),
-          appSecret: readEnv(prefix + '_APP_SECRET'),
-        }
-      : undefined;
+    const auth = assessmentAuth();
     const riskDeadline = Date.now() + 35000;
     const riskDetails =
       key === 'risk'
         ? Promise.allSettled([
             fetchBitableRecords(this.http, {
               ...OPEN_RISK_SOURCE,
-              appToken: 'IrIibPkUOa6udGsMhu2cbOqhnWg',
+              appToken: ASSESSMENT_APP_TOKEN,
               auth,
               strict: true,
               allowStale: !refresh,
@@ -194,7 +242,7 @@ export class MonthlyOperationsAssessmentService {
             }),
             fetchBitableRecords(this.http, {
               ...RISK_INSPECTION_SOURCE,
-              appToken: 'IrIibPkUOa6udGsMhu2cbOqhnWg',
+              appToken: ASSESSMENT_APP_TOKEN,
               auth,
               strict: true,
               allowStale: !refresh,
@@ -218,7 +266,7 @@ export class MonthlyOperationsAssessmentService {
       const records = await Promise.race([
         fetchBitableRecords(this.http, {
           ...source,
-          appToken: 'IrIibPkUOa6udGsMhu2cbOqhnWg',
+          appToken: ASSESSMENT_APP_TOKEN,
           auth,
           strict: true,
           allowStale: !refresh,

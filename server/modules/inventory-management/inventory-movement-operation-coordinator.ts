@@ -2,6 +2,10 @@ import { BadRequestException, Injectable } from '@nestjs/common';
 
 const CONTROL_CHARACTER_PATTERN = /[\u0000-\u001f\u007f]/u;
 
+export function inventoryStockResource(building: string, sku: string): string {
+  return `stock:${building}|${sku.trim().toUpperCase()}`;
+}
+
 @Injectable()
 export class InventoryMovementOperationCoordinator {
   private readonly tailsByResource = new Map<string, Promise<void>>();

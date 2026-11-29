@@ -7,6 +7,8 @@ import type {
   StocktakeGenerationRequest,
   StocktakeLine,
   StocktakeLineRequest,
+  StocktakePhoto,
+  StocktakePhotoSource,
   StocktakeOverview,
   StocktakeSheet,
   StocktakeWriteRequest,
@@ -17,6 +19,37 @@ import type {
   StocktakeBulkTask,
 } from '@shared/inventory-stocktake.interface';
 const base = '/api/inventory-management/stocktake';
+export interface StocktakePhotoTarget {
+  month: string;
+  building: string;
+  recordId: string;
+}
+
+export function stocktakePhotoUrl(target: StocktakePhotoTarget, id: string, variant: 'thumbnail' | 'original') {
+  const prefix = (process.env.CLIENT_BASE_PATH || '').trim().replace(/^\/+|\/+$/g, '');
+  const query = new URLSearchParams({ ...target, id, variant });
+  return `${prefix ? '/' + prefix : ''}${base}/photo?${query}`;
+}
+
+export async function uploadStocktakePhoto(
+  target: StocktakePhotoTarget,
+  file: File,
+  source: StocktakePhotoSource,
+  clientMutationId: string,
+  signal?: AbortSignal,
+): Promise<StocktakePhoto> {
+  const form = new FormData();
+  for (const [name, value] of Object.entries({ ...target, source, clientMutationId })) form.append(name, value);
+  form.append('file', file);
+  const { data: response } = await axiosForBackend({
+    url: `${base}/photo`, method: 'POST', data: form, timeout: 90_000, signal,
+  });
+  if (typeof response?.id !== 'string' || !response.id || response.source !== source ||
+      typeof response.uploadedAt !== 'string' || !Number.isFinite(Date.parse(response.uploadedAt)) ||
+      typeof response.uploadedBy !== 'string' || !response.uploadedBy)
+    throw new Error('未取得照片保存回执，可使用原请求重试');
+  return response;
+}
 async function read<T>(path: string, params: unknown): Promise<T> {
   const response = await axiosForBackend({
     url: `${base}/${path}`,

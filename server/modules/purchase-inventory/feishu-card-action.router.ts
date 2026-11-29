@@ -24,17 +24,18 @@ import { PurchaseManagerApprovalService } from './purchase-manager-approval.serv
 import { readPurchaseManagerApprover, readPurchaseManagerApprovers } from './purchase-manager-approval.config';
 import {
   parsePurchaseLongConnectionCardAction,
+  PURCHASE_ORDER_ACCEPTANCE_PENDING,
   type PurchaseCardCallbackConfig,
   type PurchaseCardCallbackResult,
 } from './purchase-workflow-callback';
-import { PurchaseWorkflowService } from './purchase-workflow.service';
+import { PurchaseApprovalSourcePendingError, PurchaseWorkflowService } from './purchase-workflow.service';
 import { PurchaseWorkflowStore } from './purchase-workflow.store';
 import { parseTodayOperationsAnomalyCardAction } from '../bitable-sync/today-operations-anomaly.callback';
 import { TodayOperationsAnomalyService } from '../bitable-sync/today-operations-anomaly.service';
 import { TodayOperationsFollowUpCardService } from '../bitable-sync/today-operations-follow-up-card.service';
 import { InventoryOutboundApprovalService } from '../inventory-outbound-approval/inventory-outbound-approval.service';
 import { ThresholdAdjustmentService } from '../threshold-management/threshold-adjustment.service';
-import { FeishuCardActionExecution, FeishuCardActionDeadlineError, CARD_ACTION_PROCESSING_RESPONSE } from '../../common/feishu-card-action-execution';
+import { FeishuCardActionExecution, FeishuCardActionDeadlineError, CARD_ACTION_PROCESSING_RESPONSE, deferFeishuCardWork } from '../../common/feishu-card-action-execution';
 import { cardActionDiagnosticName } from '../../common/feishu-card-action-diagnostics';
 import { FeishuCardCallbackFeedbackService } from '../../common/feishu-card-callback-feedback.service';
 import { PurchaseLifecycleReceiptImageRuntime } from './purchase-lifecycle-receipt-image-runtime';
@@ -107,32 +108,43 @@ export class FeishuCardActionRouter {
       return { toast: { type: 'error', content: '系统更新中，本次操作未受理，请稍后重试' } };
     }
     try {
-      if (isReadonlyCopyCallback(payload)) {
-        return { toast: { type: 'error', content: '此卡片为只读同步副本，请在原卡片办理' } };
-      }
-      const kind = classifyCardAction(payload);
-      const phases = { guardMs: Math.round(performance.now() - receivedAt), businessMs: null as number | null, mirrorMs: null as number | null };
+      let kind: CardActionKind | undefined;
+      const phases = { guardMs: null as number | null, businessMs: null as number | null, toast: null as FeishuCardActionResponse['toast']['type'] | null };
       return await this.execution.run(requireObject(payload), async () => {
+        const copyLookup = isReadonlyCopyCallback(payload);
+        const readonlyCopy = typeof copyLookup === 'boolean' ? copyLookup : await copyLookup;
+        phases.guardMs = Math.round(performance.now() - receivedAt);
+        if (readonlyCopy) {
+          phases.toast = 'error';
+          return { toast: { type: 'error', content: '此卡片为只读同步副本，请在原卡片办理' } };
+        }
+        kind = classifyCardAction(payload);
         const businessAt = performance.now();
         const result = await this.dispatch(payload, kind).finally(() => { phases.businessMs = Math.round(performance.now() - businessAt); });
+        phases.toast = result.toast.type;
         const source = kind === 'inventory_outbound' || kind === 'threshold_adjustment' ? 'inventory-outbound'
           : kind === 'today_operations_followup' || kind === 'today_operations_anomaly' ? 'today-operations' : kind;
-        const mirrorAt = performance.now();
-        await observeCardCallbackResult(source, payload, result);
-        phases.mirrorMs = Math.round(performance.now() - mirrorAt);
+        void observeCardCallbackResult(source, payload, result);
         return result;
       }, {
-        onLateFailure: error => this.callbackFeedback?.enqueueLateFailure(payload, kind, error),
-        onLateResult: result => result.toast.type === 'error'
+        receivedAt,
+        onLateFailure: error => kind ? this.callbackFeedback?.enqueueLateFailure(payload, kind, error) : undefined,
+        onLateResult: result => kind && result.toast.type === 'error'
           ? this.callbackFeedback?.enqueueLateFailure(payload, kind, new Error('CARD_CALLBACK_LATE_ERROR')) : undefined,
         onTiming: timing => {
-          if (timing.elapsedMs >= 500 || timing.outcome !== 'completed') {
-            this.logger.warn(`卡片回调耗时 ${JSON.stringify({ transport: 'ws', workflow: kind, action: cardActionDiagnosticName(payload), ...phases, ...timing, totalMs: Math.round(performance.now() - receivedAt) })}`);
-          }
+          const totalMs = Math.round(performance.now() - receivedAt);
+          const message = `卡片回调耗时 ${JSON.stringify({ transport: 'ws', workflow: kind ?? 'unclassified', action: cardActionDiagnosticName(payload), ...phases, ...timing, totalMs })}`;
+          setImmediate(() => {
+            if (totalMs >= 500 || timing.outcome !== 'completed') this.logger.warn(message);
+            else this.logger.log(message);
+          });
         },
       });
     } catch (error) {
       this.logger.warn(`Feishu card action rejected: ${safeErrorMessage(error)}`);
+      if (error instanceof FeishuCardActionDeadlineError && cardActionDiagnosticName(payload) === 'purchase_batch_order_submit') {
+        return PURCHASE_ORDER_ACCEPTANCE_PENDING;
+      }
       return cardActionErrorResponse(error);
     }
   }
@@ -215,8 +227,9 @@ export class FeishuCardActionRouter {
       return { toast: { type: 'info', content: '未选择调整人员，未提交变更' } };
     }
     if (result.kind === 'adjustment_view') {
-      const card = await (this.leaveWorkflowService.renderSubstituteAdjustmentCardView(result));
-      void this.leaveWorkflowService.patchSubstituteAdjustmentCardView(result, card).catch((error) => this.logger.error(`替班调整视图更新失败，可从原卡片重试：${safeErrorMessage(error)}`));
+      const update = await this.leaveWorkflowService.prepareSubstituteAdjustmentNavigation(result);
+      deferFeishuCardWork(update,
+        error => this.logger.error(`替班调整视图更新失败，可从原卡片重试：${safeErrorMessage(error)}`));
       return { toast: { type: 'info', content: '正在更新替班安排' } };
     }
     if (result.kind === 'view') {
@@ -225,18 +238,20 @@ export class FeishuCardActionRouter {
         messageId: result.messageId, view: result.view,
         ...(result.shiftSelections ? { shiftSelections: result.shiftSelections } : {}),
         ...(result.substituteRequired !== undefined ? { substituteRequired: result.substituteRequired } : {}),
+        pageState: result.pageState,
+        pageViewKey: result.pageViewKey,
+        pageCommand: result.pageCommand,
+        pageCandidate: result.pageCandidate,
       };
-      const card = await (this.leaveWorkflowService.renderApprovalCardView(viewInput));
-      if (result.view === 'substitute_review') {
-        try {
-          await this.leaveWorkflowService.patchApprovalCardView(viewInput, card);
-        } catch (error) {
-          this.logger.error(`请休假替班核对视图更新失败：${safeErrorMessage(error)}`);
-          return { toast: { type: 'error', content: '核对卡片更新失败，请重试核对' } };
-        }
-        return { toast: { type: 'info', content: '核对卡片已更新，请查看当前状态' } };
+      if (result.view === 'substitute_review' || result.view === 'substitute_page') {
+        const update = await this.leaveWorkflowService.prepareApprovalCardNavigation(viewInput);
+        deferFeishuCardWork(update,
+          error => this.logger.error(`请休假替班核对视图更新失败，可从原卡片重试：${safeErrorMessage(error)}`));
+        return { toast: { type: 'info', content: result.view === 'substitute_page' ? '正在更新替班安排' : '正在打开核对页，请稍后查看卡片' } };
       }
-      void this.leaveWorkflowService.patchApprovalCardView(viewInput, card).catch((error) => this.logger.error(`请休假审批视图更新失败，可从原卡片重试：${safeErrorMessage(error)}`));
+      const card = await (this.leaveWorkflowService.renderApprovalCardView(viewInput));
+      deferFeishuCardWork(() => this.leaveWorkflowService.patchApprovalCardView(viewInput, card),
+        error => this.logger.error(`请休假审批视图更新失败，可从原卡片重试：${safeErrorMessage(error)}`));
       return {
         toast: {
           type: 'info',
@@ -258,40 +273,52 @@ export class FeishuCardActionRouter {
           expectedRevision: result.expectedRevision,
           actorOpenId: result.actorOpenId,
           messageId: result.messageId,
+          ...(result.pageViewKey ? { pageViewKey: result.pageViewKey } : {}),
           substitutePersonRecordId: result.substitutePersonRecordId,
           shiftSelections: result.shiftSelections,
+          ...(result.pagedSubstitution ? { pagedSubstitution: true as const } : {}),
         }));
+      if (!('card' in claim)) {
+        const content = claim.validationPending === 'own'
+          ? '已提交，正在核验替班调整，请稍后查看原卡片'
+          : '该替班调整正在核验，请稍后查看卡片';
+        return { toast: { type: 'info', content } };
+      }
       if (claim.claimed) {
-        void this.leaveWorkflowService.runPendingTasks().catch((error) => {
-          this.logger.error(
-            `请休假替班调整已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-          );
-        });
+        deferFeishuCardWork(() => this.leaveWorkflowService.runPendingTasks(),
+          error => this.logger.error(`请休假替班调整已受理，后台同步失败：${safeErrorMessage(error)}`));
       }
       return {
         ...(claim.claimed ? ACCEPTED_RESPONSE : REPLAY_RESPONSE),
         card: toFeishuRawCardUpdate(claim.card),
       };
     }
-    const claim = await (this.leaveWorkflowService.acceptApprovalAction({
-        eventId: result.eventId,
-        recordId: result.recordId,
-        stageKey: result.stageKey,
-        stageVersion: result.stageVersion,
-        action: result.action,
-        actorOpenId: result.actorOpenId,
-        messageId: result.messageId,
-        substituteRequired: result.substituteRequired,
-        substitutePersonRecordId: result.substitutePersonRecordId,
-        shiftSelections: result.shiftSelections,
-        rejectionReason: result.rejectionReason,
-      }));
+    const approval = {
+      eventId: result.eventId,
+      recordId: result.recordId,
+      stageKey: result.stageKey,
+      stageVersion: result.stageVersion,
+      action: result.action,
+      actorOpenId: result.actorOpenId,
+      messageId: result.messageId,
+      ...(result.pageViewKey ? { pageViewKey: result.pageViewKey } : {}),
+      substituteRequired: result.substituteRequired,
+      substitutePersonRecordId: result.substitutePersonRecordId,
+      shiftSelections: result.shiftSelections,
+      rejectionReason: result.rejectionReason,
+    };
+    const claim = result.action === 'approve'
+      ? await this.leaveWorkflowService.acceptApprovalAction(approval, { deferSubstituteValidation: true })
+      : await this.leaveWorkflowService.acceptApprovalAction(approval);
+    if (claim.validationPending === 'other') {
+      return { toast: { type: 'info', content: '本阶段正在核验，请稍后查看卡片' } };
+    }
+    if (claim.validationPending === 'own') {
+      return { toast: { type: 'info', content: '已提交，正在核验替班安排' }, card: toFeishuRawCardUpdate(claim.card) };
+    }
     if (claim.claimed) {
-      void this.leaveWorkflowService.runPendingTasks().catch((error) => {
-        this.logger.error(
-          `请休假审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-        );
-      });
+      deferFeishuCardWork(() => this.leaveWorkflowService.runPendingTasks(),
+        error => this.logger.error(`请休假审批已受理，后台同步失败：${safeErrorMessage(error)}`));
     }
     return {
       ...(claim.claimed ? ACCEPTED_RESPONSE : REPLAY_RESPONSE),
@@ -314,9 +341,8 @@ export class FeishuCardActionRouter {
         messageId: result.messageId,
       }));
     if (claim.claimed) {
-      void this.overtimeWorkflowService.runPendingTasks().catch((error) => {
-        this.logger.error(`加班审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`);
-      });
+      deferFeishuCardWork(() => this.overtimeWorkflowService.runPendingTasks(),
+        error => this.logger.error(`加班审批已受理，后台同步失败：${safeErrorMessage(error)}`));
     }
     return {
       ...(claim.claimed ? ACCEPTED_RESPONSE : REPLAY_RESPONSE),
@@ -332,11 +358,8 @@ export class FeishuCardActionRouter {
     }
     const result = await (this.inventoryOutboundApprovalService.handleCardAction(payload));
     if (result.claimed) {
-      void this.inventoryOutboundApprovalService.runPending().catch((error) => {
-        this.logger.error(
-          `出库审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-        );
-      });
+      deferFeishuCardWork(() => this.inventoryOutboundApprovalService.runPending(),
+        error => this.logger.error(`出库审批已受理，后台同步失败：${safeErrorMessage(error)}`));
     }
     return {
       ...(result.toast
@@ -381,9 +404,7 @@ export class FeishuCardActionRouter {
     if (result.kind === 'lifecycle_form_action') {
       if (!this.purchaseManagerApprovalService.isEnabled()) throw new ServiceUnavailableException('采购全流程表单暂不可用');
       const response = await this.purchaseManagerApprovalService.handleLifecycleForm(result);
-      if (response.claimed) void this.purchaseManagerApprovalService.runAcceptedTasks().catch(error => {
-        this.logger.error(`采购全流程操作已受理，后台处理失败：${safeErrorMessage(error)}`);
-      });
+      if (response.claimed) this.wakePurchaseWorker('采购全流程操作');
       return { toast: response.claimed ? { type: 'info', content: '操作已受理，正在后台同步' } : REPLAY_RESPONSE.toast,
         card: toFeishuRawCardUpdate(response.card) };
     }
@@ -414,13 +435,8 @@ export class FeishuCardActionRouter {
           messageId: result.messageId,
           view: result.view,
         }));
-      void this.todayOperationsAnomalyService
-        .patchCardView(result.messageId, card)
-        .catch((error) => {
-          this.logger.warn(
-            `今日航图异常卡片视图主动更新失败，已保留回调响应兜底：${safeErrorMessage(error)}`,
-          );
-        });
+      deferFeishuCardWork(() => this.todayOperationsAnomalyService.patchCardView(result.messageId, card),
+        error => this.logger.warn(`今日航图异常卡片视图主动更新失败：${safeErrorMessage(error)}`));
       return {
         toast: {
           type: 'info',
@@ -440,13 +456,8 @@ export class FeishuCardActionRouter {
         treatmentMeasure: result.treatmentMeasure,
       }));
     if (claim.claimed) {
-      void this.todayOperationsAnomalyService
-        .runPendingTasks()
-        .catch((error) => {
-          this.logger.error(
-            `今日航图异常状态已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-          );
-        });
+      deferFeishuCardWork(() => this.todayOperationsAnomalyService.runPendingTasks(),
+        error => this.logger.error(`今日航图异常状态已受理，后台同步失败：${safeErrorMessage(error)}`));
     }
     return {
       ...(claim.claimed
@@ -473,9 +484,7 @@ export class FeishuCardActionRouter {
       this.schedulePurchaseManagerViewPatch(result.messageId, result.operatorOpenId, false);
       return { toast: { type: 'info', content: '请填写驳回原因' } };
     }
-    void this.purchaseManagerApprovalService.runAcceptedTasks().catch((error) => {
-      this.logger.error(`采购审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`);
-    });
+    this.wakePurchaseWorker('采购审批');
     return { ...ACCEPTED_RESPONSE, card: toFeishuRawCardUpdate(card) };
   }
 
@@ -501,15 +510,14 @@ export class FeishuCardActionRouter {
       result.action === 'approve_item_building_self' ||
       result.action === 'submit_item_reject'
     ) {
-      void this.purchaseManagerApprovalService
-        .runAcceptedTasks()
-        .catch((error) => {
-          this.logger.error(
-            `采购批次审批已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-          );
-        });
+      this.wakePurchaseWorker('采购批次审批');
     }
     return { ...ACCEPTED_RESPONSE, card: toFeishuRawCardUpdate(card) };
+  }
+
+  private wakePurchaseWorker(operation: string): void {
+    deferFeishuCardWork(() => this.purchaseManagerApprovalService.runAcceptedTasks(),
+      error => this.logger.error(`${operation}已受理，后台同步失败：${safeErrorMessage(error)}`));
   }
 
   private schedulePurchaseManagerViewPatch(messageId: string, actorOpenId: string, batch: boolean): void {
@@ -540,18 +548,11 @@ export class FeishuCardActionRouter {
       return { toast:{type:outcome.status === 'failed' ? 'error' : 'info',content:outcome.status === 'ready' ? '请在当前私聊发送图片' : outcome.status === 'failed' ? '上传权限核验失败，请重试' : '正在核验上传权限'} };
     }
     if (result.lifecycle && (result.action === 'return_purchase_list' || result.action === 'return_receipt_list')) throw new ServiceUnavailableException('采购全流程返回操作暂不可用');
-    const response = await (this.purchaseManagerApprovalService.handlePurchaseBatchFulfillmentCardAction(
-        result,
-      ));
-    if (response.claimed) {
-      void this.purchaseManagerApprovalService
-        .runAcceptedTasks()
-        .catch((error) => {
-          this.logger.error(
-            `采购履约操作已受理，但立即同步失败，将由后台重试：${safeErrorMessage(error)}`,
-          );
-        });
-    }
+    const response = result.action === 'submit_order' && !result.lifecycle
+      ? await this.purchaseManagerApprovalService.handlePurchaseBatchFulfillmentCardAction(result, true)
+      : await this.purchaseManagerApprovalService.handlePurchaseBatchFulfillmentCardAction(result);
+    if ('orderReceipt' in response) return { toast: response.orderReceipt };
+    if (response.claimed) this.wakePurchaseWorker('采购履约操作');
     const isNavigation =
       result.action === 'open_order' ||
       result.action === 'return_purchase_list' ||
@@ -611,7 +612,7 @@ function classifyCardAction(payload: unknown): CardActionKind {
   if (action.value && typeof action.value === 'object' && !Array.isArray(action.value)) {
     const value = action.value as Record<string, unknown>;
     if (value.workflowType === 'profile_change') return 'profile_change';
-    if (value.workflowType === 'leave' && value.action === 'approve_reviewed_substitution') return 'leave';
+    if (value.workflowType === 'leave') return 'leave';
   }
   if (typeof action.name === 'string' && action.name.startsWith('today_followup_submit:')) return 'today_operations_followup';
   if (
@@ -732,6 +733,9 @@ function safeErrorMessage(error: unknown): string {
 function cardActionErrorResponse(error: unknown): FeishuCardActionResponse {
   if (error instanceof FeishuCardActionDeadlineError) {
     return CARD_ACTION_PROCESSING_RESPONSE;
+  }
+  if (error instanceof PurchaseApprovalSourcePendingError) {
+    return { toast: { type: 'warning', content: error.message } };
   }
   if (error instanceof HttpException) {
     const status = error.getStatus();

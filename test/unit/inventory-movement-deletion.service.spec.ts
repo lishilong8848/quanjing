@@ -49,6 +49,7 @@ const ENV_KEYS = [
   'FEISHU_WAREHOUSE_APP_TOKEN',
   'FEISHU_WAREHOUSE_INBOUND_TABLE_ID',
   'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID',
+  'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
   'FEISHU_PURCHASE_INVENTORY_APP_TOKEN',
   'FEISHU_PURCHASE_EXECUTION_TABLE_ID',
 ] as const;
@@ -73,6 +74,7 @@ describe('InventoryMovementDeletionService', () => {
     process.env.FEISHU_WAREHOUSE_APP_TOKEN = 'warehouse-app';
     process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = 'tbl-inbound';
     process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = 'tbl-outbound';
+    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = 'tbl-inventory';
     process.env.FEISHU_PURCHASE_INVENTORY_APP_TOKEN = 'purchase-app';
     process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID = 'tbl-execution';
     gateway = createGateway();
@@ -167,6 +169,26 @@ describe('InventoryMovementDeletionService', () => {
       '出库填写',
     );
     expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('authorizes native outbound deletion against its exact ledger ID and persists the recovery binding', async () => {
+    const outbound = outboundRecord('A楼', '已出库');
+    gateway.tryGetRecord
+      .mockResolvedValueOnce({ ...outbound, fields: { ...outbound.fields, 出库库存记录ID: 'rec-ledger-A' } })
+      .mockResolvedValueOnce({ record_id: 'rec-ledger-A', fields: { 楼栋: 'A楼', '所属专业/设备/所持人': '配电/设备' } });
+    const principal: AccessPrincipal = {
+      role: 'professional_admin', purchaseBuilding: null, specialties: ['电气'],
+      accountId: 'native-outbound-qa', authorizationVersion: 1,
+      personalRules: [{ id: 'native-outbound-delete', module: 'inventory', actions: ['read', 'delete'], buildings: ['A楼'], specialties: ['电气'], effect: 'allow' }],
+    };
+    const { service, ledger } = createService();
+    const accepted = await service.accept({
+      clientMutationId: 'movement-delete-native-01', movementType: 'outbound', recordId: outbound.record_id,
+    }, principal, PRINCIPAL_FINGERPRINT);
+    await waitFor(async () => (await ledger.findByTaskId(accepted.taskId))?.task.status === 'completed');
+    expect(gateway.tryGetRecord).toHaveBeenCalledWith('warehouse-app', 'tbl-inventory', 'rec-ledger-A', '库存台账');
+    expect((await ledger.findByTaskId(accepted.taskId))?.recovery?.movement.inventoryRecordId).toBe('rec-ledger-A');
+    expect(gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
   });
 
   it('allows an inventory administrator only for the server-read own building', async () => {

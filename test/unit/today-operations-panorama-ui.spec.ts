@@ -416,7 +416,7 @@ describe('today operations panorama UI', () => {
       /<KpiComparisonMarquee\s+id=\{comparisonId\}[\s\S]*?text=\{item\.comparison\}/,
     );
     expect(pageSource).toMatch(
-      /const card = onClick \? \(\s*<button[\s\S]*?aria-label=\{`[^`]*\$\{item\.title\}[^`]*`\}\s*aria-describedby=\{comparisonId\}/,
+      /const card = onClick \? \(\s*<button[\s\S]*?aria-label=\{cardLabel\}\s*aria-describedby=\{comparisonId\}/,
     );
     expect(pageSource).not.toMatch(/aria-label=\{`[^`]*\$\{item\.comparison\}/);
   });
@@ -605,7 +605,7 @@ describe('today operations panorama UI', () => {
       "url: '/api/bitable/campus-operations-dashboard'",
     );
     expect(pageSource).toMatch(
-      /data-screenshot-ready=\{\s*operationsReady && overviewReady && sealingReady && alarmReady\s*\?\s*'true'\s*:\s*'false'\s*\}/,
+      /data-screenshot-ready=\{\s*operationsReady && overviewReady && sealingReady && alarmReady && chartsReady\s*\?\s*'true'\s*:\s*'false'\s*\}/,
     );
   });
 

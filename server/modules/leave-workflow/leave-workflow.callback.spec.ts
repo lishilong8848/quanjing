@@ -1,4 +1,5 @@
 import { parseLeaveLongConnectionCardAction } from './leave-workflow.callback';
+import { encodeLeaveSubstitutePageDraft } from './leave-substitute-page-payload';
 
 describe('parseLeaveLongConnectionCardAction', () => {
   it('parses only the explicit leave workflow callback payload', () => {
@@ -459,5 +460,129 @@ describe('parseLeaveLongConnectionCardAction', () => {
       expectedRevision: 2,
       substitutePersonRecordId: 'rec_substitute_new',
     });
+  });
+});
+
+describe('paged substitution card callbacks', () => {
+  const shiftKey = '2026-11-29T20:00__2026-11-30T08:00';
+  const selection = { shiftKey, substitutePersonRecordId: 'rec_substitute' };
+  const sign = 'a'.repeat(64);
+  const completed = { ...selection, backfillPersonRecordId: 'rec_backfill', originalPostSignature: sign };
+  const pageState = { step: 'substitute', shiftIndex: 0, candidatePage: 1, draft: [selection] };
+
+  function parse(value: Record<string, unknown> = {}, formValue?: unknown) {
+    return parseLeaveLongConnectionCardAction({
+      event_type: 'card.action.trigger',
+      operator: { open_id: 'ou_supervisor' },
+      context: { open_message_id: 'om_leave_page' },
+      action: {
+        tag: 'button',
+        name: 'leave_page_choose',
+        form_value: formValue,
+        value: {
+          version: 1,
+          workflowType: 'leave',
+          action: 'substitute_page',
+          recordId: 'rec_leave',
+          applicationKey: 'leave:rec_leave',
+          stageKey: 'supervisor',
+          stageVersion: 2,
+          pageState,
+          ...value,
+        },
+      },
+    });
+  }
+
+  it('keeps a prior shift selection during navigation and preserves stage and message identity', () => {
+    expect(parse()).toMatchObject({
+      kind: 'view', view: 'substitute_page', pageState,
+      recordId: 'rec_leave', stageKey: 'supervisor', stageVersion: 2,
+      actorOpenId: 'ou_supervisor', messageId: 'om_leave_page',
+    });
+  });
+
+  it('reads the selected candidate from the Feishu form submit as navigation only', () => {
+    expect(parse({ command: 'choose_substitute' }, { leave_page_candidate: 'rec_other_substitute' })).toMatchObject({
+      kind: 'view', view: 'substitute_page', pageCommand: 'choose_substitute', pageCandidate: 'rec_other_substitute', pageState,
+    });
+    const backfillPage = { ...pageState, step: 'backfill', draft: [{ ...selection, originalPostSignature: sign }] };
+    expect(parse({ pageState: backfillPage, expectedRevision: 0, command: 'choose_backfill' }, { leave_page_candidate: 'rec_backfill' })).toMatchObject({
+      kind: 'adjustment_view', view: 'substitute_page', expectedRevision: 0,
+      pageCommand: 'choose_backfill', pageCandidate: 'rec_backfill', pageState: backfillPage,
+    });
+  });
+
+  it('routes the summary confirmation through the existing approval and adjustment actions', () => {
+    const summary = { ...pageState, step: 'summary', draft: [completed] };
+    const finish = { action: 'finish_substitute_page', pageState: summary };
+    expect(parse(finish)).toMatchObject({ kind: 'approval', action: 'approve', substituteRequired: true, shiftSelections: [completed] });
+    expect(parse({ ...finish, expectedRevision: 3 })).toMatchObject({ kind: 'substitute_update', expectedRevision: 3, shiftSelections: [completed] });
+  });
+
+  it('preserves a valid page view key through navigation and final submission', () => {
+    const pageViewKey = `${'a'.repeat(21)}_`;
+    const finish = { action: 'finish_substitute_page', pageState: { ...pageState, step: 'summary', draft: [completed] }, pageViewKey };
+    expect(parse()).not.toHaveProperty('pageViewKey');
+    expect(parse({ pageViewKey })).toMatchObject({ kind: 'view', pageViewKey });
+    expect(parse({ pageViewKey, expectedRevision: 3 })).toMatchObject({ kind: 'adjustment_view', pageViewKey });
+    expect(parse(finish)).toMatchObject({ kind: 'approval', pageViewKey });
+    expect(parse({ ...finish, expectedRevision: 3 })).toMatchObject({ kind: 'substitute_update', pageViewKey });
+    expect(parse({ command: 'perform', pageViewKey }, { leave_page_candidate: 'page:substitute:0:2' })).toMatchObject({ kind: 'view', pageViewKey });
+    expect(() => parse({ pageViewKey: 'a'.repeat(21) })).toThrow('替班分页卡片视图无效');
+    expect(() => parse({ ...finish, pageViewKey: `${'a'.repeat(21)}=` })).toThrow('替班分页卡片视图无效');
+  });
+
+  it('restores the draft from the compact form and restricts a compact submit to the summary', () => {
+    const draft = encodeLeaveSubstitutePageDraft([completed]);
+    expect(parse({ command: 'perform', pageState: { ...pageState, draft } },
+      { leave_page_candidate: 'page:summary:0:1' })).toMatchObject({
+      kind: 'view', view: 'substitute_page', pageState: { step: 'summary', candidatePage: 1, draft: [completed] },
+    });
+    expect(parse({ command: 'perform', pageState: { ...pageState, draft } },
+      { leave_page_candidate: 'person:rec_alternate' })).toMatchObject({
+      kind: 'view', pageCommand: 'choose_substitute', pageCandidate: 'rec_alternate',
+    });
+    expect(() => parse({ command: 'perform', pageState: { ...pageState, draft } }, { leave_page_candidate: 'finish' })).toThrow();
+    expect(parse({ command: 'perform', pageState: { ...pageState, draft, step: 'summary' } },
+      { leave_page_candidate: 'finish' })).toMatchObject({ kind: 'approval', shiftSelections: [completed] });
+    expect(() => parse({ pageState: { ...pageState, draft: 'not_encoded_json' } })).toThrow('草稿无效');
+  });
+
+  it.each([
+    { applicationKey: 'leave:rec_other' },
+    { expectedRevision: -1 },
+    { pageState: { ...pageState, candidatePage: -1 } },
+    { pageState: { ...pageState, draft: [selection, selection] } },
+    { pageState: { ...pageState, draft: [{ ...selection, backfillPersonRecordId: 'rec_backfill' }] } },
+    { pageState: { ...pageState, draft: [{ ...completed, backfillPersonRecordId: completed.substitutePersonRecordId }] } },
+    { action: 'finish_substitute_page' },
+  ])('rejects malformed paging scope, state, or unfinished confirmation (%#)', (patch) => {
+    expect(() => parse(patch)).toThrow();
+  });
+
+  it('rejects tampered candidate inputs and oversized drafts', () => {
+    expect(() => parse({ command: 'choose_backfill' }, { leave_page_candidate: 'rec_backfill' })).toThrow();
+    expect(() => parse({ command: 'choose_substitute' }, { leave_page_candidate: 'rec_new', unknown: 'rec_other' })).toThrow();
+    expect(() => parse({}, { leave_page_candidate: 'rec_new' })).toThrow();
+    const oversized = encodeLeaveSubstitutePageDraft([{ ...selection, substitutePersonRecordId: 'x'.repeat(33 * 1024) }]);
+    expect(() => parse({ pageState: { ...pageState, draft: oversized } })).toThrow('草稿无效或过大');
+  });
+
+  it('roundtrips 65 legitimately selected shifts within the decoded byte limit', () => {
+    const draft = Array.from({ length: 65 }, (_, index) => ({
+      ...completed,
+      shiftKey: `${new Date(Date.UTC(2026, 10, 29, index)).toISOString().slice(0, 16)}__${new Date(Date.UTC(2026, 10, 29, index + 12)).toISOString().slice(0, 16)}`,
+      substitutePersonRecordId: 's'.repeat(100),
+      backfillPersonRecordId: 'b'.repeat(100),
+    }));
+    const wire = encodeLeaveSubstitutePageDraft(draft);
+    expect(parse({ pageState: { ...pageState, draft: wire } })).toMatchObject({
+      kind: 'view', pageState: { draft },
+    });
+    expect(parse({ action: 'finish_substitute_page', pageState: { ...pageState, step: 'summary', draft: wire } })).toMatchObject({
+      kind: 'approval', shiftSelections: draft,
+    });
+    expect(() => parse({ pageState: { ...pageState, draft: [...draft, completed] } })).toThrow('逐班次替班草稿无效');
   });
 });

@@ -1,0 +1,1105 @@
+import { HttpService } from '@nestjs/axios';
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Injectable,
+  Logger,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
+import { createHash } from 'node:crypto';
+import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { canPerformBusinessAction } from '../../../shared/business-permissions';
+import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS } from '../../../shared/inventory-borrow-return';
+import {
+  BORROW_FIELDS,
+  borrowStockFormula,
+  NATIVE_OUTBOUND_STOCK_FIELDS,
+  nativeOutboundStockFormula,
+} from '../../../shared/inventory-borrow-schema';
+import {
+  INVENTORY_MOVEMENT_ITEM_FIELDS,
+  INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
+} from '../../../shared/inventory-movement-metadata';
+import {
+  WAREHOUSE_BUILDINGS,
+  type InventoryBorrowMovementCreateRequest,
+  type InventoryMovementCreateResponse,
+  type WarehouseBuilding,
+} from '../../../shared/inventory-management.interface';
+import {
+  parseFeishuBitableLink,
+  readEnv,
+} from '../../common/config/external-services.config';
+import { AccessConfigurationService } from '../../common/access/access-configuration.service';
+import { assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
+import {
+  extractDisplayText,
+  extractNumberValue,
+  getRecordId,
+  resolveBitableAppToken,
+  type BitableRecordItem,
+} from '../../common/feishu/bitable-direct-read';
+import {
+  InventoryBorrowStore,
+  type BorrowPlan,
+  type BorrowStep,
+  type InventoryBorrowReceipt,
+} from './inventory-borrow.store';
+import { InventoryManagementService } from './inventory-management.service';
+import {
+  buildInventoryMovementMaterialFields,
+  INVENTORY_LEDGER_SPECIALTY_FIELD,
+  INVENTORY_LEDGER_ZONE_FIELD,
+} from './inventory-inbound-catalog.rules';
+import {
+  InventoryMovementOperationCoordinator,
+  inventoryStockResource,
+} from './inventory-movement-operation-coordinator';
+import {
+  buildMovementOptions,
+  validateMovementCreateRequest,
+} from './inventory-movement-command.rules';
+import {
+  InventoryWorkflowGateway,
+  InventoryWorkflowRecordDefinitelyNotWrittenError,
+  InventoryWorkflowRecordNotFoundError,
+  type InventoryWorkflowFieldSchema,
+} from './inventory-workflow.gateway';
+
+type Source = {
+  appToken: string;
+  catalog: string;
+  inventory: string;
+  borrow: string;
+};
+type Fields = Record<string, unknown>;
+type WritableBorrowStep = Exclude<BorrowStep, 'catalog'>;
+const tableNames = {
+  inventory: '库存台账',
+  borrow: '借调填写',
+  outbound: '出库填写',
+} as const;
+const text = (row: BitableRecordItem, name: string) =>
+  extractDisplayText(row.fields?.[name]).trim();
+const digest = (value: unknown) =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const reconciliation = () =>
+  new ServiceUnavailableException(
+    '借调结果待核对，请保留原申请，使用原请求重试',
+  );
+const id = (s: unknown) => (typeof s === 'string' ? s.trim() : '');
+const cleanFormula = (value: string) => value.replace(/\s+/g, '');
+const ledgerTextFields = ['名称', '规格型号、设备序列号', '品牌', '一级分类', '二级分类', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD];
+const ledgerNumberFields = ['最小库存量', '物品单价'];
+export const borrowLedgerSpecialty = (row: BitableRecordItem) => text(row, INVENTORY_LEDGER_SPECIALTY_FIELD) || recordProfessionalSpecialty(row);
+function ledgerLabel(row: BitableRecordItem, name: string): string {
+  function read(value: unknown): string {
+    if (value == null) return '';
+    if (typeof value === 'string') return value.trim() ? value : '';
+    if (Array.isArray(value) && value.length <= 1) return read(value[0]);
+    if (value && !Array.isArray(value) && typeof value === 'object') {
+      const cell = value as Record<string, unknown>;
+      const label = cell.name ?? cell.text ?? cell.label ?? cell.value ?? cell.select;
+      if (label !== undefined) return read(label);
+    }
+    throw new ConflictException(`库存台账字段“${name}”无法核对单一选项，请核对原记录`);
+  }
+  return read(row.fields?.[name]);
+}
+function legacyLinkIsBlank(value: unknown): boolean {
+  if (value == null || value === '') return true;
+  if (Array.isArray(value)) return value.every(legacyLinkIsBlank);
+  if (typeof value === 'object') {
+    const cell = value as Record<string, unknown>;
+    if (Array.isArray(cell.link_record_ids)) return !cell.link_record_ids.length;
+    if (Array.isArray(cell.value)) return legacyLinkIsBlank(cell.value);
+  }
+  return false;
+}
+function borrowDestinationFields(row: BitableRecordItem, building: WarehouseBuilding, sku: string) {
+  const fields: Record<string, string | number> = { 楼栋: building, 物品类别号: sku, 初始化库存数量: 0 };
+  for (const name of ledgerTextFields) {
+    const value = ledgerLabel(row, name);
+    if (value) fields[name] = value;
+  }
+  for (const name of ledgerNumberFields) {
+    const value = extractNumberValue(row.fields?.[name]);
+    if (value !== null) fields[name] = value;
+  }
+  return fields;
+}
+
+function borrowMovementItemFields(row: BitableRecordItem, sku: string, zoneFieldType: 3 | 4) {
+  return {
+    [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: sku,
+    ...buildInventoryMovementMaterialFields(row.fields, undefined, zoneFieldType),
+  };
+}
+const clientTokenRetryWindowMs = 23 * 60 * 60 * 1000;
+const notWritten = (message: string) =>
+  new ConflictException({ code: 'BORROW_NOT_WRITTEN', message });
+class BorrowConfigurationError extends ServiceUnavailableException {}
+function sourceFingerprint(s: Source, ledgerOnly: boolean) {
+  return digest(ledgerOnly ? { appToken: s.appToken, inventory: s.inventory, borrow: s.borrow } : s);
+}
+function resourceKeys(key: string, request: BorrowPlan['request']) {
+  return [
+    'borrow-id:' + key,
+    inventoryStockResource(request.building, request.sku),
+    inventoryStockResource(request.destinationBuilding, request.sku),
+  ];
+}
+
+function normalise(
+  input: InventoryBorrowMovementCreateRequest,
+): BorrowPlan['request'] {
+  if (
+    !input ||
+    input.type !== 'borrow' ||
+    !WAREHOUSE_BUILDINGS.includes(input.building) ||
+    !input.destinationBuilding ||
+    !WAREHOUSE_BUILDINGS.includes(input.destinationBuilding) ||
+    input.destinationBuilding === input.building
+  )
+    throw new BadRequestException('请选择不同的来源及去向楼栋');
+  const requiresReturn =
+    input.requiresReturn === undefined ? true : input.requiresReturn;
+  if (
+    typeof requiresReturn !== 'boolean' ||
+    !Number.isSafeInteger(input.quantity) ||
+    input.quantity <= 0 ||
+    !id(input.catalogRecordId) ||
+    !id(input.sku) ||
+    !id(input.applicantOpenId) ||
+    !id(input.operatorOpenId) ||
+    !id(input.reason) ||
+    id(input.sku).length > 120 ||
+    id(input.reason).length > 4000 ||
+    !id(input.occurredAt) ||
+    (requiresReturn && !id(input.expectedReturnAt))
+  )
+    throw new BadRequestException('请核对借调数量、物品、经办人和归还信息');
+  const payload = {
+    type: 'borrow' as const,
+    building: input.building,
+    destinationBuilding: input.destinationBuilding,
+    catalogRecordId: id(input.catalogRecordId),
+    sku: id(input.sku).toUpperCase(),
+    ...(id(input.inventoryRecordId)
+      ? { inventoryRecordId: id(input.inventoryRecordId) }
+      : {}),
+    quantity: input.quantity,
+    occurredAt: id(input.occurredAt),
+    reason: id(input.reason),
+    applicantOpenId: id(input.applicantOpenId),
+    operatorOpenId: id(input.operatorOpenId),
+    requiresReturn,
+    ...(requiresReturn ? { expectedReturnAt: id(input.expectedReturnAt) } : {}),
+  };
+  const clientMutationId =
+    input.clientMutationId === undefined
+      ? 'legacy-' + digest(payload)
+      : id(input.clientMutationId);
+  if (!/^[a-zA-Z0-9_-]{8,128}$/.test(clientMutationId))
+    throw new BadRequestException('借调申请标识无效');
+  return { ...payload, clientMutationId };
+}
+
+@Injectable()
+export class InventoryBorrowService {
+  private readonly logger = new Logger(InventoryBorrowService.name);
+  private recovery?: Promise<void>;
+  constructor(
+    private readonly http: HttpService,
+    private readonly gateway: InventoryWorkflowGateway,
+    private readonly store: InventoryBorrowStore,
+    private readonly coordinator: InventoryMovementOperationCoordinator,
+    private readonly management: InventoryManagementService,
+    @Optional() private readonly access?: AccessConfigurationService,
+  ) {}
+
+  async create(
+    input: InventoryBorrowMovementCreateRequest,
+    principal: AccessPrincipal,
+    actorFingerprint?: string,
+  ): Promise<InventoryMovementCreateResponse> {
+    const request = normalise(input);
+    const actor = principal.accountId || actorFingerprint;
+    if (!actor)
+      throw new ForbiddenException('无法核实借调操作人身份及权限，请重新登录');
+    const owner = digest([
+      actor,
+      principal.impersonation?.actorAccountId || '',
+    ]);
+    const key = digest(request.clientMutationId);
+    const fingerprint = digest(request);
+    return this.coordinator.run(resourceKeys(key, request), async () => {
+      let plan = await this.store.get(key);
+      if (plan && (plan.owner !== owner || plan.fingerprint !== fingerprint))
+        throw new ConflictException('原借调申请内容或账号不一致');
+      if (plan) this.authorize(principal, plan.request, plan.specialty);
+      if (plan?.completed) return response(plan.completed);
+      if (plan?.failed) throw notWritten(plan.failed);
+      if (!plan && (input.requiresReturn === undefined || input.clientMutationId === undefined)) {
+        throw notWritten('当前借调页面版本较旧。请先核对借调列表，再重新打开页面并选择是否需要归还');
+      }
+      let source: Source;
+      let candidate: BorrowPlan;
+      let nativeOutboundTable: string | undefined;
+      let zoneFieldType: 3 | 4;
+      try {
+        source = await this.borrowSource();
+        const schema = await this.verifySchema(source);
+        nativeOutboundTable = schema.nativeOutboundTable;
+        zoneFieldType = schema.zoneFieldType;
+        candidate =
+          plan ??
+          (await this.prepare(
+            source,
+            request,
+            principal,
+            owner,
+            key,
+            fingerprint,
+            schema.stock,
+            zoneFieldType,
+          ));
+      } catch (error) {
+        const status =
+          error instanceof HttpException
+            ? error.getStatus()
+            : (error as { response?: { status?: number } } | null)?.response
+                ?.status;
+        // Nothing in the preflight writes. The durable original request can still be outstanding.
+        if (
+          plan ||
+          status === 401 ||
+          status === 403 ||
+          (await this.store.get(key))
+        )
+          throw error;
+        if (error instanceof InventoryWorkflowRecordNotFoundError)
+          throw notWritten('借出物品或台账已移除，请重新选择物品');
+        if (
+          error instanceof BorrowConfigurationError ||
+          error instanceof BadRequestException ||
+          error instanceof ConflictException
+        )
+          throw notWritten(error.message);
+        throw notWritten('借调尚未受理，读取库存或多维表信息失败，请稍后重试');
+      }
+      if (!plan) {
+        try {
+          plan = await this.store.accept(candidate);
+        } catch (error) {
+          if (
+            error instanceof ConflictException &&
+            !(await this.store.get(key))
+          )
+            throw notWritten(error.message);
+          throw error;
+        }
+      }
+      return response(await this.execute(source, plan, nativeOutboundTable, zoneFieldType, principal));
+    });
+  }
+
+  recoverPending(): Promise<void> {
+    if (this.recovery) return this.recovery;
+    const run = this.recover().finally(() => {
+      this.recovery = undefined;
+    });
+    return (this.recovery = run);
+  }
+  private async recover() {
+    const due = (await this.store.pending())
+      .filter((p) => (p.nextAttemptAt || 0) <= Date.now())
+      .slice(0, 5);
+    if (!due.length) return;
+    const source = await this.borrowSource();
+    const { nativeOutboundTable, zoneFieldType } = await this.verifySchema(source);
+    for (const entry of due) {
+      try {
+        await this.coordinator.run(
+          resourceKeys(entry.key, entry.request),
+          async () => {
+            const plan = await this.store.get(entry.key);
+            if (
+              plan &&
+              !plan.completed &&
+              !plan.failed &&
+              (plan.nextAttemptAt || 0) <= Date.now()
+            )
+              await this.execute(source, plan, nativeOutboundTable, zoneFieldType);
+          },
+        );
+      } catch {
+        this.logger.warn('借调交接仍待核对，将按原申请重试');
+      }
+    }
+  }
+  private authorize(
+    principal: AccessPrincipal,
+    request: BorrowPlan['request'],
+    specialty: string,
+  ) {
+    if (
+      !canPerformBusinessAction(principal, {
+        module: 'inventory',
+        action: 'borrow',
+        building: request.building,
+        specialty,
+      })
+    )
+      throw new ForbiddenException('没有该楼栋及专业的借调权限');
+    assertProfessionalRecordScope(principal, specialty, request.destinationBuilding);
+  }
+  private authorizeWrite(plan: BorrowPlan, caller?: AccessPrincipal) {
+    const saved = plan.authorization;
+    // Legacy and impersonated sessions must be refreshed by their authenticated caller.
+    if (!caller && (!this.access || !saved?.accountId || saved.impersonation))
+      throw reconciliation();
+    let current = caller;
+    if (this.access && saved?.accountId)
+      current = this.access.impersonationTarget(saved.accountId);
+    else if (
+      this.access &&
+      saved &&
+      this.access.validateSession(
+        undefined,
+        saved.authorizationVersion,
+        saved.role,
+        saved.purchaseBuilding,
+        saved.specialties,
+        saved.buildings,
+      )
+    )
+      current = caller || saved;
+    else if (this.access) current = undefined;
+    const impersonation = caller?.impersonation || saved?.impersonation;
+    if (
+      impersonation &&
+      (!caller ||
+        impersonation.expiresAt <= Date.now() ||
+        (this.access &&
+          this.access.impersonationTarget(impersonation.actorAccountId)
+            ?.role !== 'admin'))
+    )
+      current = undefined;
+    if (!current || current.requiresPasswordChange)
+      throw new ForbiddenException('借调操作人权限已变化，请核对原申请');
+    this.authorize(current, plan.request, plan.specialty);
+  }
+  async borrowSource(): Promise<Source> {
+    const link = parseFeishuBitableLink(readEnv('FEISHU_WAREHOUSE_SOURCE_URL'));
+    const appToken = await resolveBitableAppToken(this.http, {
+      appToken: readEnv('FEISHU_WAREHOUSE_APP_TOKEN') || link.appToken,
+      wikiToken: link.wikiToken,
+      tableName: '库房管理',
+    });
+    const source = {
+      appToken,
+      catalog: readEnv('FEISHU_WAREHOUSE_CATALOG_TABLE_ID'),
+      inventory: readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID'),
+      borrow: readEnv('FEISHU_WAREHOUSE_BORROW_TABLE_ID'),
+    };
+    if (!appToken || !source.inventory || !source.borrow)
+      throw new BorrowConfigurationError('借调库存或借调表未配置');
+    return source;
+  }
+
+  async returnSource(plan: BorrowPlan): Promise<Source> {
+    const source = await this.borrowSource();
+    if (sourceFingerprint(source, !!plan.ledgerFields) !== plan.source) throw new ConflictException('借调表配置与原借调不一致，请核对');
+    return source;
+  }
+
+  // The final write removes both stock bindings from the original loan in one Bitable row update.
+  // Callers hold both warehouse/SKU locks until the formula results have been verified.
+  async verifyReturnStock(plan: BorrowPlan, phase: 'before' | 'after'): Promise<void> {
+    const source = await this.returnSource(plan);
+    const recordId = plan.completed?.recordId;
+    const ids = [plan.sourceInventoryId, plan.records.inventory];
+    if (!recordId || recordId !== plan.records.borrow || !ids[1] || ids[0] === ids[1]) throw reconciliation();
+    const ledgerIds = [plan.sourceInventoryId, ids[1]];
+    const { nativeOutboundTable } = await this.verifySchema(source);
+    const [rows, postings, outbounds] = await Promise.all([
+      this.gateway.getRecords(source.appToken, source.inventory, ledgerIds, tableNames.inventory),
+      this.postings(source, ledgerIds),
+      this.nativeOutboundDebits(source, nativeOutboundTable, ledgerIds),
+    ]);
+    const balances = ledgerIds.map((id, index) => {
+      const row = rows.find(item => getRecordId(item) === id);
+      const building = index === 0 ? plan.request.building : plan.request.destinationBuilding;
+      if (!row || text(row, '楼栋') !== building || text(row,'物品类别号').toUpperCase() !== plan.request.sku) throw reconciliation();
+      return this.balance(row, postings, outbounds);
+    });
+    const original = postings.filter(row => getRecordId(row) === recordId);
+    if (phase === 'after') {
+      if (original.length) throw reconciliation();
+      return;
+    }
+    if (original.length !== 1 || text(original[0], BORROW_FIELDS.sourceId) !== ledgerIds[0] ||
+        text(original[0], BORROW_FIELDS.destinationId) !== ledgerIds[1] ||
+        extractNumberValue(original[0].fields?.['借调数量']) !== plan.request.quantity) throw reconciliation();
+    if (await this.store.hasUnverifiedDebit(plan.request.destinationBuilding, plan.request.sku, plan.key))
+      throw new ConflictException('借入楼该物品有库存变动待核对，请稍后确认归还');
+    if (balances[1] < plan.request.quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
+  }
+  private async verifySchema(s: Source) {
+    const [stock, borrow] = await Promise.all([
+      this.gateway.getFieldSchemas(
+        s.appToken,
+        s.inventory,
+        tableNames.inventory,
+      ),
+      this.gateway.getFieldSchemas(s.appToken, s.borrow, tableNames.borrow),
+    ]);
+    const field = (
+      fields: InventoryWorkflowFieldSchema[],
+      name: string,
+      type: number,
+    ) => {
+      const f = fields.find((item) => item.fieldName === name);
+      if (!f?.fieldId || f.type !== type)
+        throw new BorrowConfigurationError('借调记账字段尚未正确配置：' + name);
+      return f;
+    };
+    for (const name of [
+      BORROW_FIELDS.destination,
+      BORROW_FIELDS.requiresReturn,
+      BORROW_FIELDS.mutation,
+      BORROW_FIELDS.fingerprint,
+      BORROW_RETURN_FIELDS.evidence,
+      BORROW_RETURN_FIELDS.stageLabel,
+    ])
+      field(borrow, name, 1);
+    field(borrow, BORROW_RETURN_FIELDS.returnedAt, 5);
+    field(borrow, BORROW_RETURN_FIELDS.confirmedAt, 5);
+    if (!field(borrow, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1).writable)
+      throw new BorrowConfigurationError('借调物品类别号尚未配置为可填写字段');
+    const zoneField = borrow.find(item => item.fieldName === INVENTORY_LEDGER_ZONE_FIELD);
+    if (!zoneField?.writable || (zoneField.type !== 3 && zoneField.type !== 4))
+      throw new BorrowConfigurationError('借调物品资料尚未配置为可填写字段：' + INVENTORY_LEDGER_ZONE_FIELD);
+    const zoneFieldType: 3 | 4 = zoneField.type;
+    for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
+      if (name === INVENTORY_LEDGER_ZONE_FIELD) continue;
+      if (!field(borrow, name, 3).writable)
+        throw new BorrowConfigurationError('借调物品资料尚未配置为可填写字段：' + name);
+    }
+    const ids = {
+      ledgerTable: s.inventory,
+      borrowTable: s.borrow,
+      ledgerKey: field(stock, BORROW_FIELDS.ledgerKey, 1).fieldId!,
+      initial: field(stock, '初始化库存数量', 2).fieldId!,
+      inboundTotal: field(stock, '当前累积入库数量', 19).fieldId!,
+      outboundTotal: field(stock, '当前累积出库数量', 19).fieldId!,
+      quantity: field(borrow, '借调数量', 2).fieldId!,
+      sourceId: field(borrow, BORROW_FIELDS.sourceId, 1).fieldId!,
+      destinationId: field(borrow, BORROW_FIELDS.destinationId, 1).fieldId!,
+    };
+    const actual = cleanFormula(field(stock, '剩余库存', 20).formulaExpression || '');
+    if (actual === cleanFormula(borrowStockFormula(ids))) return { stock, zoneFieldType, nativeOutboundTable: undefined };
+    const outboundTable = readEnv('FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID');
+    if (outboundTable && actual.includes(`bitable::$table[${outboundTable}].FILTER(`)) {
+      const outbound = await this.gateway.getFieldSchemas(s.appToken, outboundTable, tableNames.outbound);
+      const names = NATIVE_OUTBOUND_STOCK_FIELDS;
+      const formula = nativeOutboundStockFormula({ ...ids, outboundTable,
+        outboundLedgerId: field(outbound, names.ledgerRecordId, 1).fieldId!,
+        outboundLegacyLink: field(outbound, names.legacyLink, 18).fieldId!,
+        outboundQuantity: field(outbound, names.quantity, 2).fieldId!,
+        outboundProgramStatus: field(outbound, names.status, 1).fieldId!,
+      });
+      if (actual === cleanFormula(formula)) return { stock, zoneFieldType, nativeOutboundTable: outboundTable };
+    }
+    throw new BorrowConfigurationError('库存未启用借调收支公式，请先配置借调记账');
+  }
+
+  private search(s: Source, table: WritableBorrowStep, name: string, value: string) {
+    return this.gateway.searchRecords({
+      appToken: s.appToken,
+      tableId: s[table],
+      tableName: tableNames[table],
+      filter: {
+        conjunction: 'and',
+        conditions: [{ field_name: name, operator: 'is', value: [value] }],
+      },
+    });
+  }
+  private async matching(
+    s: Source,
+    sku: string,
+    building: string,
+  ) {
+    const rows = (await this.search(s, 'inventory', '物品类别号', sku)).filter(
+      (row) =>
+        text(row, '物品类别号').toUpperCase() === sku &&
+        text(row, '楼栋') === building,
+    );
+    if (rows.length > 1)
+      throw new ConflictException(
+        `${building}的${sku}存在重复库存台账，请先核对`,
+      );
+    return rows[0];
+  }
+  private async prepare(
+    s: Source,
+    request: BorrowPlan['request'],
+    principal: AccessPrincipal,
+    owner: string,
+    key: string,
+    fingerprint: string,
+    stockSchema: InventoryWorkflowFieldSchema[],
+    zoneFieldType: 3 | 4,
+  ): Promise<BorrowPlan> {
+    const [stock, destStock] = await Promise.all([
+      request.inventoryRecordId
+        ? this.gateway.getRecord(
+            s.appToken,
+            s.inventory,
+            request.inventoryRecordId,
+            tableNames.inventory,
+          )
+        : this.matching(s, request.sku, request.building),
+      this.matching(s, request.sku, request.destinationBuilding),
+    ]);
+    if (
+      !stock ||
+      !getRecordId(stock) ||
+      text(stock, '楼栋') !== request.building ||
+      text(stock, '物品类别号').toUpperCase() !== request.sku ||
+      (request.inventoryRecordId &&
+        getRecordId(stock) !== request.inventoryRecordId)
+    )
+      throw new ConflictException('借出库存台账已变化，请重新选择物品');
+    const specialty = borrowLedgerSpecialty(stock);
+    this.authorize(principal, request, specialty);
+    const option = buildMovementOptions({
+      catalog: [stock],
+      inventory: [stock],
+      type: 'borrow',
+      building: request.building,
+    })[0];
+    if (!option)
+      throw new ConflictException('借出物品或库存已变化，请重新选择物品');
+    validateMovementCreateRequest({ ...request, catalogRecordId: getRecordId(stock) }, option);
+    if (!ledgerLabel(stock, '名称')) throw new ConflictException('借出库存台账缺少品名，请先完善物品资料');
+    if (destStock) this.assertSameItem(stock, destStock);
+    const ledgerFields = borrowDestinationFields(stock, request.destinationBuilding, request.sku);
+    if (!destStock) {
+      for (const [name, value] of Object.entries(ledgerFields)) {
+        const type = typeof value === 'number' ? 2 : name === '物品类别号' ? 1 : 3;
+        if (!stockSchema.some(field => field.fieldName === name && field.type === type && field.writable))
+          throw new BorrowConfigurationError('目的库存台账字段尚未正确配置：' + name);
+      }
+    }
+    const {
+      accountId,
+      authorizationVersion,
+      role,
+      purchaseBuilding,
+      specialties,
+      buildings,
+      impersonation,
+    } = principal;
+    return {
+      key,
+      fingerprint,
+      owner,
+      source: sourceFingerprint(s, true),
+      request,
+      authorization: {
+        accountId,
+        authorizationVersion,
+        role,
+        purchaseBuilding,
+        specialties,
+        buildings,
+        impersonation,
+      },
+      sourceInventoryId: getRecordId(stock),
+      ledgerFields,
+      movementItemFields: borrowMovementItemFields(stock, request.sku, zoneFieldType),
+      unit: option.unit,
+      itemName: option.name,
+      specialty,
+      ...(s.catalog ? { legacySource: sourceFingerprint(s, false) } : {}),
+      createdDestinationInventory: !destStock,
+      records: {
+        ...(destStock ? { inventory: getRecordId(destStock) } : {}),
+      },
+    };
+  }
+  private assertSameItem(
+    source: BitableRecordItem,
+    destination: BitableRecordItem,
+  ) {
+    for (const field of ['名称', '规格型号、设备序列号', '计数单位']) {
+      if (ledgerLabel(source, field) !== ledgerLabel(destination, field))
+        throw new ConflictException(
+          '去向楼栋已有同编号但品名、规格或单位不同的物品，请核对',
+        );
+    }
+  }
+
+  private assertPreparedOrigin(plan: BorrowPlan, origin: BitableRecordItem) {
+    const { request } = plan;
+    const zoneFieldType = Array.isArray(plan.movementItemFields?.[INVENTORY_LEDGER_ZONE_FIELD]) ? 4 : 3;
+    if (!plan.ledgerFields || getRecordId(origin) !== plan.sourceInventoryId || text(origin, '楼栋') !== request.building ||
+      text(origin, '物品类别号').toUpperCase() !== request.sku || borrowLedgerSpecialty(origin) !== plan.specialty ||
+      digest(borrowDestinationFields(origin, request.destinationBuilding, request.sku)) !== digest(plan.ledgerFields) ||
+      (plan.movementItemFields && digest(borrowMovementItemFields(origin, request.sku, zoneFieldType)) !== digest(plan.movementItemFields)))
+      throw new ConflictException('借出库存台账资料已变化，请重新选择物品');
+  }
+
+  private async execute(
+    s: Source,
+    plan: BorrowPlan,
+    nativeOutboundTable: string | undefined,
+    zoneFieldType: 3 | 4,
+    caller?: AccessPrincipal,
+  ): Promise<InventoryBorrowReceipt> {
+    if (plan.source !== sourceFingerprint(s, !!plan.ledgerFields))
+      throw new ConflictException('借调多维表配置已变化，请核对原申请');
+    const savedZone = plan.movementItemFields?.[INVENTORY_LEDGER_ZONE_FIELD];
+    if (savedZone && Array.isArray(savedZone) !== (zoneFieldType === 4))
+      throw new BorrowConfigurationError('借调库内外字段类型已变化，请核对原申请');
+    const { request } = plan;
+    const marker = '借调:' + plan.key;
+    try {
+      const authorize = () => this.authorizeWrite(plan, caller);
+      let destId = plan.records.inventory;
+      // Pre-cutover requests may be reconciled from an existing posting, but
+      // incomplete legacy category writes cannot establish a new stock debit.
+      if (!plan.ledgerFields && !plan.records.borrow && plan.inDoubt !== 'borrow') throw reconciliation();
+      if (plan.ledgerFields && !plan.records.borrow && plan.inDoubt !== 'borrow') {
+        destId = await this.ensureRow(
+          s,
+          plan,
+          'inventory',
+          plan.ledgerFields,
+          marker,
+          async () => {
+            authorize();
+            const origin = await this.gateway.getRecord(s.appToken, s.inventory, plan.sourceInventoryId, tableNames.inventory);
+            this.assertPreparedOrigin(plan, origin);
+          },
+        );
+      }
+      if (!destId) throw reconciliation();
+      const destinationId = destId;
+      const fields = {
+        ...plan.movementItemFields,
+        [BORROW_RETURN_FIELDS.stageLabel]: BORROW_RETURN_STAGE_LABELS[request.requiresReturn ? 'awaiting-return' : 'not-required'],
+        物品申请人: [{ id: request.applicantOpenId }],
+        经办人: [{ id: request.operatorOpenId }],
+        借出楼栋: request.building,
+        借调数量: request.quantity,
+        借调原因: request.reason,
+        借调时间: Date.parse(request.occurredAt),
+        ...(request.requiresReturn
+          ? {
+              物品状态: '未归还',
+              预期归还时间: Date.parse(request.expectedReturnAt!),
+            }
+          : {}),
+        [BORROW_FIELDS.destination]: request.destinationBuilding,
+        [BORROW_FIELDS.requiresReturn]: request.requiresReturn ? '是' : '否',
+        [BORROW_FIELDS.sourceId]: plan.sourceInventoryId,
+        [BORROW_FIELDS.destinationId]: destinationId,
+      };
+      const recordId = await this.ensureRow(
+        s,
+        plan,
+        'borrow',
+        fields,
+        marker,
+        async () => {
+          authorize();
+          const originalFields = plan.ledgerFields;
+          if (!originalFields) throw reconciliation();
+          const [origin] = await Promise.all([
+            this.bindLedger(
+              s,
+              plan.sourceInventoryId,
+              request.building,
+              request.sku,
+              row => this.assertPreparedOrigin(plan, row),
+            ),
+            this.bindLedger(
+              s,
+              destinationId,
+              request.destinationBuilding,
+              request.sku,
+              row => this.assertSameItem({ fields: originalFields }, row),
+            ),
+          ]);
+          const [postings, outbounds] = await Promise.all([
+            this.postings(s, [plan.sourceInventoryId]),
+            this.nativeOutboundDebits(s, nativeOutboundTable, [plan.sourceInventoryId]),
+          ]);
+          if (await this.store.hasUnverifiedDebit(request.building, request.sku, plan.key))
+            throw new ConflictException('来源楼该物品有库存变动待核对，请稍后再借调');
+          if (this.balance(origin, postings, outbounds) < request.quantity)
+            throw new ConflictException(
+              '借出楼栋的可用库存已不足，请核对原借调',
+            );
+          authorize();
+        },
+      );
+      // The one movement is the debit and the credit. Verify both bindings and
+      // each formula's visible result before notifying the recipient.
+      const ledgerIds = [plan.sourceInventoryId, destinationId];
+      const [[out, incoming], postings, outbounds] = await Promise.all([
+        this.gateway.getRecords(
+          s.appToken,
+          s.inventory,
+          ledgerIds,
+          tableNames.inventory,
+        ),
+        this.postings(s, ledgerIds),
+        this.nativeOutboundDebits(s, nativeOutboundTable, ledgerIds),
+      ]);
+      if (
+        text(out, '楼栋') !== request.building ||
+        text(incoming, '楼栋') !== request.destinationBuilding ||
+        [out, incoming].some(
+          (row) => text(row, '物品类别号').toUpperCase() !== request.sku,
+        )
+      )
+        throw reconciliation();
+      this.balance(out, postings, outbounds, recordId, 'out');
+      this.balance(incoming, postings, outbounds, recordId, 'in');
+      const receipt: InventoryBorrowReceipt = {
+        clientMutationId: request.clientMutationId,
+        recordId,
+        building: request.building,
+        destinationBuilding: request.destinationBuilding,
+        sku: request.sku,
+        itemName: plan.itemName,
+        unit: plan.unit,
+        quantity: request.quantity,
+        requiresReturn: request.requiresReturn,
+        expectedReturnAt: request.expectedReturnAt || null,
+        completedAt: new Date().toISOString(),
+        createdDestinationInventory: plan.createdDestinationInventory,
+      };
+      // The borrow row also changes computed fields on both ledger rows.
+      for (const table of [s.inventory, s.borrow])
+        this.gateway.invalidateRecordsCache(s.appToken, table);
+      this.management.invalidateCache();
+      await this.store.save(plan.key, (p) => {
+        p.completed = receipt;
+      });
+      return receipt;
+    } catch (error) {
+      // Only unlock an editable draft when we know no borrow creation is outstanding.
+      if (
+        !plan.records.borrow &&
+        !plan.inDoubt &&
+        (error instanceof ConflictException ||
+          error instanceof ForbiddenException ||
+          error instanceof InventoryWorkflowRecordNotFoundError ||
+          error instanceof InventoryWorkflowRecordDefinitelyNotWrittenError)
+      ) {
+        await this.store.save(plan.key, (p) => {
+          p.failed = error.message;
+        });
+        throw notWritten(error.message);
+      }
+      await this.store.save(plan.key, (p) => {
+        p.attempts = (p.attempts || 0) + 1;
+        p.nextAttemptAt =
+          Date.now() +
+          Math.min(30 * 60_000, 30_000 * 2 ** Math.min(6, p.attempts - 1));
+      });
+      throw reconciliation();
+    }
+  }
+
+  private async bindLedger(
+    s: Source,
+    recordId: string,
+    building: string,
+    sku: string,
+    verify?: (row: BitableRecordItem) => void,
+  ) {
+    const load = () =>
+      this.gateway.getRecord(
+        s.appToken,
+        s.inventory,
+        recordId,
+        tableNames.inventory,
+      );
+    let row = await load();
+    if (
+      getRecordId(row) !== recordId ||
+      text(row, '楼栋') !== building ||
+      text(row, '物品类别号').toUpperCase() !== sku
+    )
+      throw new ConflictException('库存记录归属已变化');
+    verify?.(row);
+    if (!text(row, BORROW_FIELDS.ledgerKey)) {
+      await this.gateway.updateRecord(
+        s.appToken,
+        s.inventory,
+        recordId,
+        { [BORROW_FIELDS.ledgerKey]: recordId },
+        tableNames.inventory,
+      );
+      row = await load();
+    }
+    if (text(row, BORROW_FIELDS.ledgerKey) !== recordId)
+      throw new ConflictException('库存记录借调标识不一致');
+    return row;
+  }
+  private postings(s: Source, ids: string[]) {
+    return this.gateway.searchRecords({
+      appToken: s.appToken,
+      tableId: s.borrow,
+      tableName: tableNames.borrow,
+      filter: {
+        conjunction: 'or',
+        conditions: ids.flatMap((key) =>
+          [BORROW_FIELDS.sourceId, BORROW_FIELDS.destinationId].map((name) => ({
+            field_name: name,
+            operator: 'is' as const,
+            value: [key],
+          })),
+        ),
+      },
+    });
+  }
+  private async nativeOutboundDebits(s: Source, outboundTable: string | undefined, ids: string[]) {
+    const totals = new Map<string, number>();
+    if (!outboundTable) return totals;
+    const names = NATIVE_OUTBOUND_STOCK_FIELDS;
+    const rows = await this.gateway.searchRecords({
+      appToken: s.appToken, tableId: outboundTable, tableName: tableNames.outbound,
+      filter: { conjunction: 'or', conditions: ids.map(value => ({
+        field_name: names.ledgerRecordId, operator: 'is', value: [value],
+      })) },
+    });
+    for (const row of rows) {
+      const key = text(row, names.ledgerRecordId);
+      if (!ids.includes(key)) throw reconciliation();
+      if (text(row, names.status) !== names.confirmedStatus) continue;
+      if (!legacyLinkIsBlank(row.fields?.[names.legacyLink])) continue;
+      const quantity = extractNumberValue(row.fields?.[names.quantity]);
+      if (quantity === null || quantity <= 0 || !Number.isSafeInteger(quantity)) throw reconciliation();
+      totals.set(key, (totals.get(key) ?? 0) + quantity);
+    }
+    return totals;
+  }
+  private balance(
+    stock: BitableRecordItem,
+    postings: BitableRecordItem[],
+    nativeOutbounds: ReadonlyMap<string, number>,
+    expectedId?: string,
+    side?: 'out' | 'in',
+  ) {
+    const key = getRecordId(stock);
+    const debits = postings.filter(
+      (row) => text(row, BORROW_FIELDS.sourceId) === key,
+    );
+    const credits = postings.filter(
+      (row) => text(row, BORROW_FIELDS.destinationId) === key,
+    );
+    if (
+      expectedId &&
+      !(side === 'out' ? debits : credits).some(
+        (row) => getRecordId(row) === expectedId,
+      )
+    )
+      throw reconciliation();
+    const sum = (rows: BitableRecordItem[], field: string) =>
+      rows.reduce((n, row) => {
+        const qty = extractNumberValue(row.fields?.['借调数量']);
+        if (
+          text(row, field) !== key ||
+          qty === null ||
+          qty <= 0 ||
+          !Number.isSafeInteger(qty)
+        )
+          throw reconciliation();
+        return n + qty;
+      }, 0);
+    const base = (name: string) => {
+      if (!text(stock, name)) return 0;
+      const n = extractNumberValue(stock.fields?.[name]);
+      if (n === null) throw reconciliation();
+      return n;
+    };
+    const n =
+      base('当前累积入库数量') -
+      base('当前累积出库数量') +
+      base('初始化库存数量') +
+      sum(credits, BORROW_FIELDS.destinationId) -
+      sum(debits, BORROW_FIELDS.sourceId) -
+      (nativeOutbounds.get(key) ?? 0);
+    if (
+      text(stock, BORROW_FIELDS.ledgerKey) !== key ||
+      extractNumberValue(stock.fields?.['剩余库存']) !== n
+    )
+      throw reconciliation();
+    return n;
+  }
+  private async ensureRow(
+    s: Source,
+    plan: BorrowPlan,
+    step: WritableBorrowStep,
+    fields: Fields,
+    marker: string,
+    beforeDispatch: () => void | Promise<void>,
+  ): Promise<string> {
+    const markerField =
+      step === 'borrow' ? BORROW_FIELDS.mutation : '入库创建标识';
+    const fpField =
+      step === 'borrow' ? BORROW_FIELDS.fingerprint : '入库请求指纹';
+    let existing = plan.records[step];
+    if (existing && step !== 'borrow') {
+      const row = await this.gateway.getRecord(
+        s.appToken,
+        s[step],
+        existing,
+        tableNames[step],
+      );
+      if (
+        text(row, '楼栋') !== plan.request.destinationBuilding ||
+        text(row, '物品类别号').toUpperCase() !== plan.request.sku
+      )
+        throw reconciliation();
+      if (step === 'inventory' && plan.ledgerFields)
+        this.assertSameItem({ fields: plan.ledgerFields }, row);
+      return existing;
+    }
+    const found = (await this.search(s, step, markerField, marker)).filter(
+      (r) => text(r, markerField) === marker,
+    );
+    if (found.length > 1) throw reconciliation();
+    if (found.length) existing = getRecordId(found[0]);
+    if (!existing) {
+      const recovering = plan.inDoubt === step;
+      if (step !== 'borrow') {
+        const current = await this.matching(
+          s,
+          plan.request.sku,
+          plan.request.destinationBuilding,
+        );
+        if (current) {
+          if (recovering) throw reconciliation();
+          if (step === 'inventory' && plan.ledgerFields)
+            this.assertSameItem({ fields: plan.ledgerFields }, current);
+          const recordId = getRecordId(current);
+          await this.store.save(plan.key, (p) => {
+            p.records[step] = recordId;
+            if (step === 'inventory') p.createdDestinationInventory = false;
+          });
+          plan.records[step] = recordId;
+          if (step === 'inventory') plan.createdDestinationInventory = false;
+          return recordId;
+        }
+      }
+      if (
+        recovering &&
+        (!plan.inDoubtSince ||
+          Date.now() - plan.inDoubtSince >= clientTokenRetryWindowMs)
+      )
+        throw reconciliation();
+      await beforeDispatch();
+      if (!recovering) {
+        plan.inDoubt = step;
+        plan.inDoubtSince = Date.now();
+        await this.store.save(plan.key, (p) => {
+          p.inDoubt = step;
+          p.inDoubtSince = plan.inDoubtSince;
+        });
+      }
+      try {
+        existing = await this.gateway.createRecord(
+          s.appToken,
+          s[step],
+          { ...fields, [markerField]: marker, [fpField]: plan.fingerprint },
+          tableNames[step],
+          stepToken(plan.key, step),
+        );
+      } catch (e) {
+        if (
+          !recovering &&
+          e instanceof InventoryWorkflowRecordDefinitelyNotWrittenError
+        ) {
+          await this.store.save(plan.key, (p) => {
+            delete p.inDoubt;
+            delete p.inDoubtSince;
+          });
+          delete plan.inDoubt;
+          delete plan.inDoubtSince;
+        }
+        throw e;
+      }
+    }
+    const row = await this.gateway.getRecord(
+      s.appToken,
+      s[step],
+      existing,
+      tableNames[step],
+    );
+    if (
+      text(row, markerField) !== marker ||
+      text(row, fpField) !== plan.fingerprint
+    )
+      throw reconciliation();
+    if (step === 'inventory' && plan.ledgerFields &&
+      Object.entries(plan.ledgerFields).some(([name, value]) => typeof value === 'number'
+        ? extractNumberValue(row.fields?.[name]) !== value
+        : (name === '物品类别号' ? text : ledgerLabel)(row, name) !== value))
+      throw reconciliation();
+    if (
+      step === 'borrow' &&
+      (text(row, BORROW_FIELDS.sourceId) !== plan.sourceInventoryId ||
+        text(row, BORROW_FIELDS.destinationId) !==
+          fields[BORROW_FIELDS.destinationId] ||
+        text(row, BORROW_FIELDS.destination) !==
+          plan.request.destinationBuilding ||
+        text(row, '借出楼栋') !== plan.request.building ||
+        text(row, BORROW_FIELDS.requiresReturn) !==
+          (plan.request.requiresReturn ? '是' : '否') ||
+        (plan.request.requiresReturn &&
+          extractNumberValue(row.fields?.['预期归还时间']) !==
+            Date.parse(plan.request.expectedReturnAt!)) ||
+        extractNumberValue(row.fields?.['借调数量']) !== plan.request.quantity ||
+        Object.entries(plan.movementItemFields || {}).some(([name, value]) =>
+          (name === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD ? text : ledgerLabel)(row, name) !== (Array.isArray(value) ? value[0] : value)))
+    )
+      throw reconciliation();
+    await this.store.save(plan.key, (p) => {
+      p.records[step] = existing;
+      delete p.inDoubt;
+      delete p.inDoubtSince;
+    });
+    plan.records[step] = existing;
+    if (plan.inDoubt === step) {
+      delete plan.inDoubt;
+      delete plan.inDoubtSince;
+    }
+    return existing;
+  }
+}
+
+function stepToken(key: string, step: BorrowStep) {
+  const h = digest([key, step]);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+function response(
+  receipt: InventoryBorrowReceipt,
+): InventoryMovementCreateResponse {
+  return {
+    success: true,
+    type: 'borrow',
+    recordId: receipt.recordId,
+    message: '借调成功，两栋库存已更新',
+  };
+}

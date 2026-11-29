@@ -1,6 +1,6 @@
 const ACTIONS = new Set([
   'approve', 'reject', 'complete', 'return', 'open_reject', 'submit_reject',
-  'approve_reviewed_substitution',
+  'approve_reviewed_substitution', 'substitute_page', 'finish_substitute_page',
   'open_order', 'submit_order', 'open_receipt', 'submit_receipt',
   'return_purchase_list', 'return_receipt_list', 'prepare_receipt_photo', 'prepare_invoice',
   'choose_comprehensive', 'choose_building_self', 'approve_pending_comprehensive',
@@ -8,8 +8,8 @@ const ACTIONS = new Set([
   'acknowledged', 'resolved', 'edit', 'list', 'summary', 'submit',
 ]);
 const FORMS = new Set([
-  'leave_approve_submit', 'leave_reject_submit', 'leave_substitute_review_submit',
-  'leave_substitute_review_update_submit', 'leave_substitute_update_submit',
+  'leave_approve_submit', 'leave_reject_submit', 'leave_substitute_decision_submit', 'leave_substitute_review_submit',
+  'leave_substitute_review_update_submit', 'leave_substitute_update_submit', 'leave_page_choose',
   'purchase_batch_order_submit', 'purchase_batch_receipt_submit',
   'today_operations_resolve_submit', 'today_operations_follow_up_submit',
   'follow_up_submit', 'follow_up_edit', 'follow_up_list',
@@ -23,6 +23,7 @@ export function cardActionDiagnosticName(payload: unknown): string {
   if (typeof event.action === 'string') return ACTIONS.has(event.action) ? event.action : 'unknown';
   if (!event.action || typeof event.action !== 'object') return 'unknown';
   const action = event.action as Record<string, unknown>;
+  if (typeof action.name === 'string' && /^o:(?:p|z):/.test(action.name)) return 'purchase_batch_order_submit';
   const name = typeof action.name === 'string' ? action.name.split(':')[0] : '';
   if (FORMS.has(name)) return name;
   const value = action.value && typeof action.value === 'object' ? action.value as Record<string, unknown> : {};

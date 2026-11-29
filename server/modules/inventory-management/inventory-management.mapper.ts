@@ -23,6 +23,10 @@ import type {
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
+import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
+import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
+import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
 import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
 import { describeInventoryLedgerImages, INVENTORY_PHOTO_FIELD } from './inventory-inbound-photo.service';
 import {
@@ -35,6 +39,42 @@ import {
 } from '../../common/feishu/bitable-direct-read';
 
 type RecordFields = Record<string, unknown>;
+
+export function readBorrowRecordTerms(fields: RecordFields) {
+  const destinations = [BORROW_FIELDS.destination, '借入楼栋']
+    .map(name => extractDisplayText(fields[name]).trim()).filter(Boolean);
+  const knownDestination = WAREHOUSE_BUILDINGS.find(b => b === destinations[0]);
+  const destinationBuilding: InventoryMovementItem['destinationBuilding'] = destinations.length === 0 ? '' :
+    knownDestination && destinations.every(value => value === knownDestination) ? knownDestination : '未配置';
+
+  const flag = extractDisplayText(fields[BORROW_FIELDS.requiresReturn]).trim().toLowerCase();
+  const recordedStatus = extractDisplayText(fields['物品状态']).trim();
+  // Historical rows have no return flag. Their recorded status and date remain authoritative.
+  const exempt = recordedStatus === '无需归还' || ['否', '无需归还', 'false', '0'].includes(flag);
+  const requiresReturn = exempt ? false : ['', '是', '需要归还', 'true', '1'].includes(flag) ? true : undefined;
+  const returnedAt = parseDeterministicDateTime(fields[BORROW_RETURN_FIELDS.returnedAt]);
+  const confirmedAt = parseDeterministicDateTime(fields[BORROW_RETURN_FIELDS.confirmedAt]);
+  const raw = fields[BORROW_RETURN_FIELDS.evidence];
+  const evidence = parseBorrowReturnEvidence(raw);
+  const programLoan = Boolean(extractDisplayText(fields[BORROW_FIELDS.mutation]).trim());
+  let status = exempt ? '无需归还' : recordedStatus || '状态未填写';
+  if (hasBorrowReturnEvidence(raw)) {
+    status = '归还待核对';
+    if (evidence && programLoan && !exempt && extractDisplayText(fields[BORROW_RETURN_FIELDS.stageLabel]).trim() === BORROW_RETURN_STAGE_LABELS[evidence.stage]) {
+      if (evidence.stage === 'completed' && returnedAt && confirmedAt && recordedStatus === '已归还') status = '已归还';
+      if (evidence.stage === 'awaiting-receipt' && returnedAt && !confirmedAt && recordedStatus === '未归还') status = '待借出方确认';
+      if (evidence.stage === 'awaiting-return' && !returnedAt && !confirmedAt && recordedStatus === '未归还') status = '未归还';
+    }
+  } else if (programLoan && (returnedAt || confirmedAt || recordedStatus === '已归还')) {
+    status = '归还待核对';
+  } else if (!exempt && returnedAt) {
+    status = '已归还';
+  }
+  const expectedReturnAt = requiresReturn ? parseDeterministicDateTime(fields['预期归还时间']) : null;
+  const outstanding = requiresReturn === true && ['借调中', '未归还', '待归还', '逾期未归还'].includes(status);
+  return { destinationBuilding, requiresReturn, status, expectedReturnAt, outstanding, revision: evidence?.revision };
+}
+
 type CatalogIndex = Map<string, RecordFields>;
 type InventoryLocationIndex = Map<string, string>;
 interface NormalizedOutboundState {
@@ -92,6 +132,8 @@ export interface InventoryManagementSnapshot {
 }
 
 const catalogIndexes = new WeakMap<BitableRecordItem[], CatalogIndex>();
+const ledgerMetadataIndexes = new WeakMap<BitableRecordItem[], CatalogIndex>();
+const noCatalogRecords: BitableRecordItem[] = [];
 // Bitable replaces record arrays when a new snapshot arrives. Keep projections
 // attached to those arrays, and apply each caller's current scope afterwards.
 const inventoryLocations = new WeakMap<BitableRecordItem[], { field: string; value: InventoryLocationIndex }>();
@@ -116,9 +158,10 @@ function locationIndex(records: BitableRecordItem[]): InventoryLocationIndex {
 
 export function scopedInventoryItem(
   record: BitableRecordItem,
-  catalog: BitableRecordItem[],
+  catalog = noCatalogRecords,
   principal: AccessPrincipal,
 ): InventoryManagementItem | undefined {
+  if (isInventoryLedgerPreparationPending(record)) return;
   const item = mapInventoryItem(record, 0, catalogIndex(catalog));
   if (!isProfessionalBusinessPrincipal(principal) && accessBuildings(principal) && !canAccessBuilding(principal, item.building)) return;
   return filterProfessionalRecords(principal, [item], (candidate) => candidate.specialty)[0];
@@ -126,7 +169,7 @@ export function scopedInventoryItem(
 
 export function projectInventoryItems(
   records: BitableRecordItem[],
-  catalogRecords: BitableRecordItem[],
+  catalogRecords = noCatalogRecords,
   principal?: AccessPrincipal,
 ): InventoryManagementItem[] {
   const catalog = catalogIndex(catalogRecords);
@@ -139,7 +182,8 @@ export function projectInventoryItems(
   let cached = byCatalog.get(catalog);
   if (cached?.field !== field) {
     const locationFields = getWarehouseInventoryLocationReadFieldNames();
-    cached = { field, value: records.map((record, index) => mapInventoryItem(record, index, catalog, locationFields)) };
+    cached = { field, value: records.flatMap((record, index) =>
+      isInventoryLedgerPreparationPending(record) ? [] : [mapInventoryItem(record, index, catalog, locationFields)]) };
     byCatalog.set(catalog, cached);
   }
   const scoped = filterProfessionalRecords(principal, cached.value, (item) => item.specialty);
@@ -173,9 +217,19 @@ export function projectInventoryMovementRows(
   now = new Date(),
 ): InventoryMovementItem[] {
   if (!records.length) return [];
-  const index = catalogIndex(catalog);
+  const nativeLedger = catalog.length === 0;
+  const index = nativeLedger ? ledgerMetadataIndex(inventory) : catalogIndex(catalog);
   const locations = locationIndex(inventory);
-  const rows = buildMovements(records, type, now, index, locations);
+  const rows = buildMovements(records, type, now, index, locations, nativeLedger);
+  if (type === 'borrow' && principal) {
+    const professional = isProfessionalBusinessPrincipal(principal);
+    if (professional || accessBuildings(principal)) {
+      return rows.filter(item => [item.building, item.destinationBuilding].some(b =>
+        b && b !== '未配置' && (professional
+          ? canManageProfessionalRecord(principal, item.specialty, b)
+          : canAccessBuilding(principal, b))));
+    }
+  }
   const scoped = filterProfessionalRecords(principal, rows, (item) => item.specialty, (item) =>
     item.destinationBuilding && item.destinationBuilding !== '未配置'
       ? [item.building, item.destinationBuilding]
@@ -191,7 +245,7 @@ export function buildInventoryManagementSnapshot(
   input: BuildInventorySnapshotInput,
 ): InventoryManagementSnapshot {
   const now = input.now ?? new Date();
-  const items = projectInventoryItems(input.inventory, input.catalog, input.principal);
+  const items = projectInventoryItems(input.inventory, input.catalog.length ? input.catalog : undefined, input.principal);
   const scopedPrincipal = isProfessionalBusinessPrincipal(input.principal);
   const scope = input.principal && !scopedPrincipal ? accessBuildings(input.principal) : null;
   const managers = buildManagerIndex(input.managers);
@@ -331,8 +385,10 @@ export function queryInventoryMovements(
   const pageSize = clampInteger(query.pageSize, 20, 1, 100);
 
   const filtered = (movements[query.type] || []).filter((item) => {
-    if (query.allowedBuildings && !query.allowedBuildings.includes(item.building as never)) return false;
-    if (building !== 'all' && item.building !== building) return false;
+    const involves = (candidate: string) => item.building === candidate ||
+      (item.type === 'borrow' && item.destinationBuilding === candidate);
+    if (query.allowedBuildings && !query.allowedBuildings.some(involves)) return false;
+    if (building !== 'all' && !involves(building)) return false;
     if (status !== 'all' && item.status !== status) return false;
     if (!search) return true;
     return [
@@ -395,7 +451,7 @@ function mapInventoryItem(
   const sku = text(fields, ['物品类别号']);
   const inventoryBuilding = building(fields, ['楼栋']);
   const catalogFields = findCatalogFields(catalog, sku, inventoryBuilding);
-  const specialty = recordProfessionalSpecialty({ record_id: '', fields: catalogFields }) || recordProfessionalSpecialty(record);
+  const specialty = readInventoryLedgerSpecialty(record) || recordProfessionalSpecialty({ record_id: '', fields: catalogFields });
   const quantity = number(fields, ['剩余库存']) ?? 0;
   const minimumQuantity =
     number(fields, ['最小库存量']) ??
@@ -406,7 +462,7 @@ function mapInventoryItem(
   const riskLabel = text(fields, ['是否达到最小库存']);
   const annualUsage = number(fields, ['年度使用频次']) ?? 0;
   const reportedValue = number(fields, ['现存物品价格']);
-  const unitPrice = number(catalogFields, ['物品单价']);
+  const unitPrice = number(fields, ['物品单价']) ?? number(catalogFields, ['物品单价']);
   const images = describeInventoryLedgerImages(getRecordId(record), fields[INVENTORY_PHOTO_FIELD]);
 
   return {
@@ -529,6 +585,34 @@ function buildCatalogIndex(records: BitableRecordItem[]): CatalogIndex {
   return result;
 }
 
+function ledgerMetadataIndex(records: BitableRecordItem[]): CatalogIndex {
+  const cached = ledgerMetadataIndexes.get(records);
+  if (cached) return cached;
+  const result: CatalogIndex = new Map();
+  const conflicting = new Set<string>();
+  for (const record of records) {
+    if (isInventoryLedgerPreparationPending(record)) continue;
+    const fields = fieldsOf(record);
+    const sku = text(fields, ['物品类别号']);
+    const stockBuilding = building(fields, ['楼栋']);
+    if (!sku || stockBuilding === '未配置') continue;
+    const id = getRecordId(record);
+    if (id) result.set(catalogRecordKey(id), fields);
+    const key = catalogKey(sku, stockBuilding);
+    if (conflicting.has(key)) continue;
+    const previous = result.get(key);
+    if (previous && ['名称', '规格型号、设备序列号', '计数单位', '一级分类', '二级分类', '所属专业/设备/所持人']
+      .some((name) => text(previous, [name]) !== text(fields, [name]))) {
+      result.delete(key);
+      conflicting.add(key);
+      continue;
+    }
+    result.set(key, fields);
+  }
+  ledgerMetadataIndexes.set(records, result);
+  return result;
+}
+
 function findCatalogFields(
   catalog: CatalogIndex,
   sku: string,
@@ -563,6 +647,7 @@ function buildInventoryLocationIndex(
   const result: InventoryLocationIndex = new Map();
   const locationFields = getWarehouseInventoryLocationReadFieldNames();
   for (const record of records) {
+    if (isInventoryLedgerPreparationPending(record)) continue;
     const fields = fieldsOf(record);
     const sku = text(fields, ['物品类别号']);
     const itemBuilding = building(fields, ['楼栋']);
@@ -592,6 +677,7 @@ function buildMovements(
   now: Date,
   catalog: CatalogIndex,
   locations: InventoryLocationIndex,
+  nativeLedger: boolean,
 ): InventoryOutboundMovementItem[];
 function buildMovements(
   records: BitableRecordItem[],
@@ -599,6 +685,7 @@ function buildMovements(
   now: Date,
   catalog: CatalogIndex,
   locations: InventoryLocationIndex,
+  nativeLedger: boolean,
 ): InventoryMovementItem[];
 function buildMovements(
   records: BitableRecordItem[],
@@ -606,34 +693,42 @@ function buildMovements(
   now: Date,
   catalog: CatalogIndex,
   locations: InventoryLocationIndex,
+  nativeLedger: boolean,
 ): InventoryMovementItem[] {
   return records
     .map((record, index) => {
       const fields = fieldsOf(record);
       const inbound = type === 'inbound';
       const outbound = type === 'outbound';
-      const rawSku = text(fields, ['物品类别号', '物品类别号（单选）']);
-      const usableSku = rawSku && !isOptionReference(rawSku) ? rawSku : '';
+      const rawSku = [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号', '物品类别号（单选）'].map((name) => text(fields, [name]))
+        .find((value) => value && !isOptionReference(value) && !/^rec[A-Za-z0-9_-]+$/.test(value));
+      const usableSku = rawSku || '';
       const linkedCatalogRecordId = extractLinkedRecordId(
         pickField(fields, ['物品类别号']),
       );
       const movementBuilding = building(fields, [
         inbound ? '楼栋' : outbound ? '楼栋' : '借出楼栋',
       ]);
-      const catalogFields = findCatalogFields(
-        catalog,
-        usableSku,
-        movementBuilding,
-        linkedCatalogRecordId,
-      );
+      const returnProof = type === 'borrow' ? parseBorrowReturnEvidence(fields[BORROW_RETURN_FIELDS.evidence]) : undefined;
+      const returnedLedgerId = returnProof?.stage === 'completed' && typeof returnProof.sourceInventoryId === 'string'
+        ? returnProof.sourceInventoryId : '';
+      const ledgerId = type === 'borrow' ? text(fields, ['借出库存记录ID']) || returnedLedgerId
+        : outbound ? text(fields, ['出库库存记录ID']) : '';
+      const ledgerFields = ledgerId ? catalog.get(catalogRecordKey(ledgerId)) : undefined;
+      const sameBuildingLedger = ledgerFields && building(ledgerFields, ['楼栋']) === movementBuilding
+        ? ledgerFields : undefined;
+      const catalogFields = nativeLedger
+        ? sameBuildingLedger || catalog.get(catalogKey(usableSku, movementBuilding)) || {}
+        : findCatalogFields(catalog, usableSku, movementBuilding, linkedCatalogRecordId);
       const sku =
         usableSku || text(catalogFields, ['物品类别号', '物品类别号（单选）']);
       const outboundState = outbound ? normalizeOutboundState(fields) : null;
+      const borrow = type === 'borrow' ? readBorrowRecordTerms(fields) : undefined;
       const status = inbound
         ? text(fields, ['是否添加']) || '已入库'
         : outboundState
           ? outboundState.status
-          : text(fields, ['物品状态']) || '状态未填写';
+          : borrow?.status || '状态未填写';
       const occurredAt = outboundState
         ? outboundState.programRecord
           ? outboundState.status !== '已出库'
@@ -641,15 +736,16 @@ function buildMovements(
             : dateTime(fields, ['出库时间'])
           : dateTime(fields, ['出库时间'])
         : dateTime(fields, [inbound ? '入库日期' : '借调时间']);
-      const expectedReturnAt =
-        type === 'borrow' ? dateTime(fields, ['预期归还时间']) : null;
+      const expectedReturnAt = borrow?.expectedReturnAt ?? null;
       const quantity = outboundState
         ? outboundState.programRecord && outboundState.status !== '已出库'
           ? (number(fields, ['程序出库申请数量']) ?? 0)
           : (number(fields, ['出库数量']) ?? 0)
         : (number(fields, [inbound ? '入库数量' : '借调数量']) ?? 0);
       const clientMutationId = outbound ? text(fields, ['出库创建标识']) : '';
-      const specialty = recordProfessionalSpecialty({ record_id: '', fields: catalogFields }) || recordProfessionalSpecialty(record);
+      const catalogRecord = { record_id: '', fields: catalogFields };
+      const specialty = (nativeLedger ? readInventoryLedgerSpecialty(record) || readInventoryLedgerSpecialty(catalogRecord) : recordProfessionalSpecialty(catalogRecord)) ||
+        recordProfessionalSpecialty(record);
 
       return {
         recordId: getRecordId(record) || `${type}:${index}`,
@@ -666,8 +762,10 @@ function buildMovements(
         quantity,
         unit: resolvedText(fields, ['计数单位'], catalogFields),
         building: movementBuilding,
-        destinationBuilding: '',
-        location: resolveMovementLocation(
+        destinationBuilding: borrow?.destinationBuilding ?? '',
+        ...(borrow ? { requiresReturn: borrow.requiresReturn } : {}),
+        location: (nativeLedger && sameBuildingLedger
+          ? text(sameBuildingLedger, getWarehouseInventoryLocationReadFieldNames()) : '') || resolveMovementLocation(
           fields,
           movementBuilding,
           sku,
@@ -694,8 +792,7 @@ function buildMovements(
         occurredAt,
         expectedReturnAt,
         overdue:
-          type === 'borrow' &&
-          status.includes('未归还') &&
+          Boolean(borrow?.outstanding) &&
           Boolean(expectedReturnAt) &&
           Date.parse(expectedReturnAt || '') < now.getTime(),
         ...(inbound
@@ -1009,7 +1106,7 @@ const SHANGHAI_LOCAL_DATE_TIME_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})(?::(\d{2})(\.\d{1,3})?)?$/;
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000;
 
-function parseDeterministicDateTime(value: unknown): string | null {
+export function parseDeterministicDateTime(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   if (Array.isArray(value)) {
     for (const item of value) {

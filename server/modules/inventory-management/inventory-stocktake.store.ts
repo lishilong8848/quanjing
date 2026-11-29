@@ -28,6 +28,7 @@ import type {
   StocktakeBulkTask,
 } from '../../../shared/inventory-stocktake.interface';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { STOCKTAKE_PHOTO_LIMIT, type StocktakePhoto } from '../../../shared/inventory-stocktake.interface';
 import {
   createProcessLockOwner,
   normalizeProcessLockOwner,
@@ -81,6 +82,17 @@ export interface StocktakeLedger {
   reminderBatches?: StocktakeReminderBatch[];
 }
 const MAX_BYTES = 32 * 1024 * 1024;
+function validPhotos(photos: StocktakePhoto[] | undefined, allIds: Set<string>): boolean {
+  if (photos === undefined) return true;
+  if (!Array.isArray(photos) || photos.length > STOCKTAKE_PHOTO_LIMIT) return false;
+  for (const photo of photos) {
+    if (!photo || typeof photo.id !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(photo.id) ||
+        allIds.has(photo.id) || !['camera', 'album', 'paste', 'drop'].includes(photo.source) ||
+        typeof photo.uploadedBy !== 'string' || !photo.uploadedBy || !Number.isFinite(Date.parse(photo.uploadedAt))) return false;
+    allIds.add(photo.id);
+  }
+  return true;
+}
 function validSync(line: {
   version: number;
   sync?: import('../../../shared/inventory-stocktake.interface').StocktakeSyncState;
@@ -273,6 +285,7 @@ export class InventoryStocktakeStore {
       )
         throw new Error('generation');
       const keys = new Set<string>();
+      const photoIds = new Set<string>();
       for (const sheet of value.sheets) {
         const key = `${sheet.month}:${sheet.building}`;
         if (
@@ -291,6 +304,7 @@ export class InventoryStocktakeStore {
           sheet.lines.some(
             (l) =>
               !l.inventory?.recordId ||
+              !validPhotos(l.photos, photoIds) ||
               !Number.isSafeInteger(l.version) ||
               !validSync(l) ||
               !['draft', 'confirmed'].includes(l.status),

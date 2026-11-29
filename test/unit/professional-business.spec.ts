@@ -53,6 +53,37 @@ describe('professional server boundary', () => {
     await expect(service.authorizeProfessionalConstruction(actor, 'recOwn')).rejects.toBeInstanceOf(ForbiddenException);
     service.fetchBitableRecordById.mockResolvedValue({ record_id: 'recChild', fields: {} });
     await expect(service.authorizeProfessionalConstruction(actor, 'recChild', 'followup')).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.authorizeProfessionalConstruction(actor, undefined)).rejects.toThrow('施工记录无效');
+  });
+  it('checks the requested and linked projects concurrently and validates each distinct scope', async () => {
+    const service = Object.create(DutyScheduleService.prototype);
+    service.constructionOverviewConfig = { appToken: 'test', tableId: 'overview', tableName: 'overview' };
+    service.constructionFollowupConfig = { appToken: 'test', tableId: 'followup', tableName: 'followup' };
+    service.httpService = {};
+    service.getFeishuTenantAccessToken = jest.fn().mockResolvedValue('synthetic');
+    let resolveProject!: (record: object) => void;
+    const project = new Promise<object>((resolve) => { resolveProject = resolve; });
+    service.fetchBitableRecordById = jest.fn(async (_app, _table, _name, id) => {
+      if (id === 'recOwn') return project;
+      if (id === 'recChild') return {
+        record_id: id, fields: { 施工总览: [{ id: 'recOwn' }, { id: 'recOther' }] },
+      };
+      return { record_id: id, fields: { 专业: '电气' } };
+    });
+
+    const authorization = service.checkProfessionalConstructionScope(actor, {
+      constructionRecordId: 'recOwn',
+      followupRecordId: 'recChild',
+    });
+    const denied = expect(authorization).rejects.toBeInstanceOf(ForbiddenException);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(service.fetchBitableRecordById.mock.calls.map((call: unknown[]) => call[3]).sort())
+      .toEqual(['recChild', 'recOwn']);
+    resolveProject({ record_id: 'recOwn', fields: { 专业: '暖通' } });
+    await denied;
+    expect(service.fetchBitableRecordById.mock.calls.map((call: unknown[]) => call[3]).sort())
+      .toEqual(['recChild', 'recOther', 'recOwn']);
+    expect(service.getFeishuTenantAccessToken).toHaveBeenCalledTimes(1);
   });
   it('new catalog persists typed specialty and rejects missing schema before creating records', async () => {
     const command = Object.create(InventoryMovementCommandService.prototype);

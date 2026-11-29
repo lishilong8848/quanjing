@@ -1,6 +1,7 @@
 import { accessBuildings, canAccessBuilding, buildingScopeKey } from '@shared/building-access';
 import { businessBuildingsForAction, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { comparisonAttachmentIssue } from '@shared/purchase-comparison-attachments';
+import { purchaseApplicationDeliveryDateIssue } from '@shared/purchase-application-date';
 import type {
   PurchaseApplicationBatchRequest,
   PurchaseApplicationItemInput,
@@ -495,6 +496,11 @@ export function validatePurchaseApplicationForUi(
       issues.push({ code: 'REQUIRED', path: `shared.${key}`, message });
     }
   });
+  // Keep the original request recoverable after its delivery date has passed.
+  if (!options.recoveringSubmission && draft.shared.expectedDeliveryDate?.trim()) {
+    const deliveryDateIssue = purchaseApplicationDeliveryDateIssue(draft.shared.expectedDeliveryDate);
+    if (deliveryDateIssue) issues.push(deliveryDateIssue);
+  }
   if (!isProcurementForm(draft.shared.procurementForm)) {
     issues.push({
       code: 'REQUIRED',

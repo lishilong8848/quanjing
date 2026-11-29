@@ -1,7 +1,6 @@
-import { assertProfessionalBitableRecord } from '../../common/access/professional-record-scope';
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { canManageProfessionalRecord } from '../../../shared/professional-access';
-import { scopeProfessionalBitableRecords, assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
+import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -27,6 +26,7 @@ import type {
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS } from '../../../shared/inventory-movement-metadata';
 import {
   parseFeishuBitableLink,
   readEnv,
@@ -43,9 +43,16 @@ import {
   type BitableRecordSearchFilter,
 } from '../../common/feishu/bitable-direct-read';
 import {
-  buildInventoryCatalogFields,
-  buildInventoryLedgerFields,
+  buildInventoryMovementMaterialFields,
+  buildInventoryNewLedgerFields,
   generateInventorySku,
+  INVENTORY_LEDGER_SPECIALTY_FIELD,
+  INVENTORY_LEDGER_ZONE_FIELD,
+  type InventoryMovementZoneFieldType,
+  isInventoryLedgerPreparationPending,
+  readInventoryMovementMaterialValue,
+  readInventoryLedgerPreparationText,
+  readInventoryLedgerSpecialty,
 } from './inventory-inbound-catalog.rules';
 import {
   buildMovementCreateFields,
@@ -53,6 +60,8 @@ import {
   validateMovementCreateRequest,
 } from './inventory-movement-command.rules';
 import { InventoryManagementService } from './inventory-management.service';
+import { InventoryBorrowService } from './inventory-borrow.service';
+import { InventoryStorageLocationService } from './inventory-storage-location.service';
 import type { CompletedPurchaseInboundRollback } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryOutboundWorkflowService } from './inventory-outbound-workflow.service';
 import {
@@ -69,7 +78,6 @@ import {
 
 const TABLES = {
   inventory: { name: '库存台账', env: 'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID' },
-  catalog: { name: '物品类别', env: 'FEISHU_WAREHOUSE_CATALOG_TABLE_ID' },
   inbound: { name: '入库填写', env: 'FEISHU_WAREHOUSE_INBOUND_TABLE_ID' },
   outbound: { name: '出库填写', env: 'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID' },
   borrow: { name: '借调填写', env: 'FEISHU_WAREHOUSE_BORROW_TABLE_ID' },
@@ -81,7 +89,6 @@ const STRICT_INBOUND_TRANSPORT_TIMEOUT_MS = 45_000;
 
 interface StrictInboundConfig {
   appToken: string;
-  catalogTableId: string;
   inventoryTableId: string;
   inboundTableId: string;
 }
@@ -90,7 +97,16 @@ interface RequiredInboundField {
   fieldName: string;
   type: 1 | 2 | 3;
   autoCreateIfMissing?: boolean;
+  allowMultiple?: boolean;
 }
+
+const NATIVE_INBOUND_MATERIAL_FIELDS: readonly RequiredInboundField[] = [
+  { fieldName: '物品类别号', type: 1, autoCreateIfMissing: false },
+  ...INVENTORY_MOVEMENT_ITEM_FIELDS.map(fieldName => ({
+    fieldName, type: 3 as const, autoCreateIfMissing: false,
+    allowMultiple: fieldName === INVENTORY_LEDGER_ZONE_FIELD,
+  })),
+];
 
 export interface TrustedInventoryNewInboundRequest extends Omit<
   InventoryNewInboundMovementCreateRequest,
@@ -149,7 +165,6 @@ interface CompletedStrictInbound {
 }
 
 interface StrictMarkerSnapshot {
-  catalogMarker?: BitableRecordItem;
   inventoryMarker?: BitableRecordItem;
   inboundMarker?: BitableRecordItem;
   fingerprint: string;
@@ -212,6 +227,8 @@ export class InventoryMovementCommandService {
     private readonly managementService?: InventoryManagementService,
     private readonly outboundService?: InventoryOutboundWorkflowService,
     @Optional() private readonly photoService?: InventoryInboundPhotoService,
+    @Optional() private readonly borrowService?: InventoryBorrowService,
+    @Optional() private readonly storageLocationService?: InventoryStorageLocationService,
   ) {}
 
   async getOptions(
@@ -221,28 +238,23 @@ export class InventoryMovementCommandService {
     const type = parseType(query.type);
     const building = parseBuilding(query.building);
     const { appToken } = await this.resolveSource();
-    const { catalogTableId, inventoryTableId } = this.resolveCoreTables();
-    const [catalog, inventory] = await Promise.all([
-      fetchBitableRecords(this.httpService, {
-        appToken,
-        tableId: catalogTableId,
-        tableName: TABLES.catalog.name,
-        cacheTtlMs: 30 * 60 * 1000,
-        forceRefresh: query.refresh === true,
-        strict: query.refresh === true,
-      }),
-      fetchBitableRecords(this.httpService, {
+    const inventoryTableId = this.resolveInventoryTableId();
+    const rows = await fetchBitableRecords(this.httpService, {
         appToken,
         tableId: inventoryTableId,
         tableName: TABLES.inventory.name,
         cacheTtlMs: 2 * 60 * 1000,
         forceRefresh: query.refresh === true,
         strict: query.refresh === true,
-      }),
-    ]);
+    });
+    const inventory = rows.filter(record => !isInventoryLedgerPreparationPending(record));
+    const actions = type === 'borrow' ? ['borrow'] as const : ['read','create','update','confirm'] as const;
     return buildMovementOptions({
-      catalog: isProfessionalBusinessPrincipal(principal) ? catalog.filter(record=>(['read','create','update','confirm'] as const).some(action=>canManageProfessionalRecord(principal,recordProfessionalSpecialty(record),building,{module:'inventory',action}))) : catalog,
+      catalog: (type === 'borrow' || isProfessionalBusinessPrincipal(principal) || principal?.effectiveAuthorization) && principal
+        ? inventory.filter(record => actions.some(action => canManageProfessionalRecord(principal, readInventoryLedgerSpecialty(record), building, { module:'inventory', action })))
+        : inventory,
       inventory,
+      catalogIsInventory: true,
       type,
       building,
       query: query.query,
@@ -254,11 +266,9 @@ export class InventoryMovementCommandService {
     if (!isProfessionalBusinessPrincipal(principal)) return;
     if ('mode' in request && request.mode === 'new') { assertProfessionalRecordScope(principal, request.newItem.specialty, request.building); return; }
     const { appToken } = await this.resolveSource();
-    const { catalogTableId } = this.resolveCoreTables();
-    const record = await this.gateway.getRecord(appToken, catalogTableId, clean(request.catalogRecordId), TABLES.catalog.name);
-    assertProfessionalBitableRecord(principal, record);
-    assertProfessionalRecordScope(principal, recordProfessionalSpecialty(record), request.building);
-    if ('destinationBuilding' in request && request.destinationBuilding) assertProfessionalRecordScope(principal, recordProfessionalSpecialty(record), request.destinationBuilding);
+    const record = await this.findExistingLedger(appToken, this.resolveInventoryTableId(), request, true);
+    assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.building);
+    if ('destinationBuilding' in request && request.destinationBuilding) assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.destinationBuilding);
   }
 
   async createMovement(
@@ -276,6 +286,11 @@ export class InventoryMovementCommandService {
       )
     ) {
       throw new BadRequestException('HTTP 请求不能指定入库来源标识');
+    }
+    if (request.type === 'borrow') {
+      if (!principal) throw new BadRequestException('缺少借调操作人身份');
+      if (!this.borrowService) throw new ServiceUnavailableException('借调服务未配置');
+      return this.borrowService.create(request, principal);
     }
     await this.assertProfessionalRequest(principal, request);
     const type = parseType(request.type);
@@ -320,9 +335,7 @@ export class InventoryMovementCommandService {
     if (!isLegacyMovementRequest(request)) {
       throw new BadRequestException('请选择有效入库物品模式');
     }
-    return this.createLegacyMovement(
-      normalizeLegacyMovementRequest(request, type, building),
-    );
+    return this.createLegacyMovement(normalizeLegacyMovementRequest(request, 'inbound', building));
   }
 
   private async createLegacyMovement(
@@ -331,26 +344,20 @@ export class InventoryMovementCommandService {
     const type = normalizedRequest.type;
     const building = normalizedRequest.building;
     const { appToken } = await this.resolveSource();
-    const { catalogTableId, inventoryTableId } = this.resolveCoreTables();
-    const [catalog, inventory] = await Promise.all([
-      fetchBitableRecords(this.httpService, {
-        appToken,
-        tableId: catalogTableId,
-        tableName: TABLES.catalog.name,
-        cacheTtlMs: 0,
-        forceRefresh: true,
-      }),
-      fetchBitableRecords(this.httpService, {
+    const inventoryTableId = this.resolveInventoryTableId();
+    const rows = await fetchBitableRecords(this.httpService, {
         appToken,
         tableId: inventoryTableId,
         tableName: TABLES.inventory.name,
         cacheTtlMs: 0,
         forceRefresh: true,
-      }),
-    ]);
+        strict: true,
+    });
+    const inventory = rows.filter(record => !isInventoryLedgerPreparationPending(record));
     const option = buildMovementOptions({
-      catalog,
+      catalog: inventory,
       inventory,
+      catalogIsInventory: true,
       type,
       building,
       query: String(normalizedRequest.sku || '').trim(),
@@ -371,10 +378,16 @@ export class InventoryMovementCommandService {
     const table = TABLES[type];
     const tableId = readEnv(table.env);
     if (!tableId) throw new Error(`${table.name}未配置`);
+    const ledger = inventory.find(record => getRecordId(record) === option.inventoryRecordId);
+    if (!ledger) throw new BadRequestException('未找到对应库存台账，请刷新后重新选择物品');
+    const zoneFieldType = await this.validateInboundMaterialSchema(appToken, tableId);
     const recordId = await this.gateway.createRecord(
       appToken,
       tableId,
-      buildMovementCreateFields(normalizedRequest, option),
+      {
+        ...buildMovementCreateFields(normalizedRequest, option),
+        ...buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType),
+      },
       table.name,
     );
     this.managementService?.invalidateCache();
@@ -404,40 +417,21 @@ export class InventoryMovementCommandService {
     const fingerprint = fingerprints.current;
 
     return this.runSourceSerial(sourceKey, () =>
-      this.runSerial(normalizedRequest.newItem.secondaryCategory, async () => {
+      this.runSerial(normalizedRequest.newItem.secondaryCategory.slice(-2), async () => {
         const config = await this.resolveStrictInboundConfig();
         await assertWriteOwnership(assertOwnership);
-        const categoryRead = this.gateway
-          .searchRecords({
-            appToken: config.appToken,
-            tableId: config.catalogTableId,
-            tableName: TABLES.catalog.name,
-            filter: buildExactTextSearchFilter(
-              '二级分类',
-              normalizedRequest.newItem.secondaryCategory,
-            ),
-          })
-          .then(
-            (records) => ({ records }),
-            (error: unknown) => ({ error }),
-          );
-        await this.ensurePreparedCatalogFields(config);
-        const [markerRecords, categoryResult] = await Promise.all([
-          this.gateway.searchRecords({
-            appToken: config.appToken,
-            tableId: config.catalogTableId,
-            tableName: TABLES.catalog.name,
-            filter: buildExactTextSearchFilter('入库创建标识', sourceKey),
-          }),
-          categoryRead,
-        ]);
-        if ('error' in categoryResult) throw categoryResult.error;
-        const categoryCatalogRecords = categoryResult.records;
+        await this.ensureStrictInboundFields(config, true, true);
+        const markerRecords = await this.gateway.searchRecords({
+          appToken: config.appToken,
+          tableId: config.inventoryTableId,
+          tableName: TABLES.inventory.name,
+          filter: buildExactTextSearchFilter('入库创建标识', sourceKey),
+        });
         const existing = findUniqueMarker(
           markerRecords,
           '入库创建标识',
           sourceKey,
-          TABLES.catalog.name,
+          TABLES.inventory.name,
         );
         if (existing) {
           assertPersistedMarkerFingerprint(
@@ -445,11 +439,12 @@ export class InventoryMovementCommandService {
             '入库创建标识',
             sourceKey,
             fingerprints,
-            TABLES.catalog.name,
+            TABLES.inventory.name,
             normalizedRequest,
           );
           const catalogItem = parsePersistedCatalog(existing);
           assertNewCatalogMatchesRequest(catalogItem, normalizedRequest);
+          assertNewInventoryMatchesRequest(parsePersistedInventory(existing), catalogItem, normalizedRequest);
           return {
             catalogRecordId: catalogItem.recordId,
             sku: catalogItem.sku,
@@ -458,53 +453,18 @@ export class InventoryMovementCommandService {
           };
         }
 
-        assertSecondaryCategoryPrimaryCategory(
-          categoryCatalogRecords,
-          normalizedRequest,
-        );
-        const sku = generateSkuForNewInbound(
-          categoryCatalogRecords,
-          normalizedRequest,
-        );
         const preparedAt = new Date().toISOString();
-        const fields = {
-          ...buildInventoryCatalogFields({
-            building: normalizedRequest.building,
-            sku,
-            newItem: normalizedRequest.newItem,
-          }),
-          ...buildOptionalCatalogFields(normalizedRequest.newItem),
-          ...await this.professionalCatalogFields(config, normalizedRequest.newItem),
-          入库创建标识: sourceKey,
-          入库请求指纹: fingerprint,
-          采购入库准备参数: JSON.stringify({
-            version: 1,
-            preparedAt,
-            request: normalizedRequest,
-          }),
-        };
-        await assertWriteOwnership(assertOwnership);
-        const recordId = await this.gateway.createRecord(
-          config.appToken,
-          config.catalogTableId,
-          fields,
-          TABLES.catalog.name,
-        );
-        const created = await this.gateway.getRecord(
-          config.appToken,
-          config.catalogTableId,
-          recordId,
-          TABLES.catalog.name,
-        );
+        const created = await this.createNewInventoryLedger(config, normalizedRequest, sourceKey, fingerprint, assertOwnership, undefined, preparedAt);
         assertPersistedMarker(
           created,
           '入库创建标识',
           sourceKey,
           fingerprint,
-          TABLES.catalog.name,
+          TABLES.inventory.name,
         );
         const catalogItem = parsePersistedCatalog(created);
         assertNewCatalogMatchesRequest(catalogItem, normalizedRequest);
+        assertNewInventoryMatchesRequest(parsePersistedInventory(created), catalogItem, normalizedRequest);
         this.managementService?.invalidateCache();
         return {
           catalogRecordId: catalogItem.recordId,
@@ -601,7 +561,7 @@ export class InventoryMovementCommandService {
     const operationStartedAt = Date.now();
     const operation = this.runSourceSerial(sourceKey, () =>
       normalizedRequest.mode === 'new'
-        ? this.runSerial(normalizedRequest.newItem.secondaryCategory, () =>
+        ? this.runSerial(normalizedRequest.newItem.secondaryCategory.slice(-2), () =>
             this.createStrictNewInboundOnce(
               normalizedRequest,
               sourceKey,
@@ -705,120 +665,34 @@ export class InventoryMovementCommandService {
     reopened?: CompletedPurchaseInboundRollback,
   ): Promise<TrustedInventoryInboundResult> {
     const config = await this.resolveStrictInboundConfig();
+    let zoneFieldType: InventoryMovementZoneFieldType = 3;
     if (!recoverOnly) {
       await assertWriteOwnership(assertOwnership);
-      await withInventoryStage('校验多维表入库字段', () =>
-        this.ensureStrictInboundFields(config),
+      zoneFieldType = await withInventoryStage('校验多维表入库字段', () =>
+        this.ensureStrictInboundFields(config, true),
       );
     }
     const preflight = await withInventoryStage('核对多维表入库幂等记录', () =>
       this.loadStrictMarkerSnapshot(config, sourceKey, fingerprints, request.photoIds, request, reopened),
     );
     const fingerprint = preflight.fingerprint;
-    if (requirePreparedCatalog && !preflight.catalogMarker) {
-      throw new BadRequestException('请先生成新的物品类别号');
+    if (requirePreparedCatalog && !preflight.inventoryMarker) {
+      throw new BadRequestException('库存台账中没有可核验的预备记录，请核对原申请后重新办理');
     }
     if (
       recoverOnly &&
-      (!preflight.catalogMarker ||
-        !preflight.inventoryMarker ||
+      (!preflight.inventoryMarker ||
         !preflight.inboundMarker)
     ) {
       throw new BadRequestException('未找到可恢复的采购入库记录');
     }
+    if (!preflight.inventoryMarker && preflight.inboundMarker) {
+      throw consistencyConflict('已有入库记录但未找到原库存台账，请核对原申请');
+    }
     const photos = await this.prepareInboundPhotos(config, request, principal, assertOwnership);
-
-    let catalogRecord = preflight.catalogMarker;
-    if (!catalogRecord) {
-      const categoryCatalogRecords = await this.gateway.searchRecords({
-        appToken: config.appToken,
-        tableId: config.catalogTableId,
-        tableName: TABLES.catalog.name,
-        filter: buildExactTextSearchFilter(
-          '二级分类',
-          request.newItem.secondaryCategory,
-        ),
-      });
-      assertSecondaryCategoryPrimaryCategory(categoryCatalogRecords, request);
-      const sku = generateSkuForNewInbound(categoryCatalogRecords, request);
-      const fields = {
-        ...buildInventoryCatalogFields({
-          building: request.building,
-          sku,
-          newItem: request.newItem,
-        }),
-        ...buildOptionalCatalogFields(request.newItem),
-        ...await this.professionalCatalogFields(config, request.newItem),
-        入库创建标识: sourceKey,
-        入库请求指纹: fingerprint,
-      };
-      await assertWriteOwnership(assertOwnership);
-      const recordId = await this.gateway.createRecord(
-        config.appToken,
-        config.catalogTableId,
-        fields,
-        TABLES.catalog.name,
-      );
-      onPersistedStage();
-      catalogRecord = await this.gateway.getRecord(
-        config.appToken,
-        config.catalogTableId,
-        recordId,
-        TABLES.catalog.name,
-      );
-    }
-    assertPersistedMarker(
-      catalogRecord,
-      '入库创建标识',
-      sourceKey,
-      preflight.retainedFingerprint || fingerprint,
-      TABLES.catalog.name,
+    const inventoryRecord = preflight.inventoryMarker ?? await this.createNewInventoryLedger(
+      config, request, sourceKey, fingerprint, assertOwnership, onPersistedStage,
     );
-    const catalogItem = parsePersistedCatalog(catalogRecord);
-    if (requirePreparedCatalog) {
-      parsePreparedCatalogAt(catalogRecord);
-      if (!expectedCatalogRecordId || !expectedSku) {
-        throw new BadRequestException('预备物品类别信息不完整');
-      }
-      assertPersistedEqual(
-        catalogItem.recordId,
-        expectedCatalogRecordId,
-        '预备物品类别 record_id',
-      );
-      assertPersistedEqual(catalogItem.sku, expectedSku, '预备物品类别号');
-    }
-    assertNewCatalogMatchesRequest(catalogItem, request);
-
-    let inventoryRecord = preflight.inventoryMarker;
-    if (!inventoryRecord) {
-      const fields = {
-        ...buildInventoryLedgerFields({
-          building: request.building,
-          sku: catalogItem.sku,
-          location: request.newItem.location,
-        }),
-        入库创建标识: sourceKey,
-        入库请求指纹: preflight.retainedFingerprint || fingerprint,
-      };
-      await assertWriteOwnership(assertOwnership);
-      const recordId = await withInventoryStage('写入库存台账', () =>
-        this.gateway.createRecord(
-          config.appToken,
-          config.inventoryTableId,
-          fields,
-          TABLES.inventory.name,
-        ),
-      );
-      onPersistedStage();
-      inventoryRecord = await withInventoryStage('回读库存台账', () =>
-        this.gateway.getRecord(
-          config.appToken,
-          config.inventoryTableId,
-          recordId,
-          TABLES.inventory.name,
-        ),
-      );
-    }
     assertPersistedMarker(
       inventoryRecord,
       '入库创建标识',
@@ -826,6 +700,20 @@ export class InventoryMovementCommandService {
       preflight.retainedFingerprint || fingerprint,
       TABLES.inventory.name,
     );
+    const catalogItem = parsePersistedCatalog(inventoryRecord);
+    if (requirePreparedCatalog) {
+      if (!expectedCatalogRecordId || !expectedSku) {
+        throw new BadRequestException('预备库存台账信息不完整');
+      }
+      if (readInventoryLedgerPreparationText(inventoryRecord)) {
+        parsePreparedCatalogAt(inventoryRecord);
+        assertPersistedEqual(catalogItem.recordId, expectedCatalogRecordId, '预备库存台账 record_id');
+      }
+      // Older requests carried a retired catalogue ID. The exact source marker,
+      // fingerprint, SKU and metadata still have to agree in the native ledger.
+      assertPersistedEqual(catalogItem.sku, expectedSku, '预备库房物品类别号');
+    }
+    assertNewCatalogMatchesRequest(catalogItem, request);
     const inventoryItem = parsePersistedInventory(inventoryRecord);
     assertNewInventoryMatchesRequest(inventoryItem, catalogItem, request);
 
@@ -833,6 +721,8 @@ export class InventoryMovementCommandService {
       config,
       request,
       catalogItem.sku,
+      inventoryRecord,
+      zoneFieldType,
       sourceKey,
       inboundMarkerFingerprint(fingerprint, request.photoIds),
       recoverOnly,
@@ -851,6 +741,19 @@ export class InventoryMovementCommandService {
       inboundMarkerFingerprint(fingerprint, request.photoIds),
     );
     await this.backfillInventoryPhotos(config, inventoryItem, photos, assertOwnership);
+    if (isInventoryLedgerPreparationPending(inventoryRecord)) {
+      if (recoverOnly) throw consistencyConflict('采购入库台账仍在等待核对，请使用原申请恢复');
+      const payload = { ...parsePreparedCatalogPayload(inventoryRecord), status: 'committed' };
+      await assertWriteOwnership(assertOwnership);
+      await withInventoryStage('确认库存台账状态', () => this.gateway.updateRecord(
+        config.appToken, config.inventoryTableId, inventoryItem.recordId,
+        { 采购入库准备参数: JSON.stringify(payload) }, TABLES.inventory.name,
+      ));
+      onPersistedStage();
+      const committed = await this.gateway.getRecord(config.appToken, config.inventoryTableId, inventoryItem.recordId, TABLES.inventory.name);
+      assertPersistedEqual(readInventoryLedgerPreparationText(committed), JSON.stringify(payload), '采购入库台账状态');
+      this.managementService?.invalidateCache();
+    }
     return buildPersistedInboundResult(
       catalogItem,
       inventoryItem,
@@ -870,9 +773,10 @@ export class InventoryMovementCommandService {
     reopened?: CompletedPurchaseInboundRollback,
   ): Promise<TrustedInventoryInboundResult> {
     const config = await this.resolveStrictInboundConfig();
+    let zoneFieldType: InventoryMovementZoneFieldType = 3;
     if (!recoverOnly) {
       await assertWriteOwnership(assertOwnership);
-      await withInventoryStage('校验多维表入库字段', () =>
+      zoneFieldType = await withInventoryStage('校验多维表入库字段', () =>
         this.ensureStrictInboundFields(config),
       );
     }
@@ -889,42 +793,29 @@ export class InventoryMovementCommandService {
     if (recoverOnly && !preflight.inboundMarker) {
       throw new BadRequestException('未找到可恢复的采购入库记录');
     }
-    const catalogRecord = await this.gateway.getRecord(
+    const inventoryRecord = await this.findExistingLedger(
       config.appToken,
-      config.catalogTableId,
-      request.catalogRecordId,
-      TABLES.catalog.name,
+      config.inventoryTableId,
+      request,
+      Boolean(preflight.inboundMarker || (reopened &&
+        normalizeSku(reopened.sku) === normalizeSku(request.sku) && reopened.building === request.building)),
     );
-    const catalogItem = parsePersistedCatalog(catalogRecord);
-    assertExistingCatalogMatchesRequest(catalogItem, request);
-    if (preflight.retainedFingerprint && getRecordId(preflight.catalogMarker!) !== catalogItem.recordId) {
-      throw new BadRequestException('请使用原采购已生成的物品类别重新入库');
+    const catalogItem = parsePersistedCatalog(inventoryRecord);
+    if (preflight.retainedFingerprint && getRecordId(preflight.inventoryMarker!) !== catalogItem.recordId) {
+      throw new BadRequestException('请使用原采购已生成的库存台账重新入库');
     }
-    const inventoryRecords = await this.gateway.searchRecords({
-      appToken: config.appToken,
-      tableId: config.inventoryTableId,
-      tableName: TABLES.inventory.name,
-      filter: buildExactTextSearchFilter('物品类别号', catalogItem.sku),
-    });
-    const inventoryRecord = findUniqueRecord(
-      inventoryRecords.filter(
-        (record) =>
-          normalizeSku(fieldText(record.fields, ['物品类别号'])) ===
-            catalogItem.sku &&
-          fieldBuilding(record.fields, ['楼栋']) === catalogItem.building,
-      ),
-      '目标楼栋库存台账记录',
-    );
     const inventoryItem = parsePersistedInventory(inventoryRecord);
     assertCatalogInventoryAssociation(catalogItem, inventoryItem);
     const option = toMovementOption(catalogItem, inventoryItem);
-    validateMovementCreateRequest(request, option);
+    validateMovementCreateRequest({ ...request, catalogRecordId: catalogItem.recordId }, option);
     const photos = await this.prepareInboundPhotos(config, request, principal, assertOwnership);
 
     const inboundRecord = await this.createOrReuseInboundRecord(
       config,
       request,
       catalogItem.sku,
+      inventoryRecord,
+      zoneFieldType,
       sourceKey,
       inboundMarkerFingerprint(fingerprint, request.photoIds),
       recoverOnly,
@@ -951,12 +842,40 @@ export class InventoryMovementCommandService {
     );
   }
 
+  private async findExistingLedger(
+    appToken: string,
+    inventoryTableId: string,
+    request: Pick<InventoryExistingInboundMovementCreateRequest, 'building' | 'sku' | 'catalogRecordId'>,
+    allowHistoricId: boolean,
+  ): Promise<BitableRecordItem> {
+    const sku = normalizeSku(request.sku);
+    const records = await this.gateway.searchRecords({
+      appToken,
+      tableId: inventoryTableId,
+      tableName: TABLES.inventory.name,
+      filter: buildExactTextSearchFilter('物品类别号', sku),
+    });
+    const record = findUniqueRecord(records.filter(candidate =>
+      normalizeSku(fieldText(candidate.fields, ['物品类别号'])) === sku &&
+      fieldBuilding(candidate.fields, ['楼栋']) === request.building,
+    ), '目标楼栋库存台账记录');
+    if (!allowHistoricId && getRecordId(record) !== clean(request.catalogRecordId)) {
+      throw new BadRequestException('库存选项已变化，请刷新后重新选择物品');
+    }
+    if (isInventoryLedgerPreparationPending(record) && !allowHistoricId) {
+      throw new BadRequestException('该库存台账尚在原采购入库准备中，请按原申请办理');
+    }
+    return record;
+  }
+
   private async createOrReuseInboundRecord(
     config: StrictInboundConfig,
     request:
       | TrustedInventoryNewInboundRequest
       | InventoryExistingInboundMovementCreateRequest,
     sku: string,
+    ledger: BitableRecordItem,
+    zoneFieldType: InventoryMovementZoneFieldType,
     sourceKey: string,
     fingerprint: string,
     recoverOnly: boolean,
@@ -988,7 +907,16 @@ export class InventoryMovementCommandService {
       throw new BadRequestException('未找到可恢复的采购入库记录');
     }
 
+    let material = buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType);
+    if (!material[INVENTORY_LEDGER_ZONE_FIELD] && request.mode === 'new' &&
+        request.newItem.locationRecordId && this.storageLocationService) {
+      const location = await this.storageLocationService.resolveSelectedLocation(
+        request.building, request.newItem.locationRecordId, request.newItem.location,
+      );
+      material = buildInventoryMovementMaterialFields(ledger.fields, location.category, zoneFieldType);
+    }
     const fields = {
+      ...material,
       物品类别号: sku,
       入库数量: request.quantity,
       楼栋: request.building,
@@ -1023,6 +951,13 @@ export class InventoryMovementCommandService {
       TABLES.inbound.name,
     );
     assertInventoryPhotoReceipt(created.fields?.[INVENTORY_PHOTO_FIELD], photos);
+    for (const [fieldName, expected] of Object.entries(material)) {
+      assertPersistedEqual(
+        readInventoryMovementMaterialValue(created.fields?.[fieldName]),
+        readInventoryMovementMaterialValue(expected),
+        `入库填写${fieldName}`,
+      );
+    }
     return created;
   }
 
@@ -1079,15 +1014,7 @@ export class InventoryMovementCommandService {
     request?: TrustedInventoryNewInboundRequest,
     reopened?: CompletedPurchaseInboundRollback,
   ): Promise<StrictMarkerSnapshot> {
-    const [catalog, inventory, inbound] = await Promise.all([
-      withInventoryStage('核对物品类别入库标记', () =>
-        this.gateway.searchRecords({
-          appToken: config.appToken,
-          tableId: config.catalogTableId,
-          tableName: TABLES.catalog.name,
-          filter: buildExactTextSearchFilter('入库创建标识', sourceKey),
-        }),
-      ),
+    const [inventory, inbound] = await Promise.all([
       withInventoryStage('核对库存台账入库标记', () =>
         this.gateway.searchRecords({
           appToken: config.appToken,
@@ -1105,12 +1032,6 @@ export class InventoryMovementCommandService {
         }),
       ),
     ]);
-    const catalogMarker = findUniqueMarker(
-      catalog,
-      '入库创建标识',
-      sourceKey,
-      TABLES.catalog.name,
-    );
     const inventoryMarker = findUniqueMarker(
       inventory,
       '入库创建标识',
@@ -1123,7 +1044,7 @@ export class InventoryMovementCommandService {
       sourceKey,
       TABLES.inbound.name,
     );
-    const authoritativeMarker = catalogMarker || inventoryMarker;
+    const authoritativeMarker = inventoryMarker;
     if (reopened) {
       const deleted = await this.gateway.tryGetRecord(
         config.appToken, config.inboundTableId, reopened.recordId, TABLES.inbound.name,
@@ -1135,16 +1056,16 @@ export class InventoryMovementCommandService {
     const retainedFingerprint = reopened && authoritativeMarker &&
       fieldText(authoritativeMarker.fields, ['入库请求指纹']);
     if (reopened && authoritativeMarker) {
-      if (!retainedFingerprint || !catalogMarker || !inventoryMarker) {
-        throw consistencyConflict('原采购物品类别或库存台账标记不完整');
+      if (!retainedFingerprint) {
+        throw consistencyConflict('原采购库存台账标记不完整');
       }
-      const catalogItem = parsePersistedCatalog(catalogMarker);
-      const inventoryItem = parsePersistedInventory(inventoryMarker);
-      if (catalogItem.sku !== reopened.sku || catalogItem.building !== reopened.building) {
-        throw consistencyConflict('原采购物品类别与已删除入库记录不一致');
+      const inventoryItem = parsePersistedInventory(authoritativeMarker);
+      if (inventoryItem.sku !== reopened.sku || inventoryItem.building !== reopened.building) {
+        throw consistencyConflict('原采购库存台账与已删除入库记录不一致');
       }
-      assertCatalogInventoryAssociation(catalogItem, inventoryItem);
-      if (request) assertPreparedCatalogLocationIdCompatible(catalogMarker, request);
+      if (request && readInventoryLedgerPreparationText(authoritativeMarker)) {
+        assertPreparedCatalogLocationIdCompatible(authoritativeMarker, request);
+      }
     }
     const fingerprint = authoritativeMarker && !retainedFingerprint
       ? assertPersistedMarkerFingerprint(
@@ -1152,14 +1073,13 @@ export class InventoryMovementCommandService {
           '入库创建标识',
           sourceKey,
           fingerprints,
-          catalogMarker ? TABLES.catalog.name : TABLES.inventory.name,
-          catalogMarker ? request : undefined,
+          TABLES.inventory.name,
+          readInventoryLedgerPreparationText(authoritativeMarker) ? request : undefined,
         )
       : (inboundMarker && [...fingerprints.accepted].find((candidate) =>
           inboundMarkerFingerprint(candidate, photoIds) === fieldText(inboundMarker.fields, ['入库请求指纹']))) ||
         fingerprints.current;
     for (const [record, markerField, tableName] of [
-      [catalogMarker, '入库创建标识', TABLES.catalog.name],
       [inventoryMarker, '入库创建标识', TABLES.inventory.name],
       [inboundMarker, '入库来源', TABLES.inbound.name],
     ] as const) {
@@ -1174,7 +1094,6 @@ export class InventoryMovementCommandService {
       }
     }
     return {
-      catalogMarker,
       inventoryMarker,
       inboundMarker,
       fingerprint,
@@ -1184,16 +1103,55 @@ export class InventoryMovementCommandService {
 
   private async resolveStrictInboundConfig(): Promise<StrictInboundConfig> {
     const { appToken } = await this.resolveSource();
-    const { catalogTableId, inventoryTableId } = this.resolveCoreTables();
+    const inventoryTableId = this.resolveInventoryTableId();
     const inboundTableId = readEnv(TABLES.inbound.env);
     if (!inboundTableId) throw new Error(`${TABLES.inbound.name}未配置`);
-    return { appToken, catalogTableId, inventoryTableId, inboundTableId };
+    return { appToken, inventoryTableId, inboundTableId };
+  }
+
+  private async createNewInventoryLedger(
+    config: StrictInboundConfig,
+    request: TrustedInventoryNewInboundRequest,
+    sourceKey: string,
+    fingerprint: string,
+    assertOwnership?: InventoryWriteOwnershipGuard,
+    onPersistedStage?: () => void,
+    preparedAt?: string,
+  ): Promise<BitableRecordItem> {
+    const prefix = request.newItem.secondaryCategory.match(/([A-Z]\d)$/u)?.[1];
+    if (!prefix) throw new BadRequestException('二级分类末尾缺少类别代码');
+    const search = (filter: BitableRecordSearchFilter) => this.gateway.searchRecords({
+      appToken: config.appToken, tableId: config.inventoryTableId, tableName: TABLES.inventory.name, filter,
+    });
+    const [categoryRows, prefixRows] = await Promise.all([
+      search(buildExactTextSearchFilter('二级分类', request.newItem.secondaryCategory)),
+      search({ conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'contains', value: [prefix] }] }),
+    ]);
+    assertSecondaryCategoryPrimaryCategory(categoryRows, request);
+    const sku = generateSkuForNewInbound(categoryRows, request, prefixRows);
+    const fields = {
+      ...buildInventoryNewLedgerFields({ building: request.building, sku, newItem: request.newItem }),
+      入库创建标识: sourceKey,
+      入库请求指纹: fingerprint,
+      ...(preparedAt ? { 采购入库准备参数: JSON.stringify({ version: 1, status: 'prepared', preparedAt, request }) } : {}),
+    };
+    await assertWriteOwnership(assertOwnership);
+    const recordId = await withInventoryStage('写入库存台账', () => this.gateway.createRecord(
+      config.appToken, config.inventoryTableId, fields, TABLES.inventory.name,
+    ));
+    if (onPersistedStage) onPersistedStage();
+    else this.managementService?.invalidateCache();
+    return withInventoryStage('回读库存台账', () => this.gateway.getRecord(
+      config.appToken, config.inventoryTableId, recordId, TABLES.inventory.name,
+    ));
   }
 
   private async ensureStrictInboundFields(
     config: StrictInboundConfig,
-  ): Promise<void> {
-    const [inventorySchemas, catalogSchemas, inboundSchemas] =
+    createMaterial = false,
+    preparePurchase = false,
+  ): Promise<InventoryMovementZoneFieldType> {
+    const [inventorySchemas, inboundSchemas] =
       await Promise.all([
         this.gateway.getFieldSchemas(
           config.appToken,
@@ -1202,15 +1160,11 @@ export class InventoryMovementCommandService {
         ),
         this.gateway.getFieldSchemas(
           config.appToken,
-          config.catalogTableId,
-          TABLES.catalog.name,
-        ),
-        this.gateway.getFieldSchemas(
-          config.appToken,
           config.inboundTableId,
           TABLES.inbound.name,
         ),
       ]);
+    const zoneFieldType = await this.validateInboundMaterialSchema(config.appToken, config.inboundTableId, inboundSchemas);
     await this.ensureRequiredInboundFields(
       config.appToken,
       config.inventoryTableId,
@@ -1225,18 +1179,15 @@ export class InventoryMovementCommandService {
         { fieldName: '入库存放位置', type: 1 },
         { fieldName: '初始化库存数量', type: 2 },
         { fieldName: '入库请求指纹', type: 1 },
+        ...(createMaterial ? [
+          ...['一级分类', '二级分类', '名称', '规格型号、设备序列号', '品牌', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD]
+            .map(fieldName => ({ fieldName, type: 3 as const, autoCreateIfMissing: false })),
+          { fieldName: '物品类别号', type: 1 as const, autoCreateIfMissing: false },
+          { fieldName: '最小库存量', type: 2 as const, autoCreateIfMissing: false },
+        ] : []),
+        ...(preparePurchase ? [{ fieldName: '采购入库准备参数', type: 1 as const }] : []),
       ],
       inventorySchemas,
-    );
-    await this.ensureRequiredInboundFields(
-      config.appToken,
-      config.catalogTableId,
-      TABLES.catalog.name,
-      [
-        { fieldName: '入库创建标识', type: 1 },
-        { fieldName: '入库请求指纹', type: 1 },
-      ],
-      catalogSchemas,
     );
     await this.ensureRequiredInboundFields(
       config.appToken,
@@ -1248,28 +1199,17 @@ export class InventoryMovementCommandService {
       ],
       inboundSchemas,
     );
+    return zoneFieldType;
   }
 
-  private async professionalCatalogFields(config: StrictInboundConfig, item: PurchaseInboundNewItemInput): Promise<Record<string, string | string[]>> {
-    if (!item.specialty) return {};
-    const schema = (await this.gateway.getFieldSchemas(config.appToken, config.catalogTableId, TABLES.catalog.name)).find(field => field.fieldName === '专业');
-    if (!schema || !schema.writable || typeof schema.type !== 'number' || ![1, 3, 4].includes(schema.type)) throw new BadRequestException('物品类别专业字段未配置，请联系管理员');
-    return { 专业: schema.type === 4 ? [item.specialty] : item.specialty };
-  }
-
-  private async ensurePreparedCatalogFields(
-    config: StrictInboundConfig,
-  ): Promise<void> {
-    await this.ensureRequiredInboundFields(
-      config.appToken,
-      config.catalogTableId,
-      TABLES.catalog.name,
-      [
-        { fieldName: '入库创建标识', type: 1 },
-        { fieldName: '入库请求指纹', type: 1 },
-        { fieldName: '采购入库准备参数', type: 1 },
-      ],
-    );
+  private async validateInboundMaterialSchema(
+    appToken: string,
+    tableId: string,
+    existingSchemas?: readonly InventoryWorkflowFieldSchema[],
+  ): Promise<InventoryMovementZoneFieldType> {
+    const schemas = existingSchemas ?? await this.gateway.getFieldSchemas(appToken, tableId, TABLES.inbound.name);
+    await this.ensureRequiredInboundFields(appToken, tableId, TABLES.inbound.name, NATIVE_INBOUND_MATERIAL_FIELDS, schemas);
+    return schemas.find(field => field.fieldName === INVENTORY_LEDGER_ZONE_FIELD)?.type === 4 ? 4 : 3;
   }
 
   private async ensureRequiredInboundFields(
@@ -1288,9 +1228,10 @@ export class InventoryMovementCommandService {
     for (const requirement of requirements) {
       const schema = schemaByName.get(requirement.fieldName);
       if (schema) {
-        if (schema.type !== requirement.type || !schema.writable) {
+        const correctType = schema.type === requirement.type || (requirement.allowMultiple && schema.type === 4);
+        if (!correctType || !schema.writable) {
           const expectedType =
-            requirement.type === 2
+            requirement.allowMultiple ? '单选或多选' : requirement.type === 2
               ? '数字'
               : requirement.type === 3
                 ? '单选'
@@ -1303,7 +1244,7 @@ export class InventoryMovementCommandService {
       }
       if (requirement.autoCreateIfMissing === false) {
         const expectedType =
-          requirement.type === 2
+          requirement.allowMultiple ? '单选或多选' : requirement.type === 2
             ? '数字'
             : requirement.type === 3
               ? '单选'
@@ -1366,15 +1307,10 @@ export class InventoryMovementCommandService {
     return current;
   }
 
-  private resolveCoreTables(): {
-    catalogTableId: string;
-    inventoryTableId: string;
-  } {
-    const catalogTableId = readEnv(TABLES.catalog.env);
+  private resolveInventoryTableId(): string {
     const inventoryTableId = readEnv(TABLES.inventory.env);
-    if (!catalogTableId) throw new Error('物品类别主数据未配置');
     if (!inventoryTableId) throw new Error('库存台账未配置');
-    return { catalogTableId, inventoryTableId };
+    return inventoryTableId;
   }
 
   private async resolveSource(): Promise<{ appToken: string }> {
@@ -1759,7 +1695,7 @@ function parsePersistedCatalog(
     ),
     building: requireBuilding(record.fields, '物品类别'),
     name: fieldText(record.fields, ['名称']),
-    specialty: fieldText(record.fields, ['专业']),
+    specialty: firstNonEmptyFieldText(record.fields, [INVENTORY_LEDGER_SPECIALTY_FIELD, '专业']),
     specification: fieldText(record.fields, ['规格型号、设备序列号']),
     brand: fieldText(record.fields, ['品牌']),
     primaryCategory: fieldText(record.fields, ['一级分类']),
@@ -1779,7 +1715,7 @@ function parsePersistedCatalog(
 function parsePreparedCatalogPayload(
   record: BitableRecordItem,
 ): Record<string, unknown> {
-  const raw = fieldText(record.fields, ['采购入库准备参数']);
+  const raw = readInventoryLedgerPreparationText(record);
   let payload: unknown;
   try {
     payload = JSON.parse(raw);
@@ -1894,19 +1830,6 @@ function assertNewCatalogMatchesRequest(
     expected.minimumQuantity ?? 0,
     '物品类别最小库存量',
   );
-}
-
-function assertExistingCatalogMatchesRequest(
-  catalog: PersistedCatalogItem,
-  request: InventoryExistingInboundMovementCreateRequest,
-): void {
-  assertPersistedEqual(
-    catalog.recordId,
-    clean(request.catalogRecordId),
-    '物品类别 record_id',
-  );
-  assertPersistedEqual(catalog.sku, normalizeSku(request.sku), '物品类别号');
-  assertPersistedEqual(catalog.building, request.building, '物品类别楼栋');
 }
 
 function assertNewInventoryMatchesRequest(
@@ -2048,18 +1971,6 @@ function withTransportMutation(
   };
 }
 
-function buildOptionalCatalogFields(
-  item: PurchaseInboundNewItemInput,
-): Record<string, string | number> {
-  const fields: Record<string, string | number> = {};
-  if (item.brand !== undefined) fields.品牌 = clean(item.brand);
-  if (item.unit !== undefined) fields.计数单位 = clean(item.unit);
-  if (item.minimumQuantity !== undefined) {
-    fields.最小库存量 = item.minimumQuantity;
-  }
-  return fields;
-}
-
 function assertSecondaryCategoryPrimaryCategory(
   categoryCatalogRecords: BitableRecordItem[],
   request: TrustedInventoryNewInboundRequest,
@@ -2080,6 +1991,7 @@ function assertSecondaryCategoryPrimaryCategory(
 function generateSkuForNewInbound(
   categoryCatalogRecords: BitableRecordItem[],
   request: TrustedInventoryNewInboundRequest,
+  knownPrefixRecords: BitableRecordItem[],
 ): string {
   try {
     return generateInventorySku({
@@ -2089,6 +2001,7 @@ function generateSkuForNewInbound(
         secondaryCategory: fieldText(record.fields, ['二级分类']),
         sku: fieldText(record.fields, ['物品类别号', '物品类别号（单选）']),
       })),
+      reservedSkus: knownPrefixRecords.map(record => normalizeSku(fieldText(record.fields, ['物品类别号']))),
     });
   } catch (error) {
     throw asBadRequest(error);

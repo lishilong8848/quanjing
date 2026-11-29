@@ -93,6 +93,32 @@ describe('tools unified chart and drilldown model', () => {
       deriveTools(snapshot, 'A楼', '', '2026-09-30').groups.borrow,
     ).toEqual([]);
   });
+  it('finds service progress and counts linked tools only for the selected month and building', () => {
+    const snapshot: any = {
+      tools: [tool('recA', 'A楼'), tool('recB', 'B楼'), tool('recOld', 'A楼')],
+      flows: [
+        {
+          id: 'current',
+          kind: 'maintenance',
+          toolIds: ['recA', 'recB'],
+          status: '已登记实际日期',
+          actualDate: '2026-11-03',
+        },
+        {
+          id: 'old',
+          kind: 'maintenance',
+          toolIds: ['recOld'],
+          status: '已登记实际日期',
+          actualDate: '2026-10-31',
+        },
+      ],
+    };
+    const { flows, groups } = deriveToolsMonth(
+      snapshot, 'A楼', '已登记实际日期', '2026-11-15', '2026-11',
+    );
+    expect(flows.map((flow) => flow.id)).toEqual(['current']);
+    expect(groups.total.map((item) => item.id)).toEqual(['recA']);
+  });
   it('zero and missing dates remain distinct and search applies to all drilldowns', () => {
     expect(daysRemaining(null, '2026-09-30')).toBeNull();
     expect(daysRemaining('2026-09-30', '2026-09-30')).toBe(0);

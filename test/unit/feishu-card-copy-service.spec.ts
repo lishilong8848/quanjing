@@ -112,8 +112,8 @@ describe('card copy activation isolation (no application or real transport)', ()
     expect(copyCalls().map(([,body]: any[]) => body.receive_id).sort()).toEqual([recipient, extraId].sort());
     expect(new Set(copyCalls().map(([,body]: any[]) => body.uuid)).size).toBe(2);
     for (const [, body] of copyCalls()) { expect(body.content).toContain('只读抄送'); expect(body.content).not.toMatch(/"button"|"callback"/); }
-    expect(isReadonlyCopyCallback({ context: { open_message_id: `om_copy_${recipient}` } })).toBe(true);
-    expect(isReadonlyCopyCallback({ context: { open_message_id: `om_copy_${extraId}` } })).toBe(true);
+    await expect(isReadonlyCopyCallback({ context: { open_message_id: `om_copy_${recipient}` } })).resolves.toBe(true);
+    await expect(isReadonlyCopyCallback({ context: { open_message_id: `om_copy_${extraId}` } })).resolves.toBe(true);
     const patch = { patch: jest.fn(async () => ({ status: 200, data: { code: 0 } })) };
     await observedCardPatch(patch as never, 'synthetic', 'https://open.feishu.cn/open-apis/im/v1/messages/om_synthetic_original', {
       content: JSON.stringify({ elements: [{ tag: 'div', text: { tag: 'plain_text', content: '审批完成' } }] }),

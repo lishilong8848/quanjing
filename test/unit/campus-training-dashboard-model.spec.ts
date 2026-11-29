@@ -520,6 +520,38 @@ describe('campus training dashboard model', () => {
     ).toBe(false);
   });
 
+  it('accepts the optional roster attendance counts and rejects inconsistent values', () => {
+    const validate = responseValidator();
+    const response = minimalDashboardResponse();
+    const attendance = {
+      building: 'A楼',
+      signedIn: 1,
+      expected: 4,
+      coursesWithoutRoster: 2,
+    };
+    const withAttendance = (attendanceProgress: unknown) => ({
+      ...response,
+      details: { ...response.details, attendanceProgress },
+    });
+
+    expect(validate(response)).toBe(true);
+    expect(validate(withAttendance([attendance]))).toBe(true);
+    expect(validate(withAttendance([]))).toBe(true);
+    expect(validate(withAttendance(null))).toBe(false);
+    for (const malformed of [
+      { signedIn: 5 },
+      { signedIn: -1 },
+      { signedIn: 0.5 },
+      { expected: Number.POSITIVE_INFINITY },
+      { expected: '4' },
+      { coursesWithoutRoster: -1 },
+    ]) {
+      expect(validate(withAttendance([{ ...attendance, ...malformed }]))).toBe(
+        false,
+      );
+    }
+  });
+
   it('rejects responses missing required month and metric trend fields', () => {
     const validate = responseValidator();
     const response = minimalDashboardResponse();

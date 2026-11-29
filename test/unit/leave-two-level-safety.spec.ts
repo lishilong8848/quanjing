@@ -5,7 +5,7 @@ function runtime(rows = structuredClone(schedules)) {
   const data = fixture();
   const application: any = { ...data.application, key: `leave:${data.application.recordId}`, currentStage: { key: 'supervisor', version: 1, approverOpenIds: ['ou_supervisor'] }, status: 'approved', approvalPlan: data.plan, stageCards: [], resultRecipients: [], snapshot: { ...data.application.snapshot, applicantNotificationOpenIds: [], shiftAssignments: data.assignments } };
   const personnel = [applicant, primary, backup, replacement].map(person => ({ ...person, recordId: person.personRecordId, buildings: ['C'] }));
-  const store = { getApplication: jest.fn(async () => application), claimStageAction: jest.fn(async () => ({ accepted: true, reason: 'accepted', entry: application, action: null })), getOriginalPostBackfillHistory: jest.fn().mockResolvedValue([]) };
+  const store = { getApplication: jest.fn(async () => application), claimStageAction: jest.fn(async () => ({ accepted: true, reason: 'accepted', entry: application, action: null })), getOriginalPostBackfillHistory: jest.fn().mockResolvedValue([]), getScheduleAssignmentHistory: jest.fn().mockResolvedValue([]) };
   const sync = { getCachedLeaveRequestImpactSchedules: jest.fn(async () => rows), getCachedActivePersonnelDirectory: jest.fn(async () => ({ personnel, selectablePersonnel: personnel })), syncApprovedLeaveScheduleSnapshot: jest.fn().mockResolvedValue({}) };
   const detail = { assertOriginalPostFieldReady: jest.fn().mockResolvedValue(undefined), upsertCurrentAssignments: jest.fn().mockResolvedValue(undefined) };
   const service = new LeaveWorkflowService(store as never, {} as never, sync as never, detail as never, { canUseFeishuBusinessIdentity: () => true } as never);
@@ -42,7 +42,7 @@ describe('two-level approved adjustment and readiness guards', () => {
   it('passes previous original-post records from the durable adjustment decision to cleanup synchronization', async () => {
     const state = runtime(); state.application.snapshot.assignmentRevision = 1;
     state.application.snapshot.shiftAssignments = [{ ...state.data.assignments[0], substitutePersonRecordId: replacement.personRecordId, substituteName: replacement.name, substituteOpenId: replacement.openId, originalPostBackfills: undefined, backfillPersonRecordId: undefined, originalPostSignature: undefined }];
-    state.store.getOriginalPostBackfillHistory.mockResolvedValue(state.data.assignments);
+    state.store.getScheduleAssignmentHistory.mockResolvedValue(state.data.assignments);
     await state.service.syncApprovedLeaveSchedule({ recordId: state.data.application.recordId, payload: { revision: 1 } });
     expect(state.sync.syncApprovedLeaveScheduleSnapshot.mock.calls[0][1].releasedOriginalPosts).toEqual([{ scheduleRecordIds: ['rec_schedule_c'], previousPrimaryName: primary.name, previousBackupName: backup.name }]);
   });

@@ -1,4 +1,5 @@
 import { accessBuildings } from '@shared/building-access';
+import { purchaseApplicationDeliveryDateIssue, purchaseApplicationToday } from '@shared/purchase-application-date';
 import {
   COMPARISON_IMAGE_MIME_TYPES,
   MAX_COMPARISON_ATTACHMENT_COUNT,
@@ -979,7 +980,7 @@ export function PurchaseApplicationDialog({
         setMobileItemIndex,
       );
       focusFirstInvalidPurchaseField();
-      toast.warning('请先补全标红的申请信息');
+      toast.warning(localIssues[0].message);
       return;
     }
     if(!canManageProfessionalRecord(principal,submissionDraft.shared.specialty,submissionDraft.shared.building,{module:'purchase',action:'create'})) {
@@ -1102,7 +1103,7 @@ export function PurchaseApplicationDialog({
             setMobileItemIndex,
           );
           focusFirstInvalidPurchaseField();
-          toast.error('采购申请内容校验失败');
+          toast.error(backendIssues[0].message);
         } else {
           toast.error(readErrorMessage(error, '采购申请提交失败，请稍后重试'));
         }
@@ -1472,9 +1473,11 @@ export function PurchaseApplicationDialog({
                 label="期望交付时间"
                 type="date"
                 value={draft.shared.expectedDeliveryDate}
-                error={errors.shared.expectedDeliveryDate}
+                error={errors.shared.expectedDeliveryDate || (!formLocked && draft.shared.expectedDeliveryDate
+                  ? purchaseApplicationDeliveryDateIssue(draft.shared.expectedDeliveryDate)?.message
+                  : undefined)}
                 disabled={formLocked}
-                min={todayString()}
+                min={purchaseApplicationToday()}
                 onChange={(value) =>
                   updateShared('expectedDeliveryDate', value)
                 }
@@ -2952,10 +2955,6 @@ function readErrorMessage(error: unknown, fallback: string): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
-}
-
-function todayString(): string {
-  return new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 function formatMoney(value: number): string {

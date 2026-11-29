@@ -62,6 +62,17 @@ describe('GlobalExceptionFilter', () => {
     );
   });
 
+  it('ignores issues embedded in an ordinary HTTP exception', () => {
+    const { host, response } = createMockHost();
+    new GlobalExceptionFilter().catch(
+      new BadRequestException({ message: '校验失败', issues: [{ internal: 'must-not-leak' }] }),
+      host,
+    );
+
+    expect(response.status).toHaveBeenCalledWith(400);
+    expect(response.json.mock.calls[0][0]).not.toHaveProperty('issues');
+  });
+
   it('preserves the safe leave write disposition without exposing arbitrary exception fields', () => {
     const filter = new GlobalExceptionFilter();
     const { host, response } = createMockHost();

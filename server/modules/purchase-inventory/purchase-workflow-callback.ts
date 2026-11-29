@@ -32,6 +32,10 @@ type HeaderValue = string | string[] | undefined;
 type Headers = Record<string, HeaderValue>;
 type JsonObject = Record<string, unknown>;
 
+export const PURCHASE_ORDER_ACCEPTANCE_PENDING = {
+  toast: { type: 'warning' as const, content: '正在核对下单是否受理，请勿重复点击，稍后查看原卡结果' },
+};
+
 export interface PurchaseCardCallbackInput {
   headers: Headers;
   rawBody: string | Buffer;

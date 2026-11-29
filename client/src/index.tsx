@@ -2,6 +2,7 @@ import './polyfills';
 import React, { Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ErrorBoundary } from 'react-error-boundary';
+import { RouteLoadingIndicator } from './components/RouteLoadingIndicator';
 import { isChangeRequestDirectPath } from './navigation/change-request-route';
 import { isEmployeeOnboardingDirectPath } from './navigation/employee-onboarding-route';
 import { isAlarmTagAnomaliesDirectPath } from './navigation/alarm-tag-anomalies-route';
@@ -39,13 +40,7 @@ createRoot(document.getElementById('root')!).render(
       </main>
     )}
   >
-    <Suspense
-      fallback={
-        <p className="p-6" role="status">
-          页面加载中…
-        </p>
-      }
-    >
+    <Suspense fallback={<RouteLoadingIndicator />}>
       <Entry />
     </Suspense>
   </ErrorBoundary>,

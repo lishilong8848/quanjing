@@ -6,10 +6,12 @@ import { link, mkdir, mkdtemp, open, readFile, readdir, rm, rmdir, stat, utimes,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import FormData = require('form-data');
-import { chromium, type Browser } from 'playwright-core';
+import { chromium, type Browser, type Page } from 'playwright-core';
+import { watermarkStocktakePhoto, type StocktakePhotoStamp } from './inventory-stocktake-photo-watermark';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { canPerformBusinessAction } from '../../../shared/business-permissions';
 import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
+import { STOCKTAKE_PHOTO_MAX_BYTES } from '../../../shared/inventory-stocktake.interface';
 import {
   INVENTORY_INBOUND_PHOTO_MAX_BYTES,
   INVENTORY_INBOUND_PHOTO_MAX_COUNT,
@@ -117,6 +119,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
   private readonly thumbnailRequests = new Map<string, Promise<PhotoFile>>();
   private readonly thumbnails = new Map<string, { file: PhotoFile; expiresAt: number }>();
   private thumbnailQueue = Promise.resolve();
+  private pendingStocktakePhotos = 0;
   private thumbnailBrowser?: Promise<Browser>;
   private thumbnailBrowserIdle?: NodeJS.Timeout;
   private closing = false;
@@ -301,11 +304,69 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
     }
   }
 
+  async renderStocktakePhoto(file: Pick<PhotoUpload, 'buffer' | 'mimetype'>, stamp: StocktakePhotoStamp): Promise<{ original: Buffer; thumbnail: Buffer }> {
+    const type = imageType(file.buffer);
+    if (!type || !['image/jpeg', 'image/png', 'image/webp'].includes(type) || file.buffer.length > STOCKTAKE_PHOTO_MAX_BYTES ||
+        (file.mimetype !== type && file.mimetype !== 'application/octet-stream')) {
+      throw new BadRequestException('核验照片需为 JPEG、PNG 或 WebP，单张不超过 10 MB');
+    }
+    const source = { name: 'stocktake', type, buffer: file.buffer };
+    const size = imageDimensions(source);
+    if (!size || size.width * size.height > THUMBNAIL_MAX_PIXELS) {
+      throw new BadRequestException('照片尺寸无效或超过 5000 万像素');
+    }
+    if (this.closing || this.pendingStocktakePhotos >= 4) {
+      throw new ServiceUnavailableException('核验照片处理中，请稍后重试');
+    }
+    this.pendingStocktakePhotos++;
+    const queuedAt = Date.now();
+    const pending = this.thumbnailQueue.then(() => {
+      if (this.closing || Date.now() - queuedAt > THUMBNAIL_QUEUE_MS) {
+        throw new ServiceUnavailableException('核验照片处理中，请稍后重试');
+      }
+      return this.withImagePage(source, page => watermarkStocktakePhoto(page, stamp), '核验照片水印生成失败，请重试');
+    });
+    this.thumbnailQueue = pending.then(() => undefined, () => undefined);
+    try {
+      return await pending;
+    } finally {
+      this.pendingStocktakePhotos--;
+    }
+  }
+
   private async renderThumbnail(source: PhotoFile): Promise<PhotoFile> {
     const dimensions = imageDimensions(source);
     if (!dimensions || dimensions.width * dimensions.height > THUMBNAIL_MAX_PIXELS) {
       throw new NotFoundException('物品缩略图无法生成，可尝试查看原图');
     }
+    return this.withImagePage(source, async page => {
+      const data = await page.evaluate(async (size) => {
+        const file = document.querySelector('input')?.files?.[0];
+        if (!file) throw new Error('thumbnail source is missing');
+        const image = await createImageBitmap(file);
+        try {
+          const scale = Math.min(1, size / Math.max(image.width, image.height));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(image.width * scale));
+          canvas.height = Math.max(1, Math.round(image.height * scale));
+          const drawing = canvas.getContext('2d');
+          if (!drawing) throw new Error('thumbnail canvas unavailable');
+          drawing.imageSmoothingQuality = 'high';
+          drawing.drawImage(image, 0, 0, canvas.width, canvas.height);
+          return canvas.toDataURL('image/webp', 0.8);
+        } finally {
+          image.close();
+        }
+      }, THUMBNAIL_SIZE);
+      const buffer = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64');
+      if (buffer.length > THUMBNAIL_MAX_BYTES || imageType(buffer) !== 'image/webp') {
+        throw new Error('invalid thumbnail output');
+      }
+      return { buffer, type: 'image/webp', name: source.name };
+    }, '物品缩略图暂时无法读取，可尝试查看原图');
+  }
+
+  private async withImagePage<T>(source: PhotoFile, render: (page: Page) => Promise<T>, errorMessage: string): Promise<T> {
     let directory: string | undefined;
     let path: string | undefined;
     clearTimeout(this.thumbnailBrowserIdle);
@@ -313,7 +374,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
       directory = await mkdtemp(join(tmpdir(), 'nantong-inventory-image-'));
       path = join(directory, 'source.image');
       await writeFile(path, source.buffer, { mode: 0o600 });
-      if (this.closing) throw new Error('thumbnail service is closing');
+      if (this.closing) throw new Error('image service is closing');
       const browser = await this.openThumbnailBrowser();
       const context = await browser.newContext({ offline: true, serviceWorkers: 'block', acceptDownloads: false });
       const timeout = setTimeout(() => void context.close().catch(() => undefined), 10_000).unref();
@@ -321,35 +382,14 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
         const page = await context.newPage();
         await page.setContent('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'"><input type="file">');
         await page.locator('input').setInputFiles(path);
-        const data = await page.evaluate(async (size) => {
-          const file = document.querySelector('input')?.files?.[0];
-          if (!file) throw new Error('thumbnail source is missing');
-          const image = await createImageBitmap(file);
-          try {
-            const scale = Math.min(1, size / Math.max(image.width, image.height));
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(image.width * scale));
-            canvas.height = Math.max(1, Math.round(image.height * scale));
-            const drawing = canvas.getContext('2d');
-            if (!drawing) throw new Error('thumbnail canvas unavailable');
-            drawing.imageSmoothingQuality = 'high';
-            drawing.drawImage(image, 0, 0, canvas.width, canvas.height);
-            return canvas.toDataURL('image/webp', 0.8);
-          } finally {
-            image.close();
-          }
-        }, THUMBNAIL_SIZE);
-        const buffer = Buffer.from(data.slice(data.indexOf(',') + 1), 'base64');
-        if (buffer.length > THUMBNAIL_MAX_BYTES || imageType(buffer) !== 'image/webp') {
-          throw new Error('invalid thumbnail output');
-        }
-        return { buffer, type: 'image/webp', name: source.name };
+        return await render(page);
       } finally {
         clearTimeout(timeout);
         await context.close();
       }
-    } catch {
-      throw new ServiceUnavailableException('物品缩略图暂时无法读取，可尝试查看原图');
+    } catch (error) {
+      if (error instanceof BadRequestException) throw error;
+      throw new ServiceUnavailableException(errorMessage);
     } finally {
       if (path) await rm(path, { force: true }).catch(() => undefined);
       if (directory) await rmdir(directory).catch(() => undefined);

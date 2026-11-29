@@ -5,6 +5,7 @@ import type {
   PurchaseApplicationValidationIssue,
   PurchaseApplicationValidationResult,
 } from '../../../shared/purchase-application.interface';
+import { purchaseApplicationDeliveryDateIssue } from '../../../shared/purchase-application-date';
 import { PURCHASE_MANAGER_APPROVAL_FIELDS } from './purchase-manager-approval.fields';
 
 const MAX_ITEMS = 20;
@@ -94,7 +95,8 @@ export function validatePurchaseApplication(
     shared.requirementSummary,
     '请填写需求简述',
   );
-  validateExpectedDate(issues, shared.expectedDeliveryDate, today);
+  const deliveryDateIssue = purchaseApplicationDeliveryDateIssue(shared.expectedDeliveryDate, today);
+  if (deliveryDateIssue) issues.push(deliveryDateIssue);
 
   if (!value.items.length) {
     issues.push({
@@ -390,20 +392,6 @@ function normalizeOnlineUrls(
   const raw = (item as Partial<PurchaseApplicationItemInput>).onlineUrls;
   const values = Array.isArray(raw) ? raw : [legacySharedUrl];
   return values.map(clean).filter(Boolean);
-}
-
-function validateExpectedDate(
-  issues: PurchaseApplicationValidationIssue[],
-  value: string,
-  today: string,
-) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00+08:00`))) {
-    issues.push({ code: 'INVALID_DELIVERY_DATE', path: 'shared.expectedDeliveryDate', message: '请选择有效的期望交付日期' });
-    return;
-  }
-  if (value < today) {
-    issues.push({ code: 'PAST_DELIVERY_DATE', path: 'shared.expectedDeliveryDate', message: '期望交付日期不能早于今天' });
-  }
 }
 
 function requiredText(

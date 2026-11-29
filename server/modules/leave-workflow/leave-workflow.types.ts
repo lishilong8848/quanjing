@@ -42,6 +42,23 @@ export interface LeaveShiftAssignmentSelection {
   originalPostSignature?: string;
 }
 
+export const LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE = 24;
+export const LEAVE_SUBSTITUTE_SHIFTS_PER_PAGE = 12;
+
+export interface LeaveSubstitutePageState {
+  step: 'substitute' | 'backfill' | 'summary';
+  shiftIndex: number;
+  candidatePage: number;
+  draft: LeaveShiftAssignmentSelection[];
+}
+
+export interface LeaveSubstitutePageNavigation {
+  pageViewKey?: string;
+  pageState?: LeaveSubstitutePageState;
+  pageCommand?: 'choose_substitute' | 'choose_backfill';
+  pageCandidate?: string;
+}
+
 export interface LeaveShiftSubstituteAssignment extends LeaveShiftAssignmentSelection {
   scheduleRecordIds: string[];
   scheduleDate: string;

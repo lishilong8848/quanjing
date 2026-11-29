@@ -2,10 +2,12 @@ import {
   SYSTEM_APPROVED_LEAVE_ASSIGNMENTS_FIELD,
   SYSTEM_APPROVED_LEAVE_STAFF_FIELD,
   SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD,
+  SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
   SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD,
   buildCachedLeaveApprovalSnapshot,
   buildLeaveApprovalSnapshot,
   enrichScheduleRecordsWithLeaveApproval,
+  readApprovedLeaveAssignmentsFromFields,
 } from '../../server/common/feishu/leave-approval-source';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -308,6 +310,72 @@ describe('leave approval source', () => {
 
     expect(snapshot.requests.map((request) => request.recordId)).toEqual([
       'program-card-approved',
+    ]);
+  });
+
+  it('projects typed program approvals by exact shift id without a populated raw leave field', () => {
+    const programFields = {
+      审批来源: '程序卡片',
+      请假工作流状态: '已审批',
+      休假类型: '年假',
+      '休假人员（文本）': '请假甲',
+      '替班人员（填姓名）': '替班甲',
+      系统影响排班记录ID: 'schedule-1',
+      休假开始时间: Date.parse('2026-08-10T09:00:00+08:00'),
+      休假结束时间: Date.parse('2026-08-10T18:00:00+08:00'),
+    };
+    const snapshot = buildLeaveApprovalSnapshot([
+      { record_id: 'program-leave', fields: programFields },
+      { record_id: 'old-cache', fields: { ...programFields, 休假类型: '' } },
+      { record_id: 'legacy-leave', fields: { ...programFields, 审批来源: '', 系统审批完成标记: '审批结束' } },
+      { record_id: 'pending-leave', fields: { ...programFields, 请假工作流状态: '待主管审批' } },
+    ]);
+    const withoutRawLeave = { ...scheduleRecord, fields: { ...scheduleRecord.fields, fld4xMPICY: '' } };
+    const [exact, neighboring] = enrichScheduleRecordsWithLeaveApproval(
+      [withoutRawLeave, { ...withoutRawLeave, record_id: 'schedule-2' }],
+      snapshot,
+    );
+
+    expect(exact.fields?.[SYSTEM_APPROVED_LEAVE_STAFF_FIELD]).toEqual(['请假甲']);
+    expect(exact.fields?.[SYSTEM_APPROVED_LEAVE_ASSIGNMENTS_FIELD]).toEqual([
+      expect.objectContaining({ requestRecordId: 'program-leave', substituteStaff: ['替班甲'] }),
+    ]);
+    expect(neighboring.fields?.[SYSTEM_APPROVED_LEAVE_STAFF_FIELD]).toEqual([]);
+  });
+
+  it('projects approved travel and preserves its approved per-shift substitute', () => {
+    const snapshot = buildLeaveApprovalSnapshot([
+      {
+        record_id: 'program-travel',
+        fields: {
+          审批来源: '程序卡片',
+          请假工作流状态: '已审批',
+          休假类型: [{ type: 'text', text: '差旅' }],
+          '休假人员（文本）': '请假甲',
+          系统影响排班记录ID: 'schedule-1,schedule-2',
+        },
+      },
+    ]);
+    snapshot.requests[0].shiftDetails = [
+      { shiftKey: '2026-08-10 day', scheduleRecordIds: ['schedule-2'], substituteStaff: ['替班甲'], revision: 0 },
+    ];
+    const records = ['schedule-1', 'schedule-2', 'schedule-3'].map((record_id) => ({
+      ...scheduleRecord,
+      record_id,
+    }));
+
+    const enriched = enrichScheduleRecordsWithLeaveApproval(records, snapshot);
+    expect(enriched.map(({ fields }) => fields?.[SYSTEM_APPROVED_TRAVEL_STAFF_FIELD])).toEqual([
+      ['请假甲'], ['请假甲'], [],
+    ]);
+    for (const { fields } of enriched) {
+      expect(fields?.[SYSTEM_APPROVED_LEAVE_STAFF_FIELD]).toEqual([]);
+    }
+    expect(enriched.map(({ fields }) => fields?.[SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD])).toEqual([[], ['替班甲'], []]);
+    expect(enriched.map(({ fields }) => readApprovedLeaveAssignmentsFromFields(fields || {}))).toEqual([
+      [],
+      [expect.objectContaining({ requestRecordId: 'program-travel', leaveStaffName: '请假甲', substituteStaff: ['替班甲'], isBusinessTravel: true })],
+      [],
     ]);
   });
 

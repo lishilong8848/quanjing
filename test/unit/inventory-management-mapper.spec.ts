@@ -19,6 +19,8 @@ import type {
 } from '../../shared/inventory-management.interface';
 import {
   buildInventoryManagementSnapshot,
+  projectInventoryItems,
+  projectInventoryMovementRows,
   queryInventoryItems,
   queryInventoryMovements,
 } from '../../server/modules/inventory-management/inventory-management.mapper';
@@ -26,6 +28,28 @@ import {
 const record = (recordId: string, fields: Record<string, unknown>) => ({
   record_id: recordId,
   fields,
+});
+
+it('keeps reserved purchase SKUs off the active ledger and resolves native borrow history by exact in-building ID', () => {
+  const stock = record('recStockA', { 楼栋: 'A楼', 物品类别号: 'A2001', 名称: '应急电源', 计数单位: '台', 剩余库存: 2 });
+  const prepared = record('recPrepared', {
+    楼栋: 'A楼', 物品类别号: 'A2002', 名称: '采购待确认',
+    入库创建标识: '采购:recPurchase',
+    采购入库准备参数: [{ text: '{"version":1,' }, { text: '"status":"prepared"}' }],
+  });
+  expect(projectInventoryItems([stock, prepared]).map((item) => item.recordId)).toEqual(['recStockA']);
+  const borrow = [
+    record('recCompletedBorrow', {
+      借出楼栋: 'A楼', 物品状态: '已归还',
+      借调归还办理凭证: '{"v":1,"stage":"completed","revision":"rev1","sourceInventoryId":"recStockA"}',
+    }),
+    record('recWrongBuilding', { 借出楼栋: 'B楼', 借出库存记录ID: 'recStockA' }),
+  ];
+  const items = projectInventoryMovementRows(borrow, 'borrow', [stock, prepared], []);
+  expect(items).toEqual([
+    expect.objectContaining({ sku: 'A2001', name: '应急电源', unit: '台' }),
+    expect.objectContaining({ sku: '', name: '未命名物品' }),
+  ]);
 });
 
 const expectType = <Expected>(_value: Expected): void => undefined;

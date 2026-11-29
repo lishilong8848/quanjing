@@ -31,6 +31,7 @@ import type {
   StocktakeLine,
   StocktakeOverview,
   StocktakeSheet,
+  StocktakePhoto,
   StocktakeGeneration,
   StocktakeScope,
   StocktakeSyncSummary,
@@ -44,6 +45,7 @@ import {
   generateStocktake,
   getStocktakeSync,
   retryStocktakeSync,
+  type StocktakePhotoTarget,
 } from './inventory-stocktake.api';
 import {
   filterStocktakeLines,
@@ -52,6 +54,9 @@ import {
   stocktakeGenerationErrors,
   groupStocktakeLines,
   stocktakeGroupPage,
+  reconcileStocktakeSheet,
+  retainStocktakePhotos,
+  stocktakeSheetIdentity,
   type StocktakeFilter,
 } from './inventory-stocktake.logic';
 import {
@@ -158,6 +163,7 @@ export default function InventoryStocktakePage({
   const syncRetryId = useRef<{ key: string; id: string } | null>(null);
   const syncSelection = useRef('');
   const cacheKey = `${scope}:${month}:${building}`;
+  const sheetIdentity = stocktakeSheetIdentity(sheet);
   syncSelection.current = cacheKey;
   useEffect(() => setExportFeedback(null), [cacheKey]);
   useEffect(() => {
@@ -249,8 +255,7 @@ export default function InventoryStocktakePage({
         ]);
         if (sequence !== requestSequence.current) return;
         const cached = sheets.current.get(key);
-        const canonical =
-          cached && loaded && cached.version > loaded.version ? cached : loaded;
+        const canonical = reconcileStocktakeSheet(loaded, cached);
         sheets.current.set(key, canonical);
         overviews.current.set(month, summary);
         setSheet(canonical);
@@ -331,8 +336,9 @@ export default function InventoryStocktakePage({
         ) {
           const loaded = await getStocktakeSheet(month, building, scope);
           if (cancelled || sequence !== requestSequence.current) return;
-          sheets.current.set(cacheKey, loaded);
-          setSheet(loaded);
+          const canonical = reconcileStocktakeSheet(loaded, sheets.current.get(cacheKey));
+          sheets.current.set(cacheKey, canonical);
+          setSheet(canonical);
           setPhase('ready');
         }
         setGeneration(summary.generation || null);
@@ -391,26 +397,34 @@ export default function InventoryStocktakePage({
     return cached;
   }, []);
   const onSaved = useCallback((line: StocktakeLine, sheetVersion: number) => {
+    const current = sheets.current.get(cacheKey);
+    if (!current || stocktakeSheetIdentity(current) !== sheetIdentity) return;
     setError((previous) => (previous === '仍有未确认条目' ? '' : previous));
-    setSheet((current) => {
-      if (!current) return current;
-      const next = {
-        ...current,
-        version: Math.max(current.version, sheetVersion),
-        lines: current.lines.map((l) =>
-          l.inventory.recordId === line.inventory.recordId &&
-          l.version <= line.version
-            ? line
-            : l,
-        ),
-      };
-      sheets.current.set(
-        `${current.scope || 'sample'}:${current.month}:${current.building}`,
-        next,
-      );
-      return next;
-    });
-  }, []);
+    const next = {
+      ...current,
+      version: Math.max(current.version, sheetVersion),
+      lines: current.lines.map(previous => {
+        if (previous.inventory.recordId !== line.inventory.recordId ||
+            previous.inventory.building !== line.inventory.building ||
+            previous.inventory.specialty !== line.inventory.specialty) return previous;
+        if (previous.version > line.version) return scope === 'sample' ? retainStocktakePhotos(previous, line) : previous;
+        return scope === 'sample' ? retainStocktakePhotos(line, previous) : line;
+      }),
+    };
+    sheets.current.set(cacheKey, next);
+    if (syncSelection.current === cacheKey) setSheet(next);
+  }, [cacheKey, sheetIdentity, scope]);
+  const onPhotoSaved = useCallback((target: StocktakePhotoTarget, photo: StocktakePhoto) => {
+    const key = `sample:${target.month}:${target.building}`;
+    const previous = sheets.current.get(key);
+    if (key !== cacheKey || !previous || stocktakeSheetIdentity(previous) !== sheetIdentity) return;
+    const next = { ...previous, lines: previous.lines.map(line =>
+      line.inventory.recordId === target.recordId && !line.photos?.some(saved => saved.id === photo.id)
+        ? { ...line, photos: [...(line.photos || []), photo] } : line,
+    ) };
+    sheets.current.set(key, next);
+    if (syncSelection.current === key) setSheet(next);
+  }, [cacheKey, sheetIdentity]);
   const onBusy = useCallback(
     (id: string, value: boolean) =>
       setBusy((previous) => {
@@ -937,6 +951,9 @@ export default function InventoryStocktakePage({
                     随机候选不足 {sheet.shortfall} 项，近期已盘条目未重复抽取。
                   </p>
                 )}
+                {scope === 'sample' && editable && sheet.status !== 'completed' &&
+                  canUseStocktakeAction(principal, 'update') &&
+                  <p className="stocktake-photo-hint">可将照片拖到对应记录，或选中记录后按 Ctrl+V 粘贴。</p>}
                 <div
                   className="stocktake-row stocktake-column-head"
                   aria-hidden="true"
@@ -980,6 +997,7 @@ export default function InventoryStocktakePage({
                         }
                         searchPeople={searchPeople}
                         onSaved={onSaved}
+                        onPhotoSaved={onPhotoSaved}
                         onBusy={onBusy}
                         drafts={drafts}
                       />

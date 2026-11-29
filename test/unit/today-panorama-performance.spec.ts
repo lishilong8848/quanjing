@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import ts from 'typescript';
+import * as ts from 'typescript';
 import { createBusinessClockNotifier, createPanoramaReadCoalescer } from '../../client/src/pages/TodayOperationsPanorama/panorama-refresh';
 import { resolveShanghaiOnDutyLeadShift } from '../../client/src/pages/TodayOperationsPanorama/top-kpi-model';
 const key = (date: Date) => `${new Date(date.getTime()+8*3600000).toISOString().slice(0,10)}:${resolveShanghaiOnDutyLeadShift(date)}`;

@@ -4,6 +4,10 @@ import type {
   CampusTrainingDashboardResponse,
   TrainingParticipation,
 } from '../../../shared/campus-training-dashboard.interface';
+import {
+  summarizeTrainingParticipation,
+  trainingParticipationRate,
+} from '../../../shared/training-participation-progress';
 import { readEnv } from '../../common/config/external-services.config';
 import {
   type BitableRecordItem,
@@ -25,6 +29,13 @@ import {
   readTrainingDashboardSourceSnapshot,
   writeTrainingDashboardSourceSnapshot,
 } from './training-dashboard.snapshot-store';
+import {
+  activePersonnelSource,
+  buildActivePersonnelDirectory,
+  readCachedActivePersonnel,
+  type ActivePersonnelDirectoryEntry,
+} from './active-personnel-directory';
+import { readEmployeeOnboardingConfig } from './employee-onboarding.config';
 
 const LATEST_KEY = 'latest';
 const DASHBOARD_CACHE_TTL_MS = 60 * 1000;
@@ -35,6 +46,7 @@ const SOURCE_NAME = '园区培训进展看板';
 const STALE_ERROR_MESSAGE = '源数据同步失败，已展示上次成功结果';
 const BACKGROUND_SYNC_MESSAGE = '培训数据正在后台同步，完成后将自动更新';
 const DEFAULT_TRAINING_PASS_SCORE = 80;
+const PARTICIPATION_SOURCE_KEYS = ['activeStats', 'activeScores', 'activePlans'];
 
 interface CachedDashboardSnapshot {
   snapshot: CampusTrainingDashboardResponse;
@@ -106,32 +118,44 @@ export class TrainingDashboardService {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
       throw new Error('月度培训月份无效');
     }
-    const config = TRAINING_DASHBOARD_TABLE_CONFIGS.find(
-      (item) => item.key === 'activeStats',
-    )!;
-    const records = await fetchBitableRecords(this.httpService, {
-      appToken: await this.resolveAppToken(),
-      tableId: getTrainingTableId(config),
-      tableName: config.tableName,
-      fieldNames: [...config.fieldNames],
-      cacheTtlMs: BITABLE_RECORD_CACHE_TTL_MS,
-      forceRefresh: true,
-      strict: true,
-      validateRecords: (items) => assertTrainingTableQuality(config, items),
-    });
+    const readStartedAt = Date.now();
+    const [entries, personnel] = await Promise.all([
+      this.readTrainingTables(
+        TRAINING_DASHBOARD_TABLE_CONFIGS.filter(
+          ({ key }) => PARTICIPATION_SOURCE_KEYS.includes(key),
+        ),
+        true,
+      ),
+      this.readParticipationPersonnel(),
+      this.loadStoredSources(),
+    ]);
+    if (!personnel) throw new Error('人员岗位数据暂不可用');
     const dashboard = mapCampusTrainingDashboard(
-      { ...emptyTrainingSources(), activeStats: records },
+      buildTrainingSources(entries),
       month,
       new Date().toISOString(),
       readTrainingPassScore(),
+      personnel,
     );
-    const participation = dashboard.participation.filter(
-      (item) => item.assessmentPassRate !== null,
-    );
-    if (participation.length === 0) {
-      throw new Error(`月度培训统计缺少 ${month} 楼栋数据`);
+    const progress = summarizeTrainingParticipation(dashboard.details.participants);
+    const bundle = this.lastGoodSources;
+    if (bundle && Date.parse(bundle.syncedAt) <= readStartedAt) {
+      // The next dashboard read should see the same training detail as the card.
+      this.lastGoodSources = {
+        ...bundle,
+        sources: { ...bundle.sources, ...Object.fromEntries(entries) },
+      };
+      this.lastGoodSnapshots.clear();
     }
-    return participation;
+    return dashboard.participation.flatMap(item => {
+      const counts = progress.get(item.building);
+      if (!counts?.total) return [];
+      return [{
+        ...item,
+        trainingCompletionRate: trainingParticipationRate(counts.signedIn, counts.total)!,
+        assessmentPassRate: trainingParticipationRate(counts.passed, counts.total),
+      }];
+    });
   }
 
   private async loadDashboard(
@@ -145,14 +169,14 @@ export class TrainingDashboardService {
 
     try {
       await this.getLiveSources(true);
-      const dashboard = this.buildSourceDashboard(requestedMonth);
+      const dashboard = await this.buildSourceDashboard(requestedMonth);
       this.cacheSnapshot(requestKey, dashboard);
       return dashboard;
     } catch {
       this.logger.warn('园区培训实时数据同步失败');
     }
     await this.loadStoredSources();
-    const dashboard = this.buildSourceDashboard(requestedMonth);
+    const dashboard = await this.buildSourceDashboard(requestedMonth);
     this.cacheSnapshot(requestKey, dashboard);
     return dashboard;
   }
@@ -170,7 +194,7 @@ export class TrainingDashboardService {
     ) {
       this.refreshSourcesInBackground();
     }
-    const dashboard = this.buildSourceDashboard(requestedMonth);
+    const dashboard = await this.buildSourceDashboard(requestedMonth);
     this.cacheSnapshot(requestKey, dashboard);
     return dashboard;
   }
@@ -195,13 +219,16 @@ export class TrainingDashboardService {
     return this.storedSourceLoad;
   }
 
-  private buildSourceDashboard(
+  private async buildSourceDashboard(
     requestedMonth: string | undefined,
-  ): CampusTrainingDashboardResponse {
+  ): Promise<CampusTrainingDashboardResponse> {
+    const personnel = this.lastGoodSources ? await this.readParticipationPersonnel() : [];
+    const bundle = this.lastGoodSources;
     const dashboard = buildCheckedDashboard(
-      this.lastGoodSources?.sources ?? emptyTrainingSources(),
+      bundle?.sources ?? emptyTrainingSources(),
       requestedMonth,
-      this.lastGoodSources?.syncedAt ?? '',
+      bundle?.syncedAt ?? '',
+      personnel,
     );
     if (this.activeSourceRefresh) {
       return {
@@ -272,9 +299,16 @@ export class TrainingDashboardService {
   private async loadLiveSources(
     forceRefresh: boolean,
   ): Promise<TrainingDashboardSources> {
+    const entries = await this.readTrainingTables(TRAINING_DASHBOARD_TABLE_CONFIGS, forceRefresh);
+    const sources = buildTrainingSources(entries);
+    assertAllSourcesQuality(sources);
+    return sources;
+  }
+
+  private async readTrainingTables(configs: readonly TrainingTableConfig[], forceRefresh: boolean) {
     const appToken = await this.resolveAppToken();
-    const entries = await Promise.all(
-      TRAINING_DASHBOARD_TABLE_CONFIGS.map(async (config) => {
+    return Promise.all(
+      configs.map(async (config) => {
         try {
           const records = await fetchBitableRecords(this.httpService, {
             appToken,
@@ -294,9 +328,39 @@ export class TrainingDashboardService {
         }
       }),
     );
-    const sources = buildTrainingSources(entries);
-    assertAllSourcesQuality(sources);
-    return sources;
+  }
+
+  private async readParticipationPersonnel(): Promise<ActivePersonnelDirectoryEntry[] | null> {
+    const source = activePersonnelSource();
+    try {
+      const cached = await readCachedActivePersonnel(source).catch(() => null);
+      const people = cached?.selectablePersonnel ?? cached?.personnel ?? [];
+      if (!cached?.snapshot.stale && people.some(person => person.position || person.systemPosition)) return people;
+
+      const configured = readEmployeeOnboardingConfig();
+      const appToken = await resolveBitableAppToken(this.httpService, {
+        appToken: source.appToken || configured.appToken,
+        wikiToken: configured.wikiToken,
+        tableName: '在职人员',
+      });
+      const tableId = source.appToken ? source.tableId : configured.tableId;
+      const records = await fetchBitableRecords(this.httpService, {
+        appToken,
+        tableId,
+        viewId: tableId === source.tableId ? source.viewId : undefined,
+        tableName: '在职人员',
+        fieldNames: ['姓名', '员工姓名', '机楼/专业', '岗位', '体系岗位', '离职/异动情况'],
+        cacheTtlMs: BITABLE_RECORD_CACHE_TTL_MS,
+        allowStale: false,
+        strict: true,
+      });
+      const directory = buildActivePersonnelDirectory({ records, fetchedAt: Date.now(), expiresAt: Date.now() + BITABLE_RECORD_CACHE_TTL_MS });
+      const entries = directory.selectablePersonnel ?? directory.personnel;
+      return entries.some(person => person.position || person.systemPosition) ? entries : null;
+    } catch {
+      this.logger.warn('月度培训暂无法核对人员岗位');
+      return null;
+    }
   }
 
   private resolveAppToken(): Promise<string> {
@@ -410,6 +474,7 @@ function buildCheckedDashboard(
   sources: TrainingDashboardSources,
   requestedMonth: string | undefined,
   syncedAt: string,
+  personnel: readonly ActivePersonnelDirectoryEntry[] | null,
 ): CampusTrainingDashboardResponse {
   const dashboard = {
     ...mapCampusTrainingDashboard(
@@ -417,10 +482,12 @@ function buildCheckedDashboard(
       requestedMonth,
       new Date().toISOString(),
       readTrainingPassScore(),
+      personnel ?? [],
     ),
     // The selected month follows today's calendar, not an old snapshot's age.
     syncedAt,
   };
+  if (!personnel) dashboard.details.participationRolesUnavailable = true;
   assertDashboardQuality(dashboard);
   return dashboard;
 }

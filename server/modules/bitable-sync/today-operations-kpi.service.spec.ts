@@ -671,6 +671,68 @@ describe('TodayOperationsKpiService', () => {
     ).toBe(true);
   });
 
+  it('shares the aggregate work across concurrent cold requests', async () => {
+    const service = new TodayOperationsKpiService(httpService);
+
+    const [first, second] = await Promise.all([service.getKpis(), service.getKpis()]);
+
+    expect(first).toBe(second);
+    expect(mockedFetch).toHaveBeenCalledTimes(6);
+    expect(mockedFetchLeaveApprovalSnapshot).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs a shared forced refresh without letting an earlier normal read replace it', async () => {
+    const service = new TodayOperationsKpiService(httpService);
+    const readRecords = mockedFetch.getMockImplementation()!;
+    let releaseNormalRead!: () => void;
+    const normalRead = new Promise<void>((resolve) => { releaseNormalRead = resolve; });
+    mockedFetch.mockImplementation(async (http, options) => {
+      if (!options.forceRefresh) await normalRead;
+      return readRecords(http, options);
+    });
+
+    const normal = service.getKpis();
+    try {
+      const [forced, duplicate] = await Promise.all([
+        service.getKpis(true),
+        service.getKpis(true),
+      ]);
+      expect(forced).toBe(duplicate);
+      releaseNormalRead();
+      expect(await normal).not.toBe(forced);
+      expect(await service.getKpis()).toBe(forced);
+      expect(mockedFetch).toHaveBeenCalledTimes(12);
+    } finally {
+      releaseNormalRead();
+      await normal;
+    }
+  });
+
+  it('keeps the new business date snapshot when the previous date read finishes later', async () => {
+    const service = new TodayOperationsKpiService(httpService);
+    const readRecords = mockedFetch.getMockImplementation()!;
+    let releasePreviousRead!: () => void;
+    const previousRead = new Promise<void>((resolve) => { releasePreviousRead = resolve; });
+    mockedFetch.mockImplementationOnce(async (http, options) => {
+      await previousRead;
+      return readRecords(http, options);
+    });
+    jest.setSystemTime(new Date('2026-07-20T15:59:58.000Z'));
+    const previousDay = service.getKpis();
+
+    try {
+      jest.setSystemTime(new Date('2026-07-20T16:00:03.000Z'));
+      const nextDay = await service.getKpis();
+      expect(nextDay.details.onDutyPeople.date).toBe('2026-07-21');
+      releasePreviousRead();
+      expect((await previousDay).details.onDutyPeople.date).toBe('2026-07-20');
+      expect(await service.getKpis()).toBe(nextDay);
+    } finally {
+      releasePreviousRead();
+      await previousDay;
+    }
+  });
+
   it('uses the deduplicated white-shift list for the metric and keeps night separate', async () => {
     const service = new TodayOperationsKpiService(httpService);
 

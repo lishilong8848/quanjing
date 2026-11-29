@@ -38,6 +38,7 @@ const LEAVE_APPROVAL_SOURCE_RETRY_DELAYS_MS = [1_000, 3_000];
 export const SYSTEM_APPROVED_LEAVE_STAFF_FIELD = '__systemApprovedLeaveStaff';
 export const SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD =
   '__systemApprovedSubstituteStaff';
+export const SYSTEM_APPROVED_TRAVEL_STAFF_FIELD = '__systemApprovedTravelStaff';
 export const SYSTEM_APPROVED_LEAVE_ASSIGNMENTS_FIELD =
   '__systemApprovedLeaveAssignments';
 export const SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD =
@@ -50,6 +51,8 @@ export interface ApprovedPostReplacement {
   removedStaff: string;
   addedStaff: string;
 }
+
+type ProjectedLeaveAssignment = MonthlyScheduleLeaveAssignment & { isBusinessTravel?: true };
 
 export const RAW_LEAVE_STAFF_FIELD_CANDIDATES = [
   'fld4xMPICY',
@@ -76,6 +79,7 @@ export const LEAVE_APPROVAL_FIELD_NAMES = [
   '系统影响排班记录ID',
   '休假人员（文本）',
   '休假人员',
+  '休假类型',
   '休假开始时间',
   '休假结束时间',
   '机楼',
@@ -136,6 +140,8 @@ export interface ApprovedLeaveRequest {
   team: string;
   shift: string;
   impactedScheduleRecordIds: string[];
+  platformManaged?: boolean;
+  isBusinessTravel?: boolean;
   assignmentRevision?: number;
   invalidAssignmentRevision?: boolean;
   requiresOriginalPostMetadata?: boolean;
@@ -444,9 +450,9 @@ async function refreshLeaveApprovalSnapshotOnce(httpService: HttpService): Promi
   };
 
   try {
-    await fetchLeaveApprovalSnapshotFromSources(
+    await readLeaveApprovalSources(
       httpService,
-      { forceRefresh: true, strict: true, requirePersisted: true },
+      { forceRefresh: true, requirePersisted: true, includeLocalProjection: false },
       (appToken, tableId) => {
         assertSourcesCurrent();
         revisions.push({ appToken, tableId, generation: getBitableRecordCacheGeneration(appToken, tableId) });
@@ -503,56 +509,64 @@ export function buildLeaveApprovalSnapshot(
   };
 }
 
-export function fetchLeaveApprovalSnapshot(
+export async function fetchLeaveApprovalSnapshot(
   httpService: HttpService,
   options: FetchLeaveApprovalSnapshotOptions = {},
 ): Promise<LeaveApprovalSnapshot> {
-  return fetchLeaveApprovalSnapshotFromSources(httpService, options);
+  try {
+    const { records, detailRecords, localProjection } = await readLeaveApprovalSources(httpService, options);
+    const snapshot = buildLeaveApprovalSnapshot(records);
+    return snapshot.requests.length ? attachShiftDetails(snapshot, detailRecords, localProjection) : snapshot;
+  } catch (error) {
+    if (options.strict) throw error;
+    return { verified: false, requests: [] };
+  }
 }
 
-async function fetchLeaveApprovalSnapshotFromSources(
+async function readLeaveApprovalSources(
   httpService: HttpService,
-  options: FetchLeaveApprovalSnapshotOptions,
+  options: FetchLeaveApprovalSnapshotOptions & { includeLocalProjection?: boolean },
   onSourceRead?: (appToken: string, tableId: string) => void,
-): Promise<LeaveApprovalSnapshot> {
-  try {
-    const source = resolveLeaveApprovalSource();
-    const appToken = await resolveBitableAppToken(httpService, {
-      appToken: source.appToken,
-      wikiToken: source.wikiToken,
-      tableName: '请休假审批状态',
-    });
-    const key = JSON.stringify(source);
-    if (resolvedLeaveSource?.key !== key || resolvedLeaveSource.appToken !== appToken) {
-      resolvedLeaveSource = { key, appToken };
-    }
-    onSourceRead?.(appToken, source.tableId);
-    const records = await fetchBitableRecords(httpService, {
+): Promise<{ records: BitableRecordItem[]; detailRecords: BitableRecordItem[]; localProjection?: LocalLeaveProjectionState }> {
+  const source = resolveLeaveApprovalSource();
+  const appToken = await resolveBitableAppToken(httpService, {
+    appToken: source.appToken,
+    wikiToken: source.wikiToken,
+    tableName: '请休假审批状态',
+  });
+  const key = JSON.stringify(source);
+  if (resolvedLeaveSource?.key !== key || resolvedLeaveSource.appToken !== appToken) {
+    resolvedLeaveSource = { key, appToken };
+  }
+  onSourceRead?.(appToken, source.tableId);
+  const records = await fetchBitableRecords(httpService, {
+    appToken,
+    tableId: source.tableId,
+    tableName: '请休假审批状态',
+    fieldNames: [...LEAVE_APPROVAL_FIELD_NAMES],
+    cacheTtlMs: LEAVE_APPROVAL_CACHE_TTL_MS,
+    forceRefresh: Boolean(options.forceRefresh),
+    allowStale: false,
+    strict: true,
+    validateRecords: validateLeaveApprovalRecords,
+    requirePersisted: options.requirePersisted,
+  });
+  if (!Array.isArray(records)) {
+    throw new Error('请休假审批状态返回格式无效');
+  }
+  if (!records.some(record => readApprovedLeaveStaff(record.fields || {}).length > 0)) {
+    return { records, detailRecords: [] };
+  }
+  const detailTableId =
+    readEnv('FEISHU_LEAVE_SHIFT_DETAIL_TABLE_ID') ||
+    (await resolveBitableTableIdByName(httpService, {
       appToken,
-      tableId: source.tableId,
-      tableName: '请休假审批状态',
-      fieldNames: [...LEAVE_APPROVAL_FIELD_NAMES],
-      cacheTtlMs: LEAVE_APPROVAL_CACHE_TTL_MS,
-      forceRefresh: Boolean(options.forceRefresh),
-      allowStale: false,
-      strict: true,
-      validateRecords: validateLeaveApprovalRecords,
-      requirePersisted: options.requirePersisted,
-    });
-    if (!Array.isArray(records)) {
-      throw new Error('请休假审批状态返回格式无效');
-    }
-    const snapshot = buildLeaveApprovalSnapshot(records);
-    if (snapshot.requests.length === 0) return snapshot;
-    const detailTableId =
-      readEnv('FEISHU_LEAVE_SHIFT_DETAIL_TABLE_ID') ||
-      (await resolveBitableTableIdByName(httpService, {
-        appToken,
-        tableName: '请假替班班次明细',
-      }));
-    resolvedLeaveSource = { key, appToken, shiftDetailTableId: detailTableId };
-    onSourceRead?.(appToken, detailTableId);
-    const [detailRecords, localProjection] = await Promise.all([fetchBitableRecords(httpService, {
+      tableName: '请假替班班次明细',
+    }));
+  resolvedLeaveSource = { key, appToken, shiftDetailTableId: detailTableId };
+  onSourceRead?.(appToken, detailTableId);
+  const [detailRecords, localProjection] = await Promise.all([
+    fetchBitableRecords(httpService, {
       appToken,
       tableId: detailTableId,
       tableName: '请假替班班次明细',
@@ -561,14 +575,11 @@ async function fetchLeaveApprovalSnapshotFromSources(
       forceRefresh: Boolean(options.forceRefresh),
       allowStale: false,
       strict: true,
-    }), readLocalLeaveProjection()]);
-    return attachShiftDetails(snapshot, detailRecords, localProjection);
-  } catch (error) {
-    if (options.strict) {
-      throw error;
-    }
-    return { verified: false, requests: [] };
-  }
+    }),
+    options.includeLocalProjection === false ? undefined : readLocalLeaveProjection(),
+  ]);
+  if (!Array.isArray(detailRecords)) throw new Error('请假替班班次明细返回格式无效');
+  return { records, detailRecords, localProjection };
 }
 
 async function readCompatibleShiftDetailSnapshot(appToken: string | undefined, tableId: string): Promise<PersistedLeaveApprovalSnapshot | null> {
@@ -584,8 +595,15 @@ async function readCompatibleLeaveRequestSnapshot(appToken: string | undefined, 
   const options = { appToken, tableId, tableName: '请休假审批状态' };
   const current = await readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: LEAVE_APPROVAL_FIELD_NAMES });
   if (current && Date.now() - current.fetchedAt <= getLeaveApprovalLocalMaxAgeMs()) return current;
-  const legacy = await readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: LEAVE_APPROVAL_FIELD_NAMES.filter((name) => name !== '替班安排') });
-  return legacy && (!current || legacy.fetchedAt > current.fetchedAt) ? legacy : current;
+  const previousNames = LEAVE_APPROVAL_FIELD_NAMES.filter((name) => name !== '休假类型');
+  const [previous, legacy] = await Promise.all([
+    readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: previousNames }),
+    readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: previousNames.filter((name) => name !== '替班安排') }),
+  ]);
+  return [previous, legacy].reduce(
+    (newest, candidate) => candidate && (!newest || candidate.fetchedAt > newest.fetchedAt) ? candidate : newest,
+    current,
+  );
 }
 
 export function enrichScheduleRecordsWithLeaveApproval(
@@ -600,8 +618,9 @@ export function enrichScheduleRecordsWithLeaveApproval(
     if (!current.some((item) => item.removedStaff === replacement.removedStaff && item.addedStaff === replacement.addedStaff)) current.push(replacement);
     replacementsByRecord.set(recordId, current);
   };
+  const requestsByScheduleRecord = new Map<string, ApprovedLeaveRequest[]>();
   const requestsByLeaveStaff = snapshot.verified
-    ? indexApprovedRequestsByLeaveStaff(snapshot.requests, (request) => {
+    ? indexApprovedRequestsByLeaveStaff(snapshot.requests, requestsByScheduleRecord, (request) => {
       if (request.unavailableReason) {
         for (const id of request.unavailableScheduleRecordIds || request.impactedScheduleRecordIds) errorsByRecord.set(id, request.unavailableReason);
         return;
@@ -622,10 +641,11 @@ export function enrichScheduleRecordsWithLeaveApproval(
     })
     : null;
   return records.map((record) => {
-    const error = errorsByRecord.get(getRecordId(record));
+    const recordId = getRecordId(record);
+    const error = errorsByRecord.get(recordId);
     const visibility = requestsByLeaveStaff
-      ? resolveApprovedVisibilityForSchedule(record, requestsByLeaveStaff)
-      : { leaveStaff: [], substituteStaff: [], leaveAssignments: [] };
+      ? resolveApprovedVisibilityForSchedule(record, requestsByLeaveStaff, requestsByScheduleRecord.get(recordId) || [])
+      : { leaveStaff: [], substituteStaff: [], travelStaff: [], leaveAssignments: [] };
     return {
       ...record,
       fields: {
@@ -634,8 +654,9 @@ export function enrichScheduleRecordsWithLeaveApproval(
         [SYSTEM_LEAVE_APPROVAL_ERROR_FIELD]: error || '',
         [SYSTEM_APPROVED_LEAVE_STAFF_FIELD]: visibility.leaveStaff,
         [SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD]: visibility.substituteStaff,
+        [SYSTEM_APPROVED_TRAVEL_STAFF_FIELD]: visibility.travelStaff,
         [SYSTEM_APPROVED_LEAVE_ASSIGNMENTS_FIELD]: visibility.leaveAssignments,
-        [SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD]: replacementsByRecord.get(getRecordId(record)) || [],
+        [SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD]: replacementsByRecord.get(recordId) || [],
       },
     };
   });
@@ -643,7 +664,7 @@ export function enrichScheduleRecordsWithLeaveApproval(
 
 export function readApprovedLeaveAssignmentsFromFields(
   fields: Record<string, unknown>,
-): MonthlyScheduleLeaveAssignment[] {
+): ProjectedLeaveAssignment[] {
   if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) return [];
   const value = fields[SYSTEM_APPROVED_LEAVE_ASSIGNMENTS_FIELD];
   if (!Array.isArray(value)) return [];
@@ -671,6 +692,7 @@ export function readApprovedLeaveAssignmentsFromFields(
           typeof leaveHours === 'number' && Number.isFinite(leaveHours)
             ? leaveHours
             : null,
+        ...(assignment.isBusinessTravel === true ? { isBusinessTravel: true as const } : {}),
       },
     ];
   });
@@ -693,12 +715,9 @@ function mapApprovedLeaveRequest(
   record: BitableRecordItem,
 ): ApprovedLeaveRequest | null {
   const fields = record.fields || {};
-  if (!isApprovalComplete(fields)) return null;
-
-  const leaveStaff = extractStaffNames(
-    pickField(fields, ['休假人员（文本）', '休假人员']),
-  );
+  const leaveStaff = readApprovedLeaveStaff(fields);
   if (leaveStaff.length === 0) return null;
+  const leaveType = extractDisplayText(pickField(fields, ['休假类型'])).trim();
   const revisionText = extractDisplayText(pickField(fields, ['替班调整版本'])).trim();
   const invalidAssignmentRevision = revisionText !== '' && (!Number.isSafeInteger(Number(revisionText)) || Number(revisionText) < 0);
 
@@ -716,6 +735,10 @@ function mapApprovedLeaveRequest(
     impactedScheduleRecordIds: extractStaffNames(
       pickField(fields, ['系统影响排班记录ID']),
     ),
+    ...(leaveType && isPlatformApproval(fields) ? {
+      platformManaged: true,
+      isBusinessTravel: leaveType === '差旅',
+    } : {}),
     assignmentRevision: readNonNegativeInteger(
       pickField(fields, ['替班调整版本']),
     ),
@@ -725,6 +748,12 @@ function mapApprovedLeaveRequest(
       extractDateTimeIso(pickField(fields, ['替班调整时间'])) || null,
     ...(extractDisplayText(pickField(fields, ['替班安排'])).includes('原岗补位 ') ? { requiresOriginalPostMetadata: true } : {}),
   };
+}
+
+function readApprovedLeaveStaff(fields: Record<string, unknown>): string[] {
+  return isApprovalComplete(fields)
+    ? extractStaffNames(pickField(fields, ['休假人员（文本）', '休假人员']))
+    : [];
 }
 
 function attachShiftDetails(
@@ -821,12 +850,21 @@ function readNonNegativeInteger(field: unknown): number {
 
 function indexApprovedRequestsByLeaveStaff(
   requests: ApprovedLeaveRequest[],
+  requestsByScheduleRecord: Map<string, ApprovedLeaveRequest[]>,
   visitRequest?: (request: ApprovedLeaveRequest) => void,
 ): Map<string, ApprovedLeaveRequest[]> {
   const result = new Map<string, ApprovedLeaveRequest[]>();
   for (const request of requests) {
     visitRequest?.(request);
     if (request.unavailableReason) continue;
+    if (request.platformManaged && request.impactedScheduleRecordIds.length) {
+      for (const recordId of request.impactedScheduleRecordIds) {
+        const existing = requestsByScheduleRecord.get(recordId) || [];
+        existing.push(request);
+        requestsByScheduleRecord.set(recordId, existing);
+      }
+      continue;
+    }
     for (const leaveName of request.leaveStaff) {
       const key = normalizeStaffName(leaveName);
       if (!key) continue;
@@ -844,44 +882,46 @@ function indexApprovedRequestsByLeaveStaff(
 function resolveApprovedVisibilityForSchedule(
   record: BitableRecordItem,
   requestsByLeaveStaff: ReadonlyMap<string, ApprovedLeaveRequest[]>,
+  exactRequests: ApprovedLeaveRequest[],
 ): {
   leaveStaff: string[];
   substituteStaff: string[];
-  leaveAssignments: MonthlyScheduleLeaveAssignment[];
+  travelStaff: string[];
+  leaveAssignments: ProjectedLeaveAssignment[];
 } {
   const fields = record.fields || {};
   const rawLeaveStaff = extractStaffNames(
     pickField(fields, [...RAW_LEAVE_STAFF_FIELD_CANDIDATES]),
   );
-  if (rawLeaveStaff.length === 0) {
-    return { leaveStaff: [], substituteStaff: [], leaveAssignments: [] };
-  }
-
   const approvedLeaveStaff: string[] = [];
   const approvedSubstituteStaff: string[] = [];
-  const leaveAssignments: MonthlyScheduleLeaveAssignment[] = [];
+  const approvedTravelStaff: string[] = [];
+  const leaveAssignments: ProjectedLeaveAssignment[] = [];
+  const addAssignment = (request: ApprovedLeaveRequest, leaveName: string, isBusinessTravel = false) => {
+    const assignment = buildApprovedLeaveAssignment(request, record, leaveName);
+    if (!assignment) return;
+    if (isBusinessTravel) {
+      approvedTravelStaff.push(leaveName);
+      if (!assignment.substituteStaff.length) return;
+    } else {
+      approvedLeaveStaff.push(leaveName);
+    }
+    approvedSubstituteStaff.push(...assignment.substituteStaff);
+    leaveAssignments.push(isBusinessTravel ? { ...assignment, isBusinessTravel: true } : assignment);
+  };
   for (const leaveName of rawLeaveStaff) {
-    const matchingRequests = (
-      requestsByLeaveStaff.get(normalizeStaffName(leaveName)) || []
-    ).filter((request) => requestAffectsSchedule(request, record, leaveName));
-    if (matchingRequests.length === 0) continue;
-
-    approvedLeaveStaff.push(leaveName);
-    matchingRequests.forEach((request) => {
-      const assignment = buildApprovedLeaveAssignment(
-        request,
-        record,
-        leaveName,
-      );
-      if (!assignment) return;
-      approvedSubstituteStaff.push(...assignment.substituteStaff);
-      leaveAssignments.push(assignment);
-    });
+    for (const request of requestsByLeaveStaff.get(normalizeStaffName(leaveName)) || []) {
+      addAssignment(request, leaveName);
+    }
+  }
+  for (const request of exactRequests) {
+    for (const leaveName of request.leaveStaff) addAssignment(request, leaveName, request.isBusinessTravel);
   }
 
   return {
     leaveStaff: dedupeStaffNames(approvedLeaveStaff),
     substituteStaff: dedupeStaffNames(approvedSubstituteStaff),
+    travelStaff: dedupeStaffNames(approvedTravelStaff),
     leaveAssignments: dedupeLeaveAssignments(leaveAssignments),
   };
 }
@@ -1026,11 +1066,12 @@ function scopeMatches(
   return normalize(expected) === normalize(actual);
 }
 
+function isPlatformApproval(fields: Record<string, unknown>): boolean {
+  return extractDisplayText(pickField(fields, ['审批来源'])).replace(/\s+/g, '') === '程序卡片';
+}
+
 function isApprovalComplete(fields: Record<string, unknown>): boolean {
-  const approvalSource = extractDisplayText(pickField(fields, ['审批来源']))
-    .trim()
-    .replace(/\s+/g, '');
-  if (approvalSource === '程序卡片') {
+  if (isPlatformApproval(fields)) {
     return (
       extractDisplayText(pickField(fields, ['请假工作流状态']))
         .trim()

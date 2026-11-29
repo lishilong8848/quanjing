@@ -26,6 +26,7 @@ describe('operations tools typed mapping and access', () => {
       toolIds: ['recA', 'recB'],
       date: '2026-10-30',
       actualDate: '2026-11-02',
+      status: '已登记实际日期',
       reason: '合格',
       attachments: ['维护记录', '送检报告'],
     });
@@ -35,6 +36,20 @@ describe('operations tools typed mapping and access', () => {
         fields: { ...fields, 办理类型: '自检维护' },
       })?.kind,
     ).toBe('maintenance');
+  });
+  it.each([
+    [
+      { 审批进度: [{ text: '审批中' }], 实际维护日期: '2026-11-02', 检测结论: '合格' },
+      '审批中',
+    ],
+    [{ 检测结论: { select: { name: '不合格' } } }, '已登记检测结论'],
+    [{ 工具检测是否合格: '合格' }, '已登记检测结论'],
+    [{ 计划维护日期: '2026-11-03', 检测结论: '待检测' }, '已有办理计划'],
+    [{ 工具检测是否合格: false, 维护记录单: [{ name: '空白模板' }] }, '未登记进度'],
+    [{ 处理方式: '转检修' }, '未登记进度'],
+    [{}, '未登记进度'],
+  ])('displays the recorded progress for %j', (fields, status) => {
+    expect(mapToolServiceRecord({ record_id: 'recS', fields })?.status).toBe(status);
   });
   it('preserves missing quantities and computes monthly maintenance without the erroneous formula', () => {
     const tool = mapTool({

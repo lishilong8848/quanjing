@@ -382,7 +382,13 @@ export class PersonnelProfileChangesService {
       throw new ForbiddenException('不能审核本人或关联账号的申请');
   }
   hasCardReviewReceipt(accountId:string,input:ReviewProfileChange):boolean{const state=this.store.read();const receipt=state.mutations[hash(['review',accountId,input.clientMutationId])];return !!receipt&&receipt.id===input.requestId&&receipt.fingerprint===hash(input)&&!!state.requests[input.requestId];}
-  assertCardReview(principal:AccessPrincipal,requestId:string):{status:StoredProfileChange['status'];version:number}{const actor=this.verify(principal,true);const row=this.store.read().requests[requestId];if(!row)throw new BadRequestException('申请不存在');this.denySelf(actor,row);return {status:row.status,version:row.version};}
+  async assertCardReview(principal: AccessPrincipal, requestId: string) {
+    const row = await this.store.getForCardReview(requestId);
+    const actor = this.verify(principal, true);
+    if (!row) throw new BadRequestException('申请不存在');
+    this.denySelf(actor, row);
+    return { status: row.status, version: row.version };
+  }
   review(principal: AccessPrincipal, input: ReviewProfileChange) {
     return this.tracked(() => this.reviewAccepted(principal, input));
   }

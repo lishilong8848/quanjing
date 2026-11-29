@@ -12,6 +12,7 @@ export interface PanoramaKpi {
   key: string;
   title: string;
   value: string;
+  exactValue?: string;
   unit: string;
   comparison: string;
   direction: PanoramaDirection;

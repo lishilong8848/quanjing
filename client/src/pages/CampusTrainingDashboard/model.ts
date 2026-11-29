@@ -8,6 +8,7 @@ import type {
   SharingOverview,
   SharingTrendPoint,
   TrainingAssessmentDetail,
+  TrainingAssessmentProgress,
   TrainingDashboardDetails,
   TrainingCourseDetail,
   TrainingMetricComparison,
@@ -63,6 +64,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isNonnegativeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isStringOrNull(value: unknown): value is string | null {
@@ -209,6 +214,7 @@ function isTrainingAssessmentDetail(
     typeof value.course === 'string' &&
     (isFiniteNumber(value.score) || value.score === null) &&
     (typeof value.signedIn === 'boolean' || value.signedIn === null) &&
+    (value.plannedOnly === undefined || value.plannedOnly === true) &&
     typeof value.status === 'string' &&
     TRAINING_ASSESSMENT_STATUSES.has(value.status)
   );
@@ -222,6 +228,7 @@ function isTrainingParticipantDetail(
     typeof value.id === 'string' &&
     typeof value.name === 'string' &&
     typeof value.building === 'string' &&
+    (value.trainingExempt === undefined || value.trainingExempt === true) &&
     isFiniteNumber(value.totalCourses) &&
     isFiniteNumber(value.passedCourses) &&
     isFiniteNumber(value.failedCourses) &&
@@ -271,14 +278,50 @@ function isTrainingSharingSessionDetail(
   );
 }
 
+function isBuildingAttendanceProgress(value: unknown): boolean {
+  return (
+    isRecord(value) &&
+    typeof value.building === 'string' &&
+    value.building.trim().length > 0 &&
+    isNonnegativeCount(value.signedIn) &&
+    isNonnegativeCount(value.expected) &&
+    value.signedIn <= value.expected &&
+    isNonnegativeCount(value.coursesWithoutRoster)
+  );
+}
+
+function isBuildingAssessmentProgress(
+  value: unknown,
+): value is TrainingAssessmentProgress {
+  return (
+    isRecord(value) &&
+    typeof value.building === 'string' &&
+    value.building.trim().length > 0 &&
+    [
+      value.passed,
+      value.failed,
+      value.pending,
+      value.absent,
+      value.coursesWithoutRoster,
+    ].every(isNonnegativeCount)
+  );
+}
+
 function isTrainingDashboardDetails(
   value: unknown,
 ): value is TrainingDashboardDetails {
   return (
     isRecord(value) &&
     isFiniteNumber(value.assessmentPassScore) &&
+    (value.participationRolesUnavailable === undefined || value.participationRolesUnavailable === true) &&
     Array.isArray(value.activeCoursePlans) &&
     value.activeCoursePlans.every(isActiveTrainingCoursePlanDetail) &&
+    (value.attendanceProgress === undefined ||
+      (Array.isArray(value.attendanceProgress) &&
+        value.attendanceProgress.every(isBuildingAttendanceProgress))) &&
+    (value.assessmentProgress === undefined ||
+      (Array.isArray(value.assessmentProgress) &&
+        value.assessmentProgress.every(isBuildingAssessmentProgress))) &&
     Array.isArray(value.participants) &&
     value.participants.every(isTrainingParticipantDetail) &&
     Array.isArray(value.newHires) &&

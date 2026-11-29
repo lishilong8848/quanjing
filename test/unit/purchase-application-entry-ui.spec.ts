@@ -346,6 +346,8 @@ describe('purchase application dashboard entry', () => {
     expect(submitHandler).toMatch(
       /submitPurchaseApplications\(\s*submissionDraft,\s*selectedFiles,\s*mutationId,\s*fingerprint,\s*\)/,
     );
+    expect(submitHandler).toContain('toast.warning(localIssues[0].message)');
+    expect(submitHandler).toContain('toast.error(backendIssues[0].message)');
     expect(submitHandler).not.toContain('function validateForUi');
     expect(submitHandler).not.toContain('validateForUi(');
   });

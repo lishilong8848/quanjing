@@ -130,6 +130,7 @@ describe('inventory movement entry UI', () => {
     reconcileInventoryMovementSelection: (
       selectedItem: InventoryMovementOptionItem | null,
       items: InventoryMovementOptionItem[],
+      type?: 'inbound' | 'outbound' | 'borrow',
     ) => InventoryMovementOptionItem | null;
     handoffSubmissionOnce: <T>(
       guard: { current: boolean },
@@ -143,9 +144,46 @@ describe('inventory movement entry UI', () => {
       requestSequence: number,
     ) => boolean;
     inventoryOptionErrorAfterLocalSelection: (error: string) => string;
+    saveBorrowAttempt: (key: string | null, attempt: { request: {clientMutationId: string} }) => void;
+    clearSavedBorrowAttempt: (key: string | null, attempt: { request: {clientMutationId: string} }) => void;
   } {
     return require('../../client/src/pages/InventoryManagement/InventoryMovementCreateDialog');
   }
+
+  it('saves and reads back the borrow request before dispatch; a retry can reuse it without writing again', () => {
+    const { saveBorrowAttempt, clearSavedBorrowAttempt } = loadPureHelpers();
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    const key = 'borrow:owner';
+    const attempt = { request: { clientMutationId: 'original-transfer' } };
+    const entries = new Map<string,string>();
+    const storage = {
+      getItem: (id: string) => entries.get(id) ?? null,
+      setItem: jest.fn((id: string, value: string) => { entries.set(id, value); }),
+      removeItem: (id: string) => entries.delete(id),
+    };
+    try {
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable:true, value:storage });
+      expect(() => saveBorrowAttempt(null, attempt)).toThrow('尚未发送');
+      storage.setItem.mockImplementationOnce(() => {});
+      expect(() => saveBorrowAttempt(key, attempt)).toThrow('尚未发送');
+      storage.setItem.mockImplementationOnce(() => { throw new Error('quota'); });
+      expect(() => saveBorrowAttempt(key, attempt)).toThrow('尚未发送');
+      saveBorrowAttempt(key, attempt);
+      expect(JSON.parse(entries.get(key)!)).toEqual(attempt);
+      storage.setItem.mockClear();
+      saveBorrowAttempt(key, attempt);
+      expect(() => saveBorrowAttempt(key, { request:{clientMutationId:'another-transfer'} })).toThrow('有一笔借调待核对');
+      expect(storage.setItem).not.toHaveBeenCalled();
+      const next = { request:{clientMutationId:'next-transfer'} };
+      clearSavedBorrowAttempt(key, attempt);
+      saveBorrowAttempt(key, next);
+      clearSavedBorrowAttempt(key, attempt); // A duplicate response from the previous form may arrive late.
+      expect(JSON.parse(entries.get(key)!)).toEqual(next);
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
+      else Reflect.deleteProperty(globalThis, 'sessionStorage');
+    }
+  });
 
   it('exposes a primary business action on all three movement pages', () => {
     const page = readFileSync(
@@ -206,7 +244,7 @@ describe('inventory movement entry UI', () => {
 
     expect(dialog).toContain('retryLocked?: boolean;');
     expect(dialog).toContain('<fieldset');
-    expect(dialog).toContain("disabled={(type !== 'borrow' && retryLocked) || (type === 'inbound' && inboundPhotos.uploading)}");
+    expect(dialog).toContain("disabled={(type === 'borrow' ? Boolean(borrowAttempt) || submitting : retryLocked) || (type === 'inbound' && inboundPhotos.uploading)}");
     expect(dialog).toContain('恢复草稿已锁定');
     expect(movementPage).toContain(
       'retryLocked={Boolean(manualRetryDraft?.clientMutationId)}',
@@ -388,7 +426,9 @@ describe('inventory movement entry UI', () => {
     expect(dialog).not.toContain('将触发原“物品确认”工作流');
     expect(dialog).toContain('searchInventoryApplicants');
     expect(dialog).toContain('getInventoryMovementOptions');
-    expect(dialog).toContain('createInventoryMovement');
+    expect(borrowSubmit).toContain('createInventoryBorrow(attempt.request)');
+    expect(borrowSubmit).toContain('inventoryRecordId: selectedItem.inventoryRecordId');
+    expect(dialog).toContain('aria-label="是否需要归还"');
     expect(dialog).toContain('sm:max-w-3xl');
     expect(dialog).toContain('max-sm:h-[100dvh]');
   });
@@ -714,6 +754,15 @@ describe('inventory movement entry UI', () => {
       reconcileInventoryMovementSelection(staleSelection, [authoritative]),
     ).toEqual(authoritative);
     expect(reconcileInventoryMovementSelection(staleSelection, [])).toBeNull();
+  });
+
+  it('keeps the selected source stock record when one SKU has multiple storage locations', () => {
+    const { reconcileInventoryMovementSelection } = loadPureHelpers();
+    const selected = createExistingItem({ inventoryRecordId: 'source-2', location: '第二库位' });
+    const other = { ...selected, inventoryRecordId: 'source-1', location: '第一库位' };
+    const refreshed = { ...selected, availableQuantity: 8 };
+    expect(reconcileInventoryMovementSelection(selected, [other, refreshed], 'borrow')).toEqual(refreshed);
+    expect(reconcileInventoryMovementSelection(selected, [other], 'borrow')).toBeNull();
   });
 
   it('filters a complete local outbound snapshot immediately by sku and building', () => {

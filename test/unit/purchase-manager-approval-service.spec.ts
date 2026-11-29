@@ -37,6 +37,7 @@ type StoreMock = {
   enqueueNotifications: jest.Mock;
   getManagerApprovalRecordState: jest.Mock;
   listNotifications: jest.Mock;
+  listWebOrdersAwaitingReceiptCard: jest.Mock;
   getPurchaseBatchForFulfillmentCard: jest.Mock;
   findManagerApprovalBatch: jest.Mock;
   takeNextManagerApprovalNotification: jest.Mock;
@@ -89,6 +90,7 @@ function harness(): {
     enqueueNotifications: jest.fn(),
     getManagerApprovalRecordState: jest.fn().mockResolvedValue(null),
     listNotifications: jest.fn().mockResolvedValue([]),
+    listWebOrdersAwaitingReceiptCard: jest.fn().mockResolvedValue([]),
     getPurchaseBatchForFulfillmentCard: jest.fn(),
     findManagerApprovalBatch: jest.fn(),
     takeNextManagerApprovalNotification: jest.fn().mockResolvedValue(null),

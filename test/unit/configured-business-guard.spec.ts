@@ -4,14 +4,21 @@ import {ProfessionalScoped} from '../../server/common/access/unified-access.deco
 import type {AccessPrincipal} from '../../shared/access-control.interface';
 import type {BusinessAction,BusinessModule,PersonalPermissionRule} from '../../shared/business-permissions';
 import {canManageProfessionalRecord} from '../../shared/professional-access';
-import {createBusinessPermissionEvaluator} from '../../shared/business-permissions';
+import {createBusinessPermissionEvaluator,hasBusinessPermissionSomewhere} from '../../shared/business-permissions';
+import {CROSS_INSPECTION_PAGE} from '../../shared/page-access';
+import {PERMISSION_ROUTE_CLASSIFICATIONS} from '../../shared/permission-route-classification';
+import {SITE_MEMBER_BACKUP_ACCOUNT_ID} from '../../shared/site-member-backup';
 
 class Endpoint {handle(){}}
 ProfessionalScoped()(Endpoint.prototype,'handle',Object.getOwnPropertyDescriptor(Endpoint.prototype,'handle')!);
 const rule=(module:BusinessModule,actions:BusinessAction[],building:'A楼'|'B楼'|null=null):PersonalPermissionRule=>({id:`${module}-${actions.join('-')}-${building?.slice(0,1)||'all'}`,module,actions,effect:'allow',buildings:building?[building]:null,specialties:null});
 const actor=(rules:PersonalPermissionRule[]):AccessPrincipal=>({role:'guest',purchaseBuilding:null,accountId:'local-synthetic-person',authorizationVersion:1,effectiveAuthorization:{mode:'independent',baseline:{nativeRole:null,pages:[],rules},overrides:{rules:[],allowPages:[],denyPages:[]}}});
-function checkedRequest(principal:AccessPrincipal,path:string,method='GET'){
-  const guard=new UnifiedAccessGuard(new Reflector(),{cookieName:'synthetic',isAccessControlEnabled:()=>true,renew:()=>({principal,principalFingerprint:'synthetic'}),pagePermissions:()=>({paths:[],configured:true})} as never);
+function checkedRequest(principal:AccessPrincipal|undefined,path:string,method='GET',legacyPages:readonly string[]|null=[]){
+  const guard=new UnifiedAccessGuard(new Reflector(),{
+    cookieName:'synthetic',isAccessControlEnabled:()=>true,
+    renew:()=>principal ? {principal,principalFingerprint:'synthetic'} : undefined,
+    ...(legacyPages ? {pagePermissions:()=>({paths:legacyPages,configured:true})} : {}),
+  } as never);
   const req:{method:string;originalUrl:string;url:string;query:object;headers:object;accessPrincipal?:AccessPrincipal}={method,originalUrl:path,url:path,query:{},headers:{}};
   const allowed=guard.canActivate({getClass:()=>Endpoint,getHandler:()=>Endpoint.prototype.handle,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({once:jest.fn()})})} as never);
   return {allowed,principal:req.accessPrincipal!};
@@ -77,5 +84,117 @@ describe('configured business guard direct API checks',()=>{
     const principal=actor([rule('purchase',['read'])]);
     expect(request(principal,'/api/purchase-inventory/dashboard?refresh=active')).toBe(true);
     expect(request(principal,'/api/purchase-inventory/dashboard?refresh=active&forceRefresh=true')).toBe(false);
+  });
+});
+
+describe('cross-inspection management admission for individual site members',()=>{
+  const page='/risk-inspection-dashboard';
+  const accountId=`feishu-${'a'.repeat(64)}`;
+  const member=(rules:PersonalPermissionRule[]=[]):AccessPrincipal=>{
+    const principal=actor(rules);
+    principal.effectiveAuthorization!.baseline.nativeRole='site_member';
+    return {...principal,role:'site_member',accountId};
+  };
+  const entries=[
+    ['GET','/api/risk-inspection/cross/issues/drill/editor'],
+    ['GET','/api/risk-inspection/cross/issues/other/recSynthetic/editor?targetKind=change'],
+    ['POST','/api/risk-inspection/cross/issues/change'],
+    ['PATCH','/api/risk-inspection/cross/issues/drill/recSynthetic'],
+  ] as const;
+  const views=[
+    ['GET','/api/risk-inspection/cross'],
+    ['GET','/api/risk-inspection/cross/guides'],
+  ] as const;
+  const routes=[...entries,...views] as const;
+
+  it('marks only the six guarded operations and preserves their risk classification',()=>{
+    const marked=PERMISSION_ROUTE_CLASSIFICATIONS.filter(route=>route.protection==='cross-issue-member-building-scope');
+    expect(marked.map(({method,path,permission})=>[method,path,permission])).toEqual([
+      ['GET','/api/risk-inspection/cross',{module:'risk',action:'read'}],
+      ['GET','/api/risk-inspection/cross/issues/:kind/editor',{module:'risk',action:'update'}],
+      ['GET','/api/risk-inspection/cross/issues/:kind/:recordId/editor',{module:'risk',action:'update'}],
+      ['POST','/api/risk-inspection/cross/issues/:kind',{module:'risk',action:'update'}],
+      ['PATCH','/api/risk-inspection/cross/issues/:kind/:recordId',{module:'risk',action:'update'}],
+      ['GET','/api/risk-inspection/cross/guides',{module:'risk',action:'read'}],
+    ]);
+  });
+
+  it('admits all four with current page read and confers no global update permission',()=>{
+    const principal=member();
+    principal.effectiveAuthorization!.baseline.pages=[page];
+    for(const [method,path] of entries){
+      const checked=checkedRequest(principal,path,method);
+      expect(checked.allowed).toBe(true);
+      expect(checked.principal.permissionContext).toEqual({module:'risk',action:'update'});
+      expect(hasBusinessPermissionSomewhere(checked.principal,{module:'risk',action:'update'})).toBe(false);
+    }
+    expect(request(principal,'/api/risk-inspection/cross/issues/other/recSynthetic','DELETE')).toBe(false);
+    expect(request(principal,'/api/risk-inspection/ali-monthly-quality/issues/recSynthetic/supplemental','PATCH')).toBe(false);
+  });
+
+  it('rejects explicit page denies even when an update grant or full risk read would allow',()=>{
+    const principal=member([rule('risk',['update'])]);
+    principal.effectiveAuthorization!.overrides.denyPages=[CROSS_INSPECTION_PAGE];
+    for(const [method,path] of routes) expect(checkedRequest(principal,path,method,[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
+    principal.effectiveAuthorization!.baseline.pages=[page];
+    for(const [method,path] of routes) expect(checkedRequest(principal,path,method,[page]).allowed).toBe(false);
+    principal.effectiveAuthorization!.overrides.denyPages=[page];
+    for(const [method,path] of views) expect(request(principal,path,method)).toBe(true);
+    for(const [method,path] of entries) expect(request(principal,path,method)).toBe(false);
+    expect(request(principal,'/api/risk-inspection/ali')).toBe(false);
+  });
+
+  it('adds the cross-only page to an unchanged individual member template without granting the general risk APIs',()=>{
+    const principal=member();
+    principal.effectiveAuthorization!.baseline.pages=['/monthly-schedule'];
+    for(const [method,path] of routes){
+      expect(checkedRequest(principal,path,method,['/monthly-schedule']).allowed).toBe(true);
+      expect(checkedRequest(principal,path,method,null).allowed).toBe(true);
+      expect(checkedRequest(member(),path,method,[]).allowed).toBe(true);
+    }
+    expect(checkedRequest(principal,'/api/risk-inspection/ali','GET',[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
+    expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'read'})).toBe(false);
+    expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'update'})).toBe(false);
+  });
+
+  it.each(['baseline','overrides'] as const)('uses the dedicated page with a generic risk read deny in %s',source=>{
+    const principal=member([rule('risk',['read'])]);
+    principal.effectiveAuthorization!.baseline.pages=['/monthly-schedule'];
+    principal.effectiveAuthorization![source].rules=[{...rule('risk',['read']),effect:'deny'}];
+    for(const [method,path] of routes) expect(request(principal,path,method)).toBe(true);
+    expect(request(principal,'/api/risk-inspection/ali')).toBe(false);
+    expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'read'})).toBe(false);
+    expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'update'})).toBe(false);
+
+    principal.effectiveAuthorization!.overrides.rules.push({...rule('risk',['update']),effect:'deny'});
+    for(const [method,path] of entries) expect(request(principal,path,method)).toBe(false);
+    for(const [method,path] of views) expect(request(principal,path,method)).toBe(true);
+  });
+
+  it('does not admit the shared backup, an invalid identity, an expired session or a read-only guest',()=>{
+    const principal=member([rule('risk',['read','update'])]);
+    for(const [method,path] of routes){
+      expect(request({...principal,accountId:SITE_MEMBER_BACKUP_ACCOUNT_ID},path,method)).toBe(false);
+      expect(request({...principal,accountId:'unverified-site-member'},path,method)).toBe(false);
+      expect(checkedRequest(undefined,path,method).allowed).toBe(false);
+    }
+    const guest=actor([rule('risk',['read'])]);
+    for(const [method,path] of entries) expect(request(guest,path,method)).toBe(false);
+    for(const [method,path] of views) expect(request(guest,path,method)).toBe(true);
+  });
+
+  it('projects the dedicated page for legacy individual members and never grants general risk or refresh',()=>{
+    const principal={...member(),accountId:`local-external-${'b'.repeat(64)}`,effectiveAuthorization:undefined};
+    for(const [method,path] of routes){
+      expect(checkedRequest(principal,path,method,[page]).allowed).toBe(true);
+      expect(checkedRequest(principal,path,method,[CROSS_INSPECTION_PAGE]).allowed).toBe(true);
+      expect(checkedRequest(principal,path,method,['/monthly-schedule']).allowed).toBe(true);
+      expect(checkedRequest(principal,path,method,null).allowed).toBe(true);
+    }
+    expect(checkedRequest(principal,'/api/risk-inspection/ali','GET',[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
+    expect(checkedRequest(principal,`${entries[0][1]}?forceRefresh=1`,'GET',[page]).allowed).toBe(false);
+    const deniedRisk={...principal,personalRules:[{...rule('risk',['read']),effect:'deny' as const}]};
+    for(const [method,path] of routes) expect(request(deniedRisk,path,method)).toBe(true);
+    expect(checkedRequest(deniedRisk,'/api/risk-inspection/ali','GET',[page]).allowed).toBe(false);
   });
 });

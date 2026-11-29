@@ -67,6 +67,7 @@ import {
   validatePurchaseInboundConfirmation,
 } from './purchase-inbound-confirmation.rules';
 import { InventoryStorageLocationService } from './inventory-storage-location.service';
+import { readInventoryLedgerPreparationText } from './inventory-inbound-catalog.rules';
 
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const PENDING_PROJECTION_TTL_MS = 10_000;
@@ -79,7 +80,7 @@ interface PurchaseInboundConfig {
   submissionTableId: string;
   executionTableId: string;
   warehouseAppToken: string;
-  catalogTableId: string;
+  inventoryTableId: string;
 }
 
 interface PurchaseInboundSnapshot {
@@ -209,7 +210,7 @@ export class PurchaseInboundConfirmationService {
     const sources = [
       [config.purchaseAppToken, config.submissionTableId],
       [config.purchaseAppToken, config.executionTableId],
-      [config.warehouseAppToken, config.catalogTableId],
+      [config.warehouseAppToken, config.inventoryTableId],
     ];
     const currentGenerations = () => sources.map(([app, table]) => getBitableRecordCacheGeneration(app, table));
     let forceTables = sources.map(() => forceRefresh);
@@ -311,8 +312,8 @@ export class PurchaseInboundConfirmationService {
       }),
       fetchBitableRecords(this.httpService, {
         appToken: config.warehouseAppToken,
-        tableId: config.catalogTableId,
-        tableName: '物品类别',
+        tableId: config.inventoryTableId,
+        tableName: '库存台账',
         cacheTtlMs: CACHE_TTL_MS,
         forceRefresh: refreshCatalog,
         strict: true,
@@ -462,7 +463,7 @@ export class PurchaseInboundConfirmationService {
     const pending = buildPendingPurchaseInbounds({
       submissions: snapshot.submissions,
       executions: snapshot.executions,
-      catalog: snapshot.catalog,
+      catalog: snapshot.catalog.filter(record => readInventoryLedgerPreparationText(record)),
     }).find((item) => item.executionRecordId === request.executionRecordId);
     assertPurchaseInboundScope(principal, request, pending ? [pending] : []);
 
@@ -686,21 +687,28 @@ export class PurchaseInboundConfirmationService {
       ? this.gateway
           .getRecord(
             config.warehouseAppToken,
-            config.catalogTableId,
+            config.inventoryTableId,
             catalogRecordId,
-            '物品类别',
+            '库存台账',
           )
           .catch((error: unknown) => {
-            if (error instanceof InventoryWorkflowRecordNotFoundError) {
-              throw new BadRequestException(
-                'mode' in request && request.mode === 'new'
-                  ? '预备物品类别不存在，请重新生成'
-                  : '所选库存物品类别不存在',
-              );
-            }
+            if (error instanceof InventoryWorkflowRecordNotFoundError) return undefined;
             throw error;
           })
-          .then((record) => [record])
+          .then(async record => {
+            if (record) return [record];
+            if ('mode' in request && request.mode === 'new') {
+              const matches = await this.gateway.searchRecords({
+                appToken: config.warehouseAppToken,
+                tableId: config.inventoryTableId,
+                tableName: '库存台账',
+                filter: { conjunction: 'and', conditions: [{ field_name: '入库创建标识', operator: 'is', value: [`采购:${request.executionRecordId}`] }] },
+              });
+              if (matches.length === 1) return matches;
+              throw new BadRequestException('未找到可核验的原采购库存台账，请核对原申请');
+            }
+            throw new BadRequestException('库存选项已变化，请刷新后重新选择物品');
+          })
       : Promise.resolve([]);
     const [submissions, catalog] = await Promise.all([
       submissionRead,
@@ -738,7 +746,7 @@ export class PurchaseInboundConfirmationService {
       submissionTableId: readEnv('FEISHU_PURCHASE_SUBMISSION_TABLE_ID'),
       executionTableId: readEnv('FEISHU_PURCHASE_EXECUTION_TABLE_ID'),
       warehouseAppToken,
-      catalogTableId: readEnv('FEISHU_WAREHOUSE_CATALOG_TABLE_ID'),
+      inventoryTableId: readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID'),
     };
     const missing = Object.entries(config)
       .filter(([, value]) => !value)

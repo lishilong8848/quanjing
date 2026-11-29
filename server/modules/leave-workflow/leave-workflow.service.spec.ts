@@ -1762,6 +1762,13 @@ describe('LeaveWorkflowService', () => {
           applicantName: '张三',
           startAt: '2026-08-19T01:00:00.000Z',
           endAt: '2026-08-19T10:00:00.000Z',
+          request: {
+            recordId: 'rec_leave_d',
+            isBusinessTravel: false,
+            revision: 0,
+            scheduleRecordIds: ['d-white'],
+            previousAssignments: [{ scheduleRecordIds: ['d-white'], substituteName: '廖栩' }],
+          },
         },
       );
 

@@ -1,5 +1,6 @@
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import { BadRequestException, Injectable } from '@nestjs/common';
@@ -104,7 +105,6 @@ export class InventoryStocktakeSource {
     const config = await this.config();
     const sources = [
       ['inventory', 'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID', '库存台账'],
-      ['catalog', 'FEISHU_WAREHOUSE_CATALOG_TABLE_ID', '物品类别'],
       ['inbound', 'FEISHU_WAREHOUSE_INBOUND_TABLE_ID', '入库填写', '入库日期'],
       ['outbound', 'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID', '出库填写', '出库时间'],
     ] as const;
@@ -134,7 +134,7 @@ export class InventoryStocktakeSource {
       }),
     );
     const records = Object.fromEntries(entries) as Record<
-      'inventory' | 'catalog' | 'inbound' | 'outbound',
+      'inventory' | 'inbound' | 'outbound',
       BitableRecordItem[]
     >;
     const status = Object.fromEntries(
@@ -151,6 +151,7 @@ export class InventoryStocktakeSource {
     ) as Record<InventorySourceKey, { configured: boolean; count: number }>;
     const snapshot = buildInventoryManagementSnapshot({
       ...records,
+      catalog: [],
       borrow: [],
       prices: [],
       stocktakeSummaries: [],
@@ -211,11 +212,11 @@ export class InventoryStocktakeSource {
                 .split(/[、\s]+/)
                 .every((token) => /^opt[A-Za-z0-9_-]+$/.test(token)),
           ) || '';
-      const rawSku = ['物品类别号', '物品类别号（单选）']
+      const rawSku = [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号（单选）', '物品类别号']
         .map((name) =>
           extractDisplayText(pickField(raw?.fields || {}, [name]), ',').trim(),
         )
-        .find((value) => value && !/^opt[A-Za-z0-9_-]+$/.test(value));
+        .find((value) => value && !/^(?:opt|rec)[A-Za-z0-9_-]+$/.test(value));
       // Historical rows may explicitly contain multiple category codes.
       // Each code must independently resolve to one stock row in the rules layer.
       const skus = [
@@ -229,7 +230,8 @@ export class InventoryStocktakeSource {
       return (skus.length ? skus : ['']).map((sku) => ({
         ...movement,
         sku,
-        location,
+        location: location || (movement.type === 'outbound' &&
+          extractDisplayText(raw?.fields?.['出库库存记录ID']).trim() ? movement.location : ''),
       }));
     });
     return { items: snapshot.items, movements };

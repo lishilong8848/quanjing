@@ -1141,6 +1141,42 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(serialized).toContain('考勤异常 0 项');
   });
 
+  it('adds month-end progress to the original group delivery using its business date, including on retry after restart', async () => {
+    const gateway = { readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
+      anomalies: [], normal: [], normalByBuilding: {}, checkedTasks: [], fetchedAt: '',
+    }) };
+    const patrol = { isEnabled: () => false, sendMorningBriefCard: jest.fn().mockResolvedValue('om_original_group') };
+    const assessment = { getMonthEndProgress: jest.fn().mockResolvedValue({
+      risk: ['A楼　未排查 2 项，待审核 1 项'], drill: ['演练数据待核对'],
+    }) };
+    const create = () => new AttendanceAutomationCoordinatorService(
+      {} as never, {} as never, gateway as never, undefined, patrol as never, undefined, undefined, assessment as never,
+    );
+    const send = (service: AttendanceAutomationCoordinatorService, date: string) =>
+      (service as any).sendMorningManagementSummary(
+        { task: 'morning-off-duty-check', date, scheduledAt: new Date(`${date}T01:30:00Z`) },
+        { classification: { anomalies: [], normal: [], excluded: [] }, fetchedAt: `${date} 09:30` },
+      );
+    const service = create();
+    await send(service, '2026-12-24');
+    await send(service, '2026-12-25');
+    const restarted = create();
+    await expect(send(restarted, '2026-12-25')).resolves.toMatchObject({ sent: 0 });
+    assessment.getMonthEndProgress.mockRejectedValueOnce(new Error('unavailable'));
+    await send(restarted, '2026-12-31');
+    await send(restarted, '2027-01-01');
+
+    expect(assessment.getMonthEndProgress.mock.calls).toEqual([['2026-12-25'], ['2026-12-31']]);
+    expect(patrol.sendMorningBriefCard.mock.calls.map(([, date, identity]) => [date, identity])).toEqual(
+      ['2026-12-24', '2026-12-25', '2026-12-31', '2027-01-01'].map(date => [date, 'unified-full-v4']),
+    );
+    const cards = patrol.sendMorningBriefCard.mock.calls.map(([card]) => JSON.stringify(card));
+    expect(cards[1]).toContain('未排查 2 项');
+    expect(cards[1]).toContain('演练数据待核对');
+    expect(cards[2]).toContain('读取失败，待核对');
+    for (const card of cards) expect(card).toContain('今日白班');
+  });
+
   it('adds training only from the 25th and keeps sending when training fails', async () => {
     const gateway = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({

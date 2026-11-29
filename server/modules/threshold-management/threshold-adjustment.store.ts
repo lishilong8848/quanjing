@@ -4,25 +4,12 @@ import {
   ForbiddenException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { createHash, randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import {
-  createProcessLockOwner,
-  normalizeProcessLockOwner,
-  processLockOwnerMayBeAlive,
-} from '../../common/process-lock-owner';
+import { lockApprovalLedger, readApprovalLedger, writeApprovalLedger } from '../../common/approval-ledger-io';
+import { FairOperationQueue } from '../../common/fair-operation-queue';
 import type {
   ThresholdAdjustment,
   ThresholdApprovalRole,
@@ -57,6 +44,7 @@ export const adjustmentFingerprint = (value: unknown) =>
 export class ThresholdAdjustmentStore {
   readonly path: string;
   private persisted = false;
+  private readonly mutations = new FairOperationQueue();
   constructor(path: string) {
     this.path = resolve(path);
   }
@@ -92,15 +80,18 @@ export class ThresholdAdjustmentStore {
       return clone(entry);
     });
   }
-  change(id: string, change: (entry: ThresholdAdjustmentEntry) => void) {
+  change(id: string, change: (entry: ThresholdAdjustmentEntry) => void, cardAction = false) {
     return this.transaction((ledger) => {
       const entry = ledger.entries[id];
-      if (!entry) throw new BadRequestException('阈值调整申请不存在');
+      if (!entry) {
+        if (cardAction) throw new ForbiddenException('人员、审批阶段或消息不匹配');
+        throw new BadRequestException('阈值调整申请不存在');
+      }
       change(entry);
       return clone(entry);
     });
   }
-  decide(input: {
+  async decide(input: {
     id: string;
     role: ThresholdApprovalRole;
     actorOpenId: string;
@@ -110,7 +101,7 @@ export class ThresholdAdjustmentStore {
     reason?: string;
   }) {
     let claimed = false;
-    const entry = this.change(input.id, (entry) => {
+    const entry = await this.change(input.id, (entry) => {
       const a = entry.adjustment;
       const stage = a.stages.find((s) => s.role === input.role);
       if (
@@ -123,7 +114,7 @@ export class ThresholdAdjustmentStore {
             m.messageId === input.messageId,
         )
       )
-        throw new ForbiddenException('当前人员或消息无此审批权限');
+        throw new ForbiddenException('人员、审批阶段或消息不匹配');
       const reason = input.reason?.trim() || '';
       if (input.action === 'reject' && (!reason || reason.length > 500))
         throw new BadRequestException('请填写1–500字驳回原因');
@@ -155,7 +146,7 @@ export class ThresholdAdjustmentStore {
       entry.nextAttemptAt = undefined;
       entry.attempts = 0;
       claimed = true;
-    });
+    }, true);
     return { entry, claimed };
   }
   recover(entry: ThresholdAdjustmentEntry) {
@@ -182,7 +173,7 @@ export class ThresholdAdjustmentStore {
         };
     });
   }
-  confirm(input: {
+  async confirm(input: {
     id: string;
     actorOpenId: string;
     messageId: string;
@@ -190,7 +181,7 @@ export class ThresholdAdjustmentStore {
     completed: boolean;
   }) {
     let claimed = false;
-    const entry = this.change(input.id, (e) => {
+    const entry = await this.change(input.id, (e) => {
       const a = e.adjustment,
         execution = a.execution;
       const receipt = e.messages.find(
@@ -234,12 +225,12 @@ export class ThresholdAdjustmentStore {
       e.nextAttemptAt = undefined;
       e.attempts = 0;
       claimed = true;
-    });
+    }, true);
     return { entry, claimed };
   }
-  claim(id: string, owner: string) {
+  async claim(id: string, owner: string) {
     let claimed = false;
-    this.change(id, (e) => {
+    await this.change(id, (e) => {
       if (
         (!e.lease || e.lease.until < Date.now()) &&
         (!e.nextAttemptAt || e.nextAttemptAt <= Date.now())
@@ -259,84 +250,50 @@ export class ThresholdAdjustmentStore {
       }
       this.persisted = true;
       if (lstatSync(this.path).size > 24 * 1024 * 1024) throw new Error('size');
-      const value = JSON.parse(readFileSync(this.path, 'utf8')) as Ledger;
-      if (value.schema !== 1 || !value.entries || Array.isArray(value.entries))
-        throw new Error('schema');
-      for (const [id, e] of Object.entries(value.entries)) {
-        assertEntry(id, e);
-      }
-      value.entries = Object.assign(Object.create(null), value.entries);
-      return value;
+      return this.parse(readFileSync(this.path, 'utf8'));
     } catch {
       throw new ServiceUnavailableException('阈值审批台账无效，原数据已保留');
     }
   }
-  private transaction<T>(change: (ledger: Ledger) => T): T {
-    this.assertPath(this.path);
-    mkdirSync(dirname(this.path), { recursive: true });
-    const lock = this.path + '.lock',
-      owner = createProcessLockOwner(randomUUID());
-    let fd: number;
+  private parse(raw: string): Ledger {
+    const value = JSON.parse(raw) as Ledger;
+    if (value.schema !== 1 || !value.entries || Array.isArray(value.entries))
+      throw new Error('schema');
+    for (const [id, e] of Object.entries(value.entries)) assertEntry(id, e);
+    value.entries = Object.assign(Object.create(null), value.entries);
+    return value;
+  }
+  private async readForMutation(): Promise<Ledger> {
     try {
-      fd = openSync(lock, 'wx', 0o600);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      this.assertPath(lock);
-      const existing = normalizeProcessLockOwner(
-        JSON.parse(readFileSync(lock, 'utf8')),
-      );
-      if (
-        !existing ||
-        processLockOwnerMayBeAlive(existing, lstatSync(lock).mtimeMs)
-      )
-        throw new ConflictException('审批台账正在处理，请重试');
-      const guard = lock + '.recovery';
-      let recovery: number;
-      try {
-        recovery = openSync(guard, 'wx', 0o600);
-      } catch {
-        throw new ConflictException('审批台账正在恢复');
-      }
-      try {
-        if (JSON.parse(readFileSync(lock, 'utf8')).token !== existing.token)
-          throw new ConflictException('审批锁已变化');
-        unlinkSync(lock);
-        fd = openSync(lock, 'wx', 0o600);
-      } finally {
-        closeSync(recovery);
-        unlinkSync(guard);
-      }
-    }
-    const temp = this.path + '.' + owner.token + '.tmp';
-    try {
-      writeFileSync(fd, JSON.stringify(owner));
-      fsyncSync(fd);
-      const ledger = this.read(),
-        result = change(ledger);
-      for (const [id, entry] of Object.entries(ledger.entries))
-        assertEntry(id, entry);
-      const bytes = Buffer.from(JSON.stringify(ledger));
-      if (bytes.length > 24 * 1024 * 1024)
-        throw new ServiceUnavailableException('审批台账容量已满');
-      const target = openSync(temp, 'wx', 0o600);
-      try {
-        writeFileSync(target, bytes);
-        fsyncSync(target);
-      } finally {
-        closeSync(target);
-      }
-      renameSync(temp, this.path);
+      const raw = await readApprovalLedger(this.path, 24 * 1024 * 1024, false);
+      if (raw === undefined && !this.persisted) return { schema: 1, entries: Object.create(null) };
+      if (raw === undefined) throw new Error('missing');
       this.persisted = true;
-      return result;
-    } finally {
-      if (existsSync(temp)) unlinkSync(temp);
-      closeSync(fd);
-      if (
-        existsSync(lock) &&
-        JSON.parse(readFileSync(lock, 'utf8')).token === owner.token
-      )
-        unlinkSync(lock);
+      return this.parse(raw);
+    } catch {
+      throw new ServiceUnavailableException('阈值审批台账无效，原数据已保留');
     }
+  }
+  private transaction<T>(change: (ledger: Ledger) => T): Promise<T> {
+    return this.mutations.enqueue(async () => {
+      this.assertPath(this.path);
+      await mkdir(dirname(this.path), { recursive: true });
+      const release = await lockApprovalLedger(this.path + '.lock', path => this.assertPath(path));
+      if (!release) throw new ConflictException('审批台账正在处理，请重试');
+      try {
+        const ledger = await this.readForMutation();
+        const result = change(ledger);
+        for (const [id, entry] of Object.entries(ledger.entries)) assertEntry(id, entry);
+        const bytes = Buffer.from(JSON.stringify(ledger));
+        if (bytes.length > 24 * 1024 * 1024)
+          throw new ServiceUnavailableException('审批台账容量已满');
+        await writeApprovalLedger(this.path, bytes);
+        this.persisted = true;
+        return result;
+      } finally {
+        await release();
+      }
+    });
   }
   private assertPath(path: string) {
     if (path.slice(2).includes(':'))

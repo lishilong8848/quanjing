@@ -59,6 +59,7 @@ const STATUS_LABELS: Record<CrossRectificationStatus, string> = {
   pending: '待整改',
   unresolved: '未解决',
   verification: '待验收',
+  unknown: '待核对',
 };
 
 export interface CrossIssueListSelection {

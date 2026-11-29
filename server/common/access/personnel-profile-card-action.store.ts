@@ -1,23 +1,9 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  lstatSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { dirname, resolve, isAbsolute } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import {
-  createProcessLockOwner,
-  normalizeProcessLockOwner,
-  processLockOwnerMayBeAlive,
-} from '../process-lock-owner';
+import { lockApprovalLedger, readApprovalLedger, writeApprovalLedger } from '../approval-ledger-io';
+import { FairOperationQueue } from '../fair-operation-queue';
 export interface ProfileCardActionJob {
   id: string;
   appId: string;
@@ -93,6 +79,7 @@ function valid(s: State) {
 }
 export class PersonnelProfileCardActionStore {
   private persisted = false;
+  private readonly mutations = new FairOperationQueue();
   constructor(readonly filePath: string) {
     ordinary(filePath);
   }
@@ -114,100 +101,45 @@ export class PersonnelProfileCardActionStore {
       throw unavailable();
     }
   }
-  update<T>(fn: (s: State) => T): T {
-    ordinary(this.filePath);
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const release = lock(this.filePath + '.lock');
-    if (!release) throw unavailable();
-    const temp = this.filePath + '.' + randomUUID() + '.tmp';
-    try {
-      const state = this.read(),
-        result = fn(state);
-      if (!valid(state)) throw unavailable();
-      const bytes = Buffer.from(JSON.stringify(state));
-      if (bytes.length > 8 * 1024 * 1024) throw unavailable();
-      const fd = openSync(temp, 'wx', 0o600);
+  update<T>(fn: (s: State) => T): Promise<T> {
+    return this.mutations.enqueue(async () => {
+      ordinary(this.filePath);
+      await mkdir(dirname(this.filePath), { recursive: true });
+      const release = await lockApprovalLedger(this.filePath + '.lock', ordinary);
+      if (!release) throw unavailable();
       try {
-        writeFileSync(fd, bytes);
-        fsyncSync(fd);
+        let state: State;
+        try {
+          const raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024);
+          if (raw === undefined && this.persisted) throw unavailable();
+          if (raw !== undefined) this.persisted = true;
+          state = raw === undefined ? { version: 1, tasks: {} } : JSON.parse(raw);
+          if (!valid(state)) throw unavailable();
+        } catch {
+          throw unavailable();
+        }
+        const result = fn(state);
+        if (!valid(state)) throw unavailable();
+        const bytes = Buffer.from(JSON.stringify(state));
+        if (bytes.length > 8 * 1024 * 1024) throw unavailable();
+        await writeApprovalLedger(this.filePath, bytes);
+        this.persisted = true;
+        return structuredClone(result);
       } finally {
-        closeSync(fd);
+        await release();
       }
-      renameSync(temp, this.filePath);
-      this.persisted = true;
-      return structuredClone(result);
-    } finally {
-      if (existsSync(temp)) unlinkSync(temp);
-      release();
-    }
+    });
   }
   async withTask(id: string, run: () => Promise<void>) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw unavailable();
-    const release = lock(this.filePath + '.' + id + '.lock');
+    const release = await lockApprovalLedger(this.filePath + '.' + id + '.lock', ordinary);
     if (!release) return;
     try {
       await run();
     } finally {
-      release();
+      await release();
     }
   }
-}
-function lock(file: string): (() => void) | undefined {
-  ordinary(file);
-  const owner = createProcessLockOwner(randomUUID());
-  let fd: number;
-  const readOwner = () => {
-    try {
-      return normalizeProcessLockOwner(JSON.parse(readFileSync(file, 'utf8')));
-    } catch {
-      return undefined;
-    }
-  };
-  try {
-    fd = openSync(file, 'wx', 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw unavailable();
-    const previous = readOwner();
-    if (
-      !previous ||
-      processLockOwnerMayBeAlive(previous, lstatSync(file).mtimeMs)
-    )
-      return undefined;
-    const recovery = file + '.recovery';
-    ordinary(recovery);
-    let guard: number;
-    try {
-      guard = openSync(recovery, 'wx', 0o600);
-    } catch {
-      return undefined;
-    }
-    try {
-      const again = readOwner();
-      if (
-        !again ||
-        again.token !== previous.token ||
-        processLockOwnerMayBeAlive(again, lstatSync(file).mtimeMs)
-      )
-        return undefined;
-      unlinkSync(file);
-      fd = openSync(file, 'wx', 0o600);
-    } finally {
-      closeSync(guard);
-      unlinkSync(recovery);
-    }
-  }
-  try {
-    writeFileSync(fd, JSON.stringify(owner));
-    fsyncSync(fd);
-  } catch {
-    closeSync(fd);
-    unlinkSync(file);
-    throw unavailable();
-  }
-  return () => {
-    closeSync(fd);
-    if (readOwner()?.token === owner.token) unlinkSync(file);
-  };
 }
 function unavailable() {
   return new ServiceUnavailableException('资料变更通知记录暂不可用');
