@@ -146,6 +146,33 @@ describe('859条核盘慢读取与持久化受理', () => {
       'success',
     );
   });
+  it('wakes immediately and leaves deleted ledger records in draft while confirming verified rows', async () => {
+    const { store, service, source, request } = await setup();
+    const { InventoryStocktakeBulkService } = require(
+      '../../server/modules/inventory-management/inventory-stocktake-bulk.service',
+    );
+    const worker = new InventoryStocktakeBulkService(store, service);
+    const removed = new Set(request.lines.slice(0, 15).map(l => l.recordId));
+    const { items } = await source.snapshot.mock.results[0].value;
+    source.currentMany.mockResolvedValueOnce(items.filter(item => !removed.has(item.recordId)));
+    const task = worker.request(request, principal, 'test-session');
+    expect(task.status).toBe('queued');
+    expect(source.currentMany).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(worker.status(task.month, task.building, task.id, principal)).toMatchObject({
+      status: 'success',
+      confirmedCount: request.lines.length - removed.size,
+      failures: expect.arrayContaining([
+        expect.objectContaining({ recordId: request.lines[0].recordId, reason: expect.stringContaining('原库存台账已找不到') }),
+      ]),
+    });
+    const state = store.read();
+    expect(state.bulkBatches).toHaveLength(1);
+    expect(state.sheets[0].review!.lines.filter(l => l.status === 'draft')
+      .map(l => l.inventory.recordId)).toEqual([...removed]);
+    expect(worker.request(request, principal, 'test-session').status).toBe('success');
+    expect(source.currentMany).toHaveBeenCalledTimes(1);
+  });
   it('preserves zero drafts across restart, protects in-flight writes and rejects altered retries', async () => {
     const { store, service, source, request } = await setup();
     request.lines[0].actualQuantity = 0;

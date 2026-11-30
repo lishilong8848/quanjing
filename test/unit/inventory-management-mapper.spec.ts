@@ -24,10 +24,68 @@ import {
   queryInventoryItems,
   queryInventoryMovements,
 } from '../../server/modules/inventory-management/inventory-management.mapper';
+import {
+  INVENTORY_MOVEMENT_NOTE_FIELD,
+  inventoryMovementEditFields,
+  inventoryMovementEditTarget,
+} from '../../server/modules/inventory-management/inventory-movement-edit-fields';
 
 const record = (recordId: string, fields: Record<string, unknown>) => ({
   record_id: recordId,
   fields,
+});
+
+describe('inventory movement edit fields', () => {
+  const schema = (fieldName: string, type: number, writable = true) => ({ fieldName, type, writable, uiType: '' });
+  const note = { key: INVENTORY_MOVEMENT_NOTE_FIELD, label: INVENTORY_MOVEMENT_NOTE_FIELD, input: 'note', value: null };
+  const schemas = [
+    schema('入库日期', 5), schema('出库时间', 5), schema('借调时间', 5),
+    schema('出库原因/出库后使用地点', 1), schema('借调原因', 1),
+  ];
+
+  it.each([
+    ['inbound', { 入库来源: '采购:recPurchase', 入库日期: 1796011200000 }],
+    ['outbound', { 出库请求指纹: 'original', 出库数量: 5 }],
+    ['outbound', { 出库库存记录ID: 'recLedger', 出库数量: 5 }],
+    ['borrow', { 借调归还办理凭证: 'invalid', 借调原因: 'original' }],
+  ] as const)('keeps recorded workflow inputs unchanged for %s', (type, fields) => {
+    expect(inventoryMovementEditFields(type, record('recMovement', fields), schemas)).toEqual([note]);
+  });
+
+  it('offers legacy details only when the underlying fields are writable', () => {
+    expect(inventoryMovementEditFields('outbound', record('recMovement', {
+      出库时间: Date.parse('2026-11-27T10:30:00+08:00'),
+      '出库原因/出库后使用地点': [{ text: '维护' }],
+    }), schemas)).toEqual([
+      note,
+      { key: '出库时间', label: '出库时间', input: 'datetime', value: '2026-11-27T02:30:00.000Z', required: true },
+      { key: '出库原因/出库后使用地点', label: '出库原因/出库后使用地点', input: 'note', value: '维护' },
+    ]);
+    expect(inventoryMovementEditFields('borrow', record('recMovement', {}), [
+      schema('借调时间', 19, false), schema('借调原因', 1, false), schema(INVENTORY_MOVEMENT_NOTE_FIELD, 19, false),
+    ])).toEqual([]);
+  });
+
+  it('preserves note and reason punctuation and newlines without merging them', () => {
+    const movementRecord = record('recBorrow', {
+      借出楼栋: ['A楼'],
+      去向楼栋: 'B楼',
+      借调原因: [{ text: '  检测：配电柜、传感器\n' }, { text: '楼栋 A/B ' }],
+      管理备注: [{ text: ' 已核对，需复检\n' }, { text: '截至 12/01；电话确认。  ' }],
+    });
+    const [row] = projectInventoryMovementRows([movementRecord], 'borrow', [], []);
+    const reason = '检测：配电柜、传感器\n楼栋 A/B';
+    const managementNote = '已核对，需复检\n截至 12/01；电话确认。';
+    expect(row).toMatchObject({ reason, managementNote });
+    expect(inventoryMovementEditFields('borrow', movementRecord, schemas)).toEqual([
+      { ...note, value: managementNote },
+      { key: '借调时间', label: '借调时间', input: 'datetime', value: null, required: true },
+      { key: '借调原因', label: '借调原因', input: 'note', value: reason },
+    ]);
+    expect(inventoryMovementEditTarget('borrow', movementRecord)).toMatchObject({
+      building: 'A楼', destinationBuilding: 'B楼',
+    });
+  });
 });
 
 it('keeps reserved purchase SKUs off the active ledger and resolves native borrow history by exact in-building ID', () => {

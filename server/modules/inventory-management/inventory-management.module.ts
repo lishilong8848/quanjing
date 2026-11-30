@@ -5,6 +5,8 @@ import { InventoryLedgerDeletionStore } from './inventory-ledger-deletion.store'
 import { Module } from '@nestjs/common';
 import { PurchaseInventoryModule } from '../purchase-inventory/purchase-inventory.module';
 import { InventoryManagementController } from './inventory-management.controller';
+import { InventoryRecordEditController } from './inventory-record-edit.controller';
+import { InventoryRecordEditService } from './inventory-record-edit.service';
 import { InventoryStocktakeController } from './inventory-stocktake.controller';
 import { InventoryStocktakeService } from './inventory-stocktake.service';
 import { InventoryStocktakePhotoService } from './inventory-stocktake-photo.service';
@@ -48,7 +50,7 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     PurchaseInventoryModule,
     InventoryOutboundApprovalModule,
   ],
-  controllers: [InventoryManagementController, InventoryStocktakeController, InventoryLedgerDeletionController],
+  controllers: [InventoryManagementController, InventoryStocktakeController, InventoryLedgerDeletionController, InventoryRecordEditController],
   providers: [
     InventoryStocktakeService,
     InventoryStocktakePhotoService,
@@ -60,6 +62,7 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     InventoryStocktakeResultsSync,
     InventoryStocktakeBulkService,
     InventoryManagementService,
+    InventoryRecordEditService,
     InventoryLedgerDeletionService,
     InventoryLedgerDeletionStore,
     InventoryInboundTaskLedgerStore,

@@ -177,6 +177,40 @@ describe('durable direct profile card review', () => {
       Object.keys(store.read().tasks)[0],
     );
   });
+  it('processes a second card accepted during an active review without the recovery timer', async () => {
+    const secondId = '22222222-2222-2222-2222-222222222222';
+    deliveries.update(s => {
+      const second = structuredClone(s.jobs[requestId]);
+      second.requestId = secondId;
+      second.deliveries[0].messageId = 'om_second';
+      s.jobs[secondId] = second;
+    });
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    let firstFinished!: () => void;
+    const finish = new Promise<void>(resolve => { firstFinished = resolve; });
+    changes.review.mockImplementationOnce(async () => {
+      firstStarted();
+      await finish;
+      return { status: 'approved', version: 2 };
+    });
+    await handler.handle(payload());
+    const work = handler.flush();
+    await started;
+    try {
+      const second = payload();
+      second.action.value.requestId = secondId;
+      second.context.open_message_id = 'om_second';
+      expect((await handler.handle(second)).toast.content).toContain('已受理');
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(Object.values(store.read().tasks).find(job => job.requestId === secondId)?.status).toBe('queued');
+    } finally {
+      firstFinished();
+    }
+    await work;
+    expect(changes.review).toHaveBeenCalledTimes(2);
+    expect(Object.values(store.read().tasks).map(job => job.status)).toEqual(['completed', 'completed']);
+  });
   it('keeps the event loop responsive and awaits durable admission during concurrent clicks', async () => {
     jest.spyOn(handler as any, 'wake').mockImplementation(() => undefined);
     const write = approvalLedgerIo.writeApprovalLedger;

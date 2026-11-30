@@ -145,6 +145,7 @@ export class PersonnelProfileCardActionService {
   private timer?: NodeJS.Timeout;
   private wakeTimer?: NodeJS.Timeout;
   private running?: Promise<void>;
+  private rerunRequested = false;
   private logger = new Logger(PersonnelProfileCardActionService.name);
   constructor(
     private readonly configuration: AccessConfigurationService,
@@ -318,7 +319,7 @@ export class PersonnelProfileCardActionService {
         createdAt: Date.now(),
       };
     });
-    this.wake();
+    this.wake(true);
     return {
       toast: {
         type: 'info' as const,
@@ -327,8 +328,13 @@ export class PersonnelProfileCardActionService {
       card: statusCard('processing'),
     };
   }
-  private wake() {
-    if (!this.active || !enabled() || this.wakeTimer) return;
+  private wake(newWork = false) {
+    if (!this.active || !enabled()) return;
+    if (this.running) {
+      if (newWork) this.rerunRequested = true;
+      return;
+    }
+    if (this.wakeTimer) return;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = undefined;
       void this.flush();
@@ -338,13 +344,18 @@ export class PersonnelProfileCardActionService {
   flush(): Promise<void> {
     if (this.running) return this.running;
     if (!this.active || !enabled() || !this.store) return Promise.resolve();
-    const task = this.drain()
-      .catch(() => this.logger.warn('资料卡片审批任务待恢复'))
-      .finally(() => {
-        if (this.running === task) this.running = undefined;
-      });
+    const task = this.drainRequested().finally(() => {
+      this.running = undefined;
+      if (this.rerunRequested) this.wake();
+    });
     this.running = task;
     return task;
+  }
+  private async drainRequested() {
+    do {
+      this.rerunRequested = false;
+      await this.drain().catch(() => this.logger.warn('资料卡片审批任务待恢复'));
+    } while (this.active && this.rerunRequested);
   }
   private async drain() {
     for (const job of Object.values(this.store!.read().tasks)

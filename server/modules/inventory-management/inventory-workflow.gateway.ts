@@ -4,6 +4,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { getFeishuAuthPayload } from '@server/common/config/external-services.config';
 import {
   invalidateBitableRecordCache,
+  isFeishuCellFormatReadError,
   type BitableRecordItem,
   type BitableRecordSearchFilter,
 } from '../../common/feishu/bitable-direct-read';
@@ -289,6 +290,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     recordIds: readonly string[],
     tableName: string,
+    options?: { allowMissing?: boolean },
   ): Promise<BitableRecordItem[]> {
     assertTableConfig(tableName, appToken, tableId);
     if (!Array.isArray(recordIds) || recordIds.some(id => !clean(id) || clean(id) !== id))
@@ -297,7 +299,7 @@ export class InventoryWorkflowGateway {
     const records: BitableRecordItem[] = [];
     // Feishu batch_get accepts at most 100 IDs; each batch has its own retry budget.
     for (let index = 0; index < ids.length; index += 100)
-      records.push(...await this.readRecordBatch(appToken, tableId, ids.slice(index, index + 100), tableName));
+      records.push(...await this.readRecordBatch(appToken, tableId, ids.slice(index, index + 100), tableName, options?.allowMissing));
     return records;
   }
 
@@ -306,6 +308,7 @@ export class InventoryWorkflowGateway {
     tableId: string,
     recordIds: readonly string[],
     tableName: string,
+    allowMissing = false,
   ): Promise<BitableRecordItem[]> {
     assertTableConfig(tableName, appToken, tableId);
     const token = await this.getTenantAccessToken();
@@ -363,34 +366,36 @@ export class InventoryWorkflowGateway {
           }
         | undefined
     )?.data;
-    if (
-      Array.isArray(data?.absent_record_ids) &&
-      data.absent_record_ids.some(id => recordIds.includes(id))
-    ) {
-      throw new InventoryWorkflowRecordNotFoundError(tableName, recordIds.find(id => (data.absent_record_ids as unknown[]).includes(id))!);
+    const absent = data?.absent_record_ids === undefined ? [] : data.absent_record_ids;
+    const forbidden = data?.forbidden_record_ids === undefined ? [] : data.forbidden_record_ids;
+    if (!Array.isArray(absent) || !Array.isArray(forbidden)) {
+      throw new Error(`读取${tableName}记录失败：响应记录状态无效`);
     }
-    if (
-      Array.isArray(data?.forbidden_record_ids) &&
-      data.forbidden_record_ids.some(id => recordIds.includes(id))
-    ) {
+    if (forbidden.length) {
       throw new Error(`读取${tableName}记录失败：无权读取目标记录`);
     }
-    if (!Array.isArray(data?.records)) {
+    const pending = new Set(recordIds);
+    if (absent.some(id => typeof id !== 'string' || !pending.delete(id))) {
+      throw new Error(`读取${tableName}记录失败：响应记录状态无效`);
+    }
+    if (!allowMissing && absent.length) {
+      throw new InventoryWorkflowRecordNotFoundError(tableName, absent[0]);
+    }
+    // A batch with only explicitly absent IDs may omit the records array.
+    const returnedRecords = data?.records === undefined && pending.size === 0 && absent.length ? [] : data?.records;
+    if (!Array.isArray(returnedRecords)) {
       throw new Error(`读取${tableName}记录失败：响应缺少 records`);
     }
-    const matchingRecords = data.records.filter(
-      (candidate): candidate is BitableRecordItem =>
-        isRecord(candidate) &&
-        recordIds.includes(clean(candidate.record_id)) &&
-        isRecord(candidate.fields),
-    );
-    if (new Set(matchingRecords.map(record => record.record_id)).size !== matchingRecords.length) {
-      throw new Error(`读取${tableName}记录失败：返回重复 record_id`);
+    const byId = new Map<string, BitableRecordItem>();
+    for (const record of returnedRecords) {
+      if (!isRecord(record) || !isRecord(record.fields) ||
+          typeof record.record_id !== 'string' || !pending.delete(record.record_id)) {
+        throw new Error(`读取${tableName}记录失败：响应包含无效、重复或非目标记录`);
+      }
+      byId.set(record.record_id, record as BitableRecordItem);
     }
-    if (matchingRecords.length !== recordIds.length || matchingRecords.length !== data.records.length)
-      throw new Error(`读取${tableName}记录失败：响应缺少目标记录或包含非目标记录`);
-    const byId = new Map(matchingRecords.map(record => [record.record_id, record]));
-    return recordIds.map(id => byId.get(id)!);
+    if (pending.size) throw new Error(`读取${tableName}记录失败：响应缺少目标记录`);
+    return recordIds.map(id => byId.get(id)).filter((record): record is BitableRecordItem => record !== undefined);
   }
 
   async tryGetRecord(
@@ -1059,7 +1064,7 @@ function isTransientRecordQueryError(error: unknown): boolean {
   if (TRANSIENT_RECORD_QUERY_FEISHU_CODES.has(feishuErrorCode(error))) {
     return true;
   }
-  return isTransientNetworkError(error);
+  return isTransientNetworkError(error) || isFeishuCellFormatReadError(error);
 }
 
 function feishuErrorCode(error: unknown): number {

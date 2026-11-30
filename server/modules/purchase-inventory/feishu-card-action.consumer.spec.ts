@@ -33,7 +33,7 @@ describe('FeishuCardActionConsumer lifecycle and health', () => {
     transport = {
       connect: jest.fn().mockResolvedValue(undefined),
       close: jest.fn().mockResolvedValue(undefined),
-      isReady: jest.fn(() => true),
+      isReady: jest.fn(() => false),
     };
   });
 
@@ -133,6 +133,7 @@ describe('FeishuCardActionConsumer lifecycle and health', () => {
   });
 
   it('reports only the current transport state as healthy', () => {
+    transport.isReady.mockReturnValue(true);
     const controller = new FeishuCardActionHealthController(
       router as never,
       transport as never,

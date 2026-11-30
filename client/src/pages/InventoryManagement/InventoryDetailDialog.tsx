@@ -31,6 +31,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
+import { InventoryRecordEditButton, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import type {
   InventoryBuildingSummary,
   InventoryCategorySummary,
@@ -50,6 +51,9 @@ export type InventoryDetailSelection =
 interface InventoryDetailDialogProps {
   dashboard: InventoryManagementDashboard;
   selection: InventoryDetailSelection | null;
+  revision: number;
+  canEditRecord: (item: InventoryManagementItem) => boolean;
+  onEditRecord: (item: InventoryManagementItem) => void;
   onOpenChange: (open: boolean) => void;
 }
 
@@ -98,6 +102,9 @@ const riskTabs: Array<{ value: Exclude<InventoryRiskFilter, 'all'>; label: strin
 export function InventoryDetailDialog({
   dashboard,
   selection,
+  revision,
+  canEditRecord,
+  onEditRecord,
   onOpenChange,
 }: InventoryDetailDialogProps) {
   const [riskTab, setRiskTab] =
@@ -158,7 +165,7 @@ export function InventoryDetailDialog({
 
   useEffect(() => {
     if (needsItems) void loadItems();
-  }, [loadItems, needsItems]);
+  }, [loadItems, needsItems, revision]);
 
   const meta = useMemo(() => {
     if (!selection) return metricMeta.categories;
@@ -213,6 +220,9 @@ export function InventoryDetailDialog({
                 items={items}
                 loading={loading}
                 error={error}
+                renderEdit={(item) => canEditRecord(item)
+                  ? <InventoryRecordEditButton name={item.name} onEdit={() => onEditRecord(item)} />
+                  : null}
                 onRiskChange={(value) => {
                   setRiskTab(value);
                   setPage(1);
@@ -241,6 +251,7 @@ function DetailBody(props: {
   items: InventoryItemsResponse;
   loading: boolean;
   error: string;
+  renderEdit: (item: InventoryManagementItem) => ReactNode;
   onRiskChange: (value: Exclude<InventoryRiskFilter, 'all'>) => void;
   onPageChange: (page: number) => void;
   onRetry: () => void;
@@ -256,6 +267,7 @@ function DetailBody(props: {
         items={props.items}
         loading={props.loading}
         error={props.error}
+        renderEdit={props.renderEdit}
         onPageChange={props.onPageChange}
         onRetry={props.onRetry}
       />
@@ -277,6 +289,7 @@ function DetailBody(props: {
           items={props.items}
           loading={props.loading}
           error={props.error}
+          renderEdit={props.renderEdit}
           onRiskChange={props.onRiskChange}
           onPageChange={props.onPageChange}
           onRetry={props.onRetry}
@@ -343,6 +356,7 @@ function RiskDetail(props: {
   items: InventoryItemsResponse;
   loading: boolean;
   error: string;
+  renderEdit: (item: InventoryManagementItem) => ReactNode;
   onRiskChange: (value: Exclude<InventoryRiskFilter, 'all'>) => void;
   onPageChange: (page: number) => void;
   onRetry: () => void;
@@ -384,6 +398,7 @@ function BuildingDetail(props: {
   items: InventoryItemsResponse;
   loading: boolean;
   error: string;
+  renderEdit: (item: InventoryManagementItem) => ReactNode;
   onPageChange: (page: number) => void;
   onRetry: () => void;
 }) {
@@ -414,6 +429,7 @@ function ItemsPanel(props: {
   items: InventoryItemsResponse;
   loading: boolean;
   error: string;
+  renderEdit: (item: InventoryManagementItem) => ReactNode;
   onPageChange: (page: number) => void;
   onRetry: () => void;
 }) {
@@ -442,7 +458,7 @@ function ItemsPanel(props: {
           {formatNumber(props.items.total)} 条
         </Badge>
       </div>
-      <DetailItemsTable items={props.items.items} />
+      <DetailItemsTable items={props.items.items} renderEdit={props.renderEdit} />
       <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-4 py-3 text-xs text-slate-500">
         <span>
           第 {props.items.page} / {props.items.totalPages} 页
@@ -472,7 +488,12 @@ function ItemsPanel(props: {
   );
 }
 
-function DetailItemsTable({ items }: { items: InventoryManagementItem[] }) {
+function DetailItemsTable({
+  items, renderEdit,
+}: {
+  items: InventoryManagementItem[];
+  renderEdit: (item: InventoryManagementItem) => ReactNode;
+}) {
   return (
     <>
       <div className="hidden max-w-full overflow-x-auto md:block">
@@ -497,6 +518,7 @@ function DetailItemsTable({ items }: { items: InventoryManagementItem[] }) {
                   <span className="mt-1 block truncate text-xs text-slate-400">
                     {item.sku || '类别号待配置'} · {item.specification || '规格待补充'}
                   </span>
+                  <InventoryRecordManagementNote note={item.managementNote} />
                 </td>
                 <td className="max-w-44 px-4 py-3 text-slate-600">
                   <span className="block truncate">{item.primaryCategory}</span>
@@ -522,7 +544,10 @@ function DetailItemsTable({ items }: { items: InventoryManagementItem[] }) {
                   {formatCurrency(item.value)}
                 </td>
                 <td className="px-4 py-3">
-                  <RiskBadges item={item} />
+                  <div className="flex items-center justify-between gap-2">
+                    <RiskBadges item={item} />
+                    {renderEdit(item)}
+                  </div>
                 </td>
               </tr>
             ))}
@@ -543,9 +568,13 @@ function DetailItemsTable({ items }: { items: InventoryManagementItem[] }) {
                 {formatNumber(item.quantity)} {item.unit}
               </strong>
             </div>
-            <div className="mt-3 flex items-center justify-between gap-3">
+            <InventoryRecordManagementNote note={item.managementNote} />
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
               <RiskBadges item={item} />
-              <span className="text-xs tabular-nums text-slate-500">{formatCurrency(item.value)}</span>
+              <div className="ml-auto flex items-center gap-2">
+                <span className="text-xs tabular-nums text-slate-500">{formatCurrency(item.value)}</span>
+                {renderEdit(item)}
+              </div>
             </div>
           </article>
         ))}

@@ -16,6 +16,8 @@ import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS } from '../../../share
 import {
   BORROW_FIELDS,
   borrowStockFormula,
+  INVENTORY_ADJUSTMENT_FIELDS,
+  inventoryStockFormulaVariant,
   NATIVE_OUTBOUND_STOCK_FIELDS,
   nativeOutboundStockFormula,
 } from '../../../shared/inventory-borrow-schema';
@@ -75,6 +77,12 @@ type Source = {
   inventory: string;
   borrow: string;
 };
+type BorrowAccountingSchema = {
+  stock: InventoryWorkflowFieldSchema[];
+  zoneFieldType: 3 | 4;
+  nativeOutboundTable?: string;
+  adjustmentEnabled: boolean;
+};
 type Fields = Record<string, unknown>;
 type WritableBorrowStep = Exclude<BorrowStep, 'catalog'>;
 const tableNames = {
@@ -91,7 +99,6 @@ const reconciliation = () =>
     '借调结果待核对，请保留原申请，使用原请求重试',
   );
 const id = (s: unknown) => (typeof s === 'string' ? s.trim() : '');
-const cleanFormula = (value: string) => value.replace(/\s+/g, '');
 const ledgerTextFields = ['名称', '规格型号、设备序列号', '品牌', '一级分类', '二级分类', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD];
 const ledgerNumberFields = ['最小库存量', '物品单价'];
 export const borrowLedgerSpecialty = (row: BitableRecordItem) => text(row, INVENTORY_LEDGER_SPECIALTY_FIELD) || recordProfessionalSpecialty(row);
@@ -248,13 +255,10 @@ export class InventoryBorrowService {
       }
       let source: Source;
       let candidate: BorrowPlan;
-      let nativeOutboundTable: string | undefined;
-      let zoneFieldType: 3 | 4;
+      let schema: BorrowAccountingSchema;
       try {
         source = await this.borrowSource();
-        const schema = await this.verifySchema(source);
-        nativeOutboundTable = schema.nativeOutboundTable;
-        zoneFieldType = schema.zoneFieldType;
+        schema = await this.verifySchema(source);
         candidate =
           plan ??
           (await this.prepare(
@@ -265,7 +269,7 @@ export class InventoryBorrowService {
             key,
             fingerprint,
             schema.stock,
-            zoneFieldType,
+            schema.zoneFieldType,
           ));
       } catch (error) {
         const status =
@@ -303,7 +307,7 @@ export class InventoryBorrowService {
           throw error;
         }
       }
-      return response(await this.execute(source, plan, nativeOutboundTable, zoneFieldType, principal));
+      return response(await this.execute(source, plan, schema, principal));
     });
   }
 
@@ -320,7 +324,7 @@ export class InventoryBorrowService {
       .slice(0, 5);
     if (!due.length) return;
     const source = await this.borrowSource();
-    const { nativeOutboundTable, zoneFieldType } = await this.verifySchema(source);
+    const schema = await this.verifySchema(source);
     for (const entry of due) {
       try {
         await this.coordinator.run(
@@ -333,7 +337,7 @@ export class InventoryBorrowService {
               !plan.failed &&
               (plan.nextAttemptAt || 0) <= Date.now()
             )
-              await this.execute(source, plan, nativeOutboundTable, zoneFieldType);
+              await this.execute(source, plan, schema);
           },
         );
       } catch {
@@ -425,7 +429,7 @@ export class InventoryBorrowService {
     const ids = [plan.sourceInventoryId, plan.records.inventory];
     if (!recordId || recordId !== plan.records.borrow || !ids[1] || ids[0] === ids[1]) throw reconciliation();
     const ledgerIds = [plan.sourceInventoryId, ids[1]];
-    const { nativeOutboundTable } = await this.verifySchema(source);
+    const { nativeOutboundTable, adjustmentEnabled } = await this.verifySchema(source);
     const [rows, postings, outbounds] = await Promise.all([
       this.gateway.getRecords(source.appToken, source.inventory, ledgerIds, tableNames.inventory),
       this.postings(source, ledgerIds),
@@ -435,7 +439,7 @@ export class InventoryBorrowService {
       const row = rows.find(item => getRecordId(item) === id);
       const building = index === 0 ? plan.request.building : plan.request.destinationBuilding;
       if (!row || text(row, '楼栋') !== building || text(row,'物品类别号').toUpperCase() !== plan.request.sku) throw reconciliation();
-      return this.balance(row, postings, outbounds);
+      return this.balance(row, postings, outbounds, adjustmentEnabled);
     });
     const original = postings.filter(row => getRecordId(row) === recordId);
     if (phase === 'after') {
@@ -449,7 +453,7 @@ export class InventoryBorrowService {
       throw new ConflictException('借入楼该物品有库存变动待核对，请稍后确认归还');
     if (balances[1] < plan.request.quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
   }
-  private async verifySchema(s: Source) {
+  private async verifySchema(s: Source): Promise<BorrowAccountingSchema> {
     const [stock, borrow] = await Promise.all([
       this.gateway.getFieldSchemas(
         s.appToken,
@@ -501,10 +505,13 @@ export class InventoryBorrowService {
       sourceId: field(borrow, BORROW_FIELDS.sourceId, 1).fieldId!,
       destinationId: field(borrow, BORROW_FIELDS.destinationId, 1).fieldId!,
     };
-    const actual = cleanFormula(field(stock, '剩余库存', 20).formulaExpression || '');
-    if (actual === cleanFormula(borrowStockFormula(ids))) return { stock, zoneFieldType, nativeOutboundTable: undefined };
+    const actual = field(stock, '剩余库存', 20).formulaExpression;
+    const adjustment = stock.find(item => item.fieldName === INVENTORY_ADJUSTMENT_FIELDS.delta && item.type === 2);
+    const variant = (formula: string) => inventoryStockFormulaVariant(actual, formula, s.inventory, adjustment?.fieldId);
+    const borrowVariant = variant(borrowStockFormula(ids));
+    if (borrowVariant) return { stock, zoneFieldType, adjustmentEnabled: borrowVariant === 'adjusted' };
     const outboundTable = readEnv('FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID');
-    if (outboundTable && actual.includes(`bitable::$table[${outboundTable}].FILTER(`)) {
+    if (outboundTable && actual?.replace(/\s+/g, '').includes(`bitable::$table[${outboundTable}].FILTER(`)) {
       const outbound = await this.gateway.getFieldSchemas(s.appToken, outboundTable, tableNames.outbound);
       const names = NATIVE_OUTBOUND_STOCK_FIELDS;
       const formula = nativeOutboundStockFormula({ ...ids, outboundTable,
@@ -513,7 +520,8 @@ export class InventoryBorrowService {
         outboundQuantity: field(outbound, names.quantity, 2).fieldId!,
         outboundProgramStatus: field(outbound, names.status, 1).fieldId!,
       });
-      if (actual === cleanFormula(formula)) return { stock, zoneFieldType, nativeOutboundTable: outboundTable };
+      const outboundVariant = variant(formula);
+      if (outboundVariant) return { stock, zoneFieldType, nativeOutboundTable: outboundTable, adjustmentEnabled: outboundVariant === 'adjusted' };
     }
     throw new BorrowConfigurationError('库存未启用借调收支公式，请先配置借调记账');
   }
@@ -658,8 +666,7 @@ export class InventoryBorrowService {
   private async execute(
     s: Source,
     plan: BorrowPlan,
-    nativeOutboundTable: string | undefined,
-    zoneFieldType: 3 | 4,
+    { nativeOutboundTable, zoneFieldType, adjustmentEnabled }: BorrowAccountingSchema,
     caller?: AccessPrincipal,
   ): Promise<InventoryBorrowReceipt> {
     if (plan.source !== sourceFingerprint(s, !!plan.ledgerFields))
@@ -743,7 +750,7 @@ export class InventoryBorrowService {
           ]);
           if (await this.store.hasUnverifiedDebit(request.building, request.sku, plan.key))
             throw new ConflictException('来源楼该物品有库存变动待核对，请稍后再借调');
-          if (this.balance(origin, postings, outbounds) < request.quantity)
+          if (this.balance(origin, postings, outbounds, adjustmentEnabled) < request.quantity)
             throw new ConflictException(
               '借出楼栋的可用库存已不足，请核对原借调',
             );
@@ -771,8 +778,8 @@ export class InventoryBorrowService {
         )
       )
         throw reconciliation();
-      this.balance(out, postings, outbounds, recordId, 'out');
-      this.balance(incoming, postings, outbounds, recordId, 'in');
+      this.balance(out, postings, outbounds, adjustmentEnabled, recordId, 'out');
+      this.balance(incoming, postings, outbounds, adjustmentEnabled, recordId, 'in');
       const receipt: InventoryBorrowReceipt = {
         clientMutationId: request.clientMutationId,
         recordId,
@@ -898,6 +905,7 @@ export class InventoryBorrowService {
     stock: BitableRecordItem,
     postings: BitableRecordItem[],
     nativeOutbounds: ReadonlyMap<string, number>,
+    adjustmentEnabled: boolean,
     expectedId?: string,
     side?: 'out' | 'in',
   ) {
@@ -939,13 +947,16 @@ export class InventoryBorrowService {
       base('初始化库存数量') +
       sum(credits, BORROW_FIELDS.destinationId) -
       sum(debits, BORROW_FIELDS.sourceId) -
-      (nativeOutbounds.get(key) ?? 0);
+      (nativeOutbounds.get(key) ?? 0) +
+      (adjustmentEnabled ? base(INVENTORY_ADJUSTMENT_FIELDS.delta) : 0);
+    const actual = extractNumberValue(stock.fields?.['剩余库存']);
     if (
       text(stock, BORROW_FIELDS.ledgerKey) !== key ||
-      extractNumberValue(stock.fields?.['剩余库存']) !== n
+      actual === null ||
+      (adjustmentEnabled ? Math.abs(actual - n) > 1e-9 : actual !== n)
     )
       throw reconciliation();
-    return n;
+    return actual;
   }
   private async ensureRow(
     s: Source,

@@ -7,6 +7,8 @@ import {
 } from 'node:zlib';
 import { receiptMaterialRequirement } from './purchase-receipt-material-policy';
 import { normalizePurchaseCardLink } from './purchase-card-links';
+import type { PurchaseMethod } from '../../../shared/purchase-application.interface';
+import type { PurchaseWorkflowRecord } from '../../../shared/purchase-workflow.interface';
 
 const OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,128}$/u;
 const RECORD_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/u;
@@ -31,6 +33,8 @@ export interface PurchaseBatchPurchaserCardItem {
   quantity: string;
   unit: string;
   amount: string | null;
+  purchaseMethod?: PurchaseMethod;
+  procurementForm?: PurchaseWorkflowRecord['procurementForm'];
   purchaseLinks?: string[];
   orderState: PurchaseBatchOrderState;
   actualQuantity: number | null;
@@ -135,7 +139,7 @@ export function buildPurchaseBatchPurchaserCard(
               return [
               { tag: 'hr' },
               markdown(
-                `**${index + 1}. ${escapeMarkdown(title)}**\n规格：${escapeMarkdown(specification)}\n申请数量：${escapeMarkdown(quantity)} ${escapeMarkdown(unit)}${
+                `**${index + 1}. ${escapeMarkdown(title)}**\n规格：${escapeMarkdown(specification)}${purchaserMethodDetails(item)}\n申请数量：${escapeMarkdown(quantity)} ${escapeMarkdown(unit)}${
                   amount
                     ? `\n申请金额：¥${escapeMarkdown(amount)}`
                     : ''
@@ -733,6 +737,12 @@ function purchaseLinkButtons(links: string[]): Record<string, unknown>[] {
   );
 }
 
+function purchaserMethodDetails(item: PurchaseBatchPurchaserCardItem): string {
+  const method = item.purchaseMethod ? `\n采购方式：${escapeMarkdown(item.purchaseMethod)}` : '';
+  const form = item.procurementForm ? `\n采购形式：${escapeMarkdown(item.procurementForm)}` : '';
+  return method + form;
+}
+
 function orderForm(
   input: PurchaseBatchPurchaserCardInput,
   item: PurchaseBatchPurchaserCardItem,
@@ -744,7 +754,7 @@ function orderForm(
     vertical_spacing: '12px',
     elements: [
       markdown(
-        `**${escapeMarkdown(item.title)}**\n${escapeMarkdown(item.specification)}`,
+        `**${escapeMarkdown(item.title)}**\n${escapeMarkdown(item.specification)}${purchaserMethodDetails(item)}`,
       ),
       textInput(
         'actual_quantity',

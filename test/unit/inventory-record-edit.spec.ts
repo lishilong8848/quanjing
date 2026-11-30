@@ -1,0 +1,367 @@
+import { ConflictException, ForbiddenException } from '@nestjs/common';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { classifyBusinessRequest } from '../../shared/business-request-permission';
+import { canEditInventoryRecord } from '../../shared/inventory-record-edit-access';
+import { INVENTORY_ADJUSTMENT_FIELDS, originalStockFormula, withInventoryAdjustmentFormula } from '../../shared/inventory-borrow-schema';
+import type { BitableRecordItem } from '../../server/common/feishu/bitable-direct-read';
+import { InventoryMovementOperationCoordinator } from '../../server/modules/inventory-management/inventory-movement-operation-coordinator';
+import { InventoryRecordEditService } from '../../server/modules/inventory-management/inventory-record-edit.service';
+import { InventoryWorkflowRecordDefinitelyNotWrittenError } from '../../server/modules/inventory-management/inventory-workflow.gateway';
+
+const adminA: AccessPrincipal = { role: 'inventory_admin', purchaseBuilding: 'A楼' };
+const adminB: AccessPrincipal = { role: 'inventory_admin', purchaseBuilding: 'B楼' };
+const viewer: AccessPrincipal = { role: 'guest', purchaseBuilding: null };
+const id = 'recFixture1';
+const stockTable = 'tblFixtureLedger';
+const mutationId = 'adjust-test-fixture';
+const balanceFormula = withInventoryAdjustmentFormula(originalStockFormula({
+  ledgerTable: stockTable, inboundTotal: 'fldInbound', outboundTotal: 'fldOutbound', initial: 'fldInitial',
+}), stockTable, 'fldAdjustment');
+
+function fixture(fields: Record<string, unknown>, schemas: { fieldName: string; type: number; optionNames?: string[]; fieldId?: string; formulaExpression?: string }[] = []) {
+  const record = { record_id: id, fields };
+  const management = {
+    resolveRecordEditSource: jest.fn(async (kind: string) => ({ appToken: 'fixture', tableId: kind, tableName: kind })),
+    invalidateCache: jest.fn(),
+  };
+  const gateway = {
+    tryGetRecord: jest.fn(async () => structuredClone(record)),
+    getFieldSchemas: jest.fn(async () => schemas.map(schema => ({ ...schema, writable: true }))),
+    ensureTextField: jest.fn(async () => undefined),
+    updateRecord: jest.fn(async (_app, _table, _id, patch: Record<string, unknown>) => Object.assign(fields, patch)),
+    searchRecords: jest.fn(async (): Promise<BitableRecordItem[]> => []),
+  };
+  const location = { recordId: 'recLocation', name: 'A-新库位', building: 'A楼', category: '库内' };
+  const locations = {
+    list: jest.fn(async () => [location]),
+    resolveSelectedLocation: jest.fn(async () => location),
+  };
+  const photos = { stageLedgerEdit: jest.fn(), prepareLedgerEdit: jest.fn() };
+  const coordinator = new InventoryMovementOperationCoordinator();
+  const service = new InventoryRecordEditService(
+    management as never, gateway as never, coordinator, locations as never, photos as never,
+  );
+  return { service, gateway, management, locations, photos, coordinator };
+}
+
+function adjustableStock() {
+  const { delta, audit } = INVENTORY_ADJUSTMENT_FIELDS;
+  const saved: Record<string, unknown> = {
+    楼栋: 'A楼', 物品类别号: 'A2301', 入库创建标识: '原入库凭证', 剩余库存: 6, 初始化库存数量: 2,
+    当前累积入库数量: 6, 当前累积出库数量: 2, 计数单位: '台', 物品图片: [{ file_token: 'tokenOldPhoto', name: '旧图.png' }],
+  };
+  const test = fixture(saved, [
+    { fieldName: '物品图片', type: 17 }, { fieldName: '剩余库存', type: 20, formulaExpression: balanceFormula },
+    { fieldName: delta, type: 2, fieldId: 'fldAdjustment' }, { fieldName: audit, type: 1 },
+  ]);
+  test.management.resolveRecordEditSource.mockResolvedValue({ appToken: 'fixture', tableId: stockTable, tableName: '库存台账' });
+  function write(patch: Record<string, unknown>) {
+    Object.assign(saved, patch);
+    saved.剩余库存 = Number(saved.初始化库存数量) + Number(saved.当前累积入库数量) - Number(saved.当前累积出库数量) + Number(saved[delta] ?? 0);
+    return saved;
+  }
+  test.gateway.updateRecord.mockImplementation(async (_app, _table, _id, patch) => write(patch));
+  return { ...test, saved, write, delta, audit };
+}
+
+describe('stockroom record edits', () => {
+  it('adjusts linked-ledger stock and swaps photos with one audited write, safely retrying a lost reply', async () => {
+    const { service, gateway, photos, saved, write, delta, audit } = adjustableStock();
+    const operator = { ...adminA, displayName: '测试库管', accountId: 'mgr-a' };
+    const form = await service.getForm(operator, 'ledger', id);
+    expect(form.ledger?.adjustment).toMatchObject({ quantity: 6, unit: '台' });
+    expect(form.ledger?.images).toHaveLength(1);
+    photos.prepareLedgerEdit.mockResolvedValue([{ file_token: 'tokenNewPhoto' }]);
+    gateway.updateRecord.mockImplementationOnce(async (_app, _table, _id, patch) => {
+      write(patch);
+      throw new Error('网络回执丢失');
+    });
+    const request = {
+      revision: form.revision, values: {},
+      photos: { mutationId: 'photo-edit-01', keepImageIds: [], newPhotoIds: ['a'.repeat(64)] },
+      adjustment: { mutationId, quantity: 4.5, reason: '盘点复核\n实际在库 4.5 台' },
+    };
+    await expect(service.updateRecord(operator, 'ledger', id, request)).resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(operator, 'ledger', id, request)).resolves.toEqual({ updated: false });
+    await expect(service.updateRecord(operator, 'ledger', id, {
+      ...request, adjustment: { ...request.adjustment, quantity: 0 },
+    })).rejects.toThrow('此库存调整编号已用于其他内容');
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(photos.prepareLedgerEdit).toHaveBeenCalledTimes(1);
+    expect(saved).toMatchObject({ 初始化库存数量: 2, 当前累积入库数量: 6, 当前累积出库数量: 2, 入库创建标识: '原入库凭证',
+      [delta]: -1.5, 剩余库存: 4.5, 物品图片: [{ file_token: 'tokenNewPhoto' }],
+    });
+    expect(JSON.parse(String(saved[audit]))).toEqual([expect.objectContaining({ before: 6, after: 4.5,
+      reason: '盘点复核\n实际在库 4.5 台', operator: '测试库管', actorId: 'mgr-a', id: mutationId })]);
+    expect((await service.getForm(operator, 'ledger', id)).ledger?.adjustment?.latest).toMatchObject({ before: 6, after: 4.5 });
+  });
+
+  it('appends ledger photos and preserves the record and count on an identical retry', async () => {
+    const { service, gateway, photos, saved } = adjustableStock();
+    const form = await service.getForm(adminA, 'ledger', id);
+    const request = { revision: form.revision, values: {}, photos: {
+      mutationId: 'photos-append', keepImageIds: [form.ledger!.images![0].id], newPhotoIds: ['a'.repeat(64)],
+    } };
+    photos.prepareLedgerEdit.mockResolvedValue([{ file_token: 'tokenNewPhoto' }]);
+    await expect(service.updateRecord(adminA, 'ledger', id, request)).resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(adminA, 'ledger', id, request)).resolves.toEqual({ updated: false });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(saved.物品图片).toEqual([{ file_token: 'tokenOldPhoto' }, { file_token: 'tokenNewPhoto' }]);
+    expect(saved.剩余库存).toBe(6);
+  });
+
+  it('blocks cross-floor uploads and direct stock field writes and requires a reason', async () => {
+    const { service, gateway, photos } = adjustableStock();
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    await expect(service.stageLedgerPhotos(adminB, id, 'photo-other-floor', [])).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 剩余库存: 2 } })).rejects.toThrow('不允许编辑的字段');
+    await expect(service.updateRecord(adminA, 'ledger', id, {
+      revision, values: {}, adjustment: { mutationId, quantity: 0, reason: '   ' },
+    })).rejects.toThrow('库存调整原因');
+    expect(photos.stageLedgerEdit).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('finishes staged media transfer before an authorized ledger save acquires the stock lock', async () => {
+    const { service, gateway, photos } = adjustableStock();
+    const files = [{ buffer: Buffer.from('test'), mimetype: 'image/png', originalname: '测试.png' }];
+    const staged = { photos: [{ id: 'a'.repeat(64), name: '测试.png', url: '' }] };
+    photos.stageLedgerEdit.mockResolvedValue(staged);
+    photos.prepareLedgerEdit.mockResolvedValue([{ file_token: 'tokenNewPhoto' }]);
+    await expect(service.stageLedgerPhotos(adminA, id, 'ledger-stage-photo', files)).resolves.toEqual(staged);
+    expect(photos.stageLedgerEdit).toHaveBeenCalledWith(adminA, 'A楼', id, 'ledger-stage-photo', files);
+    expect(photos.prepareLedgerEdit).toHaveBeenCalledWith(adminA, 'A楼', id, 'ledger-stage-photo', ['a'.repeat(64)], 'fixture');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('waits for the remaining-stock formula to catch up before confirming the adjustment', async () => {
+    const { service, gateway, saved, write } = adjustableStock();
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    let waiting = false;
+    let checkCount = 0;
+    gateway.updateRecord.mockImplementationOnce(async (_app, _table, _id, payload) => {
+      Object.assign(saved, payload);
+      waiting = true;
+      return saved;
+    });
+    gateway.tryGetRecord.mockImplementation(async () => {
+      if (waiting && ++checkCount === 2) write({});
+      return { record_id: id, fields: structuredClone(saved) };
+    });
+    await expect(service.updateRecord(adminA, 'ledger', id, {
+      revision, values: {}, adjustment: { mutationId, quantity: 10, reason: '盘点核对' },
+    })).resolves.toEqual({ updated: true });
+    expect(checkCount).toBe(2);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns an audited receipt without reporting a false stock balance after another movement', async () => {
+    const { service, gateway, saved, write, audit } = adjustableStock();
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    gateway.updateRecord.mockImplementationOnce(async (_app, _table, _id, payload) =>
+      write({ ...payload, 当前累积入库数量: 7 }),
+    );
+    const request = { revision, values: {}, adjustment: { mutationId, quantity: 5, reason: '核对盘点差额' } };
+    await expect(service.updateRecord(adminA, 'ledger', id, request)).resolves.toEqual({ updated: true, balancePending: true });
+    await expect(service.updateRecord(adminA, 'ledger', id, request)).resolves.toEqual({ updated: false, balancePending: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(saved.剩余库存).toBe(6);
+    expect(JSON.parse(String(saved[audit]))[0]).toMatchObject({ before: 6, after: 5 });
+  });
+
+  it('refuses an obsolete target after a movement and uses the newest balance for a confirmed zero adjustment', async () => {
+    const { service, gateway, saved, write, delta, audit } = adjustableStock();
+    const initial = await service.getForm(adminA, 'ledger', id);
+    write({ 当前累积入库数量: 9 });
+    const adjustment = { mutationId, quantity: 0, reason: '重新盘点后清零' };
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision: initial.revision, values: {}, adjustment })).rejects.toBeInstanceOf(ConflictException);
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    const latest = await service.getForm(adminA, 'ledger', id);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision: latest.revision, values: {}, adjustment })).resolves.toEqual({ updated: true });
+    expect(saved).toMatchObject({ [delta]: -9, 剩余库存: 0, 当前累积入库数量: 9 });
+    expect(JSON.parse(String(saved[audit]))[0]).toMatchObject({ before: 9, after: 0 });
+    write({ 当前累积入库数量: 12 });
+    expect(saved.剩余库存).toBe(3);
+  });
+
+  it('keeps the original formula path available and refuses adjustments until the new formula is configured', async () => {
+    const { service, gateway } = fixture({ 楼栋: 'A楼', 物品类别号: 'A2301', 剩余库存: 6, 最小库存量: 1 }, [
+      { fieldName: '最小库存量', type: 2 },
+    ]);
+    const { revision, ledger } = await service.getForm(adminA, 'ledger', id);
+    expect(ledger?.adjustmentUnavailable).toBeTruthy();
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: {}, adjustment: { mutationId, quantity: 0, reason: '测试' } }))
+      .rejects.toThrow('库存调整尚未启用');
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 最小库存量: 2 } })).resolves.toEqual({ updated: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses inventory update permission for both edit routes and lets both borrow buildings manage their shared note', () => {
+    const path = '/api/inventory-management/records/borrow/recFixture1/edit';
+    for (const method of ['GET', 'PATCH']) {
+      expect(classifyBusinessRequest(path, method).permission).toEqual({ module: 'inventory', action: 'update' });
+    }
+    expect(canEditInventoryRecord(adminA, { building: 'A楼' })).toBe(true);
+    expect(canEditInventoryRecord(adminA, { building: 'B楼' })).toBe(false);
+    expect(canEditInventoryRecord(adminB, { building: 'A楼', destinationBuilding: 'B楼' })).toBe(true);
+    expect(canEditInventoryRecord(viewer, { building: 'A楼' })).toBe(false);
+    const denied = { ...adminB, personalRules: [
+      { id: 'deny-a-update', module: 'inventory', actions: ['update'], effect: 'deny', buildings: ['A楼'], specialties: null },
+    ] } satisfies AccessPrincipal;
+    expect(canEditInventoryRecord(denied, { building: 'A楼', destinationBuilding: 'B楼' })).toBe(false);
+  });
+
+  it('checks the authoritative record building before reading the edit schema or writing', async () => {
+    const { service, gateway, management } = fixture({ 楼栋: 'B楼', 入库来源: '采购:fixture' });
+    await expect(service.getForm(viewer, 'inbound', id)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(management.resolveRecordEditSource).not.toHaveBeenCalled();
+    await expect(service.updateRecord(adminA, 'inbound', id, {
+      revision: '0'.repeat(64), values: { 管理备注: '不应写入' },
+    })).rejects.toBeInstanceOf(ForbiddenException);
+    expect(gateway.getFieldSchemas).not.toHaveBeenCalled();
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('allows a management note without changing a purchase-linked inbound or its quantities', async () => {
+    const record = { 楼栋: 'A楼', 入库来源: '采购:fixture', 入库日期: 1796000400000, 入库数量: 8 };
+    const { service, gateway, management } = fixture(record, [
+      { fieldName: '入库日期', type: 5 }, { fieldName: '入库数量', type: 2 },
+    ]);
+    const { revision, fields } = await service.getForm(adminA, 'inbound', id);
+    expect(fields.map(field => field.key)).toEqual(['管理备注']);
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values: { 入库数量: 2 } }))
+      .rejects.toThrow('不允许编辑的字段');
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    // Feishu persisted the patch, but the first response was lost.
+    gateway.updateRecord.mockImplementationOnce(async (_app, _table, _id, patch) => {
+      Object.assign(record, patch);
+      throw new Error('fixture lost response');
+    });
+    const values = { 管理备注: '核对：A、B\n已登记。' };
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values })).resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values })).resolves.toEqual({ updated: false });
+    expect(gateway.ensureTextField).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', 'inbound', id, values, 'inbound');
+    expect(record.入库数量).toBe(8);
+    expect(management.invalidateCache).toHaveBeenCalled();
+  });
+
+  it('prevents a stale editor from overwriting a saved minimum quantity', async () => {
+    const { service, gateway } = fixture({ 楼栋: 'A楼', 物品类别号: 'A2301', 最小库存量: 1 },
+      [{ fieldName: '最小库存量', type: 2 }]);
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 最小库存量: 3 } }))
+      .resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 最小库存量: 4 } }))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('validates the ledger location against its own building and synchronizes the zone', async () => {
+    const key = '存放位置（程序）';
+    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', [key]: 'A-旧库位', 库内外: ['库外'] };
+    const { service, gateway, locations } = fixture(saved, [
+      { fieldName: key, type: 3, optionNames: ['A-旧库位', 'A-新库位', 'B-库位'] },
+      { fieldName: '库内外', type: 4 },
+    ]);
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { [key]: 'B-库位' } }))
+      .rejects.toThrow('不属于当前楼栋');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { [key]: 'A-新库位' } }))
+      .resolves.toEqual({ updated: true });
+    expect(locations.resolveSelectedLocation).toHaveBeenCalledWith('A楼', 'recLocation', 'A-新库位');
+    expect(saved).toMatchObject({ [key]: 'A-新库位', 库内外: ['库内'] });
+  });
+
+  it('blocks a change that would make the same SKU disagree across buildings', async () => {
+    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', 名称: '原工具' };
+    const { service, gateway } = fixture(saved, [{ fieldName: '名称', type: 1 }]);
+    gateway.searchRecords.mockResolvedValueOnce([{ record_id: 'recFixtureB', fields: {
+      楼栋: 'B楼', 物品类别号: 'A2301', 名称: '原工具',
+    } }]);
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 名称: '改后工具' } }))
+      .rejects.toThrow('名称和规格需要保持一致');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('keeps the secondary category consistent with the SKU and its existing primary category', async () => {
+    const { service, gateway } = fixture({ 楼栋: 'A楼', 物品类别号: 'A2301', 一级分类: '备件', 二级分类: '常备件A2' }, [
+      { fieldName: '一级分类', type: 3, optionNames: ['备件', '工具'] },
+      { fieldName: '二级分类', type: 3, optionNames: ['常备件A2', '工具B1'] },
+    ]);
+    const { revision } = await service.getForm(adminA, 'ledger', id);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 二级分类: '工具B1' } }))
+      .rejects.toThrow('二级分类必须与物品类别号对应');
+    gateway.searchRecords.mockResolvedValueOnce([{ record_id: 'recFixtureB', fields: { 一级分类: '备件' } }]);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 一级分类: '工具' } }))
+      .rejects.toThrow('所选二级分类已归属其他一级分类');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('keeps linked ledger facts intact for inbound recovery but lets the row keep a note', async () => {
+    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', 入库创建标识: '采购:recExecution', 最小库存量: 2 };
+    const { service, gateway } = fixture(saved, [{ fieldName: '最小库存量', type: 2 }]);
+    const { revision, fields } = await service.getForm(adminA, 'ledger', id);
+    expect(fields.map(field => field.key)).toEqual(['管理备注']);
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 最小库存量: 4 } }))
+      .rejects.toThrow('不允许编辑的字段');
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values: { 管理备注: '已核对' } }))
+      .resolves.toEqual({ updated: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(saved).toMatchObject({ 最小库存量: 2, 管理备注: '已核对' });
+  });
+
+  it('uses the linked native SKU ledger for the movement specialty scope', async () => {
+    const { service, gateway } = fixture({
+      楼栋: 'A楼', '物品类别号（程序）': 'A2301', 出库库存记录ID: 'recNativeLedger',
+    });
+    gateway.tryGetRecord.mockImplementationOnce(async () => ({
+      record_id: id, fields: { 楼栋: 'A楼', '物品类别号（程序）': 'A2301', 出库库存记录ID: 'recNativeLedger' },
+    }));
+    gateway.tryGetRecord.mockResolvedValueOnce({
+      record_id: 'recNativeLedger', fields: { 楼栋: 'A楼', 物品类别号: 'A2301', '所属专业/设备/所持人': '电气' },
+    });
+    const employee = { role: 'professional_engineer', purchaseBuilding: 'A楼', specialties: ['电气'] } satisfies AccessPrincipal;
+    await expect(service.getForm(employee, 'outbound', id)).resolves.toMatchObject({
+      fields: [expect.objectContaining({ key: '管理备注' })],
+    });
+    expect(gateway.tryGetRecord).toHaveBeenCalledWith('fixture', 'ledger', 'recNativeLedger', 'ledger');
+  });
+
+  it('rejects changes made after form validation but before the PUT', async () => {
+    const saved = { 楼栋: 'A楼', 入库来源: '采购:recExecution', 管理备注: '原内容' };
+    const { service, gateway } = fixture(saved);
+    const { revision } = await service.getForm(adminA, 'inbound', id);
+    gateway.ensureTextField.mockImplementationOnce(async () => { saved.管理备注 = '飞书直接修改'; });
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values: { 管理备注: '页面修改' } }))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(saved.管理备注).toBe('飞书直接修改');
+  });
+
+  it('re-reads a stale Feishu response without issuing another write', async () => {
+    const saved = { 楼栋: 'A楼', 入库来源: '采购:recExecution', 管理备注: '旧值' };
+    const { service, gateway } = fixture(saved, [{ fieldName: '管理备注', type: 1 }]);
+    const { revision } = await service.getForm(adminA, 'inbound', id);
+    gateway.updateRecord.mockImplementationOnce(async (_app, _table, _id, patch) => {
+      gateway.tryGetRecord.mockResolvedValueOnce({ record_id: id, fields: { ...saved } });
+      return Object.assign(saved, patch);
+    });
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values: { 管理备注: '新值' } }))
+      .resolves.toEqual({ updated: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports an explicitly rejected Feishu write as rejected after reading the original record', async () => {
+    const { service, gateway } = fixture({ 楼栋: 'A楼', 管理备注: '旧值' }, [{ fieldName: '管理备注', type: 1 }]);
+    const { revision } = await service.getForm(adminA, 'inbound', id);
+    gateway.updateRecord.mockRejectedValueOnce(new InventoryWorkflowRecordDefinitelyNotWrittenError('入库填写', new Error('fixture')));
+    await expect(service.updateRecord(adminA, 'inbound', id, { revision, values: { 管理备注: '新值' } }))
+      .rejects.toThrow('多维表拒绝保存');
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+});

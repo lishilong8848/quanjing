@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ThresholdStore } from '../../server/modules/threshold-management/threshold.store';
 import { ThresholdAdjustmentStore } from '../../server/modules/threshold-management/threshold-adjustment.store';
+import { ThresholdSyncService } from '../../server/modules/threshold-management/threshold-sync.service';
 import * as approvalLedgerIo from '../../server/common/approval-ledger-io';
 import { ThresholdAdjustmentService as ActualThresholdAdjustmentService } from '../../server/modules/threshold-management/threshold-adjustment.service';
 import { withSyntheticBusinessIdentity } from './synthetic-business-identity.fixture';
@@ -172,19 +173,19 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     plannedAt: '2026-10-09T04:00:00Z',
     engineerOpenId: 'ou_qa_engineer',
   });
-  async function submit() {
-    const a = await service.submit(request(), principal('ou_qa_engineer'));
+  async function submit(clientMutationId = request().clientMutationId) {
+    const a = await service.submit({ ...request(), clientMutationId }, principal('ou_qa_engineer'));
     await service.runPending();
     return a.id;
   }
-  async function approve(id: string, role: 'building' | 'professional') {
+  async function approve(id: string, role: 'building' | 'professional', decision: 'approve' | 'reject' = 'approve') {
     const entry = service.ledger.get(id)!;
     const stage = entry.adjustment.stages.find((s) => s.role === role)!;
     const message = entry.messages.find(
       (m) => m.openId === stage.approver.openId,
     )!;
     return service.handleCardAction(
-      action(id, role, stage.approver.openId, message.messageId, 'approve'),
+      action(id, role, stage.approver.openId, message.messageId, decision, decision === 'reject' ? '隔离测试驳回' : undefined),
     );
   }
   function managerSends() {
@@ -289,6 +290,42 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     jest.advanceTimersByTime(0);
     expect(service.kick).toHaveBeenCalledTimes(1);
   });
+  test('并发审批落账后不等待下一次审批扫描', async () => {
+    const earlier = await submit();
+    await approve(earlier, 'building', 'reject');
+    await service.runPending();
+    const id = await submit('threshold-qa-request-0002');
+    await service.ledger.change(earlier, entry => {
+      entry.adjustment.revision++;
+      entry.adjustment.syncState = 'pending';
+    });
+    jest.advanceTimersByTime(0);
+    jest.mocked(service.kick).mockRestore();
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    let release!: () => void;
+    const finished = new Promise<void>(resolve => { release = resolve; });
+    gateway.sync.mockImplementationOnce(async () => {
+      started();
+      await finished;
+      return 'rec_qa_approval';
+    });
+    const runs = jest.spyOn(service, 'runPending');
+    service.kick();
+    await writing;
+    try {
+      expect((await approve(id, 'building')).claimed).toBe(true);
+      jest.advanceTimersByTime(0);
+      expect(runs).toHaveBeenCalledTimes(1);
+      expect(service.ledger.get(id)!.adjustment.syncState).toBe('pending');
+    } finally {
+      release();
+    }
+    await runs.mock.results[0].value;
+    expect(runs).toHaveBeenCalledTimes(2);
+    await runs.mock.results[1].value;
+    expect(service.ledger.get(id)!.adjustment.syncState).toBe('success');
+  });
   test('到预计时间才发送确认；已完成后原子更新，重复确认不重复更新', async () => {
     const id = await submit();
     await Promise.all([approve(id, 'building'), approve(id, 'professional')]);
@@ -364,6 +401,30 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     expect(JSON.stringify(updates[0][1])).toContain('已生效');
     expect(messages.patchInteractiveCard.mock.calls.filter(call => call[0] === 'om_legacy_second_manager')).toHaveLength(1);
     expect(messages.sendInteractiveCard.mock.calls.some(call => call[0] === 'ou_qa_second_manager')).toBe(false);
+  });
+  test('参数多维表写入成功后直接更新阈值审批卡，不等待五秒回扫', async () => {
+    const id = await submit(), confirmation = await readyForCompletion(id);
+    const syncCloud = jest.fn(async () => {});
+    const sync = new ThresholdSyncService(store, { sync: syncCloud } as never);
+    Object.assign(service, { sync });
+    try {
+      await service.onModuleInit();
+      await service.handleCardAction(action(id, 'engineer', 'ou_qa_engineer', confirmation.messageId, 'complete'));
+      jest.advanceTimersByTime(0);
+      await service.runPending();
+      expect(service.ledger.get(id)!.adjustment.state).toBe('applying');
+      expect(syncCloud).not.toHaveBeenCalled();
+      jest.mocked(service.kick).mockRestore();
+      const runs = jest.spyOn(service, 'runPending');
+      await jest.advanceTimersByTimeAsync(0);
+      expect(runs).toHaveBeenCalledTimes(1);
+      await runs.mock.results[0].value;
+      expect(syncCloud).toHaveBeenCalledTimes(1);
+      expect(service.ledger.get(id)!.adjustment.state).toBe('completed');
+      expect(managerSends()).toHaveLength(1);
+    } finally {
+      await sync.onModuleDestroy();
+    }
   });
   test('参数仍待同步或同步失败时不知会经理，核实成功后仅发送一次完成卡', async () => {
     const id = await submit(), confirmation = await readyForCompletion(id);

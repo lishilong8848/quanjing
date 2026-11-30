@@ -9,6 +9,7 @@ import {
   useState,
 } from 'react';
 import { canUseInventoryAction } from './inventory-action-access';
+import { canEditInventoryRecord, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
 import type { BusinessAction } from '@shared/business-permissions';
 import {
   AlertCircle,
@@ -81,6 +82,7 @@ import { toast } from 'sonner';
 import type {
   InventoryMovementItem,
   InventoryMovementsResponse,
+  InventoryMovementRefresh,
   InventoryMovementType,
   InventoryOutboundMovementItem,
   PurchaseInboundPreparedCategory,
@@ -99,6 +101,7 @@ import {
 } from './InventoryMovementCreateDialog';
 import { InventoryOutboundConfirmationDialog } from './InventoryOutboundConfirmationDialog';
 import { InventoryBorrowReturnDialog } from './InventoryBorrowReturnDialog';
+import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import {
   INVENTORY_OUTBOUND_APPROVAL_REFRESH_MS,
   buildInventoryOutboundConfirmationSubmission,
@@ -328,6 +331,10 @@ export function InventoryMovementPage({
   );
   const [selectedMovementForDeletion, setSelectedMovementForDeletion] =
     useState<InventoryMovementItem | null>(null);
+  const [movementEdit, setMovementEdit] = useState<InventoryMovementItem | null>(null);
+  const canEditMovement = (item: InventoryMovementItem) =>
+    Boolean(readScope) && !accessLoading && !item.pendingSync && isInventoryEditableRecordId(item.recordId) &&
+    canEditInventoryRecord(principal, item);
   const [building, setBuilding] = useState<WarehouseBuilding | 'all'>('all');
   const [status, setStatus] = useState('all');
   const [page, setPage] = useState(1);
@@ -615,9 +622,9 @@ export function InventoryMovementPage({
   }, [movementNamespaceReady, pendingLoading, pendingPurchases]);
 
   const loadMovements = useCallback(
-    async (forceRefresh = false, bypassCache = forceRefresh) => {
+    async (forceRefresh: InventoryMovementRefresh = false, bypassCache = Boolean(forceRefresh)) => {
       if (accessLoading) return;
-      forceRefresh = forceRefresh && canRefresh;
+      if (!canRefresh) forceRefresh = false;
       const requestId = ++movementRequestRef.current;
       const requestGeneration = principalRequestGenerationRef.current;
       const requestPrincipal = principalFingerprint;
@@ -640,7 +647,7 @@ export function InventoryMovementPage({
             throw new Error('Invalid inventory movement response');
           }
           return result;
-        }, bypassCache, forceRefresh);
+        }, bypassCache, forceRefresh === true);
         if (
           !mountedRef.current || movementRequestRef.current !== requestId ||
           principalRequestGenerationRef.current !== requestGeneration ||
@@ -1202,7 +1209,7 @@ export function InventoryMovementPage({
         return;
       }
       outboundApprovalRefreshInFlightRef.current = true;
-      void loadMovements(true).finally(() => {
+      void loadMovements('outbound-status').finally(() => {
         outboundApprovalRefreshInFlightRef.current = false;
       });
     }, INVENTORY_OUTBOUND_APPROVAL_REFRESH_MS);
@@ -3778,6 +3785,8 @@ export function InventoryMovementPage({
             onOutboundAction={openOutboundConfirmation}
             canDeleteMovement={canDeleteMovement}
             onDeleteAction={openMovementDeletion}
+            canEditMovement={canEditMovement}
+            onEditAction={setMovementEdit}
             uncertainOutboundMutationIds={uncertainOutboundMutationIds}
             onBorrowDetails={onBorrowRecordChange}
           />
@@ -3794,6 +3803,17 @@ export function InventoryMovementPage({
         )}
       </Card>
 
+      {movementEdit && canEditMovement(movementEdit) && (
+        <InventoryRecordEditDialog
+          key={movementEdit.recordId}
+          kind={type}
+          recordId={movementEdit.recordId}
+          name={movementEdit.name}
+          building={movementBuildings(movementEdit)}
+          onClose={() => setMovementEdit(null)}
+          onSaved={() => void loadMovements(false, true)}
+        />
+      )}
       {type === 'inbound' ? (
         <InventoryMovementCreateDialog
           type="inbound"
@@ -4233,6 +4253,8 @@ function MovementRecords({
   onOutboundAction,
   canDeleteMovement,
   onDeleteAction,
+  canEditMovement,
+  onEditAction,
   onBorrowDetails,
   uncertainOutboundMutationIds,
 }: {
@@ -4245,10 +4267,13 @@ function MovementRecords({
   onOutboundAction: (item: InventoryOutboundMovementItem) => void;
   canDeleteMovement: (item: InventoryMovementItem) => boolean;
   onDeleteAction: (item: InventoryMovementItem) => void;
+  canEditMovement: (item: InventoryMovementItem) => boolean;
+  onEditAction: (item: InventoryMovementItem) => void;
   onBorrowDetails?: (recordId: string) => void;
   uncertainOutboundMutationIds: ReadonlySet<string>;
 }) {
   const principal = useAccess();
+  const showOperations = type !== 'borrow' || response.items.some(canEditMovement);
   return (
     <>
       <div className="hidden overflow-x-auto md:block">
@@ -4263,7 +4288,7 @@ function MovementRecords({
               <th className="px-4 py-3 text-right">数量</th>
               <th className="px-4 py-3">状态</th>
               <th className="px-5 py-3">发生时间</th>
-              {(type === 'inbound' || type === 'outbound') && (
+              {showOperations && (
                 <th className="px-5 py-3 text-right">库房操作</th>
               )}
             </tr>
@@ -4360,7 +4385,7 @@ function MovementRecords({
                   <td className="whitespace-nowrap px-5 py-3.5 text-slate-500">
                     {formatDateTime(item.occurredAt)}
                   </td>
-                  {(type === 'inbound' || type === 'outbound') && (
+                  {showOperations && (
                     <td className="px-5 py-3.5 text-right">
                       <div className="flex justify-end gap-2">
                         {confirmable && outboundItem ? (
@@ -4398,6 +4423,7 @@ function MovementRecords({
                             )}
                           </span>
                         ) : null}
+                        {canEditMovement(item) && <InventoryRecordEditButton name={item.name} onEdit={() => onEditAction(item)} />}
                         {canDeleteMovement(item) && (
                           <Button
                             type="button"
@@ -4488,20 +4514,20 @@ function MovementRecords({
                   {type !== 'inbound' &&
                     ` · 申请 ${item.applicant || '待补充'}`}
                 </span>
-                <span className="flex items-start gap-1.5">
+                <div className="flex min-w-0 items-start gap-1.5">
                   <CalendarClock className="mt-0.5 h-3.5 w-3.5 text-blue-500" />
-                  <span>
+                  <div className="min-w-0">
                     <FlowDetail type={type} item={item} />
-                  </span>
-                </span>
+                  </div>
+                </div>
               </div>
-              <div className="mt-3 flex items-center justify-between gap-3 border-t border-slate-100 pt-3">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3">
                 <MovementStatus
                   item={item}
                   onBorrowDetails={onBorrowDetails}
                   pendingSyncUncertain={pendingSyncUncertain}
                 />
-                <div className="flex items-center gap-2">
+                <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
                   {confirmable && outboundItem ? (
                     <Button
                       type="button"
@@ -4529,6 +4555,7 @@ function MovementRecords({
                         : formatDateTime(item.occurredAt)}
                     </span>
                   )}
+                  {canEditMovement(item) && <InventoryRecordEditButton name={item.name} onEdit={() => onEditAction(item)} />}
                   {canDeleteMovement(item) && (
                     <Button
                       type="button"
@@ -4661,34 +4688,24 @@ function FlowDetail({
   type: InventoryMovementType;
   item: InventoryMovementItem;
 }) {
-  if (type === 'inbound') {
-    return <span className="block text-slate-500">入库登记</span>;
-  }
-  if (type === 'outbound') {
-    return (
-      <span className="block truncate" title={item.reason}>
-        {item.reason || '出库原因/使用地点待补充'}
-      </span>
-    );
-  }
-  if (type === 'borrow') {
-    return (
-      <>
-        <span className="block truncate" title={item.reason}>
-          {item.reason || '借调原因待补充'}
-        </span>
-        {item.expectedReturnAt && item.requiresReturn !== false && <span
+  const detail = type === 'inbound' ? '入库登记' : item.reason ||
+    (type === 'outbound' ? '出库原因/使用地点待补充' : '借调原因待补充');
+  return (
+    <>
+      <span className="block truncate" title={detail}>{detail}</span>
+      {type === 'borrow' && item.expectedReturnAt && item.requiresReturn !== false && (
+        <span
           className={cn(
             'mt-1 block truncate text-xs',
             item.overdue ? 'font-semibold text-rose-600' : 'text-amber-600',
           )}
         >
           预计归还：{formatDateTime(item.expectedReturnAt)}
-        </span>}
-      </>
-    );
-  }
-  return null;
+        </span>
+      )}
+      <InventoryRecordManagementNote note={item.managementNote} />
+    </>
+  );
 }
 
 function MovementStatus({

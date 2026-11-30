@@ -41,6 +41,7 @@ type StoreMock = {
   getPurchaseBatchForFulfillmentCard: jest.Mock;
   findManagerApprovalBatch: jest.Mock;
   takeNextManagerApprovalNotification: jest.Mock;
+  takeNextManagerBusinessTask: jest.Mock;
   takeNextManagerApprovalAction: jest.Mock;
   takeNextPersonnelHandover: jest.Mock;
   takeNextPersonnelHandoverDelivery: jest.Mock;
@@ -94,6 +95,10 @@ function harness(): {
     getPurchaseBatchForFulfillmentCard: jest.fn(),
     findManagerApprovalBatch: jest.fn(),
     takeNextManagerApprovalNotification: jest.fn().mockResolvedValue(null),
+    takeNextManagerBusinessTask: jest.fn(async (now) => {
+      const entry = await store.takeNextManagerApprovalAction(now);
+      return entry ? { kind: 'approval', entry } : null;
+    }),
     takeNextManagerApprovalAction: jest.fn().mockResolvedValue(null),
     takeNextPersonnelHandover: jest.fn().mockResolvedValue(null),
     takeNextPersonnelHandoverDelivery: jest.fn().mockResolvedValue(null),
@@ -483,7 +488,9 @@ describe('PurchaseManagerApprovalService', () => {
       { messageId: 'om_manager_1' },
       new Date('2026-07-31T02:00:02.000Z'),
     );
-    expect(store.takeNextManagerApprovalAction).not.toHaveBeenCalled();
+    expect(store.takeNextManagerApprovalAction.mock.invocationCallOrder[0]).toBeLessThan(
+      gateway.sendInteractiveCard.mock.invocationCallOrder[0] || 0,
+    );
   });
 
   it('retries an accepted-but-uncommitted initial send with the same UUID', async () => {

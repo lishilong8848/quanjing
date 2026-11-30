@@ -43,7 +43,7 @@ describe('stocktake source field adaptation', () => {
     const principal = { role: 'professional_admin', purchaseBuilding: null, specialties: ['暖通'] } as const;
     await expect(source.current(item as any, principal))
       .resolves.toMatchObject({ recordId: 'stock1', quantity: 2, specialty: '暖通' });
-    expect(gateway.getRecords).toHaveBeenCalledWith('test', envNames[0], ['stock1'], '库存台账');
+    expect(gateway.getRecords).toHaveBeenCalledWith('test', envNames[0], ['stock1'], '库存台账', { allowMissing: false });
     expect(fetch).not.toHaveBeenCalled();
     gateway.getRecords.mockResolvedValue([{ ...stock, fields: { ...stock.fields, '所属专业/设备/所持人': '电气/设备' } }]);
     await expect(source.current(item as any, principal)).rejects.toThrow('超出授权');
@@ -176,6 +176,7 @@ describe('stocktake source field adaptation', () => {
       'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
       ['stock1'],
       '库存台账',
+      undefined,
     );
     gateway.getRecords.mockResolvedValue([
       { ...record, fields: { ...record.fields, 剩余库存: null } },

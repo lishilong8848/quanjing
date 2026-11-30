@@ -763,6 +763,18 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
     ]);
   }
 
+  async runAcceptedApprovalCardAction(
+    accepted: Pick<PurchaseWorkflowCardActionEntry, 'key' | 'eventId'>,
+    now = new Date(),
+  ): Promise<void> {
+    if (this.stopping || !this.isEnabled()) return;
+    const action = await this.store.takeNextCardAction(now, undefined, accepted);
+    if (!action) return;
+    const result = { failed: 0, errors: [] as string[] };
+    await this.processCardAction(action, now, result);
+    if (result.failed) this.logger.warn('采购卡片审批待核对，请查阅原任务状态');
+  }
+
   async runPendingTasks(
     limit = 20,
     now = new Date(),
@@ -1344,7 +1356,7 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
   private async processCardAction(
     action: PurchaseWorkflowCardActionEntry,
     now: Date,
-    result: PurchaseWorkflowTaskRunResult,
+    result: Pick<PurchaseWorkflowTaskRunResult, 'failed' | 'errors'>,
   ): Promise<boolean> {
     try {
       if (action.authority && action.authority.appId !== process.env.FEISHU_APP_ID?.trim()) throw new ConflictException('原采购审批受理属于其他应用');

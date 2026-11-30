@@ -22166,6 +22166,11 @@ export class DutyScheduleService {
       approvedLeave.dutyStaff.length > 0
         ? approvedLeave.dutyStaff
         : extractDisplayValues(personText);
+    const personnelMovement = {
+      leaveStaff: this.getSchedulePersonNamesFromCandidates(fields, ['fld4xMPICY', '请假人员（请假表）']),
+      substituteStaff: this.getSchedulePersonNamesFromCandidates(fields, ['fldZnstUS3', '替班人员（请假表）']),
+      travelStaff: this.getSchedulePersonNamesFromCandidates(fields, ['fld84KVIN7', '差旅人员']),
+    };
 
     const emergencyDutySchedule = extractDisplayText(
       pickField(fields, [
@@ -22208,6 +22213,7 @@ export class DutyScheduleService {
       travelStaff: extractDisplayValues(
         pickField(fields, ['差旅人员', '出差人员', '差旅', '差旅人员信息']),
       ),
+      personnelMovement: Object.values(personnelMovement).some(names => names.length) ? personnelMovement : null,
       actualDutyStaff: extractDisplayText(
         pickField(fields, ['fldZ2mFMdH', '实际值班人员']),
       ),

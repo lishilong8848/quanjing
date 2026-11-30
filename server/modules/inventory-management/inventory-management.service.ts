@@ -19,8 +19,10 @@ import type {
   InventoryItemsResponse,
   InventoryManagementDashboard,
   InventoryManagementSourceStatus,
+  InventoryRecordEditKind,
   InventoryMovementsQuery,
   InventoryMovementsResponse,
+  InventoryMovementRefresh,
   InventorySourceKey,
 } from '../../../shared/inventory-management.interface';
 import {
@@ -142,6 +144,14 @@ export class InventoryManagementService
     this.inventoryPhotoMetadata = undefined;
     this.inventoryPhotoRead = undefined;
     this.inventoryPhotoRetryAfter = undefined;
+  }
+
+  async resolveRecordEditSource(kind: InventoryRecordEditKind) {
+    const table = TABLES[kind === 'ledger' ? 'inventory' : kind];
+    const tableId = readEnv(table.env);
+    if (!tableId) throw new ServiceUnavailableException(`${table.name}数据源未配置`);
+    const { appToken } = await this.resolveSource();
+    return { appToken, tableId, tableName: table.name };
   }
 
   async getDashboard(
@@ -385,7 +395,7 @@ export class InventoryManagementService
 
   async getMovements(
     query: InventoryMovementsQuery,
-    forceRefresh = false,
+    forceRefresh: InventoryMovementRefresh = false,
     principal?: AccessPrincipal,
   ): Promise<InventoryMovementsResponse> {
     const { appToken } = await this.resolveSource();
@@ -401,22 +411,25 @@ export class InventoryManagementService
         tableId: inventoryTableId,
         tableName: TABLES.inventory.name,
         cacheTtlMs: CACHE_TTL_MS,
-        forceRefresh,
+        forceRefresh: forceRefresh === true,
       },
       {
         appToken,
         tableId: movementTableId,
         tableName: selectedTable.name,
         cacheTtlMs: CACHE_TTL_MS,
-        forceRefresh,
+        forceRefresh: forceRefresh !== false,
       },
-    ]);
+    ], true);
 
     const rows = projectInventoryMovementRows(movementRecords, query.type, inventory, [], principal);
     return queryInventoryMovements({ [query.type]: rows }, query);
   }
 
-  private async readDisplaySources(options: Parameters<typeof fetchBitableRecords>[1][]): Promise<BitableRecordItem[][]> {
+  private async readDisplaySources(
+    options: Parameters<typeof fetchBitableRecords>[1][],
+    retryOnConflict = !options.some(option => option.forceRefresh),
+  ): Promise<BitableRecordItem[][]> {
     const verified: Array<{ generation: number; records: BitableRecordItem[] } | undefined> = [];
     for (let attempt = 0; ; attempt++) {
       const generations = options.map(({ appToken, tableId }) => getBitableRecordCacheGeneration(appToken, tableId));
@@ -437,8 +450,7 @@ export class InventoryManagementService
         }
         return records;
       } catch (error) {
-        if (options.some((option) => option.forceRefresh) ||
-            !(error instanceof Error) || error.message !== BITABLE_READ_CONFLICT) throw error;
+        if (!retryOnConflict || !(error instanceof Error) || error.message !== BITABLE_READ_CONFLICT) throw error;
         const delay = DISPLAY_READ_RETRY_DELAYS_MS[attempt];
         if (delay === undefined) {
           throw new ServiceUnavailableException('库存数据更新较频繁，请稍后重新加载。');

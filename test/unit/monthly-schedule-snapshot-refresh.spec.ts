@@ -544,10 +544,9 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     expect(pageSource).toContain(
       "if (!options.silent) toast.error('加载排班数据失败，请稍后重试');",
     );
-    expect(pageSource.match(/shouldPreserveLocalSnapshotData\(/g)).toHaveLength(
-      2,
-    );
-    expect(pageSource).toContain('if (!preserveExistingOnError) {');
+    expect(pageSource).toContain('readSchedulePersonnelMovements(schedules, date)');
+    expect(pageSource).toContain('monthlyScheduleCache.has(getScheduleMonthKey(personnelMovementsDate))');
+    expect(pageSource).toContain("loadState === 'loading' && !hasData");
     expect(
       pageSource.match(
         /festivalScheduleLoadFailed && preserveExistingOnError/g,
@@ -560,7 +559,7 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
       'function TodayPersonnelMovementCard',
     );
     const engineersStart = pageSource.indexOf(
-      'function TodayEngineersOnDuty',
+      'interface TodayEngineersOnDutyProps',
       movementStart,
     );
     const mainStart = pageSource.indexOf(
@@ -573,17 +572,10 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     expect(pageSource).toContain(
       'const [localSnapshotRefreshToken, setLocalSnapshotRefreshToken] = useState(0);',
     );
-    expect(
-      pageSource.match(
-        /localSnapshotRefreshToken=\{localSnapshotRefreshToken\}/g,
-      ),
-    ).toHaveLength(3);
-    expect(movementSource).toContain('localSnapshotRefreshToken: number;');
-    expect(movementSource).toContain(
-      '[localSnapshotRefreshToken, onLoadStateChange, readTodayLeaveStaff, todayStr]',
-    );
+    expect(pageSource).toContain('localSnapshotRefreshToken={localSnapshotRefreshToken}');
+    expect(movementSource).toContain('readSchedulePersonnelMovements(schedules, date)');
+    expect(movementSource).not.toMatch(/localSnapshotRefreshToken|readTodayLeaveStaff|getTravelStaffDetails/);
     expect(engineersSource).toContain('localSnapshotRefreshToken,');
-    expect(movementSource).toContain('readTodayLeaveStaff(todayStr)');
     expect(engineersSource).toContain('getLongWhiteDutyStaff(dateStr)');
     expect(movementSource).not.toContain('forceRefresh');
     expect(engineersSource).not.toContain('forceRefresh');

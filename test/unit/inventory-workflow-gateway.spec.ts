@@ -11,6 +11,7 @@ jest.mock(
 );
 
 jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
+  ...jest.requireActual('../../server/common/feishu/bitable-direct-read'),
   invalidateBitableRecordCache: jest.fn(),
 }));
 
@@ -827,6 +828,24 @@ describe('InventoryWorkflowGateway', () => {
     expect(get).not.toHaveBeenCalled();
   });
 
+  it('permits only explicitly absent rows when validating a stocktake batch', async () => {
+    const first = { record_id: 'rec-first', fields: { 剩余库存: 0 } };
+    const last = { record_id: 'rec-last', fields: { 剩余库存: 2 } };
+    const args = ['app-token', 'tbl-target', ['rec-first', 'rec-missing', 'rec-last'], '库存台账', { allowMissing: true }] as const;
+    post.mockResolvedValueOnce({
+      data: { code: 0, data: { records: [last, first], absent_record_ids: ['rec-missing'] } },
+    });
+    await expect(gateway.getRecords(...args)).resolves.toEqual([first, last]);
+    post.mockResolvedValueOnce({
+      data: { code: 0, data: { records: [first, last] } },
+    });
+    await expect(gateway.getRecords(...args)).rejects.toThrow('响应缺少目标记录');
+    post.mockResolvedValueOnce({
+      data: { code: 0, data: { records: [first, last], forbidden_record_ids: ['rec-missing'] } },
+    });
+    await expect(gateway.getRecords(...args)).rejects.toThrow('无权读取');
+  });
+
   it('retries a timed-out batch-get read without retrying a write', async () => {
     jest.useFakeTimers();
     const timeout = Object.assign(new Error('timeout of 10000ms exceeded'), {
@@ -1116,6 +1135,22 @@ describe('InventoryWorkflowGateway', () => {
     await expect(
       gateway.getRecord('app-token', 'tbl-target', 'rec-missing', '目标表'),
     ).rejects.toBe(networkFailure);
+  });
+
+  it.each(['MapStruct error', 'is not json'])('retries a Feishu read during a cell type change (%s)', async (detail) => {
+    jest.useFakeTimers();
+    try {
+      const record = { record_id: 'rec-target', fields: { 名称: '测试' } };
+      post.mockResolvedValueOnce({ data: { code: 1254000, msg: `field_id fldLegacy,cellValue ${detail}` } })
+        .mockResolvedValueOnce({ data: { code: 0, data: { records: [record] } } });
+      const result = gateway.getRecord('app-token', 'tbl-target', 'rec-target', '出库填写');
+      const check = expect(result).resolves.toEqual(record);
+      await jest.advanceTimersByTimeAsync(250);
+      await check;
+      expect(recordPostCalls(post)).toHaveLength(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('creates a missing text field once and caches the schema check', async () => {

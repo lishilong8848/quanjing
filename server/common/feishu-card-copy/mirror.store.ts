@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { lstat, readFile } from 'node:fs/promises';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, parse, resolve } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { createProcessLockOwner, normalizeProcessLockOwner, processLockOwnerMayBeAlive, type ProcessLockOwner } from '../process-lock-owner';
@@ -40,7 +40,8 @@ export class FeishuCardMirrorStore {
   private queue: Promise<unknown> = Promise.resolve();
   private persisted = false;
   private validated?: { digest: string; state: MirrorStoreSnapshot; serialized: string; messageIds: Set<string> };
-  private pendingRead?: Promise<ReturnType<FeishuCardMirrorStore['validateBytes']>>;
+  private callbackValidated?: { generation: string; snapshot: ReturnType<FeishuCardMirrorStore['validateBytes']> };
+  private pendingRead?: { generation: string; result: ReturnType<FeishuCardMirrorStore['validateCallbackFile']> };
   private readonly defaults: Required<MirrorStoreOptions>;
   private readonly initialEnabledAt: string;
   constructor(readonly filePath: string, readonly identity: MirrorIdentity, options: MirrorStoreOptions = {}) {
@@ -57,9 +58,15 @@ export class FeishuCardMirrorStore {
       ordinary(this.filePath);
       if (!existsSync(this.filePath)) return this.validateBytes();
       this.persisted = true;
-      const stat = lstatSync(this.filePath);
-      if (!stat.isFile() || stat.size > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
-      return this.validateBytes(readFileSync(this.filePath));
+      const stat = lstatSync(this.filePath, { bigint: true });
+      this.assertCallbackFile(stat);
+      const snapshot = this.validateBytes(readFileSync(this.filePath));
+      if (canCacheCallbackGeneration(stat)) {
+        const generation = callbackFileGeneration(stat);
+        const current = lstatSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+        if (current?.isFile() && callbackFileGeneration(current) === generation) this.callbackValidated = { generation, snapshot };
+      }
+      return snapshot;
     } catch (error) { if (error instanceof MirrorStoreError) throw error; throw problem('LEDGER_UNAVAILABLE'); }
   }
   private validateBytes(bytes?: Buffer) {
@@ -83,15 +90,60 @@ export class FeishuCardMirrorStore {
   private async readCallbackSnapshot() {
     try {
       ordinary(this.filePath);
-      const stat = await lstat(this.filePath).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-        return null;
-      });
-      if (!stat) return this.validateBytes();
-      this.persisted = true;
-      if (!stat.isFile() || stat.size > this.defaults.maxBytes) throw problem('LEDGER_SIZE');
-      return this.validateBytes(await readFile(this.filePath));
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const stat = await this.statCallbackFile();
+        if (!stat) return this.validateBytes();
+        this.persisted = true;
+        this.assertCallbackFile(stat);
+        const generation = callbackFileGeneration(stat);
+        const cacheable = canCacheCallbackGeneration(stat);
+        if (cacheable && this.callbackValidated?.generation === generation) return this.callbackValidated.snapshot;
+        let pending = this.pendingRead;
+        if (pending?.generation !== generation) {
+          pending = { generation, result: this.validateCallbackFile(generation, cacheable) };
+          this.pendingRead = pending;
+        }
+        try {
+          const snapshot = await pending.result;
+          if (snapshot) return snapshot;
+        } finally {
+          if (this.pendingRead === pending) this.pendingRead = undefined;
+        }
+      }
+      throw problem('LEDGER_CHANGED');
     } catch (error) { if (error instanceof MirrorStoreError) throw error; throw problem('LEDGER_UNAVAILABLE'); }
+  }
+
+  private async statCallbackFile(): Promise<BigIntStats | null> {
+    return lstat(this.filePath, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+  }
+
+  private assertCallbackFile(stat: BigIntStats): void {
+    if (!stat.isFile() || stat.size > BigInt(this.defaults.maxBytes)) throw problem('LEDGER_SIZE');
+  }
+
+  private async validateCallbackFile(generation: string, cacheable: boolean) {
+    const handle = await open(this.filePath, 'r').catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (!handle) return undefined;
+    let bytes: Buffer;
+    try {
+      const opened = await handle.stat({ bigint: true });
+      this.assertCallbackFile(opened);
+      if (callbackFileGeneration(opened) !== generation) return undefined;
+      bytes = await handle.readFile();
+      if (callbackFileGeneration(await handle.stat({ bigint: true })) !== generation) return undefined;
+    } finally { await handle.close(); }
+    const current = await this.statCallbackFile();
+    if (!current?.isFile() || callbackFileGeneration(current) !== generation) return undefined;
+    const snapshot = this.validateBytes(bytes);
+    if (cacheable) this.callbackValidated = { generation, snapshot };
+    return snapshot;
   }
   capacity(state = this.read()) {
     const groups = Object.keys(state.groups).length, sources = Object.keys(state.sources).length, bytes = Buffer.byteLength(JSON.stringify(state));
@@ -104,8 +156,7 @@ export class FeishuCardMirrorStore {
   }
   async isMirrorMessageId(messageId: string): Promise<boolean> {
     if (!message(messageId)) return false;
-    this.pendingRead ??= this.readCallbackSnapshot().finally(() => { this.pendingRead = undefined; });
-    return (await this.pendingRead).messageIds.has(messageId);
+    return (await this.readCallbackSnapshot()).messageIds.has(messageId);
   }
   /** A read-only idle check; a racing enqueue is safely picked up by the next poll. Claims still recheck under lock. */
   hasPendingWork(nowValue?: string | Date, groupKey?: string): boolean {
@@ -278,6 +329,15 @@ export class FeishuCardMirrorStore {
 
 function validatedSnapshot(state: MirrorStoreSnapshot, digest: string, serialized = JSON.stringify(state)) {
   return { digest, state, serialized, messageIds: new Set(Object.values(state.groups).map(group => group.messageId).filter(Boolean)) };
+}
+
+function callbackFileGeneration(stat: BigIntStats): string {
+  // Store writers replace the file atomically. Change time also detects in-place edits that restore mtime.
+  return [stat.dev, stat.ino, stat.size, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].join(':');
+}
+
+function canCacheCallbackGeneration(stat: BigIntStats): boolean {
+  return stat.ino !== 0n && stat.ctimeNs > 0n && stat.mtimeNs > 0n;
 }
 function ready(row: MirrorGroup, now: string, groupKey?: string): boolean {
   return (groupKey === undefined || row.key === groupKey) && !row.claim && row.state !== 'unknown' && row.state !== 'failed' &&

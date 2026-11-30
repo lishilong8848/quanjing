@@ -238,6 +238,11 @@ export class PurchaseWorkflowCallbackController {
           actorOpenId: result.operatorOpenId,
           ...(result.messageId ? { deliveryMessageId: result.messageId } : {}),
         }));
+      if (claim.claimed) {
+        const { key, eventId } = claim.entry;
+        deferFeishuCardWork(() => this.workflowService!.runAcceptedApprovalCardAction({ key, eventId }),
+          error => this.logger.warn(`采购卡片审批即时处理失败：${safeErrorMessage(error)}`));
+      }
       const response = claim.claimed
         ? {
             toast: { type: 'info' as const, content: '审批操作已受理' },

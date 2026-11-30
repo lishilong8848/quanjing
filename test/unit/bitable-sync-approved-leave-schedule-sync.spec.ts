@@ -404,6 +404,28 @@ describe('BitableSyncService approved leave schedule sync', () => {
     expect(row.fields['值班人员（实际）程序修改']).toBe('原计划人员');
   });
 
+  it('keeps an explicitly empty actual roster when approving leave', async () => {
+    const { service, row, scope, write } = createMovementFixture();
+    row.fields['值班人员（实际）程序修改'] = '';
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+    expect(write.mock.calls[0][1].records[0].fields).toEqual({ '请假人员（请假表）': '其他请假人、申请人' });
+    expect(row.fields['值班人员（实际）程序修改']).toBe('');
+  });
+
+  it('keeps a cleared roster on retry when Feishu omits the now empty cell', async () => {
+    const { service, row, scope, write } = createMovementFixture();
+    row.fields['值班人员（实际）程序修改'] = '申请人';
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+    expect(row.fields['值班人员（实际）程序修改']).toBe('');
+    expect(row.fields['请假人员（请假表）']).toBe('其他请假人、申请人');
+
+    Reflect.deleteProperty(row.fields, '值班人员（实际）程序修改');
+    await service.syncApprovedLeaveScheduleSnapshot([], scope);
+
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(row.fields['值班人员（实际）程序修改']).toBeUndefined();
+  });
+
   it('keeps typed travel and approved substitute effective on the legacy roster without writing new columns', async () => {
     const { service, row, scope, verifiedApproval, write } = createMovementFixture([], 'tblLegacySchedule');
     scope.request.isBusinessTravel = true;

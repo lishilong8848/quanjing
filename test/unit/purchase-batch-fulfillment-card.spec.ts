@@ -503,11 +503,29 @@ describe('purchase batch fulfillment cards', () => {
     }))).toEqual(links);
   });
 
+  it('labels each order item and its selected form with its own purchase method and procurement form', () => {
+    const input = purchaserLinkTestInput([[], []]);
+    Object.assign(input.items[0], { purchaseMethod: '综合采购', procurementForm: '三方比价' });
+    Object.assign(input.items[1], { purchaseMethod: '需求自采（楼内）', procurementForm: '单一采购' });
+
+    const list = JSON.stringify(buildPurchaseBatchPurchaserCard(input));
+    expect(list).toContain('采购方式：综合采购\\n采购形式：三方比价');
+    expect(list).toContain('采购方式：需求自采（楼内）\\n采购形式：单一采购');
+    const selected = JSON.stringify(buildPurchaseBatchPurchaserCard(input, { selectedRecordId: 'rec-2' }));
+    expect(selected).toContain('采购方式：需求自采（楼内）\\n采购形式：单一采购');
+    expect(selected).not.toContain('采购方式：综合采购');
+    expect(selected).not.toContain('采购形式：三方比价');
+  });
+
   it('keeps all twenty order actions available when links exceed the list card size limit', () => {
     const links = Array.from({ length: 20 }, (_, index) =>
       [1, 2, 3].map((slot) => purchaseUrl(4096, `${index}-${slot}`)),
     );
     const input = purchaserLinkTestInput(links);
+    for (const item of input.items) {
+      item.purchaseMethod = '综合采购';
+      item.procurementForm = '单一采购';
+    }
     const list = buildPurchaseBatchPurchaserCard(input);
     const listText = JSON.stringify(list);
 
@@ -518,6 +536,7 @@ describe('purchase batch fulfillment cards', () => {
     }
     expect(purchaserLinks(list)).toEqual([]);
     expect(listText).toContain('打开下单明细查看采购链接');
+    expect(listText.match(/采购方式：综合采购/gu)).toHaveLength(20);
 
     const selected = buildPurchaseBatchPurchaserCard(input, { selectedRecordId: 'rec-20' });
     expect(Buffer.byteLength(JSON.stringify(selected), 'utf8')).toBeLessThanOrEqual(30 * 1024);

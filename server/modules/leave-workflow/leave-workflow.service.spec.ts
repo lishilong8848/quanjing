@@ -891,11 +891,14 @@ describe('LeaveWorkflowService', () => {
           审批来源: '程序卡片',
           请假工作流状态: '已审批',
         });
+        const approvalWrite = gateway.updateLeaveRecord.mock.calls.findIndex(([, update]) => update.请假工作流状态 === '已审批');
+        expect(approvalWrite).toBeGreaterThanOrEqual(0);
+        expect(gateway.updateLeaveRecord.mock.invocationCallOrder[approvalWrite]).toBeLessThan(bitableSync.syncApprovedLeaveScheduleSnapshot.mock.invocationCallOrder[0]);
+        expect(bitableSync.syncApprovedLeaveScheduleSnapshot.mock.invocationCallOrder[0]).toBeLessThan(gateway.patchInteractiveCard.mock.invocationCallOrder[0]);
         expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(2);
-        expect(JSON.stringify(gateway.patchInteractiveCard.mock.calls[0][1])).toContain('同步中');
-        expect(gateway.patchInteractiveCard.mock.calls[1][1]).toMatchObject({
-          header: { title: { content: '请休假申请已通过' } },
-        });
+        for (const [, card] of gateway.patchInteractiveCard.mock.calls) {
+          expect(card).toMatchObject({ header: { title: { content: '请休假申请已通过' } } });
+        }
         expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(
           position === 'FOC' ? 3 : 4,
         );
@@ -924,6 +927,141 @@ describe('LeaveWorkflowService', () => {
       }
     },
   );
+
+  it.each([
+    { approvalDayCount: 1, hasRoster: true, error: '经理', scenario: 'keeps three actual roster days unapproved without manager routing' },
+    { approvalDayCount: 1, hasRoster: false, error: '原请休假班次', scenario: 'keeps leave unapproved when previously known shifts are missing from the range read' },
+    { approvalDayCount: 3, hasRoster: true, error: '', scenario: 'reconciles partial multi-day coverage at final approval and reuses verified IDs after readback failure' },
+  ])('$scenario', async ({ approvalDayCount, hasRoster, error }) => {
+    const directoryPath = await mkdtemp(join(tmpdir(), 'leave-workflow-multi-day-'));
+    const store = new LeaveWorkflowStore(join(directoryPath, 'ledger.json'));
+    const recordId = 'rec_leave_multi_day';
+    const startAt = '2026-09-01T06:00:00+08:00';
+    const endAt = '2026-09-03T09:00:00+08:00';
+    const coveredIds = ['rec_begin_night', 'rec_day', 'rec_end_night'];
+    const fields: Record<string, unknown> = {
+      休假人员: '张三',
+      休假开始时间: Date.parse(startAt),
+      休假结束时间: Date.parse(endAt),
+      系统影响排班记录ID: 'rec_day',
+    };
+    const people = [
+      person('张三', 'ou_applicant', 'FOC', ['A'], ['施小东']),
+      person('施小东', 'ou_supervisor', '运维主管', ['A']),
+      person('机房经理', 'ou_manager', '设施运维经理', ['A']),
+    ];
+    let simulateStaleReadback = true;
+    const gateway = {
+      readLeaveRecord: jest.fn(async () => {
+        const readback = { ...fields };
+        if (simulateStaleReadback && readback.请假工作流状态 === '已审批') {
+          simulateStaleReadback = false;
+          readback.系统影响排班记录ID = 'rec_day';
+        }
+        return { recordId, fields: readback };
+      }),
+      updateLeaveRecord: jest.fn(async (_recordId: string, updates: Record<string, unknown>) => {
+        Object.assign(fields, updates);
+      }),
+      fetchOrganizationRoutingRecords: jest.fn().mockResolvedValue([]),
+      sendInteractiveCard: jest.fn()
+        .mockResolvedValueOnce('om_leave_multi_day_supervisor')
+        .mockResolvedValue('om_leave_multi_day_manager'),
+      patchInteractiveCard: jest.fn().mockResolvedValue(undefined),
+    };
+    const roster = (recordId: string, scheduleDate: string, shiftText: string, name = '张三') => ({
+      recordId, scheduleDate, shiftText, buildingText: 'A楼', teamText: 'A班', dutyStaffActual: [name],
+    });
+    const bitableSync = {
+      getCachedActivePersonnelDirectory: jest.fn().mockResolvedValue(directoryOf(people)),
+      getCachedLeaveRequestImpactSchedules: jest.fn().mockResolvedValue(hasRoster ? [
+        roster('rec_day', '2026-09-01', '白班'),
+        roster('rec_begin_night', '2026-08-31', '夜班'),
+        roster('rec_end_night', '2026-09-02', '夜班'),
+        roster('rec_after_leave', '2026-09-03', '白班'),
+        roster('rec_other_person', '2026-09-02', '白班', '张三丰'),
+      ] : []),
+      syncApprovedLeaveScheduleSnapshot: jest.fn().mockResolvedValue({ nonDutyRecords: 0, scheduleRecords: 3 }),
+    };
+    const service = new LeaveWorkflowService(store, gateway as never, bitableSync as never);
+
+    try {
+      await service.acceptApplications({
+        clientMutationId: 'leave-cross-month-partial-scope',
+        recordIds: [recordId], leaveStaffName: '张三', startAt, endAt,
+        leaveType: '年假', leaveHours: 20, approvalDayCount, reason: '测试跨月请假',
+        shiftGroups: [{
+          shiftKey: '2026-09-01T09:00__2026-09-01T18:00', scheduleDate: '2026-09-01',
+          startAt: '2026-09-01T09:00', endAt: '2026-09-01T18:00', kind: 'white', shift: '白班',
+          buildings: ['A楼'], teams: ['A班'], scheduleRecordIds: ['rec_day'], leaveHours: 8,
+        }],
+      });
+      await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 0 });
+      await expect(service.acceptApprovalAction({
+        eventId: 'evt_leave_multi_day', recordId, stageKey: 'supervisor', stageVersion: 1,
+        actorOpenId: 'ou_supervisor', actorName: '施小东', action: 'approve', messageId: 'om_leave_multi_day_supervisor',
+      })).resolves.toMatchObject({ claimed: true });
+      if (error) {
+        await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 1 });
+        expect(fields).toMatchObject({ 请假工作流状态: '待主管审批', 系统影响排班记录ID: 'rec_day' });
+        expect(fields.请假工作流错误).toContain(error);
+        expect(bitableSync.syncApprovedLeaveScheduleSnapshot).not.toHaveBeenCalled();
+        return;
+      }
+
+      gateway.patchInteractiveCard.mockRejectedValueOnce(new Error('原主管卡片更新超时'));
+      await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 1 });
+      expect(fields).toMatchObject({ 请假工作流状态: '待经理审批', 系统影响排班记录ID: 'rec_day' });
+      expect(bitableSync.syncApprovedLeaveScheduleSnapshot).not.toHaveBeenCalled();
+      expect(gateway.sendInteractiveCard.mock.invocationCallOrder[1]).toBeLessThan(gateway.patchInteractiveCard.mock.invocationCallOrder[0]);
+      await expect(store.listTasks()).resolves.toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'sync_stage_action_cards', status: 'pending', lastError: expect.stringContaining('原主管卡片更新超时') }),
+      ]));
+      await store.wakePendingTasks();
+      await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 0 });
+      expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(2);
+      bitableSync.getCachedLeaveRequestImpactSchedules.mockRejectedValueOnce(new Error('暂时无法读取完整排班'));
+      await expect(service.acceptApprovalAction({
+        eventId: 'evt_leave_multi_day_manager', recordId, stageKey: 'manager', stageVersion: 2,
+        actorOpenId: 'ou_manager', actorName: '机房经理', action: 'approve', messageId: 'om_leave_multi_day_manager',
+      })).resolves.toMatchObject({ claimed: true });
+      expect(bitableSync.getCachedLeaveRequestImpactSchedules).not.toHaveBeenCalled();
+
+      await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 1 });
+      expect(fields).toMatchObject({ 请假工作流状态: '待经理审批', 系统影响排班记录ID: 'rec_day' });
+      expect(bitableSync.syncApprovedLeaveScheduleSnapshot).not.toHaveBeenCalled();
+
+      await store.wakePendingTasks();
+      await expect(service.runPendingTasks()).resolves.toMatchObject({ failed: 1 });
+      expect(fields.请假工作流错误).toContain('系统影响排班记录ID');
+      expect(bitableSync.syncApprovedLeaveScheduleSnapshot).not.toHaveBeenCalled();
+      await expect(store.getApplication(recordId)).resolves.toMatchObject({
+        snapshot: { approvedScheduleRecordIds: [...coveredIds].sort() },
+      });
+
+      await store.wakePendingTasks();
+      const retried = await service.runPendingTasks();
+      expect(fields.请假工作流错误).toBe('');
+      expect(retried.failed).toBe(0);
+      for (const call of bitableSync.getCachedLeaveRequestImpactSchedules.mock.calls) {
+        expect(call).toEqual(['2026-08-31', '2026-09-03', {
+          waitForApprovalRecovery: true, freshRoster: true, excludeApprovalRecordId: recordId,
+        }]);
+      }
+      expect(bitableSync.getCachedLeaveRequestImpactSchedules).toHaveBeenCalledTimes(2);
+      expect(fields.请假工作流状态).toBe('已审批');
+      expect(String(fields.系统影响排班记录ID).split(',').sort()).toEqual([...coveredIds].sort());
+      await expect(store.getApplication(recordId)).resolves.toMatchObject({
+        status: 'approved', snapshot: { approvedScheduleRecordIds: expect.arrayContaining(coveredIds) },
+      });
+      expect(bitableSync.syncApprovedLeaveScheduleSnapshot).toHaveBeenCalledTimes(1);
+      const [assignments, scope] = bitableSync.syncApprovedLeaveScheduleSnapshot.mock.calls[0];
+      expect(assignments).toEqual([]);
+      expect(scope.request.scheduleRecordIds.slice().sort()).toEqual([...coveredIds].sort());
+    } finally {
+      await rm(directoryPath, { recursive: true, force: true });
+    }
+  });
 
   it('prepares leave screenshot evidence once during routing and degrades without blocking approval delivery', async () => {
     const runCase = async (imageFailure: boolean) => {

@@ -101,6 +101,14 @@ describe('InventoryManagementService', () => {
     release([]);await Promise.all([normal,forced]);
   });
 
+  it('refreshes only the outbound table for approval polling', async () => {
+    const service = new InventoryManagementService({ axiosRef: {} } as never);
+    await service.getMovements({ type: 'outbound' }, 'outbound-status');
+    expect((fetchBitableRecords as jest.Mock).mock.calls.map(([, options]) => [
+      options.tableId, options.forceRefresh,
+    ])).toEqual([[TABLES.inventory, false], [TABLES.outbound, true]]);
+  });
+
   it('drops a rejected shared read so the next explicit attempt can retry', async () => {
     const service=new InventoryManagementService({axiosRef:{}} as never);
     (fetchBitableRecords as jest.Mock).mockRejectedValueOnce(new Error('synthetic read failure'));
@@ -132,7 +140,7 @@ describe('InventoryManagementService', () => {
     expect(fetchBitableRecords).toHaveBeenCalledTimes(2);
   });
 
-  it('discards the ledger result when its generation changes while the movement table is still reading', async () => {
+  it.each([false, true])('rereads only the invalidated ledger during an outbound refresh (forced=%s)', async (forceRefresh) => {
     let inventoryGeneration = 0;
     let finishMovement!: (rows: Array<{ fields: Record<string, unknown> }>) => void;
     const delayedMovement = new Promise<Array<{ fields: Record<string, unknown> }>>((resolve) => { finishMovement = resolve; });
@@ -140,15 +148,15 @@ describe('InventoryManagementService', () => {
       (_app, table) => table === TABLES.inventory ? inventoryGeneration : 0,
     );
     (fetchBitableRecords as jest.Mock).mockImplementation(async (_http, { tableId }) =>
-      tableId === TABLES.inbound ? delayedMovement : [
+      tableId === TABLES.outbound ? delayedMovement : [
         { record_id: 'recA', fields: { 楼栋: 'A楼', 物品类别号: 'A101', 名称: inventoryGeneration ? '新库存' : '旧库存' } },
       ],
     );
     const service = new InventoryManagementService({ axiosRef: {} } as never);
-    const result = service.getMovements({ type: 'inbound', building: 'A楼' });
+    const result = service.getMovements({ type: 'outbound', building: 'A楼' }, forceRefresh);
     await new Promise((resolve) => setImmediate(resolve));
     inventoryGeneration++;
-    finishMovement([{ fields: { 楼栋: 'A楼', 物品类别号: 'A101', 入库数量: 1 } }]);
+    finishMovement([{ fields: { 楼栋: 'A楼', 物品类别号: 'A101', 出库数量: 1 } }]);
     await expect(result).resolves.toMatchObject({ items: [expect.objectContaining({ name: '新库存' })] });
     expect(fetchBitableRecords).toHaveBeenCalledTimes(3);
   });

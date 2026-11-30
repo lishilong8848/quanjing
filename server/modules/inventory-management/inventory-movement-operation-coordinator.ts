@@ -6,6 +6,10 @@ export function inventoryStockResource(building: string, sku: string): string {
   return `stock:${building}|${sku.trim().toUpperCase()}`;
 }
 
+export function inventoryLedgerResource(tableId: string, recordId: string): string {
+  return `inventory-edit:${tableId}:${recordId}`;
+}
+
 @Injectable()
 export class InventoryMovementOperationCoordinator {
   private readonly tailsByResource = new Map<string, Promise<void>>();

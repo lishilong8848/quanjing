@@ -1,5 +1,7 @@
 import { HttpModule } from '@nestjs/axios';
 import { MODULE_METADATA } from '@nestjs/common/constants';
+import { INVENTORY_BATCH_CARD_LEDGER_PATH, InventoryBatchCardService } from './inventory-batch-card.service';
+import { InventoryPersonnelHandoverAdapter } from './inventory-personnel-handover.adapter';
 import { InventoryOutboundApprovalGateway } from './inventory-outbound-approval.gateway';
 import { InventoryOutboundApprovalFinalizerRegistry } from './inventory-outbound-approval.finalizer';
 import { InventoryOutboundApprovalModule } from './inventory-outbound-approval.module';
@@ -30,10 +32,13 @@ describe('InventoryOutboundApprovalModule', () => {
         useFactory: expect.any(Function),
       },
       InventoryOutboundApprovalStore,
+      { provide: INVENTORY_BATCH_CARD_LEDGER_PATH, useFactory: expect.any(Function) },
+      InventoryBatchCardService,
       InventoryOutboundApprovalGateway,
       InventoryOutboundApprovalFinalizerRegistry,
       InventoryWarehouseRoleDirectory,
       InventoryOutboundApprovalService,
+      InventoryPersonnelHandoverAdapter,
       InventoryOutboundApprovalScheduler,
     ]);
     expect(
@@ -42,8 +47,10 @@ describe('InventoryOutboundApprovalModule', () => {
         InventoryOutboundApprovalModule,
       ),
     ).toEqual([
+      InventoryPersonnelHandoverAdapter,
       InventoryOutboundApprovalService,
       InventoryOutboundApprovalStore,
+      InventoryBatchCardService,
       InventoryWarehouseRoleDirectory,
       InventoryOutboundApprovalGateway,
       InventoryOutboundApprovalFinalizerRegistry,

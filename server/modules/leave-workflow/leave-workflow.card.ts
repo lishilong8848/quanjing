@@ -8,7 +8,7 @@ import type {
   LeaveSubstitutePageState,
 } from './leave-workflow.types';
 import { LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE, LEAVE_SUBSTITUTE_SHIFTS_PER_PAGE } from './leave-workflow.types';
-import type { LeaveRequestShiftGroup } from '../../../shared/leave-request-impact';
+import { getScheduledHours, type LeaveRequestShiftGroup } from '../../../shared/leave-request-impact';
 import { originalPostSignature, requiredOriginalPostGroups } from './leave-two-level-substitution';
 import { leaveBackfillFieldName } from './leave-workflow.form-fields';
 import { encodeLeaveSubstitutePageDraft } from './leave-substitute-page-payload';
@@ -955,13 +955,51 @@ function applicantLine(context: LeaveCardContext): string {
   return `**${name}**${identityDetails ? `  <font color="grey">${escape(identityDetails)}</font>` : ''}`;
 }
 
+function applicationDurationMetric(context: LeaveCardContext): { label: string; value: string } {
+  if (context.leaveType === '差旅' || !Number.isFinite(context.leaveHours) || context.leaveHours <= 0) {
+    return { label: '审批天数', value: `${formatAmount(context.approvalDayCount)} 天` };
+  }
+  if (!context.shiftGroups?.length) {
+    return { label: '请假天数', value: `${formatAmount(context.leaveHours / 8, 3)} 天` };
+  }
+
+  let scheduledLeaveHours = 0;
+  let days = 0;
+  let nights = 0;
+  let partialNightHours = 0;
+  for (const shift of context.shiftGroups) {
+    const scheduledHours = getScheduledHours(shift.kind);
+    if (!(shift.leaveHours > 0 && shift.leaveHours <= scheduledHours)) {
+      return { label: '请假班次', value: '排班待核对' };
+    }
+    scheduledLeaveHours += shift.leaveHours;
+    if (shift.kind === 'night' || shift.kind === 'station_110_night') {
+      if (shift.leaveHours === scheduledHours) nights += 1;
+      else partialNightHours += shift.leaveHours;
+    } else {
+      days += shift.leaveHours / scheduledHours;
+    }
+  }
+
+  // The application total counts overlapping hours once. Distinct shift groups can overlap.
+  if (scheduledLeaveHours !== context.leaveHours) return { label: '请假班次', value: '排班待核对' };
+  if (!nights && !partialNightHours) return { label: '请假天数', value: `${formatAmount(days, 3)} 天` };
+
+  const parts: string[] = [];
+  if (days) parts.push(`${formatAmount(days, 3)} 天`);
+  if (nights) parts.push(`${nights} 个夜班`);
+  if (partialNightHours) parts.push(`夜班 ${formatAmount(partialNightHours)} 小时`);
+  return { label: '请假班次', value: parts.join(' + ') };
+}
+
 function pagedApplicationSummary(context: LeaveCardContext): { tag: 'markdown'; content: string } {
+  const duration = applicationDurationMetric(context);
   return {
     tag: 'markdown',
     content: [
       applicantLine(context),
       '**申请概览**',
-      `类型 ${escape(context.leaveType)} · 申请工时 ${formatHours(context.leaveHours)} 小时 · 审批天数 ${formatHours(context.approvalDayCount)} 天`,
+      `类型 ${escape(context.leaveType)} · 申请工时 ${formatAmount(context.leaveHours)} 小时 · ${duration.label} ${duration.value}`,
       `**申请时段** ${escape(formatTime(context.startAt))} 至 ${escape(formatTime(context.endAt))}`,
       `**原因** ${escape(context.reason)}`,
     ].join('\n'),
@@ -977,6 +1015,7 @@ function compactApprovalDetails(context: LeaveCardContext, note?: string): Recor
 }
 
 function summary(context: LeaveCardContext): Array<Record<string, unknown>> {
+  const duration = applicationDurationMetric(context);
   return [
     {
       tag: 'markdown',
@@ -991,8 +1030,8 @@ function summary(context: LeaveCardContext): Array<Record<string, unknown>> {
       horizontal_spacing: '8px',
       columns: [
         metricColumn('类型', context.leaveType),
-        metricColumn('申请工时', `${formatHours(context.leaveHours)} 小时`),
-        metricColumn('审批天数', `${formatHours(context.approvalDayCount)} 天`),
+        metricColumn('申请工时', `${formatAmount(context.leaveHours)} 小时`),
+        metricColumn(duration.label, duration.value),
       ],
     },
     detail(
@@ -1258,9 +1297,9 @@ function stripInternalIdentifiers(value: unknown): string {
     .trim();
 }
 
-function formatHours(value: number): string {
+function formatAmount(value: number, digits = 2): string {
   return Number.isFinite(value)
-    ? Number(value.toFixed(2)).toString()
+    ? Number(value.toFixed(digits)).toString()
     : '未提供';
 }
 

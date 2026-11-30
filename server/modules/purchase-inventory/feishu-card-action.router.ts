@@ -392,6 +392,11 @@ export class FeishuCardActionRouter {
           actorOpenId: result.operatorOpenId,
           ...(result.messageId ? { deliveryMessageId: result.messageId } : {}),
         }));
+      if (claim.claimed) {
+        const { key, eventId } = claim.entry;
+        deferFeishuCardWork(() => this.purchaseWorkflowService.runAcceptedApprovalCardAction({ key, eventId }),
+          error => this.logger.warn(`采购卡片审批即时处理失败：${safeErrorMessage(error)}`));
+      }
       return { ...(claim.claimed ? ACCEPTED_RESPONSE : REPLAY_RESPONSE), ...(claim.card ? { card: toFeishuRawCardUpdate(claim.card) } : {}) };
     }
 

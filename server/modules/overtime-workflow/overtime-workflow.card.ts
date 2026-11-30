@@ -6,6 +6,16 @@ import type {
 
 const BUSINESS_TEXT_LIMIT = 200;
 const RECORD_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/u;
+const CARD_TIME_ZONE_SUFFIX = /(?:Z|[+-]\d{2}:?\d{2})$/iu;
+const SHANGHAI_CARD_DATE_FORMAT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
 
 export function buildOvertimeApprovalCard(
   snapshot: OvertimeApplicationSnapshot,
@@ -40,7 +50,7 @@ export function buildOvertimeApprovalResolvedCard(
     [
       ...buildSnapshotElements(snapshot),
       markdownField('处理人', result.actorName),
-      markdownField('处理时间', result.resolvedAt, 80),
+      markdownField('处理时间', formatOptionalCardDateTime(result.resolvedAt, true), 80),
       markdownField('处理结果', approved ? '审批通过' : '审批驳回', 40),
       lockedApprovalChoices(),
     ],
@@ -205,7 +215,7 @@ function buildConfirmationResultElements(
   }
 
   const reason = normalizeOptionalBusinessText(snapshot.reason, 200);
-  const confirmedAt = formatOptionalCompactDateTime(result.confirmedAt);
+  const confirmedAt = formatOptionalCardDateTime(result.confirmedAt);
   const metadata = [`处理人：${escapeMarkdown(result.confirmedBy)}`];
   if (confirmedAt) {
     metadata.push(`确认时间：${escapeMarkdown(confirmedAt)}`);
@@ -307,44 +317,41 @@ function formatTimeRange(startAt: unknown, endAt: unknown): string {
 }
 
 function formatCompactDateTime(value: unknown): string {
-  return formatOptionalCompactDateTime(value) || '未提供';
+  return formatOptionalCardDateTime(value) || '未提供';
 }
 
-function formatOptionalCompactDateTime(value: unknown): string {
+function formatOptionalCardDateTime(value: unknown, includeYear = false): string {
   if (value instanceof Date) {
-    return Number.isFinite(value.getTime()) ? formatShanghaiDate(value) : '';
+    return Number.isFinite(value.getTime()) ? formatShanghaiDate(value, includeYear) : '';
   }
   const normalized = normalizeOptionalBusinessText(value, 80);
   if (!normalized) return '';
 
-  if (/(?:Z|[+-]\d{2}:\d{2})$/iu.test(normalized)) {
+  if (CARD_TIME_ZONE_SUFFIX.test(normalized)) {
     const parsed = new Date(normalized);
-    if (Number.isFinite(parsed.getTime())) return formatShanghaiDate(parsed);
+    if (Number.isFinite(parsed.getTime())) return formatShanghaiDate(parsed, includeYear);
   }
 
+  // Legacy snapshots without an explicit offset already contain Beijing wall time.
   const match = normalized.match(
-    /^\d{4}[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})/u,
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[T\s](\d{1,2}):(\d{2})/u,
   );
   if (!match) {
     return normalized
       .replace(/T(?=\d{2}:\d{2})/u, ' ')
-      .replace(/(?:Z|[+-]\d{2}:\d{2})$/iu, '');
+      .replace(CARD_TIME_ZONE_SUFFIX, '');
   }
-  return `${match[1].padStart(2, '0')}-${match[2].padStart(2, '0')} ${match[3].padStart(2, '0')}:${match[4]}`;
+  const [, year, month, day, hour, minute] = match;
+  const compact = `${month.padStart(2, '0')}-${day.padStart(2, '0')} ${hour.padStart(2, '0')}:${minute}`;
+  return includeYear ? `${year}-${compact}` : compact;
 }
 
-function formatShanghaiDate(value: Date): string {
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(value);
+function formatShanghaiDate(value: Date, includeYear: boolean): string {
+  const parts = SHANGHAI_CARD_DATE_FORMAT.formatToParts(value);
   const read = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value ?? '00';
-  return `${read('month')}-${read('day')} ${read('hour')}:${read('minute')}`;
+  const compact = `${read('month')}-${read('day')} ${read('hour')}:${read('minute')}`;
+  return includeYear ? `${read('year')}-${compact}` : compact;
 }
 
 function buildSnapshotElements(
@@ -359,8 +366,8 @@ function buildSnapshotElements(
         60,
       )}`,
     ),
-    markdownField('计划开始', snapshot.plannedStartAt, 80),
-    markdownField('计划结束', snapshot.plannedEndAt, 80),
+    markdownField('计划开始', formatOptionalCardDateTime(snapshot.plannedStartAt, true), 80),
+    markdownField('计划结束', formatOptionalCardDateTime(snapshot.plannedEndAt, true), 80),
     markdownField('申请工时', `${formatHours(snapshot.plannedHours)} 小时`, 40),
     markdownField('加班原因', snapshot.reason),
   ];

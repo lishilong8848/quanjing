@@ -270,9 +270,13 @@ describe('leave callback concurrency and recovery', () => {
         ...base.snapshot, substituteCandidates: people,
         candidateSets: [{ shiftKey: data().selection.shiftKey, candidates: people }],
       },
+      ...(index === count ? {
+        status: 'manager_pending', currentStage: { ...base.currentStage, key: 'manager' },
+        approvalPlan: { ...base.approvalPlan, stages: [{ ...base.approvalPlan.stages[0], key: 'manager' }] },
+      } : {}),
       stageCards: [{
         ...base.stageCards[0], messageId: `om_load_${index}`,
-        businessKey: `leave:rec_load_${index}:stage:supervisor:1:ou_supervisor`,
+        businessKey: `leave:rec_load_${index}:stage:${index === count ? 'manager' : 'supervisor'}:1:ou_supervisor`,
       }],
     }));
     const content = JSON.stringify(ledger);
@@ -308,11 +312,12 @@ describe('leave callback concurrency and recovery', () => {
     const stringify = jest.spyOn(JSON, 'stringify');
     const approval = (index: number) => payload(`rec_load_${index}`, `om_load_${index}`, `evt_load_${index}`);
     const noSubstitute = approval(count);
+    const managerCard = { version: 1, workflowType: 'leave', recordId: `rec_load_${count}`,
+      applicationKey: `leave:rec_load_${count}`, stageKey: 'manager', stageVersion: 1 };
     const rejection = approval(count + 2);
     const cases = [
       { name: 'without substitute', click: { ...noSubstitute, action: {
-        tag: 'button', name: `leave_substitute_decision_submit:rec_load_${count}:supervisor:1`,
-        form_value: { leave_substitute_requirement: 'not_required' },
+        tag: 'button', value: { ...managerCard, action: 'approve', substituteRequired: false },
       } }, toast: '审批操作已受理' },
       { name: 'with substitute', click: approval(count + 1), toast: '已提交，正在核验替班安排' },
       { name: 'reject', click: { ...rejection, action: {
@@ -328,7 +333,24 @@ describe('leave callback concurrency and recovery', () => {
       messageId: 'om_history_skip_result',
       businessKey: `leave:${activeRecordId}:result:history-skip`,
     };
+    const ledgerReads = jest.spyOn(require('node:fs/promises'), 'readFile');
     try {
+      let releaseWrite!: () => void;
+      const writeGate = new Promise<void>(resolve => { releaseWrite = resolve; });
+      const activeWrite: Promise<void> = (store as any).enqueue(() => writeGate, false);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      try {
+        const startedAt = performance.now();
+        const response = await restarted.handle({ ...noSubstitute, event_id: 'evt_load_select_no_substitute', action: {
+          tag: 'select_static', option: 'not_required', value: { ...managerCard, action: 'select_substitute_requirement' },
+        } });
+        timesMs['select without substitute during an active write'] = performance.now() - startedAt;
+        expect(response.toast.content).toBe('已选择无需替班');
+        expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+      } finally {
+        releaseWrite();
+        await activeWrite;
+      }
       for (const { name, click, toast } of cases) {
         const startedAt = performance.now();
         const response = await restarted.handle(click);
@@ -345,7 +367,7 @@ describe('leave callback concurrency and recovery', () => {
 
       const bookkeepingAt = performance.now();
       const task = await store.takeNextTask();
-      expect(task?.kind).toBe('sync_stage_action_cards');
+      expect(task?.kind).toBe('validate_stage_approval');
       await store.completeTask(task!.key, task!.claimToken);
       expect((await store.listTasks()).find(row => row.key === task!.key)?.status).toBe('completed');
       bookkeepingTimesMs.taskBookkeeping = performance.now() - bookkeepingAt;
@@ -353,12 +375,14 @@ describe('leave callback concurrency and recovery', () => {
       const historicalSerializations = stringify.mock.calls.filter(([value]) => value?.snapshot?.substituteCandidates?.length === people.length).length;
       observations.push({ case: 'post-restart card actions and bookkeeping', ledgerBytes, timesMs, bookkeepingTimesMs, historicalSerializations });
       expect(historicalSerializations).toBe(0);
+      expect(ledgerReads.mock.calls.filter(([path]) => path === file)).toHaveLength(0);
     } finally {
       stringify.mockRestore();
+      ledgerReads.mockRestore();
     }
     const reopened = new LeaveWorkflowStore(file, file);
     expect((await reopened.listTasks()).filter(task => task.kind === 'validate_stage_approval')).toHaveLength(count + 1);
-    expect(await reopened.getStageAction(`rec_load_${count}`, 'supervisor', 1)).toMatchObject({ action: 'approve' });
+    expect(await reopened.getStageAction(`rec_load_${count}`, 'manager', 1)).toMatchObject({ action: 'approve' });
     expect(await reopened.getStageAction(`rec_load_${count + 2}`, 'supervisor', 1)).toMatchObject({ action: 'reject', rejectionReason: '测试驳回' });
     expect(await reopened.getApplication(activeRecordId)).toMatchObject({
       lastError: 'Synthetic active application update', resultCards: [resultDelivery],
@@ -398,6 +422,10 @@ describe('leave callback concurrency and recovery', () => {
     expect(persisted.actions).toHaveLength(conflict?1:count);expect(finished.filter(r=>r.status==='rejected')).toHaveLength(conflict?count-1:0);
     if(conflict) expect(finished.filter(r=>r.status==='rejected').every((r:any)=>r.reason.message.includes('已被其他请假安排占用'))).toBe(true);
     expect(workers.filter((r:any)=>r.status==='rejected'||r.value.failed>0)).toHaveLength(0);
-    if(background) expect(gateway.patchInteractiveCard.mock.calls.length).toBeGreaterThan(0);
+    if (background) {
+      expect([...cloud.values()]).toHaveLength(count);
+      expect([...cloud.values()]).toEqual(Array.from({ length: count }, () => expect.objectContaining({ 请假工作流状态: '已审批' })));
+      expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+    }
   },30000);
 });

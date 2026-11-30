@@ -6,7 +6,7 @@ import {
   type OnModuleInit,
 } from '@nestjs/common';
 import { readEnv } from '../../common/config/external-services.config';
-import { LeaveWorkflowService } from './leave-workflow.service';
+import { LEAVE_WORKFLOW_TASK_BATCH_SIZE, LeaveWorkflowService } from './leave-workflow.service';
 
 @Injectable()
 export class LeaveWorkflowScheduler implements OnModuleInit, OnModuleDestroy {
@@ -70,7 +70,11 @@ export class LeaveWorkflowScheduler implements OnModuleInit, OnModuleDestroy {
     this.taskRunRequested = false;
     const pending = this.service.runPendingTasks();
     this.taskRun = pending;
-    try { return await pending; }
+    try {
+      const result = await pending;
+      if (result.processed + result.failed === LEAVE_WORKFLOW_TASK_BATCH_SIZE) this.taskRunRequested = true;
+      return result;
+    }
     finally {
       this.taskRun = null;
       if (this.taskRunRequested) this.requestTaskRun();

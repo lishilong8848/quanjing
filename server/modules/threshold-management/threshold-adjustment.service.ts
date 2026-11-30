@@ -47,8 +47,10 @@ export class ThresholdAdjustmentService
   private readonly logger = new Logger(ThresholdAdjustmentService.name);
   readonly ledger: ThresholdAdjustmentStore;
   private timer?: NodeJS.Timeout;
+  private stopSyncListener?: () => void;
   private draining?: Promise<void>;
   private running = false;
+  private rerunRequested = false;
   private stopped = false;
   private recovered = false;
   private recoveryError = '';
@@ -85,6 +87,9 @@ export class ThresholdAdjustmentService
   }
   async onModuleInit(): Promise<void> {
     return runHotfixInitialization(this, async () => {
+      this.stopSyncListener = this.sync.onSettled((id) => {
+        if (id.startsWith('approved-')) this.kick();
+      });
       this.timer = setInterval(() => this.kick(), 5000);
       this.timer.unref();
       this.kick();
@@ -93,12 +98,17 @@ export class ThresholdAdjustmentService
   async onModuleDestroy(): Promise<void> {
     await cancelHotfixInitialization(this);
     this.stopped = true;
+    this.stopSyncListener?.();
     if (this.timer) clearInterval(this.timer);
     await this.draining;
     await Promise.allSettled(this.navigationUpdates.values());
   }
   kick() {
-    if (this.running || this.stopped) return;
+    if (this.stopped) return;
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
     this.draining = this.runPending();
     void this.draining.catch((error) =>
       this.logger.warn(
@@ -491,6 +501,10 @@ export class ThresholdAdjustmentService
       }
     } finally {
       this.running = false;
+      if (this.rerunRequested) {
+        this.rerunRequested = false;
+        this.kick();
+      }
     }
   }
   private async process(id: string) {

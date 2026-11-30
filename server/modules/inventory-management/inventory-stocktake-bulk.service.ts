@@ -161,6 +161,7 @@ export class InventoryStocktakeBulkService
       return created;
     });
     // The durable acceptance returns before any external personnel/inventory read.
+    if (job.status === 'queued') setImmediate(() => this.wake());
     return summary(job);
   }
   status(

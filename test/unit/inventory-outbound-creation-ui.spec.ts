@@ -232,7 +232,7 @@ describe('inventory outbound asynchronous creation UI contract', () => {
     expect(openSection).toContain('等待服务端受理后再办理下一笔');
 
     const createRequestEffect = section(
-      'useEffect(() => {\n    if (!createRequested)',
+      'useEffect(() => {\n    if (!createRequested || !canCreate)',
       'useEffect(() => {\n    setBuilding',
     );
     expect(createRequestEffect).toContain('visibleOutboundCreationTask');

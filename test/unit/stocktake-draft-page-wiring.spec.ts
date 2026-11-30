@@ -12,6 +12,7 @@ jest.mock('../../client/src/pages/InventoryManagement/inventory-stocktake.api',(
 jest.mock('../../client/src/pages/PurchaseInventoryManagement/ManagementHeader',()=>({ManagementHeader:()=>null}));
 jest.mock('../../client/src/pages/InventoryManagement/InventoryMovementPage',()=>({InventoryMovementPage:()=>null}));
 jest.mock('../../client/src/pages/InventoryManagement/InventoryDetailDialog',()=>({InventoryDetailDialog:()=>null}));
+jest.mock('../../client/src/pages/InventoryManagement/InventoryLedgerDeleteAction',()=>({InventoryLedgerDeleteAction:()=>null}));
 import InventoryManagementPage from '../../client/src/pages/InventoryManagement';
 import { StocktakeDraftJournal } from '../../client/src/pages/InventoryManagement/stocktake-draft-journal';
 class StorageMock implements Storage {

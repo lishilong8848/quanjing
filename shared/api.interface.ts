@@ -73,6 +73,11 @@ export interface MonthlySchedule {
   substituteStaff: string[];
   leaveAssignments?: MonthlyScheduleLeaveAssignment[];
   travelStaff?: string[];
+  personnelMovement?: {
+    leaveStaff: string[];
+    substituteStaff: string[];
+    travelStaff: string[];
+  } | null;
   actualDutyStaff: string;
   buildingText: string;
   teamText: string;

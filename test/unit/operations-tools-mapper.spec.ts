@@ -4,6 +4,9 @@ import {
   mapToolServiceRecord,
   scopeToolsSnapshot,
 } from '../../server/modules/operations-tools/operations-tools.mapper';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
+import type { OperationsToolsSnapshot, ToolSourceStatus } from '../../shared/operations-tools.interface';
+import { deriveToolsMonth } from '../../client/src/pages/OperationsToolsManagement/model';
 
 describe('operations tools typed mapping and access', () => {
   it('maps both service types with the verified shared dates and ledger relation', () => {
@@ -69,6 +72,15 @@ describe('operations tools typed mapping and access', () => {
       maintenanceDue: '2026-09-30',
       inspectionDue: null,
     });
+  });
+  it('counts active tools with a negative scrap flag and excludes tools actually scrapped', () => {
+    const tools = [false, '否', '未报废', true, '已报废'].map((flag, index) => mapTool({
+      record_id: `recTool${index}`,
+      fields: { 工具名称: `测试工具${index}`, 楼栋: 'A楼', 是否报废: flag, 当前维护日期: '2026-10-20', 维护周期: '每月' },
+    })!);
+    expect(tools.map(tool => tool.scrapStatus)).toEqual(['', '', '', '已报废', '已报废']);
+    const month = deriveToolsMonth({ tools, flows: [] }, '', '', '2026-11-10', '2026-11');
+    expect(month.groups.maintenance.map(tool => tool.id)).toEqual(['recTool0', 'recTool1', 'recTool2']);
   });
   it('does not turn unnamed or ID-less placeholder rows into assets', () => {
     expect(
@@ -144,5 +156,52 @@ describe('operations tools typed mapping and access', () => {
         snapshot,
       ),
     ).toThrow();
+  });
+
+  const ready: ToolSourceStatus = { state: 'ready', updatedAt: '2026-11-01T00:00:00Z', message: null, sourceUrl: '', formUrl: null };
+  const scopedSnapshot: OperationsToolsSnapshot = {
+    tools: ['A楼', 'B楼'].map((building, index) => mapTool({
+      record_id: `recScope${index}`, fields: { 工具名称: `测试工具${index}`, 专业: '电气', 楼栋: building },
+    })!),
+    flows: ['A楼', 'B楼', ''].map((building, index) => mapToolServiceRecord({
+      record_id: `recService${index}`, fields: { 维护工具: { link_record_ids: ['recScope0'] }, 楼栋: building },
+    })!),
+    sources: { ledger: ready, maintenance: ready },
+    generatedAt: '2026-11-01T00:00:00Z', refreshing: false, scopedBuilding: null,
+  };
+  const engineer: AccessPrincipal = {
+    role: 'professional_engineer', purchaseBuilding: 'A楼', specialties: ['电气'],
+    permissionContext: { module: 'tools', action: 'read' },
+  };
+
+  it('checks the explicit service building as well as professional scope of the linked tools', () => {
+    const result = scopeToolsSnapshot(engineer, scopedSnapshot);
+    expect(result.tools.map(tool => tool.id)).toEqual(['recScope0']);
+    expect(result.flows.map(flow => flow.id)).toEqual(['recService0', 'recService2']);
+  });
+
+  it('returns the same read scope after an authorized refresh with different scoped permissions', () => {
+    const principal: AccessPrincipal = {
+      ...engineer,
+      buildings: ['A楼', 'B楼'],
+      personalRules: [
+        { id: 'read-deny-b', module: 'tools', actions: ['read'], effect: 'deny', buildings: ['B楼'], specialties: null },
+        { id: 'refresh-deny-a', module: 'tools', actions: ['refresh'], effect: 'deny', buildings: ['A楼'], specialties: null },
+      ],
+    };
+    const refreshed = scopeToolsSnapshot({
+      ...principal,
+      permissionContext: { module: 'tools', action: 'refresh' },
+      permissionRequirements: [{ module: 'tools', action: 'read' }, { module: 'tools', action: 'refresh' }],
+    }, scopedSnapshot);
+    expect(refreshed.tools.map(tool => tool.id)).toEqual(['recScope0']);
+    expect(refreshed).toEqual(scopeToolsSnapshot(principal, scopedSnapshot));
+  });
+
+  it.each(['loading', 'error', 'stale'] as const)('marks scoped service records %s when their ledger is %s', (state) => {
+    const snapshot = { ...scopedSnapshot, sources: { ledger: { ...ready, state }, maintenance: ready } };
+    expect(scopeToolsSnapshot(engineer, snapshot).sources.maintenance.state).toBe(state);
+    expect(scopeToolsSnapshot({ role: 'inventory_admin', purchaseBuilding: 'A楼' }, snapshot).sources.maintenance.state).toBe(state);
+    expect(scopeToolsSnapshot({ role: 'admin', purchaseBuilding: null }, snapshot).sources.maintenance.state).toBe('ready');
   });
 });

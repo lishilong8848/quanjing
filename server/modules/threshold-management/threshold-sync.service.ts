@@ -15,6 +15,7 @@ export class ThresholdSyncService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ThresholdSyncService.name);
   private timer?: NodeJS.Timeout;
   private running = false;
+  private rerunRequested = false;
   private stopped = false;
   private readonly owner = randomUUID();
   private source: ThresholdSourceSync = { state: 'loading' };
@@ -23,6 +24,13 @@ export class ThresholdSyncService implements OnModuleInit, OnModuleDestroy {
   private pulling?: Promise<void>;
   private scheduled?: NodeJS.Immediate;
   private checkedAt = 0;
+  private readonly settledListeners = new Set<(mutationId: string) => void>();
+  onSettled(listener: (mutationId: string) => void): () => void {
+    this.settledListeners.add(listener);
+    return () => {
+      this.settledListeners.delete(listener);
+    };
+  }
   sourceStatus() {
     return { ...this.source };
   }
@@ -91,7 +99,11 @@ export class ThresholdSyncService implements OnModuleInit, OnModuleDestroy {
     await Promise.all([this.draining, this.pulling]);
   }
   kick() {
-    if (this.running || this.stopped) return;
+    if (this.stopped) return;
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
     this.running = true;
     this.scheduled = setImmediate(() => {
       this.scheduled = undefined;
@@ -123,6 +135,7 @@ export class ThresholdSyncService implements OnModuleInit, OnModuleDestroy {
             { state: 'success' },
             this.owner,
           );
+          this.notifySettled(job.result.clientMutationId);
         } catch (error) {
           const attempts = job.result.sync?.attempts || 0;
           const message =
@@ -143,12 +156,20 @@ export class ThresholdSyncService implements OnModuleInit, OnModuleDestroy {
             },
             this.owner,
           );
+          if (!retryable || attempts >= 2) this.notifySettled(job.result.clientMutationId);
         }
       }
     } catch {
       this.logger.error('阈值同步台账处理失败，保留任务等待恢复');
     } finally {
       this.running = false;
+      if (this.rerunRequested) {
+        this.rerunRequested = false;
+        this.kick();
+      }
     }
+  }
+  private notifySettled(mutationId: string) {
+    for (const listener of this.settledListeners) listener(mutationId);
   }
 }

@@ -1,6 +1,24 @@
 import { LeaveWorkflowScheduler } from './leave-workflow.scheduler';
+import { LEAVE_WORKFLOW_TASK_BATCH_SIZE } from './leave-workflow.service';
 
 describe('LeaveWorkflowScheduler', () => {
+  it('drains another full batch immediately without waiting for polling', async () => {
+    const service = {
+      setTaskWakeHandler: jest.fn(),
+      runPendingTasks: jest.fn()
+        .mockResolvedValueOnce({ processed: LEAVE_WORKFLOW_TASK_BATCH_SIZE - 1, failed: 1 })
+        .mockResolvedValueOnce({ processed: 1, failed: 0 }),
+    };
+    const scheduler = new LeaveWorkflowScheduler(service as never);
+    try {
+      await scheduler.runNow();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(service.runPendingTasks).toHaveBeenCalledTimes(2);
+    } finally {
+      await scheduler.onModuleDestroy();
+    }
+  });
+
   it('drains already accepted tasks during a slow startup recovery', async () => {
     let recover!: (value: unknown) => void;
     const service = {

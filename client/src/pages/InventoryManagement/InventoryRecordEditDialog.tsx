@@ -1,0 +1,366 @@
+import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { Loader2, Pencil } from 'lucide-react';
+import { toast } from 'sonner';
+import { getInventoryRecordEditForm, updateInventoryRecord, uploadInventoryLedgerEditPhotos } from '@/api';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
+import { Textarea } from '@/components/ui/textarea';
+import { InventoryPhotoPicker, type SelectedInventoryPhoto } from './InventoryInboundPhotos';
+import { InventoryLedgerStockEdit } from './InventoryLedgerStockEdit';
+import { isInventoryInboundPhotoIds } from './inventory-inbound-photos';
+import { invalidateInventoryMovementReads } from './inventory-read-cache';
+import type {
+  InventoryRecordEditField,
+  InventoryRecordEditForm,
+  InventoryRecordEditKind,
+  InventoryRecordEditRequest,
+  InventoryRecordEditValue,
+} from '@shared/inventory-management.interface';
+
+const recordLabels = { ledger: '库存台账', inbound: '入库', outbound: '出库', borrow: '借调' };
+const shanghaiOffset = 8 * 60 * 60 * 1_000;
+
+type PhotoAttempt = { key: string; mutationId: string; photoIds?: string[] };
+type AdjustmentAttempt = { key: string; mutationId: string };
+
+function inputValue(field: InventoryRecordEditField): string {
+  if (field.value === null) return '';
+  if (field.input !== 'datetime') return String(field.value);
+  const timestamp = Date.parse(String(field.value));
+  return Number.isFinite(timestamp)
+    ? new Date(timestamp + shanghaiOffset).toISOString().slice(0, 16)
+    : '';
+}
+
+function changedValues(
+  fields: InventoryRecordEditField[],
+  draft: Record<string, string>,
+): Record<string, InventoryRecordEditValue> {
+  const entries: Array<[string, InventoryRecordEditValue]> = [];
+  for (const field of fields) {
+    const value = draft[field.key];
+    if (value === undefined || value === inputValue(field)) continue;
+    const text = value.trim();
+    let changed: InventoryRecordEditValue = text || null;
+    if (text && field.input === 'number') {
+      changed = Number(text);
+      if (!Number.isFinite(changed)) throw new Error(`请填写有效的${field.label}`);
+    }
+    if (text && field.input === 'datetime') {
+      const timestamp = Date.parse(`${text}:00+08:00`);
+      if (!Number.isFinite(timestamp)) throw new Error(`请填写有效的${field.label}`);
+      changed = new Date(timestamp).toISOString();
+    }
+    entries.push([field.key, changed]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function errorMessage(error: unknown, fallback: string): string {
+  const message = (error as { response?: { data?: { message?: unknown } } } | null)?.response?.data?.message;
+  if (typeof message === 'string' && message.trim()) return message;
+  return fallback;
+}
+
+export function InventoryRecordEditButton({ name, onEdit }: { name: string; onEdit: () => void }) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="shrink-0 border-blue-200 text-blue-700 hover:bg-blue-50"
+      aria-label={`编辑 ${name}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        onEdit();
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <Pencil className="h-4 w-4" />
+      编辑
+    </Button>
+  );
+}
+
+export function InventoryRecordManagementNote({ note }: { note?: string }) {
+  const value = note?.trim();
+  if (!value) return null;
+  const summary = value.replace(/\s+/gu, ' ');
+  const excerpt = Array.from(summary).slice(0, 48).join('');
+  const style = 'mt-1 text-xs text-slate-600 [overflow-wrap:anywhere]';
+  if (excerpt === summary && summary === value) {
+    return <p className={style}>管理备注：{value}</p>;
+  }
+  return (
+    <details className={`group ${style}`} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+      <summary className="cursor-pointer">
+        管理备注
+        <span className="group-open:hidden">：{excerpt}{excerpt !== summary && '…'}</span>
+        <span className="ml-1 text-blue-700 group-open:hidden">展开</span>
+        <span className="ml-1 hidden text-blue-700 group-open:inline">收起</span>
+      </summary>
+      <p className="mt-1 whitespace-pre-wrap">{value}</p>
+    </details>
+  );
+}
+
+export function InventoryRecordEditDialog({
+  kind,
+  recordId,
+  name,
+  building,
+  onClose,
+  onSaved,
+}: {
+  kind: InventoryRecordEditKind;
+  recordId: string;
+  name: string;
+  building: string;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const id = useId();
+  const mounted = useRef(false);
+  const saving = useRef(false);
+  const uploadController = useRef<AbortController | null>(null);
+  const photoAttempt = useRef<PhotoAttempt | null>(null);
+  const adjustmentAttempt = useRef<AdjustmentAttempt | null>(null);
+  const [form, setForm] = useState<InventoryRecordEditForm | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [imagesToAdd, setImagesToAdd] = useState<SelectedInventoryPhoto[]>([]);
+  const [imagesToRemove, setImagesToRemove] = useState<string[]>([]);
+  const [stockQuantity, setStockQuantity] = useState('');
+  const [stockReason, setStockReason] = useState('');
+  const [readVersion, setReadVersion] = useState(0);
+  const [readError, setReadError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [saveStage, setSaveStage] = useState<'photos' | 'saving' | null>(null);
+  const busy = saveStage !== null;
+  const ledger = kind === 'ledger' ? form?.ledger : undefined;
+  const keptImages = ledger?.images?.filter(image => !imagesToRemove.includes(image.id));
+  const removesImages = keptImages?.length !== ledger?.images?.length;
+  const hasPhotoChanges = Boolean(keptImages && (removesImages || imagesToAdd.length > 0));
+  const quantityText = stockQuantity.trim();
+  const hasStockChange = Boolean(ledger?.adjustment && quantityText && Number(quantityText) !== ledger.adjustment.quantity);
+  const hasFieldChanges = form?.fields.some((field) =>
+    draft[field.key] !== undefined && draft[field.key] !== inputValue(field),
+  );
+  const hasChanges = hasFieldChanges || hasPhotoChanges || hasStockChange;
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      uploadController.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    setDraft({});
+    setImagesToAdd([]);
+    setImagesToRemove([]);
+    setStockQuantity('');
+    setStockReason('');
+    photoAttempt.current = null;
+    adjustmentAttempt.current = null;
+  }, [kind, recordId]);
+
+  useEffect(() => {
+    let current = true;
+    setForm(null);
+    setReadError('');
+    setSaveError('');
+    void getInventoryRecordEditForm(kind, recordId).then((result) => {
+      if (current) setForm(result);
+    }).catch((error: unknown) => {
+      if (current) setReadError(errorMessage(error, '编辑资料读取失败，请重试。'));
+    });
+    return () => { current = false; };
+  }, [kind, recordId, readVersion]);
+
+  async function preparePhotos(keepImageIds: string[]): Promise<NonNullable<InventoryRecordEditRequest['photos']>> {
+    const key = JSON.stringify([keepImageIds, imagesToAdd.map(image => image.key)]);
+    const previous = photoAttempt.current;
+    const attempt: PhotoAttempt = previous?.key === key ? previous : { key, mutationId: globalThis.crypto.randomUUID() };
+    photoAttempt.current = attempt;
+    if (!attempt.photoIds && imagesToAdd.length) {
+      setSaveStage('photos');
+      const controller = new AbortController();
+      uploadController.current = controller;
+      try {
+        const uploaded = await uploadInventoryLedgerEditPhotos(recordId, attempt.mutationId, imagesToAdd.map(image => image.file), controller.signal);
+        const ids = uploaded?.photos?.map(photo => photo?.id);
+        if (!isInventoryInboundPhotoIds(ids) || ids.length !== imagesToAdd.length) {
+          throw new Error('照片上传回执不完整，请重试');
+        }
+        if (controller.signal.aborted) throw new Error('照片上传已取消');
+        attempt.photoIds = ids;
+      } finally {
+        if (uploadController.current === controller) uploadController.current = null;
+      }
+    }
+    return { mutationId: attempt.mutationId, keepImageIds, newPhotoIds: attempt.photoIds ?? [] };
+  }
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!form || !hasChanges || saving.current) return;
+    let request: InventoryRecordEditRequest;
+    try {
+      request = { revision: form.revision, values: changedValues(form.fields, draft) };
+      if (hasPhotoChanges && !keptImages?.length && imagesToAdd.length === 0) {
+        throw new Error('请保留至少一张照片，或选择新照片替换');
+      }
+      if (hasStockChange) {
+        const quantity = Number(quantityText);
+        if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/u.test(quantityText) || quantity > 1e9) {
+          throw new Error('请输入 0 至 10 亿之间的数量，最多保留 6 位小数');
+        }
+        const reason = stockReason.trim();
+        if (!reason || reason.length > 300) throw new Error('请填写 1 至 300 字的库存调整原因');
+        const key = JSON.stringify([form.revision, quantity, reason]);
+        const previous = adjustmentAttempt.current;
+        const attempt = previous?.key === key ? previous : { key, mutationId: globalThis.crypto.randomUUID() };
+        adjustmentAttempt.current = attempt;
+        request.adjustment = { mutationId: attempt.mutationId, quantity, reason };
+      }
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : '请检查填写内容。');
+      return;
+    }
+    saving.current = true;
+    setSaveStage('saving');
+    setSaveError('');
+    let savingRecord = false;
+    try {
+      if (hasPhotoChanges && keptImages) request.photos = await preparePhotos(keptImages.map(image => image.id));
+      if (!mounted.current) return;
+      setSaveStage('saving');
+      savingRecord = true;
+      const result = await updateInventoryRecord(kind, recordId, request)
+        .finally(invalidateInventoryMovementReads);
+      if (mounted.current) {
+        if (result.balancePending) toast.info('调整记录已保存，剩余库存请以重新读取的台账为准');
+        else toast.success(result.updated ? '记录已保存' : '记录已核对');
+        onSaved();
+        onClose();
+      }
+    } catch (error) {
+      const fallback = savingRecord
+        ? kind === 'ledger' ? '保存结果暂未确认，可使用原内容重试核对。' : '保存结果暂未确认，请重新读取记录后核对。'
+        : error instanceof Error && !('isAxiosError' in error) ? error.message : '照片上传失败，请重试。';
+      if (mounted.current) setSaveError(errorMessage(error, fallback));
+    } finally {
+      saving.current = false;
+      if (mounted.current) setSaveStage(null);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !saving.current) onClose(); }}>
+      <DialogContent className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden p-0" showCloseButton={false}>
+        <form className="flex min-h-0 flex-1 flex-col" onSubmit={save}>
+          <DialogHeader className="shrink-0 border-b border-slate-100 bg-blue-50/40 px-5 py-4 text-left">
+            <DialogTitle>编辑{recordLabels[kind]}记录</DialogTitle>
+            <DialogDescription className="break-words">{name} · {building}</DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+            {readError ? (
+              <p role="alert" className="rounded-md bg-rose-50 p-3 text-sm text-rose-700">{readError}</p>
+            ) : !form ? (
+              <p role="status" className="flex items-center gap-2 py-4 text-sm text-slate-600">
+                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                正在读取记录
+              </p>
+            ) : !form.fields.length && !keptImages && !ledger?.adjustment && !ledger?.adjustmentUnavailable ? (
+              <p className="py-4 text-sm text-slate-600">当前记录没有可编辑的字段。</p>
+            ) : form.fields.length > 0 && (
+              <div className="grid gap-4 sm:grid-cols-2">
+                {form.fields.map((field, index) => {
+                  const fieldId = `${id}-${index}`;
+                  const value = draft[field.key] ?? inputValue(field);
+                  const control = {
+                    id: fieldId,
+                    value,
+                    required: field.required && draft[field.key] !== undefined,
+                    disabled: busy,
+                    onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+                      const nextValue = event.target.value;
+                      setDraft((current) => ({ ...current, [field.key]: nextValue }));
+                    },
+                  };
+                  return (
+                    <div key={field.key} className={field.input === 'note' ? 'sm:col-span-2' : 'min-w-0 [&_[data-slot=native-select-wrapper]]:w-full'}>
+                      <label className="mb-1.5 block text-sm font-medium text-slate-700" htmlFor={fieldId}>
+                        {field.label}
+                        {field.required && <span className="ml-1 text-rose-600" aria-hidden="true">*</span>}
+                      </label>
+                      {field.input === 'note' ? (
+                        <Textarea {...control} rows={3} />
+                      ) : field.input === 'select' ? (
+                        <NativeSelect {...control}>
+                          <NativeSelectOption value="">{field.required ? '请选择' : '未填写'}</NativeSelectOption>
+                          {value && !field.options?.includes(value) && <NativeSelectOption value={value}>{value}</NativeSelectOption>}
+                          {field.options?.filter(Boolean).map((option) => (
+                            <NativeSelectOption key={option} value={option}>{option}</NativeSelectOption>
+                          ))}
+                        </NativeSelect>
+                      ) : (
+                        <Input {...control}
+                          type={field.input === 'datetime' ? 'datetime-local' : field.input}
+                          step={field.input === 'number' ? 'any' : undefined}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+            {keptImages && (
+              <InventoryPhotoPicker
+                files={imagesToAdd}
+                setFiles={setImagesToAdd}
+                existingPhotos={keptImages.map(image => ({ ...image, url: `${image.url}?variant=thumbnail` }))}
+                removeExisting={imageId => setImagesToRemove(ids => [...ids, imageId])}
+                restoreExisting={removesImages ? () => setImagesToRemove([]) : undefined}
+                countExistingAgainstLimit={false}
+                disabled={busy}
+                uploading={saveStage === 'photos'}
+              />
+            )}
+            {ledger?.adjustment && (
+              <InventoryLedgerStockEdit
+                adjustment={ledger.adjustment}
+                quantity={stockQuantity}
+                reason={stockReason}
+                disabled={busy}
+                onQuantityChange={setStockQuantity}
+                onReasonChange={setStockReason}
+              />
+            )}
+            {ledger?.adjustmentUnavailable && (
+              <p className="rounded-md border border-amber-100 bg-amber-50 p-3 text-sm text-amber-800">
+                {ledger.adjustmentUnavailable}
+              </p>
+            )}
+            {saveError && <p role="alert" className="rounded-md bg-rose-50 p-3 text-sm text-rose-700">{saveError}</p>}
+          </div>
+          <DialogFooter className="shrink-0 flex-row flex-wrap justify-end gap-2 border-t border-slate-100 px-5 py-3">
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>取消</Button>
+            {(readError || saveError) && (
+              <Button type="button" variant="outline" disabled={busy} onClick={() => setReadVersion((value) => value + 1)}>
+                重新读取
+              </Button>
+            )}
+            <Button type="submit" disabled={busy || !hasChanges}>
+              {busy && <Loader2 className="h-4 w-4 animate-spin" />}
+              {saveStage === 'photos' ? '正在上传照片' : busy ? '正在保存' : '保存'}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

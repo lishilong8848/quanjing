@@ -63,6 +63,7 @@ import {
   getInventoryManagementDashboard,
   getInventoryManagementItems,
   getInventoryManagementMovements,
+  getInventoryRecordEditForm,
   getInventoryMovementOptions,
   getInventoryMovementDeletionTaskStatus,
   getInventoryOutboundTaskStatus,
@@ -73,6 +74,7 @@ import {
   runInventoryWorkflow,
   runInventoryWorkflowSelfTest,
   submitInventoryOutbound,
+  updateInventoryRecord,
 } from '../../client/src/api';
 import { InventoryManagementController } from '../../server/modules/inventory-management/inventory-management.controller';
 import { InventoryManagementModule } from '../../server/modules/inventory-management/inventory-management.module';
@@ -104,6 +106,40 @@ describe('inventory management api', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (axiosForBackend as jest.Mock).mockResolvedValue({ data: {} });
+  });
+
+  it('only opens an edit form after receiving a usable revision and valid fields', async () => {
+    const revision = 'a'.repeat(64);
+    const field = { key: '管理备注', label: '管理备注', input: 'note', value: null };
+    const form = { revision, fields: [field] };
+    jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: form });
+    await expect(getInventoryRecordEditForm('outbound', 'recEdit01')).resolves.toEqual(form);
+    expect(axiosForBackend).toHaveBeenCalledWith(expect.objectContaining({
+      url: '/api/inventory-management/records/outbound/recEdit01/edit', method: 'GET',
+    }));
+    for (const body of [
+      {}, '<html></html>', { ...form, revision: 'invalid' },
+      { revision, fields: [{ ...field, input: 'select', options: [123] }] },
+      { revision, fields: [{ ...field, input: 'number', value: '2' }] },
+      { revision, fields: [{ ...field, input: 'datetime', value: '无效日期' }] },
+      { revision, fields: [field, field] },
+    ]) {
+      jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: body });
+      await expect(getInventoryRecordEditForm('ledger', 'recEdit01')).rejects.toThrow('未收到有效的库存编辑资料');
+    }
+  });
+
+  it('treats a malformed edit acknowledgement as unverified and accepts an explicit no-op', async () => {
+    const request = { revision: 'a'.repeat(64), values: { 管理备注: '已核查' } };
+    jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: { updated: false } });
+    await expect(updateInventoryRecord('borrow', 'recEdit01', request)).resolves.toEqual({ updated: false });
+    expect(axiosForBackend).toHaveBeenCalledWith(expect.objectContaining({
+      url: '/api/inventory-management/records/borrow/recEdit01/edit', method: 'PATCH', data: request, timeout: 90_000,
+    }));
+    for (const body of [null, {}, { updated: 'true' }, '<html></html>']) {
+      jest.mocked(axiosForBackend).mockResolvedValueOnce({ data: body });
+      await expect(updateInventoryRecord('borrow', 'recEdit01', request)).rejects.toThrow('未收到有效的库存编辑保存回执');
+    }
   });
 
   it('loads the warehouse dashboard through its independent backend route', async () => {
@@ -175,6 +211,13 @@ describe('inventory management api', () => {
       },
       timeout: 120_000,
     });
+  });
+
+  it('keeps refresh authorization for outbound status-only polling', async () => {
+    await getInventoryManagementMovements({ type: 'outbound' }, 'outbound-status');
+    expect(axiosForBackend).toHaveBeenCalledWith(expect.objectContaining({
+      params: { type: 'outbound', refresh: '1', refreshScope: 'outbound-status' },
+    }));
   });
 
   it('loads inbound movement options and posts a typed inbound command', async () => {

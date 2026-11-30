@@ -55,9 +55,11 @@ export function createDutyOverviewScreenshotReadiness(): DutyOverviewScreenshotR
 export function resetDutyOverviewScreenshotReadinessForDate(
   previous: DutyOverviewScreenshotReadiness,
   weatherState: DutyOverviewScreenshotLoadState,
+  keepSchedules = false,
 ): DutyOverviewScreenshotReadiness {
   return {
     ...createDutyOverviewScreenshotReadiness(),
+    schedules: keepSchedules ? previous.schedules : 'loading',
     personProfiles: previous.personProfiles,
     weatherWidget: weatherState,
     weatherTrend: weatherState,

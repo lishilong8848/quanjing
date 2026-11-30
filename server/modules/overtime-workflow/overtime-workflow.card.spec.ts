@@ -1,5 +1,6 @@
 import {
   buildOvertimeApprovalCard,
+  buildOvertimeApprovalHandoverCard,
   buildOvertimeApprovalResolvedCard,
   buildOvertimeConfirmationCard,
   buildOvertimeConfirmationResolvedCard,
@@ -37,6 +38,26 @@ describe('overtime workflow cards', () => {
       { version: 1, action: 'approve', recordId: 'rec_overtime_001' },
       { version: 1, action: 'reject', recordId: 'rec_overtime_001' },
     ]);
+  });
+
+  it.each([
+    ['2026-12-03T10:00:00.000Z', '2026-12-04T01:00:00.000Z'],
+    ['2026-12-03T18:00:00+08:00', '2026-12-04T09:00:00+08:00'],
+    ['2026-12-03T10:00:00+0000', '2026-12-04T01:00:00+0000'],
+  ])('shows overnight planned dates in Beijing time for %s to %s', (plannedStartAt, plannedEndAt) => {
+    const overnight = {
+      ...snapshot, plannedStartAt, plannedEndAt, plannedHours: 15, reason: '请休假替班自动申请',
+    };
+    const resolved = buildOvertimeApprovalResolvedCard(overnight, {
+      action: 'approve', actorName: '测试审批人', resolvedAt: '2026-12-31T16:30:00.000Z',
+    });
+    for (const card of [buildOvertimeApprovalCard(overnight), resolved, buildOvertimeApprovalHandoverCard(overnight)]) {
+      const serialized = JSON.stringify(card);
+      expect(serialized).toContain('**计划开始**\\n2026-12-03 18:00');
+      expect(serialized).toContain('**计划结束**\\n2026-12-04 09:00');
+      expect(serialized).toContain('15 小时');
+    }
+    expect(JSON.stringify(resolved)).toContain('**处理时间**\\n2027-01-01 00:30');
   });
 
   it('renders approval terminal cards with visible disabled choices and no callback', () => {

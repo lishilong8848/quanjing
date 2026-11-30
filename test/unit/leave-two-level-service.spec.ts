@@ -474,7 +474,7 @@ describe('two-level leave service flow', () => {
     expect(JSON.stringify(replay.card)).not.toContain('form_action_type');
     expect(sync.getCachedActivePersonnelDirectory).not.toHaveBeenCalled();
   });
-  it('persists a priority card update with the decision and restores it after reopening the ledger', async () => {
+  it('persists card convergence with the decision and restores priority for the business write after reopening', async () => {
     const initial = await store.takeNextTask();
     await store.completeTask(initial!.key, initial!.claimToken);
     const input = { ...viewInput(), eventId: 'test-priority-card-ack', stageKey: 'supervisor' as const, action: 'approve' as const, shiftSelections: [data().selection] };
@@ -483,20 +483,20 @@ describe('two-level leave service flow', () => {
     const reopened = new LeaveWorkflowStore(join(directory, 'ledger.json'));
     const tasks = await reopened.listTasks();
     expect(tasks.filter(task => task.kind === 'sync_stage_action_cards')).toHaveLength(1);
-    expect(await reopened.takeNextTask()).toMatchObject({ kind: 'sync_stage_action_cards', payload: { stageKey: 'supervisor', stageVersion: 1 } });
+    expect(await reopened.takeNextTask()).toMatchObject({ kind: 'apply_stage_action', payload: { stageKey: 'supervisor', stageVersion: 1 } });
     expect(await reopened.getStageAction(input.recordId, 'supervisor', 1)).toMatchObject({ actorName: '主管' });
   });
-  it('locks the original stage card before any slow cloud application or schedule task', async () => {
+  it('locks the original card in the receipt and begins the approval write before card updates', async () => {
     const initial = await store.takeNextTask();
     await store.completeTask(initial!.key, initial!.claimToken);
     await store.enqueueTask({ businessKey: 'test-older-slow-schedule', recordId: data().application.recordId, kind: 'sync_approved_leave_schedule' });
-    await service.acceptApprovalAction({ ...viewInput(), eventId: 'test-card-before-cloud', stageKey: 'supervisor', action: 'approve', shiftSelections: [data().selection] });
-    const apply = jest.spyOn(service as any, 'applyStageAction').mockImplementation(() => new Promise(() => {}));
+    const receipt = await service.acceptApprovalAction({ ...viewInput(), eventId: 'test-card-before-cloud', stageKey: 'supervisor', action: 'approve', shiftSelections: [data().selection] });
+    const apply = jest.spyOn(service as any, 'applyStageAction').mockResolvedValue(undefined);
     await service.runPendingTasks(new Date(), 1);
-    expect(apply).not.toHaveBeenCalled();
+    expect(apply).toHaveBeenCalledTimes(1);
     expect(sync.syncApprovedLeaveScheduleSnapshot).not.toHaveBeenCalled();
-    expect(gateway.patchInteractiveCard).toHaveBeenCalledWith('om_test_two_level', expect.any(Object));
-    const card = JSON.stringify(gateway.patchInteractiveCard.mock.calls[0][1]);
+    expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+    const card = JSON.stringify(receipt.card);
     expect(card).toContain('同步');
     expect(card).not.toContain('form_action_type');
     expect(card).not.toContain('behaviors');
@@ -547,6 +547,8 @@ describe('two-level leave service flow', () => {
     await store.recordStageCardDelivery(data().application.recordId, { recipientOpenId: 'ou_second', messageId: 'om_second', businessKey: `leave:${data().application.recordId}:stage:supervisor:1:ou_second` });
     await service.acceptApprovalAction({ ...viewInput(), eventId: 'test-partial-card-retry', stageKey: 'supervisor', action: 'approve', shiftSelections: [data().selection] });
     (gateway as any).updateLeaveRecord = jest.fn().mockResolvedValue(undefined);
+    jest.spyOn(service as any, 'applyStageAction').mockResolvedValueOnce(undefined);
+    expect(await service.runPendingTasks(new Date(), 1)).toEqual({ processed: 1, failed: 0 });
     let failures = 1;
     gateway.patchInteractiveCard.mockImplementation(async (messageId: string) => { if (messageId === 'om_second' && failures-- > 0) throw new Error('HTTP 400 Feishu 230099 TEST rejected'); });
     expect(await service.runPendingTasks(new Date(), 1)).toEqual({ processed: 0, failed: 1 });
@@ -560,6 +562,8 @@ describe('two-level leave service flow', () => {
   it('does not downgrade a final result if the pending-state PATCH completes after approval synchronization', async () => {
     const initial = await store.takeNextTask(); await store.completeTask(initial!.key, initial!.claimToken);
     await service.acceptApprovalAction({ ...viewInput(), eventId: 'test-result-card-race', stageKey: 'supervisor', action: 'approve', shiftSelections: [data().selection] });
+    jest.spyOn(service as any, 'applyStageAction').mockResolvedValueOnce(undefined);
+    expect(await service.runPendingTasks(new Date(), 1)).toEqual({ processed: 1, failed: 0 });
     gateway.patchInteractiveCard.mockImplementationOnce(async () => { await store.patchApplication(data().application.recordId, { status: 'approved' }); });
     await service.runPendingTasks(new Date(), 1);
     expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(2);
@@ -575,10 +579,20 @@ describe('two-level leave service flow', () => {
     let finish!: () => void;
     const finished = new Promise<void>(resolve => { finish = resolve; });
     const run = service.runPendingTasks.bind(service);
-    jest.spyOn(service, 'runPendingTasks').mockImplementation(async now => {
-      try { await runQueuedValidation(service); return await run(now, 1); } finally { finish(); }
+    const recordId = data().application.recordId;
+    const fields = {};
+    Object.assign(gateway, {
+      updateLeaveRecord: jest.fn(async (_id: string, update: object) => { Object.assign(fields, update); }),
+      readLeaveRecord: jest.fn(async () => ({ recordId, fields })),
+      sendInteractiveCard: jest.fn(async () => 'om_test_two_level_result'),
     });
+    jest.spyOn(service, 'runPendingTasks').mockImplementation(async now => {
+      try { await runQueuedValidation(service); return await run(now); } finally { finish(); }
+    });
+    let scheduled = false;
     service.setTaskWakeHandler(() => {
+      if (scheduled) return;
+      scheduled = true;
       setImmediate(() => { void service.runPendingTasks(); });
     });
     const unused = { isEnabled: () => false } as never;
@@ -600,6 +614,7 @@ describe('two-level leave service flow', () => {
       expect(gateway.patchInteractiveCard).toHaveBeenCalledWith('om_test_two_level', expect.any(Object));
       expect(JSON.stringify(gateway.patchInteractiveCard.mock.calls[0][1])).not.toContain('form_action_type');
       expect(await store.getStageAction(data().application.recordId, 'supervisor', 1)).not.toBeNull();
+      expect(fields).toMatchObject({ 请假工作流状态: '已审批' });
     } finally { service.setTaskWakeHandler(null); jest.useRealTimers(); }
   });
   it('approves a substitute with a long-white original post without backfill despite an older saved candidate snapshot', async () => {

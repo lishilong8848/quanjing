@@ -12,6 +12,11 @@ export function toGuestScheduleOverview(schedules: readonly MonthlySchedule[]): 
       startAt: assignment.startAt, endAt: assignment.endAt, leaveHours: assignment.leaveHours,
     })) } : {}),
     ...(item.travelStaff ? { travelStaff: [...item.travelStaff] } : {}),
+    ...(item.personnelMovement ? { personnelMovement: {
+      leaveStaff: [...item.personnelMovement.leaveStaff],
+      substituteStaff: [...item.personnelMovement.substituteStaff],
+      travelStaff: [...item.personnelMovement.travelStaff],
+    } } : item.personnelMovement === null ? { personnelMovement: null } : {}),
     actualDutyStaff: item.actualDutyStaff, buildingText: item.buildingText, teamText: item.teamText, shiftText: item.shiftText,
     createdAt: '', updatedAt: '',
   }));

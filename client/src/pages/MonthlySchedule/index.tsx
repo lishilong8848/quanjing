@@ -197,6 +197,7 @@ import {
   applyDutyStaffActualUpdates,
   buildLeaveSubstitutionGroupsByBuilding,
   buildPersonnelMovementOverview,
+  readSchedulePersonnelMovements,
 } from './personnel-movements';
 import type { DutyStaffActualUpdate } from './personnel-movements';
 import {
@@ -2668,11 +2669,8 @@ interface TodayAndNearbySchedulesProps {
   BUILDING_ORDER: string[];
   BUILDING_MAP: Record<string, string>;
   personProfileMap: StaffProfileMap;
-  readTodayLeaveStaff: TodayLeaveReader;
-  localSnapshotRefreshToken: number;
-  onPersonnelMovementsLoadStateChange: (
-    state: DutyOverviewScreenshotLoadState,
-  ) => void;
+  personnelMovementsDate: string;
+  personnelMovementsLoadState: DutyOverviewScreenshotLoadState;
 }
 
 function TodayAndNearbySchedules({
@@ -2686,9 +2684,8 @@ function TodayAndNearbySchedules({
   BUILDING_ORDER,
   BUILDING_MAP,
   personProfileMap,
-  readTodayLeaveStaff,
-  localSnapshotRefreshToken,
-  onPersonnelMovementsLoadStateChange,
+  personnelMovementsDate,
+  personnelMovementsLoadState,
 }: TodayAndNearbySchedulesProps) {
   const today = new Date();
   const currentYear = today.getFullYear();
@@ -3033,12 +3030,10 @@ function TodayAndNearbySchedules({
 
       {/* 今日人员变动一览卡片 - 横跨整行 */}
       <TodayPersonnelMovementCard
-        selectedDate={selectedDate}
+        date={personnelMovementsDate}
         schedules={schedules}
         personProfileMap={personProfileMap}
-        readTodayLeaveStaff={readTodayLeaveStaff}
-        localSnapshotRefreshToken={localSnapshotRefreshToken}
-        onLoadStateChange={onPersonnelMovementsLoadStateChange}
+        loadState={personnelMovementsLoadState}
       />
     </div>
   );
@@ -3046,96 +3041,33 @@ function TodayAndNearbySchedules({
 
 // 今日人员变动一览卡片组件
 function TodayPersonnelMovementCard({
-  selectedDate,
+  date,
   schedules,
   personProfileMap,
-  readTodayLeaveStaff,
-  localSnapshotRefreshToken,
-  onLoadStateChange,
+  loadState,
 }: {
-  selectedDate: Date;
+  date: string;
   schedules: MonthlySchedule[];
   personProfileMap: StaffProfileMap;
-  readTodayLeaveStaff: TodayLeaveReader;
-  localSnapshotRefreshToken: number;
-  onLoadStateChange: (state: DutyOverviewScreenshotLoadState) => void;
+  loadState: DutyOverviewScreenshotLoadState;
 }) {
-  const today = selectedDate;
-  const todayStr = formatDateKey(today);
-  const isToday = todayStr === formatDateKey(new Date());
-
-  const [leaveData, setLeaveData] = useState<TodayLeaveStaffByBuilding[]>([]);
-  const [travelData, setTravelData] = useState<TravelStaffDetail[]>([]);
-  const [loading, setLoading] = useState(true);
-  const lastObservedLocalSnapshotRefreshTokenRef = useRef(
-    localSnapshotRefreshToken,
-  );
-
-  // 从 API 获取今日人员变动数据
-  useEffect(() => {
-    let active = true;
-    const localSnapshotRefresh =
-      localSnapshotRefreshToken >
-      lastObservedLocalSnapshotRefreshTokenRef.current;
-    lastObservedLocalSnapshotRefreshTokenRef.current =
-      localSnapshotRefreshToken;
-
-    const fetchTodayPersonnelMovements = async () => {
-      const preserveExistingOnError = shouldPreserveLocalSnapshotData(
-        localSnapshotRefresh,
-        false,
-      );
-      onLoadStateChange('loading');
-      try {
-        if (!preserveExistingOnError) setLoading(true);
-        const [leaveResponse, travelResponse] = await Promise.all([
-          readTodayLeaveStaff(todayStr),
-          getTravelStaffDetails({
-            startDate: todayStr,
-            endDate: todayStr,
-          }),
-        ]);
-        if (!active) {
-          return;
-        }
-        setLeaveData(leaveResponse.buildings || []);
-        setTravelData(travelResponse.details || []);
-        onLoadStateChange('ready');
-      } catch (error) {
-        logger.error('获取今日人员变动数据失败', error);
-        if (active) {
-          if (!preserveExistingOnError) {
-            setLeaveData([]);
-            setTravelData([]);
-          }
-          onLoadStateChange('error');
-        }
-      } finally {
-        if (active) {
-          setLoading(false);
-        }
-      }
-    };
-
-    fetchTodayPersonnelMovements();
-    return () => {
-      active = false;
-    };
-  }, [localSnapshotRefreshToken, onLoadStateChange, readTodayLeaveStaff, todayStr]);
+  const [, month, day] = date.split('-').map(Number);
+  const isToday = date === getShanghaiBusinessDateKey();
+  const movementRows = useMemo(() => readSchedulePersonnelMovements(schedules, date), [schedules, date]);
 
   const movementData = useMemo(
     () =>
       buildPersonnelMovementOverview({
-        leaveData,
-        travelDetails: travelData,
+        schedules: movementRows,
+        date,
         buildingOrder: BUILDING_ORDER,
         buildingNameMap: BUILDING_MAP,
       }),
-    [leaveData, travelData],
+    [movementRows, date],
   );
   const leaveSubstitutionGroupsByBuilding = useMemo(
-    () => buildLeaveSubstitutionGroupsByBuilding(schedules, todayStr),
-    [schedules, todayStr],
+    () => buildLeaveSubstitutionGroupsByBuilding(movementRows, date),
+    [movementRows, date],
   );
   const hasData = movementData.length > 0;
   const movementSummary = useMemo(
@@ -3143,10 +3075,7 @@ function TodayPersonnelMovementCard({
       movementData.reduce(
         (summary, item) => {
           summary.leave += item.leaveStaff.length;
-          summary.substitute += new Set([
-            ...item.substituteStaff,
-            ...item.temporarySubstituteStaff,
-          ]).size;
+          summary.substitute += item.substituteStaff.length;
           summary.travel += item.travelStaff.length;
           return summary;
         },
@@ -3185,11 +3114,11 @@ function TodayPersonnelMovementCard({
         <div className="flex items-center gap-2">
           <div className="duty-leave-title-marker h-4 w-1 rounded-full bg-gray-400" />
           <span className="text-sm font-semibold text-gray-800">
-            {isToday ? '今日' : `${today.getMonth() + 1}月${today.getDate()}日`}
+            {isToday ? '今日' : `${month}月${day}日`}
             人员变动一览
           </span>
           <span className="text-xs text-gray-500">
-            {today.getMonth() + 1}月{today.getDate()}日
+            {month}月{day}日
           </span>
         </div>
         {hasData && (
@@ -3209,7 +3138,12 @@ function TodayPersonnelMovementCard({
 
       {/* 内容区域 - 自适应等宽网格展示各楼栋 */}
       <div>
-        {loading ? (
+        {loadState === 'error' && (
+          <p role="status" className="py-2 text-center text-xs text-amber-700">
+            人员变动暂无法完整核对，请稍后刷新排班。
+          </p>
+        )}
+        {loadState === 'loading' && !hasData ? (
           <div className="flex items-center justify-center gap-3 py-2 text-center">
             <span className="text-xs text-gray-400">加载中...</span>
           </div>
@@ -3221,8 +3155,6 @@ function TodayPersonnelMovementCard({
                 buildingName,
                 leaveStaff,
                 substituteStaff,
-                temporarySubstituteStaff,
-                temporarySubstitutes,
                 travelStaff,
               }) => {
                 const leaveSubstitutionGroups =
@@ -3260,73 +3192,22 @@ function TodayPersonnelMovementCard({
                         {leaveSubstitutionGroups.map((group) => (
                           <div
                             key={`${building}-leave-relation-${group.shift}`}
-                            className="contents"
+                            className="duty-leave-relation flex min-w-0 flex-wrap items-center gap-1 rounded-md border border-gray-200 bg-white px-2 py-1"
                           >
-                            {group.assignments?.length ? (
-                              group.assignments.map((assignment) => (
-                                <div
-                                  key={`${building}-${group.shift}-${assignment.requestRecordId}-${assignment.leaveStaffName}`}
-                                  className="duty-leave-relation inline-flex min-w-0 flex-nowrap items-center gap-1 rounded-md border border-gray-200 bg-white px-2 py-1"
-                                  title={
-                                    assignment.startAt && assignment.endAt
-                                      ? `请假时段：${assignment.startAt.replace('T', ' ')} 至 ${assignment.endAt.replace('T', ' ')}`
-                                      : undefined
-                                  }
-                                >
-                                  <span className="duty-leave-shift-tag flex-shrink-0 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
-                                    {group.shiftLabel}
-                                  </span>
-                                  {renderStaffNames(
-                                    [assignment.leaveStaffName],
-                                    `${building}-${group.shift}-${assignment.requestRecordId}-leave`,
-                                    'text-xs font-medium text-gray-800',
-                                  )}
-                                  {assignment.leaveHours !== null && (
-                                    <span className="flex-shrink-0 text-[10px] font-semibold tabular-nums text-red-600">
-                                      {Number.isInteger(assignment.leaveHours)
-                                        ? assignment.leaveHours
-                                        : assignment.leaveHours.toFixed(1)}
-                                      h
-                                    </span>
-                                  )}
-                                  {assignment.substituteStaff.length > 0 && (
-                                    <>
-                                      <span
-                                        className="flex-shrink-0 text-[11px] text-gray-400"
-                                        aria-hidden="true"
-                                      >
-                                        →
-                                      </span>
-                                      {renderStaffNames(
-                                        assignment.substituteStaff,
-                                        `${building}-${group.shift}-${assignment.requestRecordId}-substitute`,
-                                        'text-xs font-medium text-green-700',
-                                      )}
-                                    </>
-                                  )}
-                                </div>
-                              ))
-                            ) : (
-                              <div className="duty-leave-relation flex min-w-0 flex-wrap items-center gap-1 rounded-md border border-gray-200 bg-white px-2 py-1">
-                                <span className="duty-leave-shift-tag flex-shrink-0 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
-                                  {group.shiftLabel}
+                            <span className="duty-leave-shift-tag flex-shrink-0 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
+                              {group.shiftLabel}
+                            </span>
+                            {renderStaffNames(group.leaveStaff, `${building}-${group.shift}-leave`)}
+                            {group.substituteStaff.length > 0 && (
+                              <>
+                                <span className="duty-leave-tag duty-leave-tag-substitute flex-shrink-0 rounded bg-green-100 px-1.5 py-0.5 text-[10px] font-medium text-green-700">
+                                  替班
                                 </span>
                                 {renderStaffNames(
-                                  group.leaveStaff,
-                                  `${building}-${group.shift}-leave`,
+                                  group.substituteStaff,
+                                  `${building}-${group.shift}-substitute`,
                                 )}
-                                {group.substituteStaff.length > 0 && (
-                                  <>
-                                    <span className="duty-leave-tag duty-leave-tag-substitute flex-shrink-0 rounded bg-green-100 px-1.5 py-0.5 text-[10px] font-medium text-green-700">
-                                      替班
-                                    </span>
-                                    {renderStaffNames(
-                                      group.substituteStaff,
-                                      `${building}-${group.shift}-substitute`,
-                                    )}
-                                  </>
-                                )}
-                              </div>
+                              </>
                             )}
                           </div>
                         ))}
@@ -3358,42 +3239,6 @@ function TodayPersonnelMovementCard({
                       </div>
                     )}
 
-                    {temporarySubstitutes.length > 0 &&
-                      temporarySubstitutes.map((group) => (
-                        <div
-                          key={`${building}-temporary-${group.shift || group.shiftLabel}`}
-                          className="flex min-w-0 flex-wrap items-center gap-1"
-                        >
-                          <span className="duty-leave-tag flex-shrink-0 rounded bg-cyan-100 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700">
-                            临时
-                          </span>
-                          {group.shiftLabel && group.shiftLabel !== '临时' && (
-                            <span className="duty-leave-shift-tag flex-shrink-0 rounded bg-blue-100 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
-                              {group.shiftLabel}
-                            </span>
-                          )}
-                          {renderStaffNames(
-                            group.staff,
-                            `${building}-temporary-${group.shift || group.shiftLabel}`,
-                            'text-xs font-medium text-cyan-800',
-                          )}
-                        </div>
-                      ))}
-
-                    {temporarySubstitutes.length === 0 &&
-                      temporarySubstituteStaff.length > 0 && (
-                        <div className="flex min-w-0 flex-wrap items-center gap-1">
-                          <span className="duty-leave-tag flex-shrink-0 rounded bg-cyan-100 px-1.5 py-0.5 text-[10px] font-medium text-cyan-700">
-                            临时
-                          </span>
-                          {renderStaffNames(
-                            temporarySubstituteStaff,
-                            `${building}-temporary`,
-                            'text-xs font-medium text-cyan-800',
-                          )}
-                        </div>
-                      )}
-
                     {/* 差旅人员 */}
                     {travelStaff.length > 0 && (
                       <div className="flex min-w-0 flex-wrap items-center gap-1">
@@ -3413,7 +3258,7 @@ function TodayPersonnelMovementCard({
               },
             )}
           </div>
-        ) : (
+        ) : loadState === 'ready' ? (
           <div className="flex items-center justify-center gap-3 py-2 text-center">
             <span className="duty-leave-empty-icon flex h-6 w-6 items-center justify-center rounded-full border border-green-400 bg-green-50 text-xs font-medium text-green-600">
               无
@@ -3422,7 +3267,7 @@ function TodayPersonnelMovementCard({
               当日无请假及差旅安排
             </span>
           </div>
-        )}
+        ) : null}
       </div>
     </div>
   );
@@ -4644,21 +4489,18 @@ function MonthlySchedulePageContent() {
     },
     [setScreenshotSectionState],
   );
-  const handlePersonnelMovementsLoadStateChange = useCallback(
-    (state: DutyOverviewScreenshotLoadState) => {
-      setScreenshotSectionState('personnelMovements', state);
-    },
-    [setScreenshotSectionState],
-  );
-
+  const previousScreenshotScheduleWindowRef = useRef(scheduleWindowKey);
   useEffect(() => {
+    const keepSchedules = previousScreenshotScheduleWindowRef.current === scheduleWindowKey;
+    previousScreenshotScheduleWindowRef.current = scheduleWindowKey;
     setScreenshotReadiness((current) =>
       resetDutyOverviewScreenshotReadinessForDate(
         current,
         weatherScreenshotReadinessRef.current,
+        keepSchedules,
       ),
     );
-  }, [selectedDateKey]);
+  }, [selectedDateKey, scheduleWindowKey]);
 
   const loadEmergencyDutySchedules = useCallback(
     async ({ silent = false }: { silent?: boolean } = {}) => {
@@ -11192,6 +11034,12 @@ function MonthlySchedulePageContent() {
     </section>
   );
 
+  const personnelMovementsDate = isScreenshotMode ? selectedDateKey : businessDateKey;
+  const hasPersonnelMovementsMonth = monthlyScheduleCache.has(getScheduleMonthKey(personnelMovementsDate));
+  const personnelMovementsLoadState = hasPersonnelMovementsMonth
+    ? schedules.some(schedule => schedule.scheduleDate === personnelMovementsDate && schedule.personnelMovement === undefined) ? 'error' : 'ready'
+    : screenshotReadiness.schedules;
+
   return (
     <div
       className={cn(
@@ -11202,7 +11050,7 @@ function MonthlySchedulePageContent() {
       <Card
         data-screenshot-target="duty-overview"
         data-screenshot-ready={
-          isDutyOverviewScreenshotReady(screenshotReadiness) ? 'true' : 'false'
+          isDutyOverviewScreenshotReady({ ...screenshotReadiness, personnelMovements: personnelMovementsLoadState }) ? 'true' : 'false'
         }
       >
         <CardHeader>
@@ -11300,11 +11148,8 @@ function MonthlySchedulePageContent() {
             BUILDING_ORDER={BUILDING_ORDER}
             BUILDING_MAP={BUILDING_MAP}
             personProfileMap={personProfileMap}
-            readTodayLeaveStaff={readTodayLeaveStaff}
-            localSnapshotRefreshToken={localSnapshotRefreshToken}
-            onPersonnelMovementsLoadStateChange={
-              handlePersonnelMovementsLoadStateChange
-            }
+            personnelMovementsDate={personnelMovementsDate}
+            personnelMovementsLoadState={personnelMovementsLoadState}
           />}
 
           {canReadAttendance && (

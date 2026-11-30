@@ -4027,7 +4027,17 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
           if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) {
             throw new ServiceUnavailableException(`请休假审批后排班记录尚未核验: ${recordId}`);
           }
-          const expected = this.planLeaveMovement(recordId, fields, input.movement, plannedStaff, effectiveStaff);
+          const movement = input.movement;
+          const hasActualCell = Object.prototype.hasOwnProperty.call(fields, SCHEDULE_ACTUAL) ||
+            Object.prototype.hasOwnProperty.call(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
+          const movementField = movement.request.isBusinessTravel ? SCHEDULE_TRAVEL : SCHEDULE_LEAVE;
+          const alreadyApplied = movement.requestIds.has(recordId) &&
+            this.readMovementField(fields, movementField).has(movement.applicantName);
+          // Bitable can omit the actual roster cell after it is cleared.
+          const actualStaff = hasActualCell || alreadyApplied
+            ? [...this.readMovementField(fields, SCHEDULE_ACTUAL)]
+            : effectiveStaff;
+          const expected = this.planLeaveMovement(recordId, fields, movement, plannedStaff, actualStaff);
           movementFields.set(recordId, expected);
           const patch = Object.fromEntries([...expected].filter(([name, desired]) =>
             !sameStringSet(this.readMovementField(fields, name), desired),
@@ -4158,7 +4168,12 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   async getCachedLeaveRequestImpactSchedules(
     startDate: string,
     endDate: string,
-    options: { waitForApprovalRecovery?: boolean; originalOnly?: boolean } = {},
+    options: {
+      waitForApprovalRecovery?: boolean;
+      originalOnly?: boolean;
+      freshRoster?: boolean;
+      excludeApprovalRecordId?: string;
+    } = {},
   ): Promise<LeaveRequestImpactSchedule[]> {
     if (
       !/^\d{4}-\d{2}-\d{2}$/u.test(startDate) ||
@@ -4167,12 +4182,14 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     ) {
       throw new ServiceUnavailableException('请休假替班排班日期范围无效');
     }
-    const readRoster = (kind: LeaveRosterKind) =>
-      this.readRollingScheduleRecords(kind, startDate, endDate).catch((error: unknown) => {
+    const readRoster = (kind: LeaveRosterKind) => {
+      if (options.freshRoster) return this.fetchLeaveRosterRange(kind, { startDate, endDate });
+      return this.readRollingScheduleRecords(kind, startDate, endDate).catch((error: unknown) => {
         // Overtime reads the original shifts and must also work before a full snapshot is repaired.
         if (!options.originalOnly || !(error instanceof ServiceUnavailableException)) throw error;
         return this.fetchLeaveRosterRange(kind, { startDate, endDate });
       });
+    };
     const readSources = () => Promise.all([
       readRoster('non-duty'),
       readRoster('schedule'),
@@ -4199,10 +4216,15 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     }
     const inRange = (date: string | null): date is string =>
       Boolean(date && date >= startDate && date <= endDate);
+    const approvalSnapshot = approvalState && (options.excludeApprovalRecordId
+      ? { ...approvalState.snapshot, requests: approvalState.snapshot.requests.filter(
+        (request) => request.recordId !== options.excludeApprovalRecordId,
+      ) }
+      : approvalState.snapshot);
     // The caller includes adjacent rest days; unrelated historical rows need no approval projection.
     const inRangeRecords = (rows: BitableRecordItem[], dateAliases: string[]) => {
       const filtered = rows.filter(record => inRange(extractFeishuDateValue(pickField(record.fields || {}, dateAliases))));
-      return approvalState ? enrichScheduleRecordsWithLeaveApproval(filtered, approvalState.snapshot) : filtered;
+      return approvalSnapshot ? enrichScheduleRecordsWithLeaveApproval(filtered, approvalSnapshot) : filtered;
     };
     const nonDutyRecords = inRangeRecords(nonDutyRows, ['排班日期', '日期', 'schedule_date']);
     const scheduleRecords = inRangeRecords(scheduleRows, ['fldZSaDbGf', '排班日期', '日期']);

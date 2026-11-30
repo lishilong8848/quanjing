@@ -249,6 +249,35 @@ describe('profile administrator notifications', () => {
     expect(http.axiosRef.patch).toHaveBeenCalledTimes(1);
     expect(http.axiosRef.patch.mock.calls[0][1].content).toContain('已撤回');
   });
+  it('updates the original card again when source writeback finishes during a patch', async () => {
+    await service.flush();
+    row.status = 'writing';
+    row.version++;
+    let firstStarted!: () => void;
+    const started = new Promise<void>(resolve => { firstStarted = resolve; });
+    let firstFinished!: () => void;
+    const finish = new Promise<void>(resolve => { firstFinished = resolve; });
+    http.axiosRef.patch.mockImplementationOnce(async () => {
+      firstStarted();
+      await finish;
+      return { status: 200, data: { code: 0 } };
+    });
+    const work = service.flush();
+    await started;
+    try {
+      row.status = 'completed';
+      row.version++;
+      service.wake();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(http.axiosRef.patch).toHaveBeenCalledTimes(1);
+    } finally {
+      firstFinished();
+    }
+    await work;
+    expect(http.axiosRef.patch).toHaveBeenCalledTimes(2);
+    expect(http.axiosRef.patch.mock.calls[1][1].content).toContain('状态：已更新');
+    expect(store.read().jobs[id].deliveries[0].syncedVersion).toBe(row.version);
+  });
   it('does not backfill terminal requests', async () => {
     row.status = 'completed';
     await service.flush();

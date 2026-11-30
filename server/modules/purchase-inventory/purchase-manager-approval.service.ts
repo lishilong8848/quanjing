@@ -163,7 +163,8 @@ export interface PurchaseManagerApprovalTaskRunResult {
 export class PurchaseManagerApprovalService {
   private readonly logger = new Logger(PurchaseManagerApprovalService.name);
   private taskRunInProgress = false;
-  private acceptedTaskRunTail: Promise<void> = Promise.resolve();
+  private businessTaskRunTail: Promise<void> = Promise.resolve();
+  private deliveryTaskRunTail: Promise<void> = Promise.resolve();
   private receiptRecoveryCursor = 0;
   private webOrderReceiptCursor = '';
   private webOrderRun?: Promise<void>;
@@ -1129,28 +1130,75 @@ export class PurchaseManagerApprovalService {
       1,
       Math.min(TASK_BATCH_MAX, Math.floor(limit) || 1),
     );
-    const timestamp = resolveNow(now);
-    const execute = async (): Promise<PurchaseManagerApprovalTaskRunResult> => {
-      const result: PurchaseManagerApprovalTaskRunResult = {
-        processed: 0,
-        failed: 0,
-        manualReconciliation: 0,
-        alerts: [],
-        errors: [],
-      };
-      if (!this.isEnabled()) return result;
-      await this.processPendingTasks(batchLimit, timestamp, result);
-      return result;
+    const result: PurchaseManagerApprovalTaskRunResult = {
+      processed: 0,
+      failed: 0,
+      manualReconciliation: 0,
+      alerts: [],
+      errors: [],
     };
-    const run = this.acceptedTaskRunTail.then(execute, execute);
-    this.acceptedTaskRunTail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    if (!this.isEnabled()) return result;
+    await this.processPendingTasks(batchLimit, resolveNow(now), result);
+    return result;
   }
 
   private async processPendingTasks(
+    limit: number,
+    timestamp: Date,
+    result: PurchaseManagerApprovalTaskRunResult,
+  ): Promise<number> {
+    // Confirmed writes and card delivery use separate queues so a slow send
+    // or message update cannot hold up a subsequent approval or fulfillment.
+    const started = Date.now();
+    const business = this.businessTaskRunTail.then(() =>
+      this.processBusinessTasks(limit, timestamp, started, result),
+    );
+    this.businessTaskRunTail = business.then(() => undefined, () => undefined);
+    const handled = await business;
+    if (handled === limit) return handled;
+    const delivery = this.deliveryTaskRunTail.then(() =>
+      this.processDeliveryTasks(
+        limit - handled,
+        new Date(timestamp.getTime() + Date.now() - started),
+        result,
+      ),
+    );
+    this.deliveryTaskRunTail = delivery.then(() => undefined, () => undefined);
+    return handled + await delivery;
+  }
+
+  private async processBusinessTasks(
+    limit: number,
+    timestamp: Date,
+    started: number,
+    result: PurchaseManagerApprovalTaskRunResult,
+  ): Promise<number> {
+    let handled = 0;
+    for (; handled < limit; handled += 1) {
+      const commandNow = new Date(timestamp.getTime() + Date.now() - started);
+      const task = await this.store.takeNextManagerBusinessTask(
+        commandNow,
+        MANAGER_NOTIFICATION_PREPARATION_LEASE_MS,
+      );
+      if (!task) break;
+      let completed: boolean;
+      switch (task.kind) {
+        case 'batch_approval':
+          completed = await this.processBatchAction(task.entry, timestamp, result);
+          break;
+        case 'approval':
+          completed = await this.processAction(task.entry, timestamp, result);
+          break;
+        case 'fulfillment':
+          completed = await this.processNotification(task.entry, commandNow, result);
+          break;
+      }
+      if (completed) result.processed += 1;
+    }
+    return handled;
+  }
+
+  private async processDeliveryTasks(
     limit: number,
     timestamp: Date,
     result: PurchaseManagerApprovalTaskRunResult,
@@ -1159,42 +1207,23 @@ export class PurchaseManagerApprovalService {
     let preferInitialApproval = true;
     const notificationClockStarted = Date.now();
     for (; handled < limit; handled += 1) {
-      // 已受理的批次决议优先写入，避免卡片展示更新积压阻塞审批。
-      const batchAction =
-        await this.store.takeNextManagerApprovalBatchAction?.(timestamp);
-      if (batchAction) {
-        if (await this.processBatchAction(batchAction, timestamp, result)) {
-          result.processed += 1;
-        }
-        continue;
-      }
       const notificationNow = new Date(timestamp.getTime() + Date.now() - notificationClockStarted);
       const notification = await this.store.takeNextManagerApprovalNotification(
         notificationNow,
         MANAGER_NOTIFICATION_PREPARATION_LEASE_MS,
         preferInitialApproval,
+        'delivery',
       );
-      if (notification) {
-        // Alternate first delivery and the existing queue so neither can starve.
-        preferInitialApproval = !preferInitialApproval;
-        if (isManualManagerDeliveryTransition(notification)) {
-          await this.markManualManagerDeliveryBestEffort(
-            notification,
-            notificationNow,
-            result,
-          );
-          result.manualReconciliation += 1;
-          result.alerts.push('经理审批卡投递结果需要人工核对');
-          continue;
-        }
-        if (await this.processNotification(notification, notificationNow, result)) {
-          result.processed += 1;
-        }
+      if (!notification) break;
+      // Alternate first delivery and the existing queue so neither can starve.
+      preferInitialApproval = !preferInitialApproval;
+      if (isManualManagerDeliveryTransition(notification)) {
+        await this.markManualManagerDeliveryBestEffort(notification, notificationNow, result);
+        result.manualReconciliation += 1;
+        result.alerts.push('经理审批卡投递结果需要人工核对');
         continue;
       }
-      const action = await this.store.takeNextManagerApprovalAction(timestamp);
-      if (!action) break;
-      if (await this.processAction(action, timestamp, result)) {
+      if (await this.processNotification(notification, notificationNow, result)) {
         result.processed += 1;
       }
     }
@@ -4240,6 +4269,9 @@ function toPurchaseBatchPurchaserCardInput(
       const record = records.get(item.executionRecordId);
       const orderLinks = stateByRecordId.get(item.executionRecordId)?.purchaseOrderLinks
         ?? record?.purchaseOrderLinks;
+      const approvedMethod = purchaseMethodForBatchItem(
+        stateByRecordId.get(item.executionRecordId)?.choice || item.choice,
+      );
       const command = commandStates.get(item.executionRecordId);
       const commandStatus = command?.status;
       const orderCommand =
@@ -4270,6 +4302,8 @@ function toPurchaseBatchPurchaserCardInput(
         quantity: item.quantity,
         unit: item.unit,
         amount: item.amount,
+        purchaseMethod: normalizeRequestedPurchaseMethod(record?.purchaseMethod) ?? normalizeRequestedPurchaseMethod(approvedMethod),
+        procurementForm: record?.procurementForm ?? item.procurementForm ?? undefined,
         purchaseLinks: [
           ...(orderLinks?.length
             ? orderLinks

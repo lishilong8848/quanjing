@@ -18,6 +18,7 @@ jest.mock(
   }),
   { virtual: true },
 );
+jest.mock('@/access/AccessProvider', () => ({ useAccess: jest.fn() }), { virtual: true });
 for (const moduleName of [
   '@/components/ui/badge',
   '@/components/ui/button',
@@ -137,7 +138,7 @@ describe('inventory storage location ui', () => {
       'onCreatingChange={setCreatingStorageLocation}',
     );
     expect(dialogSource).toMatch(
-      /disabled=\{\s*categoryTaskActive\s*\|\|\s*creatingStorageLocation\s*\|\|\s*preparedNew\s*\}/,
+      /disabled=\{\s*!canPrepareCategory\s*\|\|\s*categoryTaskActive\s*\|\|\s*creatingStorageLocation\s*\|\|\s*preparedNew\s*\}/,
     );
   });
 

@@ -870,6 +870,8 @@ function canInventoryAdministratorAccess(
   const normalizedMethod = String(method || '').toUpperCase();
   return (
     INVENTORY_ADMIN_EXACT_REQUESTS.has(`${normalizedMethod} ${path}`) ||
+    ((normalizedMethod === 'GET' || normalizedMethod === 'PATCH') &&
+      /^\/api\/inventory-management\/records\/(ledger|inbound|outbound|borrow)\/rec[A-Za-z0-9_-]{1,125}\/edit$/.test(path)) ||
     ((normalizedMethod === 'GET' || normalizedMethod === 'POST') &&
       /^\/api\/inventory-management\/borrows\/rec[A-Za-z0-9_-]{1,125}\/return$/.test(path)) ||
     (normalizedMethod === 'POST' &&

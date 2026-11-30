@@ -81,6 +81,7 @@ export interface InventoryInboundPhotoUploadResponse {
 export interface InventoryManagementItem {
   images?: InventoryItemImage[];
   specialty?: string;
+  managementNote?: string;
   recordId: string;
   sku: string;
   name: string;
@@ -126,6 +127,52 @@ export interface InventoryCategorySummary {
 }
 
 export type InventoryMovementType = 'inbound' | 'outbound' | 'borrow';
+export const INVENTORY_MOVEMENT_NOTE_FIELD = '管理备注';
+export type InventoryRecordEditKind = 'ledger' | InventoryMovementType;
+export type InventoryRecordEditValue = string | number | null;
+
+export interface InventoryRecordEditField {
+  key: string;
+  label: string;
+  input: 'text' | 'note' | 'number' | 'select' | 'datetime';
+  value: InventoryRecordEditValue;
+  options?: string[];
+  required?: boolean;
+}
+
+export interface InventoryRecordEditForm {
+  revision: string;
+  fields: InventoryRecordEditField[];
+  ledger?: {
+    images?: Array<InventoryItemImage & { id: string }>;
+    adjustment?: {
+      quantity: number;
+      unit: string;
+      latest?: InventoryLedgerAdjustmentSummary;
+    };
+    adjustmentUnavailable?: string;
+  };
+}
+
+export interface InventoryLedgerAdjustmentSummary {
+  before: number;
+  after: number;
+  reason: string;
+  operator: string;
+  at: string;
+}
+
+export interface InventoryRecordEditRequest {
+  revision: string;
+  values: Record<string, InventoryRecordEditValue>;
+  photos?: { mutationId: string; keepImageIds: string[]; newPhotoIds: string[] };
+  adjustment?: { mutationId: string; quantity: number; reason: string };
+}
+
+export interface InventoryRecordEditResponse {
+  updated: boolean;
+  balancePending?: true;
+}
 export type InventoryInboundItemMode = 'existing' | 'new';
 export type InventoryOutboundStatus =
   | '待路由'
@@ -713,6 +760,7 @@ export interface PurchaseInboundConfirmResponse {
 
 export interface InventoryMovementItem {
   specialty?: string;
+  managementNote?: string;
   recordId: string;
   clientMutationId?: string;
   pendingSync?: boolean;
@@ -776,6 +824,8 @@ export interface InventoryMovementsResponse {
   totalPages: number;
   summary: InventoryMovementSummary;
 }
+
+export type InventoryMovementRefresh = boolean | 'outbound-status';
 
 export interface InventoryStocktakeBuildingProgress {
   building: WarehouseBuilding;

@@ -19,6 +19,7 @@ type RunnerResult = {
   }>;
   rootPayload: string;
   ledgerAction: unknown;
+  legacyWorkerInput: unknown;
   managerServiceInput: unknown;
 };
 
@@ -82,6 +83,7 @@ describe('purchase workflow callback real Nest HTTP integration', () => {
       status: 200,
       body: { toast: { type: 'info', content: '审批操作已受理' } },
     });
+    expect(result.legacyWorkerInput).toEqual({ key: 'approval:http-action-record', eventId: 'http-action-event' });
     expect(result.ledgerAction).toMatchObject({
       key: 'approval:http-action-record',
       eventId: 'http-action-event',

@@ -1108,8 +1108,17 @@ export function isTransientFeishuError(error: unknown): boolean {
     transientCodes.has(Number(responseData.code)) ||
     responseData.status === 429 ||
     Number(responseData.status) >= 500 ||
+    isFeishuCellFormatReadError(error) ||
     ['ECONNABORTED', 'ECONNRESET', 'ETIMEDOUT'].includes(networkCode)
   );
+}
+
+export function isFeishuCellFormatReadError(error: unknown): boolean {
+  const { status } = getAxiosErrorData(error);
+  if (status === 401 || status === 403) return false;
+  const failure = error as { message?: unknown; response?: { data?: { msg?: unknown } } } | null;
+  const message = failure?.response?.data?.msg ?? failure?.message;
+  return typeof message === 'string' && /\bfield_id\s+fld\w+\s*,\s*cellValue\s+(?:MapStruct error|is not json)\b/i.test(message);
 }
 
 function safeExternalErrorMessage(error: unknown): string {

@@ -1,6 +1,7 @@
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import { filterProfessionalRecords } from '../../common/access/professional-record-scope';
+import { canManageProfessionalRecord } from '../../../shared/professional-access';
 import { ForbiddenException } from '@nestjs/common';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import {
@@ -137,7 +138,10 @@ export function mapTool(record: BitableRecordItem): OperationsTool | null {
   if (!unit) issues.push('单位未维护');
   if (!maintenanceDue) issues.push('维护日期或周期未完善');
   if (!inspectionDue) issues.push('送检要求待核实');
-  const scrapStatus = extractDisplayText(f['是否报废']);
+  const scrapValue = extractDisplayText(f['是否报废']).trim();
+  const scrapStatus = /^(?:false|0|否|未报废|不报废|正常)$/i.test(scrapValue)
+    ? ''
+    : /^(?:true|1|是)$/i.test(scrapValue) ? '已报废' : scrapValue;
   if (scrapStatus) issues.push('报废数量需核对');
   return {
     id,
@@ -309,10 +313,20 @@ export function scopeToolsSnapshot(
   pageRead = false,
 ): OperationsToolsSnapshot {
   const building = assertToolsPrincipal(principal, pageRead);
-  if (isProfessionalBusinessPrincipal(principal)) {
-    const tools = filterProfessionalRecords(principal, snapshot.tools, tool => tool.specialty);
-    const ids = new Set(tools.map(tool => tool.id));
-    return { ...snapshot, tools, flows: snapshot.flows.filter(flow => flow.toolIds.length > 0 && flow.toolIds.every(id => ids.has(id))), scopedBuilding: null };
+  // The guard checks permission to request a refresh. Its response has the same read scope as a normal poll.
+  const reader: AccessPrincipal = {
+    ...principal,
+    permissionContext: { module: 'tools', action: 'read' },
+    permissionRequirements: undefined,
+  };
+  if (isProfessionalBusinessPrincipal(reader)) {
+    const tools = filterProfessionalRecords(reader, snapshot.tools, tool => tool.specialty);
+    const byId = new Map(tools.map(tool => [tool.id, tool]));
+    const flows = snapshot.flows.filter(flow => flow.toolIds.length > 0 && flow.toolIds.every(id => {
+      const tool = byId.get(id);
+      return Boolean(tool && (!flow.building || canManageProfessionalRecord(reader, tool.specialty, flow.building)));
+    }));
+    return { ...snapshot, tools, flows, sources: scopedToolSources(snapshot.sources), scopedBuilding: null };
   }
   if (!building) return { ...snapshot, scopedBuilding: null };
   const tools = snapshot.tools.filter((t) => canAccessBuilding(principal, t.building)),
@@ -324,5 +338,20 @@ export function scopeToolsSnapshot(
       ? f.toolIds.every((id) => ids.has(id))
       : canAccessBuilding(principal, f.building);
   });
-  return { ...snapshot, tools, flows, scopedBuilding: accessBuildings(principal)?.length === 1 ? building : null };
+  return { ...snapshot, tools, flows, sources: scopedToolSources(snapshot.sources), scopedBuilding: accessBuildings(principal)?.length === 1 ? building : null };
+}
+
+function scopedToolSources(sources: OperationsToolsSnapshot['sources']): OperationsToolsSnapshot['sources'] {
+  const { ledger, maintenance } = sources;
+  if (!ledger || !maintenance || ledger.state === 'ready' || maintenance.state === 'error' || maintenance.state === 'loading') return sources;
+  return {
+    ...sources,
+    maintenance: {
+      ...maintenance,
+      state: ledger.state,
+      message: ledger.state === 'stale'
+        ? '办理记录的楼栋和专业归属按最近一次成功同步的工具台账核对'
+        : '工具台账暂不可用，无法核对办理记录的楼栋和专业归属',
+    },
+  };
 }

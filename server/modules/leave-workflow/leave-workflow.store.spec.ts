@@ -212,6 +212,35 @@ describe('LeaveWorkflowStore', () => {
     expect((await store.getApplication('rec_leave_1'))?.snapshot.applicantName).toBe('李四');
   });
 
+  it('does not cache our bytes against a different ledger atomically installed after our rename', async () => {
+    await store.acceptApplication(application());
+    const filesystem = require('node:fs/promises');
+    const file = join(directory, 'ledger.json');
+    const replacement = join(directory, 'replacement.json');
+    const rename = filesystem.rename;
+    const originalWrite = filesystem.writeFile;
+    const timestamp = new Date('2026-08-18T01:00:00.000Z');
+    jest.spyOn(filesystem, 'writeFile').mockImplementationOnce(async (path, source, options) => {
+      await originalWrite(path, source, options);
+      await filesystem.utimes(path, timestamp, timestamp);
+    });
+    const exchange = jest.spyOn(filesystem, 'rename').mockImplementationOnce(async (from, to) => {
+      await rename(from, to);
+      const installed = await filesystem.stat(file, { bigint: true });
+      const source = (await readFile(file, 'utf8')).replace('张三', '李四');
+      await writeFile(replacement, source, 'utf8');
+      await filesystem.utimes(replacement, timestamp, timestamp);
+      await rename(replacement, file);
+      const replaced = await filesystem.stat(file, { bigint: true });
+      expect(replaced.size).toBe(installed.size);
+      expect(replaced.mtimeNs).toBe(installed.mtimeNs);
+      expect(replaced.ino).not.toBe(installed.ino);
+    });
+    await store.patchApplication('rec_leave_1', { lastError: '本次操作已提交' });
+    expect(exchange).toHaveBeenCalledTimes(1);
+    expect((await store.getApplication('rec_leave_1'))?.snapshot.applicantName).toBe('李四');
+  });
+
   it('does not leak an uncommitted task lease into the cached ledger after save failure', async () => {
     await store.acceptApplication(application());
     const file = join(directory, 'ledger.json'), original = await readFile(file, 'utf8');
@@ -286,6 +315,22 @@ describe('LeaveWorkflowStore', () => {
     await store.enqueueTask({ businessKey: 'historical-card', recordId: 'rec_leave_1', kind: 'sync_stage_action_cards', payload: { recovery: true } });
     await store.enqueueTask({ businessKey: 'current-detail', recordId: 'rec_leave_1', kind: 'sync_leave_shift_details' });
     await expect(store.takeNextTask(Date.now() + 1000)).resolves.toMatchObject({ businessKey: 'current-detail' });
+  });
+
+  it('executes approval, active shift details and roster sync before card presentation', async () => {
+    const recordId = 'rec_leave_1';
+    const now = Date.now() + 1000;
+    await store.enqueueTask({ recordId, businessKey: 'result', kind: 'deliver_result_cards' });
+    await store.enqueueTask({ recordId, businessKey: 'approved-card', kind: 'sync_stage_action_cards' });
+    await store.enqueueTask({ recordId, businessKey: 'approval-write', kind: 'apply_stage_action' });
+    await store.enqueueTask({ recordId, businessKey: `leave:${recordId}:shift-details:active:0`, kind: 'sync_leave_shift_details' });
+    await store.enqueueTask({ recordId, businessKey: 'apply-roster', kind: 'sync_approved_leave_schedule' });
+
+    for (const kind of ['apply_stage_action', 'sync_leave_shift_details', 'sync_approved_leave_schedule', 'sync_stage_action_cards', 'deliver_result_cards']) {
+      const task = await store.takeNextTask(now);
+      expect(task?.kind).toBe(kind);
+      await store.completeTask(task!.key, task!.claimToken, now);
+    }
   });
 
   it('does not consume the fairness quota when durable task claiming fails', async () => {

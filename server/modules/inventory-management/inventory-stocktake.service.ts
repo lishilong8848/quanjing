@@ -362,7 +362,8 @@ export class InventoryStocktakeService {
     if (draftOk.length) {
       const stocks = await this.reviewDependency('库存', () => this.source.currentMany(
         draftOk.map((entry) => entry.line.inventory),
-        ...(isProfessionalBusinessPrincipal(principal) ? [principal] : []),
+        isProfessionalBusinessPrincipal(principal) ? principal : undefined,
+        { allowMissing: true },
       ));
       const current = new Map(stocks.map((i) => [i.recordId, i]));
       for (const entry of draftOk) {
@@ -371,7 +372,9 @@ export class InventoryStocktakeService {
           failures.push({
             recordId: entry.line.inventory.recordId,
             name: entry.line.inventory.name,
-            reason: '库存已变化，请更新台账数量并重新核查',
+            reason: stock
+              ? '库存已变化，请更新台账数量并重新核查'
+              : '原库存台账已找不到，请核对该条记录',
           });
           continue;
         }

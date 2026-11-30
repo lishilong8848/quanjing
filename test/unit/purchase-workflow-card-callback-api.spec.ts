@@ -191,7 +191,10 @@ function createController(
   feedbackService?: { enqueueLateFailure: jest.Mock },
 ): CallbackController {
   const { PurchaseWorkflowCallbackController } = loadControllerModule();
-  return new PurchaseWorkflowCallbackController(store, managerService, undefined, { canUseFeishuBusinessIdentity: () => true }, { acceptApprovalCardAction: (input: Parameters<CallbackStore['claimCardAction']>[0]) => store.claimCardAction(input) }, feedbackService);
+  return new PurchaseWorkflowCallbackController(store, managerService, undefined, { canUseFeishuBusinessIdentity: () => true }, {
+    acceptApprovalCardAction: (input: Parameters<CallbackStore['claimCardAction']>[0]) => store.claimCardAction(input),
+    async runAcceptedApprovalCardAction() {},
+  }, feedbackService);
 }
 
 function readCallbackConfig() {

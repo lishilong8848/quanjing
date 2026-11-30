@@ -493,6 +493,7 @@ describe('InventoryOutboundTaskLedgerStore', () => {
   });
 
   it('persists multiline outbound reasons and reads the completed task after restart', async () => {
+    const clock = { now: () => new Date('2026-08-11T00:02:00.000Z') };
     const request: InventoryOutboundMovementCreateRequest = {
       ...REQUEST,
       clientMutationId: 'outbound-ledger-multiline',
@@ -502,7 +503,7 @@ describe('InventoryOutboundTaskLedgerStore', () => {
       request,
       'inventory-outbound-task-multiline',
     );
-    const store = new InventoryOutboundTaskLedgerStore(ledgerPath);
+    const store = new InventoryOutboundTaskLedgerStore(ledgerPath, clock);
     await store.reserve(entry);
     const claimed = await store.claimPending(entry.task.id);
 
@@ -517,7 +518,7 @@ describe('InventoryOutboundTaskLedgerStore', () => {
     expect(
       (await store.findByTaskId(entry.task.id))?.task.result?.movement.reason,
     ).toBe(request.reason);
-    const restarted = new InventoryOutboundTaskLedgerStore(ledgerPath);
+    const restarted = new InventoryOutboundTaskLedgerStore(ledgerPath, clock);
     expect(
       (await restarted.findByTaskId(entry.task.id))?.task.result?.movement
         .reason,
@@ -955,7 +956,8 @@ describe('InventoryOutboundTaskLedgerStore', () => {
   });
 
   it('does not evict the duplicate task being returned while persisting recovery changes', async () => {
-    const writer = new InventoryOutboundTaskLedgerStore(ledgerPath);
+    const clock = { now: () => new Date('2026-08-11T00:02:00.000Z') };
+    const writer = new InventoryOutboundTaskLedgerStore(ledgerPath, clock);
     const duplicateEntry = pendingEntryFor(1);
     await writer.reserve(duplicateEntry);
     const duplicateClaim = await writer.claimPending(duplicateEntry.task.id);
@@ -980,7 +982,7 @@ describe('InventoryOutboundTaskLedgerStore', () => {
     const beforeRecovery = readFileSync(ledgerPath, 'utf8');
     const probePath = join(directory, 'recovery-probe.json');
     writeFileSync(probePath, beforeRecovery, 'utf8');
-    const probe = new InventoryOutboundTaskLedgerStore(probePath);
+    const probe = new InventoryOutboundTaskLedgerStore(probePath, clock);
     await probe.findByTaskId(staleRunning.task.id);
     const recoveredBytes = Buffer.byteLength(
       readFileSync(probePath, 'utf8'),
@@ -989,6 +991,7 @@ describe('InventoryOutboundTaskLedgerStore', () => {
     const originalBytes = Buffer.byteLength(beforeRecovery, 'utf8');
     expect(recoveredBytes).toBeGreaterThan(originalBytes);
     const constrained = new InventoryOutboundTaskLedgerStore(ledgerPath, {
+      ...clock,
       maxFileBytes: Math.floor((originalBytes + recoveredBytes) / 2),
     });
 

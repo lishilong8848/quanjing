@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type Dispatch, type SetStateAction } from 'react';
 import { Camera, ImageOff, ImagePlus, Loader2, X } from 'lucide-react';
 
 import { uploadInventoryInboundPhotos } from '@/api';
@@ -7,6 +7,7 @@ import {
   INVENTORY_INBOUND_PHOTO_MAX_BYTES,
   INVENTORY_INBOUND_PHOTO_MAX_COUNT,
   type InventoryInboundStagedPhoto,
+  type InventoryItemImage,
   type WarehouseBuilding,
 } from '@shared/inventory-management.interface';
 import {
@@ -17,13 +18,13 @@ import {
 const PHOTO_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const PHOTO_ACCEPT = PHOTO_TYPES.join(',');
 
-interface SelectedPhoto {
+export interface SelectedInventoryPhoto {
   key: number;
   file: File;
 }
 
 export function useInventoryInboundPhotos() {
-  const [files, setFiles] = useState<SelectedPhoto[]>([]);
+  const [files, setFiles] = useState<SelectedInventoryPhoto[]>([]);
   const [staged, setStaged] = useState<InventoryInboundStagedPhoto[]>([]);
   const [uploading, setUploading] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
@@ -91,12 +92,44 @@ export function InventoryInboundPhotos({
   disabled?: boolean;
 }) {
   const { files, setFiles, staged, setStaged, uploading } = photos;
+  return (
+    <InventoryPhotoPicker
+      files={files}
+      setFiles={setFiles}
+      existingPhotos={staged}
+      removeExisting={(id) => setStaged((current) => current.filter((entry) => entry.id !== id))}
+      disabled={disabled}
+      uploading={uploading}
+    />
+  );
+}
+
+export function InventoryPhotoPicker({
+  files,
+  setFiles,
+  existingPhotos,
+  removeExisting,
+  disabled = false,
+  uploading = false,
+  countExistingAgainstLimit = true,
+  restoreExisting,
+}: {
+  files: SelectedInventoryPhoto[];
+  setFiles: Dispatch<SetStateAction<SelectedInventoryPhoto[]>>;
+  existingPhotos: Array<InventoryItemImage & { id: string }>;
+  removeExisting: (id: string) => void;
+  disabled?: boolean;
+  uploading?: boolean;
+  countExistingAgainstLimit?: boolean;
+  restoreExisting?: () => void;
+}) {
   const album = useRef<HTMLInputElement>(null);
   const camera = useRef<HTMLInputElement>(null);
   const sequence = useRef(0);
   const [error, setError] = useState('');
-  const count = files.length + staged.length;
-  const atLimit = count >= INVENTORY_INBOUND_PHOTO_MAX_COUNT;
+  const count = files.length + existingPhotos.length;
+  const localLimit = INVENTORY_INBOUND_PHOTO_MAX_COUNT - (countExistingAgainstLimit ? existingPhotos.length : 0);
+  const atLimit = files.length >= localLimit;
   const locked = disabled || uploading;
   const sizeMiB = INVENTORY_INBOUND_PHOTO_MAX_BYTES / (1024 * 1024);
 
@@ -108,28 +141,33 @@ export function InventoryInboundPhotos({
       PHOTO_TYPES.includes(file.type) &&
       file.size > 0 && file.size <= INVENTORY_INBOUND_PHOTO_MAX_BYTES,
     );
-    const available = INVENTORY_INBOUND_PHOTO_MAX_COUNT - count;
+    const available = Math.max(0, localLimit - files.length);
     const messages: string[] = [];
     if (accepted.length !== chosen.length) {
       messages.push(`仅支持 JPEG、PNG、WebP 和 GIF，每张不超过 ${sizeMiB} MB。HEIC 照片请转换成 JPEG 后上传。`);
     }
     if (accepted.length > available) {
-      messages.push(`最多可添加 ${INVENTORY_INBOUND_PHOTO_MAX_COUNT} 张照片。`);
+      messages.push(`${countExistingAgainstLimit ? '' : '每次'}最多可添加 ${INVENTORY_INBOUND_PHOTO_MAX_COUNT} 张照片。`);
     }
     setError(messages.join(' '));
+    sequence.current = Math.max(sequence.current, ...files.map(({ key }) => key));
     const selected = accepted.slice(0, available).map((file) => ({ file, key: ++sequence.current }));
-    setFiles((current) => [...current, ...selected].slice(0, INVENTORY_INBOUND_PHOTO_MAX_COUNT - staged.length));
+    setFiles((current) => [...current, ...selected].slice(0, Math.max(0, localLimit)));
   }
 
   return (
     <section className="rounded-xl border border-blue-100 bg-white p-4" aria-label="物品照片">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h3 className="text-sm font-semibold text-slate-900">物品照片</h3>
-        <span className="text-xs text-slate-500">{count}/{INVENTORY_INBOUND_PHOTO_MAX_COUNT} 张</span>
+        <span className="text-xs text-slate-500">
+          {countExistingAgainstLimit ? `${count}/${INVENTORY_INBOUND_PHOTO_MAX_COUNT} 张` : `${count} 张`}
+        </span>
       </div>
       {!disabled && (
         <>
-          <p className="mt-1 text-xs leading-5 text-slate-500">可选，每张不超过 {sizeMiB} MB。</p>
+          <p className="mt-1 text-xs leading-5 text-slate-500">
+            {countExistingAgainstLimit ? '可选，' : `每次可添加 ${INVENTORY_INBOUND_PHOTO_MAX_COUNT} 张，`}每张不超过 {sizeMiB} MB。
+          </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <Button type="button" variant="outline" size="sm" disabled={locked || atLimit} onClick={() => album.current?.click()}>
               <ImagePlus aria-hidden="true" />从相册选择
@@ -137,6 +175,14 @@ export function InventoryInboundPhotos({
             <Button type="button" variant="outline" size="sm" disabled={locked || atLimit} onClick={() => camera.current?.click()}>
               <Camera aria-hidden="true" />拍照
             </Button>
+            {restoreExisting && (
+              <Button type="button" variant="ghost" size="sm" disabled={locked} onClick={() => {
+                restoreExisting();
+                setError('');
+              }}>
+                恢复原图
+              </Button>
+            )}
             <input ref={album} type="file" accept={PHOTO_ACCEPT} multiple hidden disabled={locked || atLimit} onChange={addPhotos} />
             <input ref={camera} type="file" accept="image/*" capture="environment" hidden disabled={locked || atLimit} onChange={addPhotos} />
           </div>
@@ -144,9 +190,9 @@ export function InventoryInboundPhotos({
       )}
       {count > 0 && (
         <ul className="mt-3 flex flex-wrap gap-3">
-          {staged.map((photo) => (
+          {existingPhotos.map((photo) => (
             <InboundPhoto key={photo.id} name={photo.name} url={photo.url} disabled={locked} onRemove={() => {
-              setStaged((current) => current.filter((entry) => entry.id !== photo.id));
+              removeExisting(photo.id);
               setError('');
             }} />
           ))}

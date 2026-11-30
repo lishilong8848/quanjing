@@ -22,7 +22,7 @@ import type {
   InventoryStocktakeSummary,
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
-import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
@@ -464,11 +464,13 @@ function mapInventoryItem(
   const reportedValue = number(fields, ['现存物品价格']);
   const unitPrice = number(fields, ['物品单价']) ?? number(catalogFields, ['物品单价']);
   const images = describeInventoryLedgerImages(getRecordId(record), fields[INVENTORY_PHOTO_FIELD]);
+  const managementNote = readInventoryMovementEditText(fields[INVENTORY_MOVEMENT_NOTE_FIELD]);
 
   return {
     recordId,
     ...(images.length ? { images } : {}),
     ...(specialty ? { specialty } : {}),
+    ...(managementNote ? { managementNote } : {}),
     sku,
     name: resolvedText(fields, ['名称'], catalogFields) || '未命名物品',
     specification: resolvedText(
@@ -700,20 +702,14 @@ function buildMovements(
       const fields = fieldsOf(record);
       const inbound = type === 'inbound';
       const outbound = type === 'outbound';
-      const rawSku = [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号', '物品类别号（单选）'].map((name) => text(fields, [name]))
-        .find((value) => value && !isOptionReference(value) && !/^rec[A-Za-z0-9_-]+$/.test(value));
-      const usableSku = rawSku || '';
+      const usableSku = inventoryMovementSku(fields);
       const linkedCatalogRecordId = extractLinkedRecordId(
         pickField(fields, ['物品类别号']),
       );
       const movementBuilding = building(fields, [
         inbound ? '楼栋' : outbound ? '楼栋' : '借出楼栋',
       ]);
-      const returnProof = type === 'borrow' ? parseBorrowReturnEvidence(fields[BORROW_RETURN_FIELDS.evidence]) : undefined;
-      const returnedLedgerId = returnProof?.stage === 'completed' && typeof returnProof.sourceInventoryId === 'string'
-        ? returnProof.sourceInventoryId : '';
-      const ledgerId = type === 'borrow' ? text(fields, ['借出库存记录ID']) || returnedLedgerId
-        : outbound ? text(fields, ['出库库存记录ID']) : '';
+      const ledgerId = inventoryMovementSourceLedgerId(type, fields);
       const ledgerFields = ledgerId ? catalog.get(catalogRecordKey(ledgerId)) : undefined;
       const sameBuildingLedger = ledgerFields && building(ledgerFields, ['楼栋']) === movementBuilding
         ? ledgerFields : undefined;
@@ -746,6 +742,7 @@ function buildMovements(
       const catalogRecord = { record_id: '', fields: catalogFields };
       const specialty = (nativeLedger ? readInventoryLedgerSpecialty(record) || readInventoryLedgerSpecialty(catalogRecord) : recordProfessionalSpecialty(catalogRecord)) ||
         recordProfessionalSpecialty(record);
+      const managementNote = readInventoryMovementEditText(fields[INVENTORY_MOVEMENT_NOTE_FIELD]);
 
       return {
         recordId: getRecordId(record) || `${type}:${index}`,
@@ -773,7 +770,8 @@ function buildMovements(
         ),
         reason: inbound
           ? '入库登记'
-          : text(fields, [outbound ? '出库原因/出库后使用地点' : '借调原因']),
+          : readInventoryMovementEditText(fields[outbound ? '出库原因/出库后使用地点' : '借调原因']) || '',
+        ...(managementNote ? { managementNote } : {}),
         ...(outbound
           ? {
               approvalRejectionReason: text(fields, ['出库驳回原因']),
@@ -809,10 +807,35 @@ function buildMovements(
     );
 }
 
+export function inventoryMovementSku(fields: RecordFields): string {
+  return [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号', '物品类别号（单选）'].map(name => text(fields, [name]))
+    .find(value => value && !isOptionReference(value) && !/^rec[A-Za-z0-9_-]+$/.test(value)) || '';
+}
+
+export function inventoryMovementSourceLedgerId(type: InventoryMovementType, fields: RecordFields): string {
+  if (type === 'outbound') return text(fields, ['出库库存记录ID']);
+  if (type !== 'borrow') return '';
+  const returned = parseBorrowReturnEvidence(fields[BORROW_RETURN_FIELDS.evidence]);
+  const historicalId = returned?.stage === 'completed' && typeof returned.sourceInventoryId === 'string'
+    ? returned.sourceInventoryId : '';
+  return text(fields, ['借出库存记录ID']) || historicalId;
+}
+
+export function readInventoryMovementEditText(value: unknown): string | null {
+  function readSegments(segment: unknown): string {
+    if (typeof segment === 'string') return segment;
+    if (Array.isArray(segment)) return segment.map(readSegments).join('');
+    if (segment && typeof segment === 'object') {
+      const item = segment as Record<string, unknown>;
+      return typeof item.text === 'string' ? item.text : readSegments(item.value);
+    }
+    return '';
+  }
+  return readSegments(value).trim() || null;
+}
+
 function normalizeOutboundState(fields: RecordFields): NormalizedOutboundState {
-  const programRecord = OUTBOUND_PROGRAM_FIELD_NAMES.some((fieldName) =>
-    Object.prototype.hasOwnProperty.call(fields, fieldName),
-  );
+  const programRecord = isProgramInventoryOutboundRecord(fields);
   const programStatus = exactOutboundProgramStatus(
     pickField(fields, ['程序出库状态']),
   );
@@ -836,6 +859,12 @@ function normalizeOutboundState(fields: RecordFields): NormalizedOutboundState {
       ? '待库房确认'
       : '已出库',
   };
+}
+
+export function isProgramInventoryOutboundRecord(fields: RecordFields): boolean {
+  return OUTBOUND_PROGRAM_FIELD_NAMES.some((fieldName) =>
+    Object.prototype.hasOwnProperty.call(fields, fieldName),
+  );
 }
 
 function exactOutboundProgramStatus(
@@ -1222,7 +1251,7 @@ function building(
   return normalizeBuilding(text(fields, names)) || '未配置';
 }
 
-function normalizeBuilding(value: string): WarehouseBuilding | null {
+export function normalizeBuilding(value: string): WarehouseBuilding | null {
   const text = value.trim().toUpperCase();
   if (!text) return null;
   if (text.includes('110')) return '110站';

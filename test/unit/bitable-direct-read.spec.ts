@@ -1442,6 +1442,21 @@ describe('fetchBitableRecords local cache', () => {
     expect(attempts).toBe(2);
   });
 
+  it('retries a temporary Feishu cell format failure before returning the complete outbound page', async () => {
+    let attempts = 0;
+    const http = createRecordSearchHttpService();
+    const record = { record_id: 'rec-outbound-fixture', fields: { 楼栋: 'H楼' } };
+    http.axiosRef.post.mockImplementation(async (url: string) => {
+      if (url.includes('/auth/')) return { data: { code: 0, tenant_access_token: 'tenant-token', expire: 7200 } };
+      if (++attempts === 1) return { data: { code: 1254000, msg: 'field_id fldLegacy,cellValue MapStruct error' } };
+      return { data: { code: 0, data: { items: [record], has_more: false } } };
+    });
+    await expect(fetchBitableRecords(http as never, {
+      appToken: 'outbound-format-retry', tableId: 'tbl-outbound', tableName: '出库填写', strict: true, cacheTtlMs: 0,
+    })).resolves.toEqual([record]);
+    expect(attempts).toBe(2);
+  });
+
   it('serializes concurrent table reads within the same bitable app', async () => {
     const serialApp = 'app-serial-read-test';
     const tableIds = ['tbl-serial-a', 'tbl-serial-b'];

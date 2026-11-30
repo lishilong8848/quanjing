@@ -399,6 +399,62 @@ describe('purchase manager batch approval service', () => {
     }
   });
 
+  it('finishes a newly accepted order while another Feishu card send remains blocked', async () => {
+    const fixture = await approvedReceiptBatch();
+    const now = new Date('2099-09-08T02:00:03.000Z');
+    const otherRecordId = 'rec-slow-approval-card';
+    fixture.gateway.getExecutionRecordAsApp.mockResolvedValueOnce(record(otherRecordId, '扎带'));
+    await fixture.service.enqueueApprovalBatch({
+      approvalBatchId: 'slow-approval-card', requesterOpenId: 'ou_requester', recordIds: [otherRecordId],
+    });
+    let releaseDelivery!: (messageId: string) => void;
+    const blockedSend = new Promise<string>((resolve) => { releaseDelivery = resolve; });
+    let signalSending!: () => void;
+    const sending = new Promise<void>((resolve) => { signalSending = resolve; });
+    fixture.gateway.sendInteractiveCard.mockImplementationOnce(() => { signalSending(); return blockedSend; });
+    fixture.workflowService.orderFromCard.mockImplementationOnce(async () => {
+      fixture.markOrdered();
+      return { idempotent: false, notificationWarnings: [] };
+    });
+
+    const delivery = fixture.service.runAcceptedTasks(1, now);
+    let processing: Promise<unknown> | undefined;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([sending, delivery.then(() => {
+        throw new Error('模拟审批卡未进入发送');
+      })]);
+      const action = {
+        kind: 'purchase_batch_fulfillment_action', eventId: 'evt-order-during-blocked-delivery',
+        operatorOpenId: 'ou_purchase_admin', messageId: 'om_recovery_assignment', action: 'submit_order',
+        approvalBatchId: fixture.approvalBatchId, executionRecordId: fixture.executionRecordId,
+        actualQuantity: 1, actualAmount: 10, note: '',
+      } as const;
+      await expect(fixture.service.handlePurchaseBatchFulfillmentCardAction(action))
+        .resolves.toMatchObject({ claimed: true });
+      await expect(fixture.service.handlePurchaseBatchFulfillmentCardAction({ ...action, eventId: `${action.eventId}-duplicate` }))
+        .resolves.toMatchObject({ claimed: false });
+      processing = fixture.service.runAcceptedTasks(1, now);
+      const timeout = new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(() => reject(new Error('下单仍等待另一张卡片送达')), 3000);
+      });
+      await expect(Promise.race([processing, timeout])).resolves.toMatchObject({ processed: 1, failed: 0 });
+      expect(fixture.workflowService.orderFromCard).toHaveBeenCalledTimes(1);
+      await expect(fixture.gateway.getExecutionRecordAsApp()).resolves.toMatchObject({ status: '下单完成（待签收）' });
+      expect(await store.listNotifications({ kind: 'manager_batch_order_command' })).toEqual([
+        expect.objectContaining({ status: 'completed' }),
+      ]);
+      expect(await store.listNotifications({ kind: 'manager_batch_receipt_requested' })).toEqual([
+        expect.objectContaining({ status: 'pending' }),
+      ]);
+    } finally {
+      clearTimeout(deadline);
+      releaseDelivery('om_slow_approval_card');
+      await delivery;
+      await processing;
+    }
+  });
+
   it('surfaces an unknown receipt delivery timeout without retrying a manual task', async () => {
     const fixture = await approvedReceiptBatch();
     fixture.markOrdered();
@@ -1465,6 +1521,8 @@ describe('purchase manager batch approval service', () => {
     records.set('rec-2', {
       ...records.get('rec-2')!,
       purchaseMethod: '需求自采',
+      procurementForm: '单一采购',
+      singleReason: '沿用原设备适配规格',
       purchaseLinks: [shortLink],
       purchaseOrderLinks: [shortLink, longLink],
     });
@@ -1679,6 +1737,7 @@ describe('purchase manager batch approval service', () => {
       gateway.sendInteractiveCard.mock.calls[2]?.[1],
     );
     expect(purchaserAssignmentCard).toContain('标签纸');
+    expect(purchaserAssignmentCard).toContain('采购方式：综合采购\\n采购形式：单一采购');
     expect(purchaserAssignmentCard).not.toContain('门牌');
     expect(purchaserAssignmentCard).not.toContain('规格不符');
     expect(gateway.updateInteractiveCard).toHaveBeenCalledTimes(2);
@@ -1711,6 +1770,7 @@ describe('purchase manager batch approval service', () => {
       executionRecordId: 'rec-2',
     });
     expect(openOrder.claimed).toBe(false);
+    expect(JSON.stringify(openOrder.card)).toContain('采购方式：综合采购\\n采购形式：单一采购');
     expect(JSON.stringify(openOrder.card)).toContain(
       'purchase_batch_order_submit:purchase-application-task-1:rec-2',
     );

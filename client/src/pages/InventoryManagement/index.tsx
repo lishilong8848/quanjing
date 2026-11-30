@@ -1,8 +1,10 @@
 import { StocktakeDraftJournal, stocktakeDraftJournalIdentity } from './stocktake-draft-journal';
 import { InventoryLedgerDeleteAction } from './InventoryLedgerDeleteAction';
+import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import { InventoryItemPhotoPreview, InventoryItemPhotoThumbnail, type InventoryItemPhotoGallery } from './InventoryItemPhotos';
 import { businessBuildingsForAction, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { accessBuildings } from '@shared/building-access';
+import { canEditInventoryRecord, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
 import { canUsePageAction } from '../business-action-access';
 import {
   lazy,
@@ -297,6 +299,15 @@ export default function InventoryManagementPage() {
     : null;
   const setDetailSelection = (value: InventoryDetailSelection | null) =>
     setScopedDetailSelection({ key: dashboardKey, value });
+  const [ledgerEdit, setLedgerEdit] = useState<{ key: string; item: InventoryManagementItem } | null>(null);
+  const [detailRevision, setDetailRevision] = useState(0);
+  const canEditLedgerRecord = (item: InventoryManagementItem) =>
+    !accessLoading && Boolean(dashboardKey) && isInventoryEditableRecordId(item.recordId) && canEditInventoryRecord(principal, item);
+  const editingLedgerItem = !ledgerEdit || ledgerEdit.key !== dashboardKey || !canEditLedgerRecord(ledgerEdit.item)
+    ? null : ledgerEdit.item;
+  const openLedgerEditor = (item: InventoryManagementItem) => {
+    if (dashboardKey && canEditLedgerRecord(item)) setLedgerEdit({ key: dashboardKey, item });
+  };
   const [loading, setLoading] = useState(true);
   const [itemsLoading, setItemsLoading] = useState(() => !cachedItems);
   const [itemsRefreshing, setItemsRefreshing] = useState(false);
@@ -615,6 +626,8 @@ export default function InventoryManagementPage() {
             onReset={resetFilters}
             onPageChange={setPage}
             onRetry={() => void loadItems(false, true)}
+            canEditRecord={canEditLedgerRecord}
+            onEditRecord={openLedgerEditor}
             onDeleted={(id) => {
               itemsRequestRef.current++;
               inventoryItemReads.invalidate();
@@ -702,8 +715,28 @@ export default function InventoryManagementPage() {
         <InventoryDetailDialog
           dashboard={dashboard}
           selection={detailSelection}
+          revision={detailRevision}
+          canEditRecord={canEditLedgerRecord}
+          onEditRecord={openLedgerEditor}
           onOpenChange={(open) => {
             if (!open) setDetailSelection(null);
+          }}
+        />
+      )}
+      {editingLedgerItem && (
+        <InventoryRecordEditDialog
+          key={editingLedgerItem.recordId}
+          kind="ledger"
+          recordId={editingLedgerItem.recordId}
+          name={editingLedgerItem.name}
+          building={editingLedgerItem.building}
+          onClose={() => setLedgerEdit(null)}
+          onSaved={() => {
+            if (activeSection === 'ledger') void loadItems(false, true);
+            if (activeSection === 'overview') {
+              setDetailRevision((current) => current + 1);
+              void loadDashboard(false, true);
+            }
           }}
         />
       )}
@@ -918,6 +951,8 @@ interface InventoryLedgerProps {
   onReset: () => void;
   onPageChange: (page: number) => void;
   onRetry: () => void;
+  canEditRecord: (item: InventoryManagementItem) => boolean;
+  onEditRecord: (item: InventoryManagementItem) => void;
   onDeleted: (id: string) => void;
 }
 
@@ -1049,7 +1084,7 @@ function InventoryLedger(props: InventoryLedgerProps) {
             正在查询库存台账
           </div>
         ) : props.items.items.length ? (
-          <InventoryTable items={props.items.items} onDeleted={props.onDeleted} />
+          <InventoryTable items={props.items.items} canEditRecord={props.canEditRecord} onEditRecord={props.onEditRecord} onDeleted={props.onDeleted} />
         ) : props.error && !props.hasResult ? null : (
           <EmptyState
             title="暂无匹配的库存记录"
@@ -1093,7 +1128,14 @@ function InventoryLedger(props: InventoryLedgerProps) {
   );
 }
 
-function InventoryTable({ items, onDeleted: notifyDeleted }: { items: InventoryManagementItem[]; onDeleted: (id: string) => void }) {
+function InventoryTable({
+  items, canEditRecord, onEditRecord, onDeleted: notifyDeleted,
+}: {
+  items: InventoryManagementItem[];
+  canEditRecord: (item: InventoryManagementItem) => boolean;
+  onEditRecord: (item: InventoryManagementItem) => void;
+  onDeleted: (id: string) => void;
+}) {
   const [gallery, setGallery] = useState<InventoryItemPhotoGallery | null>(null);
   const [deleted, setDeleted] = useState<Set<string>>(new Set());
   const visibleItems = items.filter(item => !deleted.has(item.recordId));
@@ -1115,7 +1157,7 @@ function InventoryTable({ items, onDeleted: notifyDeleted }: { items: InventoryM
               <th className="px-4 py-3 text-right">年度频次</th>
               <th className="px-4 py-3 text-right">库存价值</th>
               <th className="px-5 py-3">状态</th>
-              <th scope="col" className="px-4 py-3">删除</th>
+              <th scope="col" className="px-4 py-3">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -1137,6 +1179,7 @@ function InventoryTable({ items, onDeleted: notifyDeleted }: { items: InventoryM
                       >
                         {item.sku || '类别号待配置'} · {item.specification || '规格待补充'}
                       </span>
+                      <InventoryRecordManagementNote note={item.managementNote} />
                     </div>
                   </div>
                 </td>
@@ -1172,7 +1215,12 @@ function InventoryTable({ items, onDeleted: notifyDeleted }: { items: InventoryM
                 <td className="px-5 py-3.5">
                   <InventoryRiskBadges item={item} />
                 </td>
-                <td className="px-4 py-3.5 whitespace-nowrap"><InventoryLedgerDeleteAction item={item} onDeleted={onDeleted} /></td>
+                <td className="px-4 py-3.5 whitespace-nowrap">
+                  <div className="flex items-center gap-2">
+                    {canEditRecord(item) && <InventoryRecordEditButton name={item.name} onEdit={() => onEditRecord(item)} />}
+                    <InventoryLedgerDeleteAction item={item} onDeleted={onDeleted} />
+                  </div>
+                </td>
               </tr>
             ))}
           </tbody>
@@ -1206,12 +1254,16 @@ function InventoryTable({ items, onDeleted: notifyDeleted }: { items: InventoryM
                 {formatNumber(item.quantity)} {item.unit}
               </strong>
             </div>
-            <div className="mt-3 flex items-center justify-between gap-3 text-xs text-slate-500">
+            <InventoryRecordManagementNote note={item.managementNote} />
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
               <span className="min-w-0 truncate">
                 {item.building} · {item.location || '库位待配置'}
               </span>
               <InventoryRiskBadges item={item} />
-              <InventoryLedgerDeleteAction item={item} onDeleted={onDeleted} />
+              <div className="ml-auto flex items-center gap-2">
+                {canEditRecord(item) && <InventoryRecordEditButton name={item.name} onEdit={() => onEditRecord(item)} />}
+                <InventoryLedgerDeleteAction item={item} onDeleted={onDeleted} />
+              </div>
             </div>
           </article>
         ))}

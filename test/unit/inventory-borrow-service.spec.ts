@@ -6,8 +6,11 @@ import { ForbiddenException } from '@nestjs/common';
 import {
   BORROW_FIELDS as F,
   borrowStockFormula,
+  INVENTORY_ADJUSTMENT_FIELDS,
+  inventoryAdjustmentFormulaEnabled,
   NATIVE_OUTBOUND_STOCK_FIELDS as O,
   nativeOutboundStockFormula,
+  withInventoryAdjustmentFormula,
 } from '../../shared/inventory-borrow-schema';
 import type { InventoryBorrowMovementCreateRequest } from '../../shared/inventory-management.interface';
 import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../shared/inventory-movement-metadata';
@@ -102,7 +105,7 @@ describe('跨楼栋借调收支', () => {
           : transfers
               .filter((r) => r.fields[name] === key)
               .reduce((s, r) => s + r.fields['借调数量'], 0);
-      const nativeDebits = key && formula === nativeOutboundStockFormula(nativeOutboundIds)
+      const nativeDebits = key && formula.includes(nativeOutboundStockFormula(nativeOutboundIds))
         ? rows[tables.outbound].filter(({fields}) => fields[O.ledgerRecordId] === key &&
           fields[O.status] === O.confirmedStatus && !(fields[O.legacyLink]?.link_record_ids?.length))
           .reduce((sum, {fields}) => sum + fields[O.quantity], 0)
@@ -110,7 +113,9 @@ describe('跨楼栋借调收支', () => {
       copy.fields['剩余库存'] =
         (copy.fields['初始化库存数量'] || 0) +
         total(F.destinationId) -
-        total(F.sourceId) - (copy.fields['当前累积出库数量'] || 0) - nativeDebits;
+        total(F.sourceId) - (copy.fields['当前累积出库数量'] || 0) - nativeDebits +
+        (inventoryAdjustmentFormulaEnabled(formula, tables.inventory, 'fldDelta')
+          ? copy.fields[INVENTORY_ADJUSTMENT_FIELDS.delta] || 0 : 0);
     }
     return copy;
   }
@@ -129,6 +134,7 @@ describe('跨楼栋借调收支', () => {
             field('初始化库存数量', 2, ids.initial),
             field('当前累积入库数量', 19, ids.inboundTotal),
             field('当前累积出库数量', 19, ids.outboundTotal),
+            field(INVENTORY_ADJUSTMENT_FIELDS.delta, 2, 'fldDelta'),
             field('物品类别号', 1, 'fldSku'),
             ...['楼栋', '名称', '规格型号、设备序列号', '一级分类', '二级分类', '品牌', '所属专业/设备/所持人', '计数单位']
               .map((name, index) => field(name, 3, `fldText${index}`)),
@@ -252,7 +258,9 @@ describe('跨楼栋借调收支', () => {
     rmSync(path, { recursive: true, force: true });
     process.env = previous;
   });
-  it('同一张借调表走完延期、报还、拒收、再报还和双方确认，两次点击只回转一笔库存', async () => {
+  it.each([false, true])('同一张借调表走完延期、拒收和双方确认，两次点击只回转一笔库存（适用调整 %s）', async (adjusted) => {
+    if (adjusted) formula = withInventoryAdjustmentFormula(formula, tables.inventory, 'fldDelta');
+    rows[tables.inventory][0].fields[INVENTORY_ADJUSTMENT_FIELDS.delta] = 3;
     const appId = 'cli_fixture';
     const staff = (building:'E楼'|'D楼', openId:string) => ({
       role:'inventory_admin' as const, purchaseBuilding:building, displayName: building+'库管',
@@ -279,7 +287,7 @@ describe('跨楼栋借调收支', () => {
     expect(row.fields['预期归还时间']).toBe(Date.parse(at(5)));
     const reported = await returns.apply(recordId,{revision:extended.revision,clientMutationId:'dest-return-1',action:'report-return',returnedAt:at(-2)},destination);
     expect(reported.stage).toBe('awaiting-receipt');
-    expect(quantities()).toEqual([7,8]);
+    expect(quantities()).toEqual([adjusted ? 10 : 7, 8]);
     const postponed = await returns.apply(recordId,{revision:reported.revision,clientMutationId:'source-extend-1',action:'extend',expectedReturnAt:at(10)},source);
     expect(row.fields[BORROW_RETURN_FIELDS.returnedAt]).toBeNull();
     await expect(returns.apply(recordId,{revision:reported.revision,clientMutationId:'source-late-1',action:'confirm-receipt'},source)).rejects.toThrow();
@@ -292,7 +300,8 @@ describe('跨楼栋借调收支', () => {
     expect(duplicate.map(detail=>detail.stage)).toEqual(['completed','completed']);
     expect(row.fields['物品状态']).toBe('已归还');
     expect(parseBorrowReturnEvidence(row.fields[BORROW_RETURN_FIELDS.evidence])).toMatchObject({stage:'completed',sourceInventoryId:'recSource',destinationInventoryId:rows[tables.inventory][1].record_id});
-    expect(quantities()).toEqual([15,0]);
+    expect(quantities()).toEqual([adjusted ? 18 : 15, 0]);
+    expect(rows[tables.inventory][0].fields['初始化库存数量']).toBe(15);
     expect(rows[tables.borrow]).toHaveLength(1);
   });
   it('借调回执沿用当前项目配置的持久化库存目录，也支持独立配置', () => {
@@ -554,12 +563,14 @@ describe('跨楼栋借调收支', () => {
     expect(destination.fields).toMatchObject({ 名称: itemFields.名称, 计数单位: itemFields.计数单位, 品牌: itemFields.品牌, 物品单价: 23 });
     expect(rows[tables.borrow][0].fields).toMatchObject({ [F.sourceId]: 'recSource', [F.destinationId]: destination.record_id });
   });
-  it('库存公式含新出库项时，借调只计已出库的原生扣减，历史关联和审批中或驳回不重扣', async () => {
+  it.each([false, true])('库存公式含新出库项时，借调只计已出库的原生扣减（适用调整 %s）', async (adjusted) => {
     process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = tables.outbound;
     formula = nativeOutboundStockFormula(nativeOutboundIds);
+    if (adjusted) formula = withInventoryAdjustmentFormula(formula, tables.inventory, 'fldDelta');
     const source = rows[tables.inventory][0];
     source.fields[F.ledgerKey] = source.record_id;
     source.fields['当前累积出库数量'] = 2;
+    source.fields[INVENTORY_ADJUSTMENT_FIELDS.delta] = 2;
     rows[tables.outbound].push(
       { record_id: 'recNativeOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 4, [O.legacyLink]: { link_record_ids: [] } } },
       { record_id: 'recPendingOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '待审批', [O.quantity]: 20 } },
@@ -567,9 +578,9 @@ describe('跨楼栋借调收支', () => {
       { record_id: 'recOldOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 2, [O.legacyLink]: { link_record_ids: ['recFormerCatalog'] } } },
     );
     await expect(createService().create(request, principal)).resolves.toHaveProperty('success', true);
-    expect(rows[tables.inventory].map((row) => project(tables.inventory, row).fields['剩余库存'])).toEqual([1, 8]);
+    expect(rows[tables.inventory].map((row) => project(tables.inventory, row).fields['剩余库存'])).toEqual([adjusted ? 3 : 1, 8]);
     expect(gateway.searchRecords.mock.calls.some(([call]) => call.tableId === tables.outbound)).toBe(true);
-    await expect(createService().create({ ...request, clientMutationId: 'too-much', quantity: 2 }, principal)).rejects.toThrow('库存');
+    await expect(createService().create({ ...request, clientMutationId: 'too-much', quantity: adjusted ? 4 : 2 }, principal)).rejects.toThrow('库存');
     expect(rows[tables.borrow]).toHaveLength(1);
   });
   it('兼容旧页面类别标识仍要先核对借出台账的楼栋和类别号', async () => {

@@ -36,6 +36,7 @@ type ScenarioResult = {
   captures: RawBodyCapture[];
   rootPayload: string;
   ledgerAction: unknown;
+  legacyWorkerInput: unknown;
   managerServiceInput: unknown;
 };
 
@@ -101,6 +102,7 @@ async function runScenario(
   const directory = await mkdtemp(join(tmpdir(), 'purchase-callback-http-'));
   const ledgerPath = join(directory, 'ledger.json');
   const captures: RawBodyCapture[] = [];
+  let legacyWorkerInput: unknown = null;
   let managerServiceInput: unknown = null;
   const managerService = {
     async runAcceptedTasks() { return { processed: 1, failed: 0 }; },
@@ -134,7 +136,10 @@ async function runScenario(
         useValue: ledgerStore,
       },
       { provide: AccessConfigurationService, useValue: { canUseFeishuBusinessIdentity: () => true } },
-      { provide: PurchaseWorkflowService, useValue: { acceptApprovalCardAction: (input: Parameters<PurchaseWorkflowStore['claimCardAction']>[0]) => ledgerStore.claimCardAction(input) } },
+      { provide: PurchaseWorkflowService, useValue: {
+        acceptApprovalCardAction: (input: Parameters<PurchaseWorkflowStore['claimCardAction']>[0]) => ledgerStore.claimCardAction(input),
+        async runAcceptedApprovalCardAction(input: unknown) { legacyWorkerInput = input; },
+      } },
       {
         provide: PurchaseManagerApprovalService,
         useValue: managerService,
@@ -266,6 +271,7 @@ async function runScenario(
       captures,
       rootPayload,
       ledgerAction,
+      legacyWorkerInput,
       managerServiceInput,
     };
   } finally {

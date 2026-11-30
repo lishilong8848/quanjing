@@ -2367,11 +2367,13 @@ export class PurchaseWorkflowStore {
   async takeNextCardAction(
     now: Date | number = new Date(),
     leaseMs = DEFAULT_LEASE_MS,
+    accepted?: Pick<PurchaseWorkflowCardActionEntry, 'key' | 'eventId'>,
   ): Promise<PurchaseWorkflowCardActionEntry | null> {
     return this.enqueue(async () => {
       const timestamp = resolveNow(now);
       const ledger = await this.read();
       const index = ledger.cardActions.findIndex((entry) =>
+        (!accepted || (entry.key === accepted.key && entry.eventId === accepted.eventId)) &&
         isAvailable(entry, timestamp),
       );
       if (index < 0) return null;
@@ -4600,24 +4602,9 @@ export class PurchaseWorkflowStore {
     return this.enqueue(async () => {
       const timestamp = resolveNow(now);
       const ledger = await this.read();
-      const index = ledger.managerApprovalBatchActions.findIndex((entry) =>
-        isAvailable(entry, timestamp),
-      );
-      const current = ledger.managerApprovalBatchActions[index];
-      if (index < 0 || !current) return null;
-      const updated: PurchaseManagerApprovalBatchActionEntry = {
-        ...current,
-        status: 'processing',
-        attempts: Math.min(current.attempts + 1, 1_000_000),
-        updatedAt: timestamp.toISOString(),
-        leaseUntil: new Date(
-          timestamp.getTime() + normalizeLeaseMs(leaseMs),
-        ).toISOString(),
-        claimToken: randomUUID(),
-      };
-      ledger.managerApprovalBatchActions[index] = updated;
-      await this.write(ledger);
-      return updated;
+      const entry = claimManagerTask(ledger.managerApprovalBatchActions, timestamp, leaseMs);
+      if (entry) await this.write(ledger);
+      return entry;
     });
   }
 
@@ -6164,10 +6151,42 @@ export class PurchaseWorkflowStore {
     });
   }
 
+  async takeNextManagerBusinessTask(
+    now: Date,
+    fulfillmentLeaseMs: number,
+  ): Promise<
+    | { kind: 'batch_approval'; entry: PurchaseManagerApprovalBatchActionEntry }
+    | { kind: 'approval'; entry: PurchaseManagerApprovalActionEntry }
+    | { kind: 'fulfillment'; entry: PurchaseWorkflowNotificationEntry }
+    | null
+  > {
+    return this.enqueue(async () => {
+      const ledger = await this.read();
+      const batch = claimManagerTask(ledger.managerApprovalBatchActions, now, DEFAULT_LEASE_MS);
+      if (batch) {
+        await this.write(ledger);
+        return { kind: 'batch_approval', entry: batch };
+      }
+      const approval = claimManagerTask(ledger.managerApprovalActions, now, DEFAULT_LEASE_MS);
+      if (approval) {
+        await this.write(ledger);
+        return { kind: 'approval', entry: approval };
+      }
+      const fulfillment = claimManagerTask(
+        ledger.notifications, now, fulfillmentLeaseMs,
+        (entry) => isPurchaseBatchFulfillmentCommandKind(entry.kind),
+      );
+      if (!fulfillment) return null;
+      await this.write(ledger);
+      return { kind: 'fulfillment', entry: fulfillment };
+    });
+  }
+
   async takeNextManagerApprovalNotification(
     now: Date | number = new Date(),
     leaseMs = DEFAULT_LEASE_MS,
     preferInitialApproval = false,
+    selection: 'all' | 'delivery' = 'all',
   ): Promise<PurchaseWorkflowNotificationEntry | null> {
     return this.enqueue(async () => {
       const timestamp = resolveNow(now);
@@ -6259,6 +6278,7 @@ export class PurchaseWorkflowStore {
       const index = initialIndex >= 0 ? initialIndex : ledger.notifications.findIndex(
         (entry) =>
           isManagerNotificationKind(entry.kind) &&
+          (selection === 'all' || !isPurchaseBatchFulfillmentCommandKind(entry.kind)) &&
           entry.status !== 'manual_reconciliation' &&
           isAvailable(entry, timestamp),
       );
@@ -7063,25 +7083,9 @@ export class PurchaseWorkflowStore {
     return this.enqueue(async () => {
       const timestamp = resolveNow(now);
       const ledger = await this.read();
-      const index = ledger.managerApprovalActions.findIndex((entry) =>
-        isAvailable(entry, timestamp),
-      );
-      if (index < 0) return null;
-      const current = ledger.managerApprovalActions[index];
-      if (!current) return null;
-      const updated: PurchaseManagerApprovalActionEntry = {
-        ...current,
-        status: 'processing',
-        attempts: Math.min(current.attempts + 1, 1_000_000),
-        updatedAt: timestamp.toISOString(),
-        leaseUntil: new Date(
-          timestamp.getTime() + normalizeLeaseMs(leaseMs),
-        ).toISOString(),
-        claimToken: randomUUID(),
-      };
-      ledger.managerApprovalActions[index] = updated;
-      await this.write(ledger);
-      return updated;
+      const entry = claimManagerTask(ledger.managerApprovalActions, timestamp, leaseMs);
+      if (entry) await this.write(ledger);
+      return entry;
     });
   }
 
@@ -12019,6 +12023,27 @@ function resolveNow(value: Date | number): Date {
     value instanceof Date ? new Date(value.getTime()) : new Date(value);
   if (Number.isNaN(date.getTime())) throw new Error('Invalid workflow time');
   return date;
+}
+
+function claimManagerTask<T extends PurchaseManagerApprovalActionEntry | PurchaseManagerApprovalBatchActionEntry | PurchaseWorkflowNotificationEntry>(
+  entries: T[],
+  now: Date,
+  leaseMs: number,
+  matches?: (entry: T) => boolean,
+): T | null {
+  const index = entries.findIndex((entry) => (!matches || matches(entry)) && isAvailable(entry, now));
+  const entry = entries[index];
+  if (!entry) return null;
+  const claimed: T = {
+    ...entry,
+    status: 'processing',
+    attempts: Math.min(entry.attempts + 1, 1_000_000),
+    updatedAt: now.toISOString(),
+    leaseUntil: new Date(now.getTime() + normalizeLeaseMs(leaseMs)).toISOString(),
+    claimToken: randomUUID(),
+  };
+  entries[index] = claimed;
+  return claimed;
 }
 
 function isAvailable(

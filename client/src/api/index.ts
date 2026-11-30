@@ -99,6 +99,12 @@ import type {
   InventoryMovementOptionsQuery,
   InventoryMovementsQuery,
   InventoryMovementsResponse,
+  InventoryMovementRefresh,
+  InventoryRecordEditField,
+  InventoryRecordEditForm,
+  InventoryRecordEditKind,
+  InventoryRecordEditRequest,
+  InventoryRecordEditResponse,
   InventoryWorkflowCode,
   InventoryWorkflowRunResult,
   InventoryWorkflowSelfTestResponse,
@@ -1170,15 +1176,86 @@ export async function getInventoryManagementItems(
 
 export async function getInventoryManagementMovements(
   query: InventoryMovementsQuery,
-  forceRefresh = false,
+  forceRefresh: InventoryMovementRefresh = false,
 ): Promise<InventoryMovementsResponse> {
   const response = await axiosForBackend({
     url: '/api/inventory-management/movements',
     method: 'GET',
-    params: forceRefresh ? { ...query, refresh: '1' } : query,
+    params: forceRefresh ? {
+      ...query, refresh: '1',
+      ...(forceRefresh === 'outbound-status' ? { refreshScope: forceRefresh } : {}),
+    } : query,
     timeout: 120_000,
   });
   return response.data;
+}
+
+export async function getInventoryRecordEditForm(
+  kind: InventoryRecordEditKind,
+  recordId: string,
+): Promise<InventoryRecordEditForm> {
+  const response = await axiosForBackend({
+    url: `/api/inventory-management/records/${kind}/${encodeURIComponent(recordId)}/edit`,
+    method: 'GET',
+    timeout: 30_000,
+  });
+  const form: Partial<InventoryRecordEditForm> | null = response.data;
+  if (!form || typeof form.revision !== 'string' || !/^[a-f0-9]{64}$/.test(form.revision) ||
+      !Array.isArray(form.fields) || !form.fields.every(isInventoryRecordEditField) ||
+      new Set(form.fields.map((field) => field.key)).size !== form.fields.length ||
+      (form.ledger !== undefined && (kind !== 'ledger' || !validInventoryLedgerEdit(form.ledger, recordId)))) {
+    throw new Error('未收到有效的库存编辑资料');
+  }
+  return { revision: form.revision, fields: form.fields, ...(form.ledger ? { ledger: form.ledger } : {}) };
+}
+
+function validInventoryLedgerEdit(value: NonNullable<InventoryRecordEditForm['ledger']>, recordId: string): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { images, adjustment, adjustmentUnavailable } = value;
+  const imagePrefix = `/api/inventory-management/items/${encodeURIComponent(recordId)}/images/`;
+  if (images !== undefined && (!Array.isArray(images) || !images.every(image =>
+    image && typeof image.name === 'string' && /^[a-f0-9]{64}$/.test(image.id) && typeof image.url === 'string' &&
+    image.url.startsWith(imagePrefix) && /^\d{1,6}-[a-f0-9]{16}$/.test(image.url.slice(imagePrefix.length))) ||
+    new Set(images.map(image => image.id)).size !== images.length)) return false;
+  if (adjustmentUnavailable !== undefined && typeof adjustmentUnavailable !== 'string') return false;
+  if (adjustment === undefined) return true;
+  if (!adjustment || typeof adjustment.quantity !== 'number' || !Number.isFinite(adjustment.quantity) || typeof adjustment.unit !== 'string') return false;
+  const { latest } = adjustment;
+  return latest === undefined || Boolean(latest && Number.isFinite(latest.before) && Number.isFinite(latest.after) &&
+    typeof latest.reason === 'string' && typeof latest.operator === 'string' && typeof latest.at === 'string' && Number.isFinite(Date.parse(latest.at)));
+}
+
+function isInventoryRecordEditField(value: unknown): value is InventoryRecordEditField {
+  if (!value || typeof value !== 'object') return false;
+  const field = value as Partial<InventoryRecordEditField>;
+  if (typeof field.key !== 'string' || !field.key.trim() ||
+      typeof field.label !== 'string' || !field.label.trim() ||
+      !field.input || !['text', 'note', 'number', 'select', 'datetime'].includes(field.input) ||
+      (field.required !== undefined && typeof field.required !== 'boolean')) return false;
+  if ((field.options !== undefined || field.input === 'select') &&
+      (!Array.isArray(field.options) || field.options.some((option) => typeof option !== 'string'))) return false;
+  if (field.value === null) return true;
+  if (field.input === 'number') return typeof field.value === 'number' && Number.isFinite(field.value);
+  return typeof field.value === 'string' &&
+    (field.input !== 'datetime' || Number.isFinite(Date.parse(field.value)));
+}
+
+export async function updateInventoryRecord(
+  kind: InventoryRecordEditKind,
+  recordId: string,
+  data: InventoryRecordEditRequest,
+): Promise<InventoryRecordEditResponse> {
+  const response = await axiosForBackend({
+    url: `/api/inventory-management/records/${kind}/${encodeURIComponent(recordId)}/edit`,
+    method: 'PATCH',
+    data,
+    timeout: 90_000,
+  });
+  const result: Partial<InventoryRecordEditResponse> | null = response.data;
+  if (typeof result?.updated !== 'boolean' || (result.balancePending !== undefined && result.balancePending !== true)) {
+    throw new Error('未收到有效的库存编辑保存回执');
+  }
+  return { updated: result.updated, ...(result.balancePending ? { balancePending: true } : {}) };
 }
 
 export async function createInventoryMovementDeletion(
@@ -1311,6 +1388,26 @@ export async function uploadInventoryInboundPhotos(
     data: form,
     signal,
     timeout: 90_000,
+  });
+  assertSuccessfulBackendResponse(response);
+  return response.data;
+}
+
+export async function uploadInventoryLedgerEditPhotos(
+  recordId: string,
+  mutationId: string,
+  photos: File[],
+  signal?: AbortSignal,
+): Promise<InventoryInboundPhotoUploadResponse> {
+  const form = new FormData();
+  form.append('clientMutationId', mutationId);
+  photos.forEach(photo => form.append('photos', photo));
+  const response = await axiosForBackend({
+    url: `/api/inventory-management/records/ledger/${encodeURIComponent(recordId)}/edit/photos`,
+    method: 'POST',
+    data: form,
+    signal,
+    timeout: 150_000,
   });
   assertSuccessfulBackendResponse(response);
   return response.data;

@@ -49,6 +49,7 @@ import { LeaveSubstituteOvertimeService } from './leave-substitute-overtime.serv
 import {
   buildLeaveShiftCandidateSets,
   buildLeaveApprovalPlan,
+  LEAVE_MANAGER_APPROVAL_MIN_DAYS,
   resolveCurrentLeaveNotificationRecipients,
   resolveCurrentLeaveAdjustmentApprovers,
   fixedLeaveNotificationIds,
@@ -62,6 +63,7 @@ import {
   type LeaveWorkflowActionEntry,
   type LeaveWorkflowApplicationEntry,
   type LeaveWorkflowSnapshot,
+  type LeaveWorkflowStage,
   type LeaveWorkflowSubstituteUpdateEntry,
   type LeaveWorkflowTaskEntry,
 } from './leave-workflow.store';
@@ -77,7 +79,7 @@ import type {
   LeaveSubstitutePageNavigation,
 } from './leave-workflow.types';
 
-const MAX_TASKS_PER_RUN = 25;
+export const LEAVE_WORKFLOW_TASK_BATCH_SIZE = 25;
 const POLICY_VERSION = '2026-08-18-v2';
 const MANAGER_POSITIONS = new Set(['设施运维经理', '设施运维副经理']);
 
@@ -421,10 +423,8 @@ export class LeaveWorkflowService {
     const timing = `请休假受理耗时 record=${result.entry.recordId} prepareMs=${Math.max(0, commitStartedAt - startedAt)} commitMs=${Math.max(0, finishedAt - commitStartedAt)} totalMs=${Math.max(0, finishedAt - startedAt)} claimed=${result.accepted}`;
     if (finishedAt - startedAt >= 1000) this.logger.warn(timing);
     else this.logger.log(timing);
-    if (result.validationPending) {
-      if (result.accepted) this.taskWakeHandler?.();
-      return { claimed: result.accepted, card, validationPending: result.validationPending };
-    }
+    if (result.accepted) this.taskWakeHandler?.();
+    if (result.validationPending) return { claimed: result.accepted, card, validationPending: result.validationPending };
     return { claimed: result.accepted, card };
   }
 
@@ -476,13 +476,16 @@ export class LeaveWorkflowService {
     }
   }
 
-  private async approvalCardViewState(input: LeaveCardViewInput): Promise<{
+  private async approvalCardViewState(input: LeaveCardViewInput, useCommittedSnapshot = false): Promise<{
     application: LeaveWorkflowApplicationEntry;
     terminalCard?: Record<string, unknown>;
   }> {
     this.assertEnabled();
     if (!this.canActorContinue(input.actorOpenId)) throw new BadRequestException('当前人员不可办理');
-    const application = await this.requireApplication(input.recordId);
+    const application = useCommittedSnapshot
+      ? await this.store.getCommittedCardApplication(input.recordId)
+      : await this.store.getApplication(input.recordId);
+    if (!application) throw new BadRequestException('未找到请休假工作流记录');
     const delivery = input.messageId
       ? application.stageCards.find((item) => item.messageId === input.messageId && item.recipientOpenId === input.actorOpenId)
       : undefined;
@@ -659,7 +662,7 @@ export class LeaveWorkflowService {
   async renderApprovalCardView(
     input: LeaveCardViewInput,
   ): Promise<Record<string, unknown>> {
-    const { application, terminalCard } = await this.approvalCardViewState(input);
+    const { application, terminalCard } = await this.approvalCardViewState(input, input.view === 'substitute_not_required');
     if (terminalCard) return terminalCard;
     return this.renderCurrentApprovalCardView(input, application);
   }
@@ -840,7 +843,7 @@ export class LeaveWorkflowService {
 
   async runPendingTasks(
     now: Date | number = new Date(),
-    limit = MAX_TASKS_PER_RUN,
+    limit = LEAVE_WORKFLOW_TASK_BATCH_SIZE,
   ): Promise<{ processed: number; failed: number }> {
     this.assertEnabled();
     const initialTimestamp = asDate(now);
@@ -1778,16 +1781,7 @@ export class LeaveWorkflowService {
           approverOpenIds: nextStage.approvers.map((person) => person.openId),
         },
         now,
-      );
-      await this.patchStageCards(
-        application,
-        buildLeaveTerminalCard({
-          ...toCardContext(application, stageKey, stageVersion),
-          outcome: 'stage_approved',
-          actorName: action.actorName || '审批人',
-          message: '本阶段已通过，等待后续审批',
-        }),
-        now,
+        action,
       );
       await this.enqueueStageSubstituteChangeNotifications(action);
       await this.enqueueLeaveShiftDetailSync(
@@ -1797,13 +1791,25 @@ export class LeaveWorkflowService {
       return;
     }
 
+    const approvedScheduleRecordIds = await this.resolveMultiDayApprovalScope(application, stageKey);
+    const approvedScopeFields = approvedScheduleRecordIds === undefined
+      ? {}
+      : { 系统影响排班记录ID: approvedScheduleRecordIds.join(',') };
+    if (approvedScheduleRecordIds !== undefined && application.snapshot.approvedScheduleRecordIds === undefined) {
+      // Pin the verified scope before the cloud write so an uncertain response can retry the same IDs.
+      await this.store.patchApplication(application.recordId, {
+        snapshot: { ...application.snapshot, approvedScheduleRecordIds },
+      }, now);
+    }
     await this.gateway.updateLeaveRecord(application.recordId, {
       ...approvedFields(action),
       ...substituteFields(action),
+      ...approvedScopeFields,
     });
     await this.assertBitableState(application.recordId, {
       请假工作流状态: '已审批',
       ...substituteFields(action),
+      ...(approvedScheduleRecordIds === undefined ? {} : { 系统影响排班记录ID: approvedScheduleRecordIds }),
     });
     await this.store.patchApplication(
       application.recordId,
@@ -1839,6 +1845,46 @@ export class LeaveWorkflowService {
     }
   }
 
+  private async resolveMultiDayApprovalScope(
+    { recordId, snapshot }: LeaveWorkflowApplicationEntry,
+    finalStage: LeaveWorkflowStage['key'],
+  ): Promise<string[] | undefined> {
+    if (snapshot.approvedScheduleRecordIds !== undefined) return snapshot.approvedScheduleRecordIds;
+    const startAt = toShanghaiWallClock(snapshot.startAt);
+    const endAt = toShanghaiWallClock(snapshot.endAt);
+    const startDate = startAt.slice(0, 10);
+    const endDate = endAt.slice(0, 10);
+    if (startDate === endDate) return undefined;
+    const previousDate = new Date(Date.parse(startDate) - 86_400_000).toISOString().slice(0, 10);
+    const schedules = await this.bitableSyncService.getCachedLeaveRequestImpactSchedules(
+      previousDate,
+      endDate,
+      { waitForApprovalRecovery: true, freshRoster: true, excludeApprovalRecordId: recordId },
+    );
+    const impact = calculateLeaveRequestImpact(schedules, {
+      leaveStaffName: snapshot.applicantName,
+      startAt,
+      endAt,
+    });
+    if (impact.invalidRange || impact.unrecognizedShifts.length || impact.missingCalendarYears.length) {
+      throw new ServiceUnavailableException('多日请休假的排班范围无法核对');
+    }
+    const affected = new Set(impact.affectedSchedules.map((row) => row.recordId));
+    if (!affected.size && snapshot.shiftGroups?.length) {
+      throw new ServiceUnavailableException('暂未核对到原请休假班次，请确认最新排班后重新审批');
+    }
+    const affectedDays = new Set(impact.affectedSchedules.map((row) => row.date));
+    if (finalStage !== 'manager' && affectedDays.size >= LEAVE_MANAGER_APPROVAL_MIN_DAYS) {
+      throw new ServiceUnavailableException('最新排班涉及三天及以上，需经理审批，请按最新排班重新发起请休假');
+    }
+    const substituted = new Set((snapshot.shiftAssignments || []).flatMap((assignment) => assignment.scheduleRecordIds));
+    if ([...substituted].some((id) => !affected.has(id)) ||
+        (snapshot.substituteRequired && [...affected].some((id) => !substituted.has(id)))) {
+      throw new ServiceUnavailableException('请休假排班已变化，请按最新排班重新确认逐班替班安排');
+    }
+    return [...affected].sort();
+  }
+
   private async enqueueApprovedLeaveScheduleSync(
     recordId: string,
     revision: number,
@@ -1866,11 +1912,12 @@ export class LeaveWorkflowService {
     if (application.status !== 'approved' || revision !== currentRevision) {
       return;
     }
+    if (application.snapshot.approvedScheduleRecordIds?.length === 0) return;
     const assignments = application.snapshot.shiftAssignments || [];
     const history = typeof this.store.getScheduleAssignmentHistory === 'function'
       ? await this.store.getScheduleAssignmentHistory(application.recordId)
       : [];
-    const affectedScheduleIds = [...new Set([
+    const affectedScheduleIds = application.snapshot.approvedScheduleRecordIds ?? [...new Set([
       ...(application.snapshot.shiftGroups || []).flatMap((group) => group.scheduleRecordIds),
       ...assignments.flatMap((row) => row.scheduleRecordIds),
     ])];
@@ -2240,9 +2287,10 @@ export class LeaveWorkflowService {
       );
       application = await this.requireApplication(application.recordId);
     }
-    await this.gateway.updateLeaveRecord(application.recordId, {
-      请假工作流错误: '',
-    });
+    if (task.lastError && application.lastError === task.lastError) {
+      await this.gateway.updateLeaveRecord(application.recordId, { 请假工作流错误: '' });
+      await this.store.patchApplication(application.recordId, { lastError: '' }, now);
+    }
   }
 
   private async syncStageActionCards(task: LeaveWorkflowTaskEntry, now: Date): Promise<void> {
@@ -2338,15 +2386,17 @@ export class LeaveWorkflowService {
 
   private async assertBitableState(
     recordId: string,
-    expected: Record<string, string | boolean>,
+    expected: Record<string, string | boolean | string[]>,
   ): Promise<void> {
     const record = await this.gateway.readLeaveRecord(recordId);
     for (const [field, value] of Object.entries(expected)) {
-      const actual = extractDisplayValues(record.fields[field])
-        .join(' ')
-        .replace(/\s+/gu, '')
-        .trim();
-      const normalizedExpected = String(value).replace(/\s+/gu, '');
+      const actualValues = extractDisplayValues(record.fields[field]);
+      const actual = Array.isArray(value)
+        ? [...new Set(actualValues.flatMap((item) => item.split(/[\s、,，;；/]+/u)).filter(Boolean))].sort().join(',')
+        : actualValues.join(' ').replace(/\s+/gu, '');
+      const normalizedExpected = Array.isArray(value)
+        ? [...value].sort().join(',')
+        : String(value).replace(/\s+/gu, '');
       if (actual !== normalizedExpected) {
         throw new ServiceUnavailableException(
           `请休假多维字段“${field}”回读校验未通过`,

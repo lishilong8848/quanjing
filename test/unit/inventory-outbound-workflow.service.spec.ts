@@ -19,7 +19,7 @@ import {
 } from '@nestjs/common';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import type { InventoryOutboundMovementCreateRequest } from '../../shared/inventory-management.interface';
-import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula } from '../../shared/inventory-borrow-schema';
+import { BORROW_FIELDS, INVENTORY_ADJUSTMENT_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula, withInventoryAdjustmentFormula } from '../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../shared/inventory-movement-metadata';
 import type { InventoryOutboundApprovalSnapshot, InventoryOutboundApprovalDecision } from '../../server/modules/inventory-outbound-approval/inventory-outbound-approval.types';
 import {
@@ -395,6 +395,19 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(gateway.createRecord).not.toHaveBeenCalled();
     expect(gateway.updateRecord).not.toHaveBeenCalled();
     expect(gateway.ensureTextField).not.toHaveBeenCalled();
+  });
+
+  it('allows native stock accounting when the same balance also includes manual adjustments', async () => {
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) => {
+      if (table !== TABLES.inventory) return fieldSchemas[table];
+      return [field(INVENTORY_ADJUSTMENT_FIELDS.delta, 'fldManualDelta', 2), ...fieldSchemas[table].map((item) => (
+        item.fieldName === '剩余库存'
+          ? { ...item, formulaExpression: withInventoryAdjustmentFormula(item.formulaExpression!, table, 'fldManualDelta') }
+          : item
+      ))];
+    });
+    await expect(createService().createPending(REQUEST, ADMIN)).resolves.toMatchObject({ success: true });
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
   it.each(['native SKU is absent', 'material is still a lookup', 'trusted select option is absent'])(

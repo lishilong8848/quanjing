@@ -327,7 +327,7 @@ describe('FeishuCardActionRouter', () => {
     patchApprovalCardView: jest.Mock;
     runPendingTasks: jest.Mock;
   };
-  let purchaseWorkflow: { isEnabled: jest.Mock; acceptApprovalCardAction: jest.Mock };
+  let purchaseWorkflow: { isEnabled: jest.Mock; acceptApprovalCardAction: jest.Mock; runAcceptedApprovalCardAction: jest.Mock };
   let purchaseStore: { claimCardAction: jest.Mock };
   let manager: {
     isEnabled: jest.Mock;
@@ -386,9 +386,16 @@ describe('FeishuCardActionRouter', () => {
       patchApprovalCardView: jest.fn().mockResolvedValue(undefined),
       runPendingTasks: jest.fn().mockResolvedValue({ processed: 1, failed: 0 }),
     };
-    purchaseWorkflow = { isEnabled: jest.fn(() => true), acceptApprovalCardAction: jest.fn(input => purchaseStore.claimCardAction(input)) };
+    purchaseWorkflow = {
+      isEnabled: jest.fn(() => true),
+      acceptApprovalCardAction: jest.fn(input => purchaseStore.claimCardAction(input)),
+      runAcceptedApprovalCardAction: jest.fn().mockResolvedValue(undefined),
+    };
     purchaseStore = {
-      claimCardAction: jest.fn().mockResolvedValue({ claimed: true }),
+      claimCardAction: jest.fn(async input => ({
+        claimed: true,
+        entry: { key: `approval:${input.recordId}`, eventId: input.eventId },
+      })),
     };
     manager = {
       isEnabled: jest.fn(() => true),
@@ -991,6 +998,10 @@ describe('FeishuCardActionRouter', () => {
   });
 
   it('routes legacy purchase approval with the existing approver allowlist', async () => {
+    const entry = { key: 'approval:rec_purchase_ws_01', eventId: 'persisted-legacy-event' };
+    purchaseStore.claimCardAction.mockResolvedValueOnce({ claimed: true, entry });
+    let finish!: () => void;
+    purchaseWorkflow.runAcceptedApprovalCardAction.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
     await expect(
       createRouter().handle(purchaseLegacyPayload()),
     ).resolves.toEqual({
@@ -1005,6 +1016,20 @@ describe('FeishuCardActionRouter', () => {
       }),
     );
     expect(overtime.acceptApprovalAction).not.toHaveBeenCalled();
+    try {
+      expect(purchaseWorkflow.runAcceptedApprovalCardAction).not.toHaveBeenCalled();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(purchaseWorkflow.runAcceptedApprovalCardAction).toHaveBeenCalledWith(entry);
+
+      purchaseStore.claimCardAction.mockResolvedValueOnce({ claimed: false, entry });
+      await expect(createRouter().handle(purchaseLegacyPayload())).resolves.toMatchObject({
+        toast: { type: 'warning' },
+      });
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(purchaseWorkflow.runAcceptedApprovalCardAction).toHaveBeenCalledTimes(1);
+    } finally {
+      finish?.();
+    }
   });
 
   it('acknowledges the manager reject editor before patching its current bound card', async () => {

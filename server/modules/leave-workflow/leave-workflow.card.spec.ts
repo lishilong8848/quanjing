@@ -12,6 +12,7 @@ import { originalPostSignature } from './leave-two-level-substitution';
 import { LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE } from './leave-workflow.types';
 import type { LeaveShiftAssignmentSelection } from './leave-workflow.types';
 import { parseLeaveLongConnectionCardAction } from './leave-workflow.callback';
+import { calculateLeaveRequestImpact, createLeaveRequestShiftGroups } from '../../../shared/leave-request-impact';
 import { createHash } from 'node:crypto';
 
 describe('leave workflow cards', () => {
@@ -68,8 +69,160 @@ describe('leave workflow cards', () => {
     expect(serialized).toContain('**申请概览**');
     expect(serialized).toContain('类型');
     expect(serialized).toContain('原因');
+    expect(serialized).toContain('审批天数 1 天');
+    expect(serialized).not.toContain('请假天数');
     expect(serialized).not.toContain('休假类型');
     expect(serialized).not.toContain('请假原因');
+  });
+
+  it.each([
+    { leaveHours: 4, approvalDayCount: 1, startAt: '2026-11-30T14:00:00+08:00', endAt: '2026-11-30T18:00:00+08:00', shown: '0.5' },
+    { leaveHours: 8, approvalDayCount: 1, startAt: '2026-11-30T09:00:00+08:00', endAt: '2026-11-30T18:00:00+08:00', shown: '1' },
+    { leaveHours: 20, approvalDayCount: 3, startAt: '2026-11-30T09:00:00+08:00', endAt: '2026-12-02T12:00:00+08:00', shown: '2.5' },
+    { leaveHours: 15, approvalDayCount: 2, startAt: '2026-11-30T18:00:00+08:00', endAt: '2026-12-01T09:00:00+08:00', shown: '1.875' },
+  ])('shows $leaveHours leave hours as $shown days in both summaries, regardless of routing dates', ({ shown, ...input }) => {
+    const request = { ...context, ...input, stageKey: 'manager' as const, position: '综合管理' };
+    const compact = JSON.stringify(buildLeaveApprovalCard(request));
+    const withSubstitution = JSON.stringify(buildLeaveApprovalCard({ ...request, substituteName: '替班测试人员' }));
+    expect(compact).toContain(`请假天数 ${shown} 天`);
+    expect(compact).toContain('待经理审批');
+    expect(withSubstitution).toContain(`**${shown} 天**\\n<font color=\\"grey\\">请假天数</font>`);
+    expect(compact).not.toContain('审批天数');
+    expect(withSubstitution).not.toContain('审批天数');
+    expect(request.approvalDayCount).toBe(input.approvalDayCount);
+  });
+
+  it('retains the original routing-day display for legacy snapshots without recorded leave hours', () => {
+    const historical = { ...context, leaveHours: 0, approvalDayCount: 3 };
+    expect(JSON.stringify(buildLeaveApprovalCard(historical))).toContain('审批天数 3 天');
+    expect(JSON.stringify(buildLeaveApprovalCard({ ...historical, substituteName: '替班测试人员' })))
+      .toContain('**3 天**\\n<font color=\\"grey\\">审批天数</font>');
+  });
+
+  it.each([
+    { building: 'D楼', date: '2026-12-03', nextDate: '2026-12-04', startHour: 18, endHour: '09', hours: 15 },
+    { building: '110站', date: '2026-12-31', nextDate: '2027-01-01', startHour: 20, endHour: '08', hours: 12 },
+  ])('shows a fully covered $building night shift as one shift in all card summaries', ({
+    building, date, nextDate, startHour, endHour, hours,
+  }) => {
+    const affected = {
+      recordId: 'schedule_night',
+      date,
+      building,
+      team: 'C班',
+      shift: '夜',
+      scheduledHours: hours,
+      leaveHours: hours,
+      countedHours: hours,
+    };
+    const request = {
+      ...context,
+      building,
+      leaveType: '调休',
+      startAt: `${date}T${startHour}:00:00+08:00`,
+      endAt: `${nextDate}T${endHour}:00:00+08:00`,
+      leaveHours: hours,
+      approvalDayCount: 2,
+      shiftGroups: createLeaveRequestShiftGroups([affected]),
+    };
+
+    expect(JSON.stringify(buildLeaveApprovalCard(request)))
+      .toContain(`申请工时 ${hours} 小时 · 请假班次 1 个夜班`);
+    expect(JSON.stringify(buildLeaveSubstitutePageCard(request, {
+      step: 'summary', shiftIndex: 0, candidatePage: 0, draft: [],
+    }))).toContain(`申请工时 ${hours} 小时 · 请假班次 1 个夜班`);
+    const terminal = JSON.stringify(buildLeaveTerminalCard({
+      ...request, outcome: 'approved', actorName: '测试审批人', message: '审批通过',
+    }));
+    expect(terminal).toContain('**1 个夜班**\\n<font color=\\"grey\\">请假班次</font>');
+    expect(terminal).toContain(`**${hours} 小时**\\n<font color=\\"grey\\">申请工时</font>`);
+    expect(terminal).not.toContain('请假天数');
+
+    const partial = {
+      ...request,
+      startAt: `${date}T${startHour + 4}:00:00+08:00`,
+      leaveHours: hours - 4,
+      shiftGroups: createLeaveRequestShiftGroups([{ ...affected, leaveHours: hours - 4 }]),
+    };
+    expect(JSON.stringify(buildLeaveApprovalCard(partial)))
+      .toContain(`请假班次 夜班 ${hours - 4} 小时`);
+    expect(JSON.stringify(buildLeaveApprovalCard({ ...request, leaveType: '差旅' })))
+      .toContain('审批天数 2 天');
+  });
+
+  describe('duration from actual schedules', () => {
+    const schedule = (date: string, shift: string, building = 'D楼') => ({ date, building, shift });
+
+    it.each([
+      {
+        startAt: '2026-11-29T09:00',
+        endAt: '2026-12-02T09:00',
+        schedules: [
+          schedule('2026-11-29', '白'),
+          schedule('2026-11-30', '白'),
+          schedule('2026-12-01', '夜'),
+          schedule('2026-12-01', '夜', 'E楼'),
+        ],
+        hours: 31,
+        expected: '请假班次 2 天 + 1 个夜班',
+      },
+      {
+        startAt: '2026-11-30T18:00',
+        endAt: '2026-12-03T09:00',
+        schedules: [schedule('2026-11-30', '夜'), schedule('2026-12-02', '夜')],
+        hours: 30,
+        expected: '请假班次 2 个夜班',
+      },
+      {
+        startAt: '2026-11-30T14:00',
+        endAt: '2026-12-03T00:00',
+        schedules: [
+          schedule('2026-11-30', '白', '110站'),
+          schedule('2026-11-30', '夜', '110站'),
+          schedule('2026-12-02', '夜', '110站'),
+        ],
+        hours: 22,
+        expected: '请假班次 0.5 天 + 1 个夜班 + 夜班 4 小时',
+      },
+      {
+        startAt: '2026-11-30T08:00',
+        endAt: '2026-11-30T20:00',
+        schedules: [schedule('2026-11-30', '白', '110站')],
+        hours: 12,
+        expected: '请假天数 1 天',
+      },
+      {
+        startAt: '2026-11-30T14:00',
+        endAt: '2026-11-30T18:00',
+        schedules: [schedule('2026-11-30', '长白')],
+        hours: 4,
+        expected: '请假天数 0.5 天',
+      },
+      {
+        startAt: '2026-11-30T08:00',
+        endAt: '2026-11-30T20:00',
+        schedules: [schedule('2026-11-30', '白'), schedule('2026-11-30', '白', '110站')],
+        hours: 12,
+        expected: '请假班次 排班待核对',
+      },
+    ])('renders $expected for $startAt–$endAt', ({ startAt, endAt, schedules, hours, expected }) => {
+      const impact = calculateLeaveRequestImpact(schedules.map(({ date, building, shift }, index) => ({
+        recordId: `rec_schedule_${index}`,
+        scheduleDate: date,
+        building,
+        shift,
+        dutyStaffActual: [context.applicantName],
+      })), { leaveStaffName: context.applicantName, startAt, endAt });
+      expect(impact.rawHours).toBe(hours);
+      const card = buildLeaveApprovalCard({
+        ...context,
+        startAt: `${startAt}:00+08:00`,
+        endAt: `${endAt}:00+08:00`,
+        leaveHours: impact.rawHours,
+        shiftGroups: createLeaveRequestShiftGroups(impact.affectedSchedules),
+      });
+      expect(JSON.stringify(card)).toContain(`申请工时 ${hours} 小时 · ${expected}`);
+    });
   });
 
   it('places the leave screenshot evidence between the summary and approval controls', () => {
@@ -155,6 +308,8 @@ describe('leave workflow cards', () => {
       return {
         ...context, reason, shiftGroups, substituteRequired: true,
         startAt: shiftGroups[0].startAt, endAt: shiftGroups[3].endAt,
+        leaveHours: shiftGroups.reduce((total, group) => total + group.leaveHours, 0),
+        approvalDayCount: shiftGroups.length,
         screenshotImageKeys: ['img_demo_1'],
         candidateSets: counts.map((count, shift) => ({
           shiftKey: shiftGroups[shift].shiftKey,
@@ -191,7 +346,7 @@ describe('leave workflow cards', () => {
       expect(original).not.toContain('rec_1_0');
       expect(original).not.toContain('"action":"approve"');
       expect(original.match(/"tag":"/g)?.length).toBeLessThanOrEqual(8);
-      for (const label of ['流程截图', '申请概览', '申请工时', '审批天数', '驳回', context.reason, dates[0]]) {
+      for (const label of ['流程截图', '申请概览', '申请工时 32 小时', '请假天数 4 天', '驳回', context.reason, dates[0]]) {
         expect(original).toContain(label);
       }
       expect(elements(initial).find((element) => element.tag === 'img')?.img_key).toBe('img_demo_1');

@@ -8,9 +8,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import {
+  composeInventoryLedgerPhotos,
+  describeInventoryEditableLedgerImages,
   describeInventoryLedgerImages,
   findInventoryLedgerImage,
   InventoryInboundPhotoService,
+  inventoryLedgerPhotosMatch,
+  inventoryLedgerPhotoTokens,
   normalizeInventoryInboundPhotoIds,
 } from '../../server/modules/inventory-management/inventory-inbound-photo.service';
 
@@ -77,6 +81,56 @@ describe('InventoryInboundPhotoService', () => {
     const [endpoint, form] = axiosRef.post.mock.calls[0];
     expect(endpoint).toMatch(/\/drive\/v1\/medias\/upload_all$/);
     expect(form.getBuffer().toString('latin1')).toMatch(/name="parent_node"\r\n\r\napp-example/);
+  });
+
+  it('binds staged ledger images and retry receipts to the exact ledger record and operator', async () => {
+    const files = [{ originalname: 'ledger.png', mimetype: 'image/png', buffer: PHOTO }];
+    const { photos } = await service().stageLedgerEdit(PRINCIPAL, 'A楼', 'recLedgerA', MUTATION, files);
+    const ids = [photos[0].id];
+    expect(photos).toEqual([{ id: expect.stringMatching(/^[a-f0-9]{64}$/), name: 'ledger.png', url: '' }]);
+    await expect(service().prepareLedgerEdit(PRINCIPAL, 'A楼', 'recLedgerB', MUTATION, ids, 'test-base'))
+      .rejects.toThrow('不属于这条库存记录');
+    await expect(service().prepareLedgerEdit({ ...PRINCIPAL, accountId: 'owner-b' }, 'A楼', 'recLedgerA', MUTATION, ids, 'test-base'))
+      .rejects.toThrow('不属于这条库存记录');
+    await expect(service().readStaged(PRINCIPAL, 'A楼', MUTATION, ids[0])).rejects.toThrow('物品照片不存在');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(service().prepareLedgerEdit(PRINCIPAL, 'A楼', 'recLedgerA', MUTATION, ids, 'test-base'))
+        .resolves.toEqual([{ file_token: 'base-photo-token' }]);
+    }
+    expect(axiosRef.post).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps or replaces selected ledger images without discarding existing nonimage attachments', () => {
+    const field = [
+      { file_token: 'old-photo-first', name: 'old.png', type: 'image/png' },
+      { file_token: 'old-document', name: 'old.pdf', type: 'application/pdf' },
+      { file_token: 'old-photo-second', name: 'other.jpg', type: 'image/jpeg' },
+    ];
+    const images = describeInventoryEditableLedgerImages('recInventory', field);
+    expect(images.map(image => image.name)).toEqual(['old.png', 'other.jpg']);
+    const uploaded = [{ file_token: 'new-photo' }];
+    expect(composeInventoryLedgerPhotos(field, images.map(image => image.id), uploaded))
+      .toEqual([...inventoryLedgerPhotoTokens(field).map(file_token => ({ file_token })), ...uploaded]);
+    const replaced = composeInventoryLedgerPhotos(field, [images[1].id], uploaded);
+    expect(replaced).toEqual([{ file_token: 'old-document' }, { file_token: 'old-photo-second' }, ...uploaded]);
+    expect(inventoryLedgerPhotosMatch(replaced, replaced)).toBe(true);
+    expect(inventoryLedgerPhotosMatch(field, replaced)).toBe(false);
+    expect(() => composeInventoryLedgerPhotos(field, ['0'.repeat(64)], uploaded)).toThrow('原图片选择已变化');
+    expect(() => composeInventoryLedgerPhotos(field, [], [])).toThrow('至少保留或上传一张');
+    expect(() => composeInventoryLedgerPhotos([...field, { name: 'unknown' }], [images[1].id], uploaded)).toThrow('原附件暂无法核对');
+  });
+
+  it('keeps image references stable after replacing older pictures or reordering attachments', () => {
+    const first = { file_token: 'picture-first', name: 'first.png' };
+    const second = { file_token: 'picture-second', name: 'second.png' };
+    const before = describeInventoryEditableLedgerImages('recInventory', [first, second, second]);
+    const after = describeInventoryEditableLedgerImages('recInventory', [second]);
+    expect(before).toHaveLength(2);
+    expect(after[0].id).toBe(before[1].id);
+    expect(after[0].url).not.toBe(before[1].url);
+    expect(composeInventoryLedgerPhotos([second, first, second], [before[1].id], [])).toEqual([
+      { file_token: second.file_token }, { file_token: second.file_token },
+    ]);
   });
 
   it('uses a scoped Feishu attachment request and never exposes a token in the item response', async () => {

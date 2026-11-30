@@ -23,6 +23,7 @@ import {
 
 export type LeaveNotificationDutyResolver = (kind: 'leave_supervisor' | 'leave_manager' | 'professional_supervisor', target: { building: string[]; specialty?: string }) => LeaveRoutePerson[] | null;
 type LeaveNotificationApplication = Pick<LeaveWorkflowApplicationEntry, 'snapshot' | 'approvalPlan'>;
+export const LEAVE_MANAGER_APPROVAL_MIN_DAYS = 3;
 
 export function leaveWorkflowDutyTarget(application: LeaveNotificationApplication): { building: string[]; specialty?: string } {
   const discipline = application.approvalPlan?.discipline;
@@ -230,7 +231,7 @@ function buildStages(input: {
 
   const supervisorApprovers = input.resolveSupervisor();
   const stages = [stage('supervisor', supervisorApprovers)];
-  if (input.approvalDayCount >= 3) {
+  if (input.approvalDayCount >= LEAVE_MANAGER_APPROVAL_MIN_DAYS) {
     stages.push(stage('manager', input.managerApprovers));
   }
   return stages;

@@ -137,6 +137,7 @@ type StoreV2 = PurchaseWorkflowStore & {
   takeNextCardAction(
     now?: Date | number,
     leaseMs?: number,
+    accepted?: { key: string; eventId: string },
   ): Promise<QueueEntry | null>;
   completeCardAction(
     key: string,
@@ -982,6 +983,22 @@ describe('PurchaseWorkflowStore', () => {
         }
       ).cardActions,
     ).toHaveLength(1);
+  });
+
+  it('leases only the newly accepted approval when an older action is waiting', async () => {
+    const now = new Date('2026-07-17T02:00:00.000Z');
+    const store = createV2Store(ledgerPath);
+    await store.claimCardAction({ eventId: 'older-event', recordId: 'rec-older', action: 'approve', actorOpenId: 'manager-one' }, now);
+    const accepted = await store.claimCardAction({ eventId: 'new-event', recordId: 'rec-new', action: 'approve', actorOpenId: 'manager-one' }, now);
+    await expect(store.takeNextCardAction(now, undefined, { ...accepted.entry, eventId: 'wrong-event' })).resolves.toBeNull();
+
+    const [first, second] = await Promise.all([
+      store.takeNextCardAction(now, undefined, accepted.entry),
+      store.takeNextCardAction(now, undefined, accepted.entry),
+    ]);
+    expect(first).toMatchObject({ key: accepted.entry.key, status: 'processing', attempts: 1, claimToken: expect.any(String) });
+    expect(second).toBeNull();
+    await expect(store.takeNextCardAction(now)).resolves.toMatchObject({ key: 'approval:rec-older', attempts: 1 });
   });
 
   it('recovers a persisted action after restart without stealing a live lease', async () => {

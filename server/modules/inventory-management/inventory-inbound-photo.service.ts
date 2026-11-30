@@ -48,7 +48,7 @@ const STAGED_PHOTO_RETENTION_MS = 72 * 60 * 60_000;
 const STAGED_PHOTO_SWEEP_INTERVAL_MS = 10 * 60_000;
 const STAGED_PHOTO_DISK_LIMIT = 2 * 1024 * 1024 * 1024;
 
-interface PhotoUpload {
+export interface InventoryPhotoUpload {
   buffer: Buffer;
   mimetype: string;
   originalname: string;
@@ -60,11 +60,11 @@ export interface PhotoFile {
   name: string;
 }
 
-interface BitablePhoto {
+export interface InventoryBitablePhoto {
   file_token: string;
 }
 
-interface LedgerPhoto extends BitablePhoto {
+interface LedgerPhoto extends InventoryBitablePhoto {
   index: number;
   name: string;
 }
@@ -87,10 +87,24 @@ export function normalizeInventoryInboundPhotoIds(value: unknown): string[] | un
 
 export function describeInventoryLedgerImages(recordId: string, field: unknown): InventoryItemImage[] {
   if (!RECORD_ID.test(recordId)) return [];
-  return ledgerPhotos(field).map((photo) => ({
-    name: photo.name,
-    url: `${ROOT}/items/${encodeURIComponent(recordId)}/images/${imageSelector(photo)}`,
-  }));
+  return ledgerPhotos(field).map(photo => describeLedgerImage(recordId, photo));
+}
+
+export function describeInventoryEditableLedgerImages(
+  recordId: string,
+  field: unknown,
+): Array<InventoryItemImage & { id: string }> {
+  if (!RECORD_ID.test(recordId)) return [];
+  const seen = new Set<string>();
+  return ledgerPhotos(field).flatMap((photo) => {
+    if (seen.has(photo.file_token)) return [];
+    seen.add(photo.file_token);
+    return [{ id: hash(photo.file_token), ...describeLedgerImage(recordId, photo) }];
+  });
+}
+
+function describeLedgerImage(recordId: string, photo: LedgerPhoto): InventoryItemImage {
+  return { name: photo.name, url: `${ROOT}/items/${encodeURIComponent(recordId)}/images/${imageSelector(photo)}` };
 }
 
 export function findInventoryLedgerImage(field: unknown, selector: string): string {
@@ -104,11 +118,52 @@ export function inventoryPhotoFieldIsEmpty(field: unknown): boolean {
   return field == null || (Array.isArray(field) && field.length === 0);
 }
 
-export function assertInventoryPhotoReceipt(field: unknown, expected: readonly BitablePhoto[]): void {
+export function assertInventoryPhotoReceipt(field: unknown, expected: readonly InventoryBitablePhoto[]): void {
   if (!expected.length) return;
   const recorded = new Set(ledgerPhotos(field).map((photo) => photo.file_token));
   if (expected.some((photo) => !recorded.has(photo.file_token))) {
     throw new ServiceUnavailableException('入库照片写入结果待核对，将使用原请求继续核对');
+  }
+}
+
+export function inventoryLedgerPhotoTokens(field: unknown): string[] {
+  if (field == null) return [];
+  if (!Array.isArray(field) || field.some(item => !item || typeof item !== 'object' ||
+    typeof item.file_token !== 'string' || !MEDIA_TOKEN.test(item.file_token))) {
+    throw new ServiceUnavailableException('库存台账原附件暂无法核对，请重新读取记录后再保存');
+  }
+  return field.map(item => item.file_token);
+}
+
+export function composeInventoryLedgerPhotos(
+  field: unknown,
+  keepImageIds: readonly string[],
+  uploaded: readonly InventoryBitablePhoto[],
+): InventoryBitablePhoto[] {
+  const tokens = inventoryLedgerPhotoTokens(field);
+  const images = new Map(ledgerPhotos(field).map((photo) => [photo.index, hash(photo.file_token)]));
+  const imageIds = new Set(images.values());
+  const kept = new Set(keepImageIds);
+  if (kept.size !== keepImageIds.length || keepImageIds.some(id => !imageIds.has(id))) {
+    throw new BadRequestException('原图片选择已变化，请重新读取这条库存记录');
+  }
+  if (!kept.size && !uploaded.length) throw new BadRequestException('请至少保留或上传一张物品图片');
+  const result = tokens.filter((_token, index) => {
+    const id = images.get(index);
+    return id === undefined || kept.has(id);
+  });
+  for (const photo of uploaded) {
+    if (!result.includes(photo.file_token)) result.push(photo.file_token);
+  }
+  return result.map(file_token => ({ file_token }));
+}
+
+export function inventoryLedgerPhotosMatch(field: unknown, expected: readonly InventoryBitablePhoto[]): boolean {
+  try {
+    const tokens = inventoryLedgerPhotoTokens(field);
+    return tokens.length === expected.length && tokens.every((token, index) => token === expected[index].file_token);
+  } catch {
+    return false;
   }
 }
 
@@ -145,9 +200,59 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
     principal: AccessPrincipal,
     building: unknown,
     clientMutationId: unknown,
-    files: readonly PhotoUpload[],
+    files: readonly InventoryPhotoUpload[],
   ): Promise<InventoryInboundPhotoUploadResponse> {
     const key = this.scope(principal, building, clientMutationId);
+    const photos = await this.stageFiles(key, files);
+    return {
+      photos: photos.map(({ id, name }) => ({
+        id,
+        name,
+        url: `${ROOT}/inbound-photos/${encodeURIComponent(String(building))}/${clientMutationId}/${id}`,
+      })),
+    };
+  }
+
+  async stageLedgerEdit(
+    principal: AccessPrincipal,
+    building: unknown,
+    recordId: string,
+    mutation: unknown,
+    files: readonly InventoryPhotoUpload[],
+  ): Promise<InventoryInboundPhotoUploadResponse> {
+    const key = this.ledgerEditScope(principal, building, recordId, mutation);
+    const photos = await this.stageFiles(key, files);
+    return { photos: photos.map(photo => ({ ...photo, url: '' })) };
+  }
+
+  async prepareLedgerEdit(
+    principal: AccessPrincipal,
+    building: string,
+    recordId: string,
+    mutation: string,
+    ids: readonly string[],
+    appToken: string,
+  ): Promise<InventoryBitablePhoto[]> {
+    const key = this.ledgerEditScope(principal, building, recordId, mutation);
+    const validated = normalizeInventoryInboundPhotoIds(ids) ?? [];
+    const photos: InventoryBitablePhoto[] = [];
+    for (let start = 0; start < validated.length; start += 2) {
+      try {
+        const batch = await Promise.all(validated.slice(start, start + 2).map(async id => ({
+          file_token: await this.getOrUploadMedia(key, id, appToken),
+        })));
+        photos.push(...batch);
+      } catch (error) {
+        if (error instanceof NotFoundException) {
+          throw new BadRequestException('物品照片已失效或不属于这条库存记录，请重新选择照片');
+        }
+        throw error;
+      }
+    }
+    return photos;
+  }
+
+  private async stageFiles(key: string, files: readonly InventoryPhotoUpload[]): Promise<Array<{ id: string; name: string }>> {
     if (!Array.isArray(files) || !files.length || files.length > INVENTORY_INBOUND_PHOTO_MAX_COUNT) {
       throw new BadRequestException('请选择 1 至 5 张物品照片');
     }
@@ -181,13 +286,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
       const now = new Date();
       await utimes(key, now, now);
     });
-    return {
-      photos: valid.map(({ id, name }) => ({
-        id,
-        name,
-        url: `${ROOT}/inbound-photos/${encodeURIComponent(String(building))}/${clientMutationId}/${id}`,
-      })),
-    };
+    return valid.map(({ id, name }) => ({ id, name }));
   }
 
   async readStaged(
@@ -233,7 +332,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
     inboundTableId: string,
     inventoryTableId: string,
     assertOwnership?: () => Promise<void>,
-  ): Promise<BitablePhoto[]> {
+  ): Promise<InventoryBitablePhoto[]> {
     const key = this.scope(principal, building, mutation);
     const schema = await Promise.all([
       this.gateway.getFieldSchemas(appToken, inboundTableId, '入库填写'),
@@ -243,7 +342,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
       field.fieldName === INVENTORY_PHOTO_FIELD && field.type === 17 && field.writable))) {
       throw new ServiceUnavailableException('入库填写或库存台账的物品图片字段尚未可用');
     }
-    const photos: BitablePhoto[] = [];
+    const photos: InventoryBitablePhoto[] = [];
     for (const id of ids) {
       await assertOwnership?.();
       const file_token = await this.getOrUploadMedia(key, id, appToken);
@@ -304,7 +403,7 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
     }
   }
 
-  async renderStocktakePhoto(file: Pick<PhotoUpload, 'buffer' | 'mimetype'>, stamp: StocktakePhotoStamp): Promise<{ original: Buffer; thumbnail: Buffer }> {
+  async renderStocktakePhoto(file: Pick<InventoryPhotoUpload, 'buffer' | 'mimetype'>, stamp: StocktakePhotoStamp): Promise<{ original: Buffer; thumbnail: Buffer }> {
     const type = imageType(file.buffer);
     if (!type || !['image/jpeg', 'image/png', 'image/webp'].includes(type) || file.buffer.length > STOCKTAKE_PHOTO_MAX_BYTES ||
         (file.mimetype !== type && file.mimetype !== 'application/octet-stream')) {
@@ -475,6 +574,18 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
       principal.role, principal.authorizationVersion, principal.impersonation?.actorAccountId,
       building, mutation,
     ])));
+  }
+
+  private ledgerEditScope(principal: AccessPrincipal, building: unknown, recordId: string, mutation: unknown): string {
+    if (typeof building !== 'string' || !WAREHOUSE_BUILDINGS.includes(building as WarehouseBuilding) ||
+        !RECORD_ID.test(recordId) || typeof mutation !== 'string' || !MUTATION_ID.test(mutation)) {
+      throw new BadRequestException('台账照片的楼栋、记录或请求标识无效');
+    }
+    // The edit service verifies the actual record and its permissions before accessing this namespace.
+    if (!(principal.accountId || principal.displayName || principal.role === 'admin')) {
+      throw new ForbiddenException('无权使用该条库存台账的物品照片');
+    }
+    return this.photoDirectory(principal, building, `ledger-edit/${recordId}/${mutation}`);
   }
 
   private runStaging<T>(work: () => Promise<T>): Promise<T> {

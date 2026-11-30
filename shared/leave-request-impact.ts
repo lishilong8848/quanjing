@@ -656,7 +656,7 @@ function intersectScheduleWindows(
   return mergeHourIntervals(intersections);
 }
 
-function getScheduledHours(kind: LeaveScheduleKind): number {
+export function getScheduledHours(kind: LeaveScheduleKind): number {
   return SCHEDULE_WINDOWS[kind].reduce(
     (total, window) => total + window.endHour - window.startHour,
     0,

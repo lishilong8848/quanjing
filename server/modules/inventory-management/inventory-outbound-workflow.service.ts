@@ -2,7 +2,13 @@ import { cancelHotfixInitialization, runHotfixInitialization } from '../../commo
 import { businessAuthorizationSnapshot, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { canAccessBuilding } from '../../../shared/building-access';
 import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
-import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula } from '../../../shared/inventory-borrow-schema';
+import {
+  BORROW_FIELDS,
+  INVENTORY_ADJUSTMENT_FIELDS,
+  inventoryStockFormulaVariant,
+  NATIVE_OUTBOUND_STOCK_FIELDS,
+  nativeOutboundStockFormula,
+} from '../../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { HttpService } from '@nestjs/axios';
 import {
@@ -1787,7 +1793,8 @@ export class InventoryOutboundWorkflowService
       outboundProgramStatus: status.fieldId,
     });
     const actual = requireSchemaField(stock, '剩余库存', 20).formulaExpression;
-    if (!actual || normalizeStockFormula(actual) !== normalizeStockFormula(expected)) {
+    const adjustment = stock.find(field => field.fieldName === INVENTORY_ADJUSTMENT_FIELDS.delta && field.type === 2);
+    if (!inventoryStockFormulaVariant(actual, expected, config.inventoryTableId, adjustment?.fieldId)) {
       throw new BadRequestException('库存台账未启用按库存记录ID扣减的出库公式，暂不能提交');
     }
   }
@@ -1953,10 +1960,6 @@ function buildNativeOutboundMaterial(
     }
   }
   return material;
-}
-
-function normalizeStockFormula(value: string): string {
-  return value.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, (token) => token.startsWith('"') ? token : '');
 }
 
 function assertProfessionalInventory(principal: AccessPrincipal | undefined, record: BitableRecordItem, building: WarehouseBuilding) {

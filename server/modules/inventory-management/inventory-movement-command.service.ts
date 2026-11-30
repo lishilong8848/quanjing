@@ -62,6 +62,7 @@ import {
 import { InventoryManagementService } from './inventory-management.service';
 import { InventoryBorrowService } from './inventory-borrow.service';
 import { InventoryStorageLocationService } from './inventory-storage-location.service';
+import { inventoryLedgerResource, inventoryStockResource, InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
 import type { CompletedPurchaseInboundRollback } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryOutboundWorkflowService } from './inventory-outbound-workflow.service';
 import {
@@ -229,6 +230,7 @@ export class InventoryMovementCommandService {
     @Optional() private readonly photoService?: InventoryInboundPhotoService,
     @Optional() private readonly borrowService?: InventoryBorrowService,
     @Optional() private readonly storageLocationService?: InventoryStorageLocationService,
+    @Optional() private readonly stockOperations?: InventoryMovementOperationCoordinator,
   ) {}
 
   async getOptions(
@@ -925,15 +927,15 @@ export class InventoryMovementCommandService {
       入库请求指纹: fingerprint,
       ...(photos.length ? { [INVENTORY_PHOTO_FIELD]: photos } : {}),
     };
-    await assertWriteOwnership(assertOwnership);
-    const recordId = await withInventoryStage('写入入库记录', () =>
-      this.gateway.createRecord(
-        config.appToken,
-        config.inboundTableId,
-        fields,
-        TABLES.inbound.name,
-      ),
-    );
+    const write = async () => {
+      await assertWriteOwnership(assertOwnership);
+      return withInventoryStage('写入入库记录', () =>
+        this.gateway.createRecord(config.appToken, config.inboundTableId, fields, TABLES.inbound.name),
+      );
+    };
+    const recordId = this.stockOperations
+      ? await this.stockOperations.run([inventoryStockResource(request.building, sku)], write)
+      : await write();
     onPersistedStage?.();
     const created = await withInventoryStage('回读入库记录', () =>
       this.gateway.getRecord(
@@ -982,8 +984,8 @@ export class InventoryMovementCommandService {
     assertOwnership?: InventoryWriteOwnershipGuard,
   ): Promise<void> {
     if (!photos.length) return;
-    const key = JSON.stringify([config.appToken, config.inventoryTableId, inventory.recordId]);
-    await withInventoryStage('回填库存台账物品图片', () => this.runSerialInMap(this.serialByLedgerPhoto, key, async () => {
+    const key = inventoryLedgerResource(config.inventoryTableId, inventory.recordId);
+    const backfill = async () => {
       const readLedger = () => this.gateway.getRecord(
         config.appToken, config.inventoryTableId, inventory.recordId, TABLES.inventory.name,
       );
@@ -1003,7 +1005,10 @@ export class InventoryMovementCommandService {
       this.managementService?.invalidateCache();
       const updated = await readLedger();
       assertInventoryPhotoReceipt(updated.fields?.[INVENTORY_PHOTO_FIELD], photos);
-    }));
+    };
+    await withInventoryStage('回填库存台账物品图片', () => this.stockOperations
+      ? this.stockOperations.run([key], backfill)
+      : this.runSerialInMap(this.serialByLedgerPhoto, key, backfill));
   }
 
   private async loadStrictMarkerSnapshot(

@@ -16,6 +16,11 @@ export const NATIVE_OUTBOUND_STOCK_FIELDS = {
   confirmedStatus: '已出库',
 } as const;
 
+export const INVENTORY_ADJUSTMENT_FIELDS = {
+  delta: '程序库存调整量',
+  audit: '程序库存调整记录',
+} as const;
+
 interface StockFormulaIds {
   ledgerTable: string;
   inboundTotal: string;
@@ -69,4 +74,36 @@ export function nativeOutboundStockFormula(ids: NativeOutboundStockFormulaIds) {
     `&&CurrentValue.${column(ids.outboundProgramStatus)}="${NATIVE_OUTBOUND_STOCK_FIELDS.confirmedStatus}"` +
     `&&ISBLANK(CurrentValue.${column(ids.outboundLegacyLink)}))`;
   return `${borrowStockFormula(ids)}-IF(ISBLANK(${key}),0,${nativeOutbounds}.${column(ids.outboundQuantity)}.LISTCOMBINE().SUM())`;
+}
+
+function adjustmentTerm(ledgerTable: string, deltaFieldId: string): string {
+  const delta = `${table(ledgerTable)}.${field(deltaFieldId)}`;
+  return `+IF(ISBLANK(${delta}),0,${delta})`;
+}
+
+export function withInventoryAdjustmentFormula(formula: string, ledgerTable: string, deltaFieldId: string): string {
+  return `(${formula})${adjustmentTerm(ledgerTable, deltaFieldId)}`;
+}
+
+const normalizeStockFormula = (value: string) => value.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, token => token.startsWith('"') ? token : '');
+
+export function inventoryAdjustmentFormulaEnabled(formula: string, ledgerTable: string, deltaFieldId: string): boolean {
+  if (!/^tbl[A-Za-z0-9]+$/.test(ledgerTable) || !/^fld[A-Za-z0-9]+$/.test(deltaFieldId)) return false;
+  const normalized = normalizeStockFormula(formula);
+  const suffix = `)${adjustmentTerm(ledgerTable, deltaFieldId)}`;
+  return normalized.startsWith('(bitable::$table[') && normalized.endsWith(suffix) &&
+    !normalized.slice(0, -suffix.length).includes(`${table(ledgerTable)}.${field(deltaFieldId)}`);
+}
+
+export function inventoryStockFormulaVariant(
+  actual: string | undefined,
+  expected: string,
+  ledgerTable: string,
+  deltaFieldId?: string,
+): 'original' | 'adjusted' | null {
+  if (!actual) return null;
+  const normalized = normalizeStockFormula(actual);
+  if (normalized === normalizeStockFormula(expected)) return 'original';
+  return deltaFieldId && inventoryAdjustmentFormulaEnabled(actual, ledgerTable, deltaFieldId) &&
+    normalized === normalizeStockFormula(withInventoryAdjustmentFormula(expected, ledgerTable, deltaFieldId)) ? 'adjusted' : null;
 }

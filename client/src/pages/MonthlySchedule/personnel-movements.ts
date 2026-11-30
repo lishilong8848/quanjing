@@ -1,7 +1,6 @@
 import type {
+  MonthlySchedule,
   MonthlyScheduleLeaveAssignment,
-  TodayLeaveStaffByBuilding,
-  TravelStaffDetail,
 } from '@shared/api.interface';
 import { normalizeDutyStaffDisplayName } from '@shared/duty-staff-name';
 
@@ -26,6 +25,7 @@ interface ScheduleWithPersonnelMovement {
   leaveStaff: string[];
   substituteStaff: string[];
   leaveAssignments?: MonthlyScheduleLeaveAssignment[];
+  travelStaff?: string[];
 }
 
 export interface PersonnelMovementLeaveSubstitutionGroup {
@@ -35,6 +35,10 @@ export interface PersonnelMovementLeaveSubstitutionGroup {
   substituteStaff: string[];
   assignments?: MonthlyScheduleLeaveAssignment[];
 }
+
+const SHIFT_LABELS: Record<PersonnelMovementLeaveSubstitutionGroup['shift'], string> = {
+  white: '白', night: '夜', long_white: '长白',
+};
 
 export function applyDutyStaffActualUpdates<T extends ScheduleWithDutyStaffActual>(
   schedules: T[],
@@ -77,18 +81,12 @@ export interface PersonnelMovementBuilding {
   buildingName: string;
   leaveStaff: string[];
   substituteStaff: string[];
-  temporarySubstituteStaff: string[];
-  temporarySubstitutes: {
-    shift: string;
-    shiftLabel: string;
-    staff: string[];
-  }[];
   travelStaff: string[];
 }
 
 interface BuildPersonnelMovementOverviewOptions {
-  leaveData: TodayLeaveStaffByBuilding[];
-  travelDetails: TravelStaffDetail[];
+  schedules: ScheduleWithPersonnelMovement[];
+  date: string;
   buildingOrder: string[];
   buildingNameMap: Record<string, string>;
 }
@@ -98,13 +96,18 @@ interface MutablePersonnelMovementBuilding {
   buildingName: string;
   leaveStaff: Set<string>;
   substituteStaff: Set<string>;
-  temporarySubstituteStaff: Set<string>;
-  temporarySubstitutesByShift: Map<string, {
-    shift: string;
-    shiftLabel: string;
-    staff: Set<string>;
-  }>;
   travelStaff: Set<string>;
+}
+
+export function readSchedulePersonnelMovements(
+  schedules: MonthlySchedule[],
+  date: string,
+): ScheduleWithPersonnelMovement[] {
+  return schedules.flatMap(({ scheduleDate, building, buildingText, shift, shiftText, team, teamText, personnelMovement }) => {
+    if (scheduleDate !== date || !personnelMovement) return [];
+    const { leaveStaff, substituteStaff, travelStaff } = personnelMovement;
+    return [{ scheduleDate, building, buildingText, shift, shiftText, team, teamText, leaveStaff, substituteStaff, travelStaff }];
+  });
 }
 
 function normalizeBuildingKey(value: string): string {
@@ -147,14 +150,6 @@ export function buildLeaveSubstitutionGroupsByBuilding(
   schedules: ScheduleWithPersonnelMovement[],
   date: string,
 ): Map<string, PersonnelMovementLeaveSubstitutionGroup[]> {
-  const shiftLabels: Record<
-    PersonnelMovementLeaveSubstitutionGroup['shift'],
-    string
-  > = {
-    white: '白',
-    night: '夜',
-    long_white: '长白',
-  };
   const shiftOrder: PersonnelMovementLeaveSubstitutionGroup['shift'][] = [
     'white',
     'night',
@@ -223,7 +218,7 @@ export function buildLeaveSubstitutionGroupsByBuilding(
           const assignments = [...group.assignments.values()];
           return {
             shift,
-            shiftLabel: shiftLabels[shift],
+            shiftLabel: SHIFT_LABELS[shift],
             leaveStaff: [...group.leaveStaff],
             substituteStaff: [...group.substituteStaff],
             ...(assignments.length > 0 ? { assignments } : {}),
@@ -251,8 +246,6 @@ function getOrCreateBuilding(
     buildingName: buildingNameMap[stableKey] || buildingName || stableKey,
     leaveStaff: new Set<string>(),
     substituteStaff: new Set<string>(),
-    temporarySubstituteStaff: new Set<string>(),
-    temporarySubstitutesByShift: new Map(),
     travelStaff: new Set<string>(),
   };
   buildings.set(stableKey, created);
@@ -260,57 +253,23 @@ function getOrCreateBuilding(
 }
 
 function addNames(target: Set<string>, names: string[]): void {
-  names
-    .map(normalizeDutyStaffDisplayName)
-    .filter(Boolean)
-    .forEach((name) => target.add(name));
-}
-
-function addTemporarySubstitutes(
-  building: MutablePersonnelMovementBuilding,
-  groups: NonNullable<TodayLeaveStaffByBuilding['temporarySubstitutes']>,
-): void {
-  groups.forEach((group) => {
-    const shiftKey = group.shift || group.shiftLabel || 'temporary';
-    const existing = building.temporarySubstitutesByShift.get(shiftKey);
-    const target = existing || {
-      shift: group.shift,
-      shiftLabel: group.shiftLabel,
-      staff: new Set<string>(),
-    };
-    addNames(target.staff, group.staff);
-    if (!existing) {
-      building.temporarySubstitutesByShift.set(shiftKey, target);
-    }
-  });
+  splitPersonnelMovementNames(names).forEach((name) => target.add(name));
 }
 
 export function buildPersonnelMovementOverview({
-  leaveData,
-  travelDetails,
+  schedules,
+  date,
   buildingOrder,
   buildingNameMap,
 }: BuildPersonnelMovementOverviewOptions): PersonnelMovementBuilding[] {
   const buildings = new Map<string, MutablePersonnelMovementBuilding>();
 
-  leaveData.forEach((item) => {
-    const building = getOrCreateBuilding(buildings, item.building, item.buildingName, buildingNameMap);
-    addNames(building.leaveStaff, item.leaveStaff);
-    addNames(building.substituteStaff, item.substituteStaff);
-    addNames(building.temporarySubstituteStaff, item.temporarySubstituteStaff || []);
-    addTemporarySubstitutes(building, item.temporarySubstitutes || []);
-  });
-
-  travelDetails.forEach((detail) => {
-    detail.records.forEach((record) => {
-      const building = getOrCreateBuilding(
-        buildings,
-        record.building,
-        record.buildingText,
-        buildingNameMap,
-      );
-      addNames(building.travelStaff, record.travelStaff);
-    });
+  schedules.forEach((schedule) => {
+    if (schedule.scheduleDate !== date || (!schedule.building && !schedule.buildingText)) return;
+    const building = getOrCreateBuilding(buildings, schedule.building, schedule.buildingText, buildingNameMap);
+    addNames(building.leaveStaff, schedule.leaveStaff);
+    addNames(building.substituteStaff, schedule.substituteStaff);
+    addNames(building.travelStaff, schedule.travelStaff || []);
   });
 
   const orderRank = new Map(buildingOrder.map((building, index) => [building, index]));
@@ -319,7 +278,6 @@ export function buildPersonnelMovementOverview({
     .filter((item) => (
       item.leaveStaff.size > 0 ||
       item.substituteStaff.size > 0 ||
-      item.temporarySubstituteStaff.size > 0 ||
       item.travelStaff.size > 0
     ))
     .sort((a, b) => (
@@ -331,12 +289,6 @@ export function buildPersonnelMovementOverview({
       buildingName: item.buildingName,
       leaveStaff: [...item.leaveStaff],
       substituteStaff: [...item.substituteStaff],
-      temporarySubstituteStaff: [...item.temporarySubstituteStaff],
-      temporarySubstitutes: [...item.temporarySubstitutesByShift.values()].map((group) => ({
-        shift: group.shift,
-        shiftLabel: group.shiftLabel,
-        staff: [...group.staff],
-      })),
       travelStaff: [...item.travelStaff],
     }));
 }

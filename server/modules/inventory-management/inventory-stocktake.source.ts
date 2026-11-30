@@ -79,7 +79,7 @@ export class InventoryStocktakeSource {
     return this.readSnapshot(building, month);
   }
 
-  private async readSnapshot(building?: WarehouseBuilding, month?: string, inventoryIds?: string[]) {
+  private async readSnapshot(building?: WarehouseBuilding, month?: string, inventoryIds?: string[], allowMissing = false) {
     let timer: NodeJS.Timeout | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -89,7 +89,7 @@ export class InventoryStocktakeSource {
     try {
       // A shared Feishu page read may still serve other consumers after this job times out.
       return await Promise.race([
-        this.readSnapshotSources(building, month, inventoryIds),
+        this.readSnapshotSources(building, month, inventoryIds, allowMissing),
         deadline,
       ]);
     } finally {
@@ -101,6 +101,7 @@ export class InventoryStocktakeSource {
     building?: WarehouseBuilding,
     month?: string,
     inventoryIds?: string[],
+    allowMissing = false,
   ) {
     const config = await this.config();
     const sources = [
@@ -116,7 +117,7 @@ export class InventoryStocktakeSource {
         if (!tableId)
           throw new BadRequestException(`${name}未配置，无法生成盘点清单`);
         if (key === 'inventory' && inventoryIds)
-          return [key, await this.gateway.getRecords(config.appToken, tableId, inventoryIds, name)] as const;
+          return [key, await this.gateway.getRecords(config.appToken, tableId, inventoryIds, name, { allowMissing })] as const;
         return [
           key,
           await fetchBitableRecords(this.http, {
@@ -255,28 +256,34 @@ export class InventoryStocktakeSource {
   async currentMany(
     previous: InventoryManagementItem[],
     principal?: AccessPrincipal,
+    options?: { allowMissing?: boolean },
   ): Promise<InventoryManagementItem[]> {
+    const ids = previous.map(item => item.recordId);
+    const allowMissing = options?.allowMissing === true;
     if (isProfessionalBusinessPrincipal(principal)) {
-      const snapshot = await this.readSnapshot(undefined, undefined, previous.map(item => item.recordId));
-      return previous.map(item => {
-        const current = snapshot.items.find(candidate => candidate.recordId === item.recordId);
+      const snapshot = await this.readSnapshot(undefined, undefined, ids, allowMissing);
+      const byId = new Map(snapshot.items.map(item => [item.recordId, item]));
+      return previous.flatMap(item => {
+        const current = byId.get(item.recordId);
+        if (!current && allowMissing) return [];
         assertProfessionalRecordScope(principal, current?.specialty, current?.building);
         if (!current || current.sku !== item.sku || current.building !== item.building) throw new BadRequestException('库存条目已变化，请核对台账');
-        return current;
+        return [current];
       });
     }
     const { appToken } = await this.config();
     const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
     if (!tableId) throw new BadRequestException('库存台账未配置');
-    const records = await this.gateway.getRecords(appToken, tableId, previous.map(item => item.recordId), '库存台账');
+    const records = await this.gateway.getRecords(appToken, tableId, ids, '库存台账', options);
     const byId = new Map(records.map((r) => [r.record_id || r.id, r]));
-    return previous.map((item) => {
+    return previous.flatMap((item) => {
       const record = byId.get(item.recordId);
+      if (!record && allowMissing) return [];
       if (!record)
         throw new BadRequestException(
           `${item.name}库存条目已不存在，请核对台账`,
         );
-      return this.currentRecord(item, record);
+      return [this.currentRecord(item, record)];
     });
   }
   private currentRecord(

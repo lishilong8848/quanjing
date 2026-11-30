@@ -2193,7 +2193,7 @@ describe('PurchaseWorkflowService', () => {
     ]);
   });
 
-  it('processes one approved card action and routes procurement to the configured admin', async () => {
+  it.each(['scheduled', 'accepted'] as const)('routes an approved card action to the configured purchaser (%s)', async trigger => {
     const before = record({
       purchaseMethod: '综合采购',
       unit: '件',
@@ -2259,10 +2259,16 @@ describe('PurchaseWorkflowService', () => {
       store as never,
     );
 
-    await expect(service.runPendingTasks(1)).resolves.toMatchObject({
-      processed: 1,
-      failed: 0,
-    });
+    if (trigger === 'scheduled') {
+      await expect(service.runPendingTasks(1)).resolves.toMatchObject({ processed: 1, failed: 0 });
+    } else {
+      const accepted = { key: action.key, eventId: action.eventId };
+      const now = new Date('2026-07-17T02:00:00.000Z');
+      await service.runAcceptedApprovalCardAction(accepted, now);
+      expect(store.takeNextCardAction).toHaveBeenCalledWith(now, undefined, accepted);
+      expect(store.takeNextNotification).not.toHaveBeenCalled();
+      expect(gateway.listExecutionRecordsAsApp).not.toHaveBeenCalled();
+    }
     expect(gateway.updateExecutionRecordAsApp).toHaveBeenCalledWith(
       'rec_execution_1',
       {

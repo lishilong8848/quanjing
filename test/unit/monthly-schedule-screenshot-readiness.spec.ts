@@ -46,6 +46,12 @@ describe('duty overview screenshot readiness', () => {
     });
   });
 
+  it('keeps the shared schedule ready when the selected day reuses the same month window', () => {
+    const next = resetDutyOverviewScreenshotReadinessForDate(readyState, 'ready', true);
+    expect(next.schedules).toBe('ready');
+    expect(next.sealings).toBe('loading');
+  });
+
   it('opens only after every visible screenshot section is ready', () => {
     expect(isDutyOverviewScreenshotReady(readyState)).toBe(true);
   });

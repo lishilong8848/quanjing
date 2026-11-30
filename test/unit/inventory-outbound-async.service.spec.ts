@@ -33,6 +33,8 @@ import { InventoryOutboundApprovalService } from '../../server/modules/inventory
 import type { InventoryOutboundApprovalSnapshot } from '../../server/modules/inventory-outbound-approval/inventory-outbound-approval.types';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import type { InventoryOutboundMovementCreateRequest } from '../../shared/inventory-management.interface';
+import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula } from '../../shared/inventory-borrow-schema';
+import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../shared/inventory-movement-metadata';
 import {
   fetchBitableRecords,
   resolveBitableAppToken,
@@ -57,12 +59,13 @@ const ENV_KEYS = [
   'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
   'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID',
   'FEISHU_WAREHOUSE_CATALOG_TABLE_ID',
+  'FEISHU_WAREHOUSE_BORROW_TABLE_ID',
 ] as const;
 
 const REQUEST: InventoryOutboundMovementCreateRequest = {
   type: 'outbound',
   clientMutationId: 'outbound-async-1',
-  catalogRecordId: 'catalog-a101',
+  catalogRecordId: 'recInventoryA101',
   sku: 'A101',
   building: 'A楼',
   quantity: 2,
@@ -123,16 +126,17 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     process.env.FEISHU_WAREHOUSE_SOURCE_URL =
       'https://vnet.feishu.cn/base/QmxAbhXNJaA9YKsbfZyclzhGnSd';
     delete process.env.FEISHU_WAREHOUSE_APP_TOKEN;
-    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = 'tbl_inventory';
-    process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = 'tbl_outbound';
-    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = 'tbl_catalog';
+    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = 'tblInventory';
+    process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = 'tblOutbound';
+    process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = 'tblCatalog';
+    process.env.FEISHU_WAREHOUSE_BORROW_TABLE_ID = 'tblBorrow';
     (resolveBitableAppToken as jest.Mock).mockResolvedValue('app-token');
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) =>
         Promise.resolve(
-          options.tableId === 'tbl_catalog'
+          options.tableId === 'tblCatalog'
             ? [catalogRecord()]
-            : options.tableId === 'tbl_inventory'
+            : options.tableId === 'tblInventory'
               ? [inventoryRecord()]
               : [],
         ),
@@ -275,14 +279,14 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       };
       gateway.listRecords.mockImplementation(
         async (options: { tableId: string }) =>
-          options.tableId === 'tbl_outbound'
+          options.tableId === 'tblOutbound'
             ? [
                 {
                   record_id: 'outbound-record-1',
                   fields: { ...persistedFields },
                 },
               ]
-            : options.tableId === 'tbl_catalog'
+            : options.tableId === 'tblCatalog'
               ? [catalogRecord()]
               : [inventoryRecord()],
       );
@@ -326,8 +330,8 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     gateway.listRecords.mockImplementation(
       async (options: { tableId: string; searchFilter?: unknown }) => {
         if (!options.searchFilter) throw new Error('legacy GET unavailable');
-        if (options.tableId === 'tbl_inventory') return [inventoryRecord()];
-        if (options.tableId === 'tbl_catalog') return [catalogRecord()];
+        if (options.tableId === 'tblInventory') return [inventoryRecord()];
+        if (options.tableId === 'tblCatalog') return [catalogRecord()];
         return [];
       },
     );
@@ -357,7 +361,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     const readbackGate = deferred<void>();
     gateway.getRecord.mockImplementation(
       async (_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') return catalogRecord();
+        if (tableId === 'tblInventory') return inventoryRecord();
         await readbackGate.promise;
         return { record_id: 'outbound-record-1', fields: persistedFields };
       },
@@ -372,7 +376,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       );
       await waitFor(() =>
         gateway.getRecord.mock.calls.some(
-          ([, tableId]: [string, string]) => tableId === 'tbl_outbound',
+          ([, tableId]: [string, string]) => tableId === 'tblOutbound',
         ),
       );
 
@@ -454,10 +458,10 @@ describe('InventoryOutboundWorkflowService async submission', () => {
         'uncertain',
     );
     gateway.listRecords.mockImplementation((options: { tableId: string }) => {
-      if (options.tableId === 'tbl_inventory') {
+      if (options.tableId === 'tblInventory') {
         return Promise.resolve([inventoryRecord()]);
       }
-      if (options.tableId === 'tbl_catalog') {
+      if (options.tableId === 'tblCatalog') {
         return Promise.resolve([catalogRecord()]);
       }
       return Promise.resolve([
@@ -507,7 +511,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
     expect(
       gateway.getRecord.mock.calls.filter(
-        ([, tableId]: [string, string]) => tableId === 'tbl_catalog',
+        ([, tableId]: [string, string]) => tableId === 'tblInventory',
       ),
     ).toHaveLength(1);
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
@@ -535,10 +539,10 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       fields: { ...persistedFields },
     };
     gateway.listRecords.mockImplementation((options: { tableId: string }) => {
-      if (options.tableId === 'tbl_inventory') {
+      if (options.tableId === 'tblInventory') {
         return Promise.resolve([inventoryRecord()]);
       }
-      if (options.tableId === 'tbl_catalog') {
+      if (options.tableId === 'tblCatalog') {
         return Promise.resolve([catalogRecord()]);
       }
       return Promise.resolve([]);
@@ -561,7 +565,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       expect(gateway.createRecord).toHaveBeenCalledTimes(1);
       expect(gateway.searchRecords).toHaveBeenCalledWith({
         appToken: 'app-token',
-        tableId: 'tbl_outbound',
+        tableId: 'tblOutbound',
         tableName: '出库填写',
         filter: {
           conjunction: 'and',
@@ -575,7 +579,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
         },
       });
       expect(gateway.listRecords).not.toHaveBeenCalledWith(
-        expect.objectContaining({ tableId: 'tbl_outbound' }),
+        expect.objectContaining({ tableId: 'tblOutbound' }),
       );
       expect(restarted.approvalService.registerPending).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -612,10 +616,10 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       fields: { ...persistedFields },
     };
     gateway.listRecords.mockImplementation((options: { tableId: string }) => {
-      if (options.tableId === 'tbl_inventory') {
+      if (options.tableId === 'tblInventory') {
         return Promise.resolve([inventoryRecord()]);
       }
-      if (options.tableId === 'tbl_catalog') {
+      if (options.tableId === 'tblCatalog') {
         return Promise.resolve([catalogRecord()]);
       }
       return Promise.resolve([]);
@@ -646,7 +650,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
       expect(gateway.searchRecords).toHaveBeenCalledWith({
         appToken: 'app-token',
-        tableId: 'tbl_outbound',
+        tableId: 'tblOutbound',
         tableName: '出库填写',
         filter: {
           conjunction: 'and',
@@ -660,7 +664,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
         },
       });
       expect(gateway.listRecords).not.toHaveBeenCalledWith(
-        expect.objectContaining({ tableId: 'tbl_outbound' }),
+        expect.objectContaining({ tableId: 'tblOutbound' }),
       );
       expect(recoverSpy).not.toHaveBeenCalled();
       expect(restarted.approvalService.registerPending).not.toHaveBeenCalled();
@@ -669,12 +673,12 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     }
   });
 
-  it('identifies a timed-out catalog read during waiting-route recovery without creating another record', async () => {
+  it('identifies a timed-out ledger read during waiting-route recovery without creating another record', async () => {
     const seeded = createService(gateway, ledgerPath);
     await seeded.service.createPending(REQUEST, ADMIN);
     gateway.getRecord.mockImplementation(
       async (_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') {
+        if (tableId === 'tblInventory') {
           throw Object.assign(new Error('timeout of 30000ms exceeded'), {
             code: 'ECONNABORTED',
           });
@@ -685,29 +689,29 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
     const restarted = createService(
       gateway,
-      join(directory, 'catalog-timeout-restarted-ledger.json'),
+      join(directory, 'inventory-timeout-restarted-ledger.json'),
     );
     await expect(
       restarted.service.recoverUnregisteredOutbound('outbound-record-1'),
-    ).rejects.toThrow(/读取关联物品类别.*timeout of 30000ms exceeded/u);
+    ).rejects.toThrow(/核对关联库存台账.*timeout of 30000ms exceeded/u);
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
     expect(restarted.approvalService.registerPending).not.toHaveBeenCalled();
   });
 
-  it('recovers the same waiting-route record after a transient catalog timeout', async () => {
+  it('recovers the same waiting-route record after a transient ledger timeout', async () => {
     const seeded = createService(gateway, ledgerPath);
     await seeded.service.createPending(REQUEST, ADMIN);
-    let catalogReads = 0;
+    let inventoryReads = 0;
     gateway.getRecord.mockImplementation(
       async (_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') {
-          catalogReads += 1;
-          if (catalogReads === 1) {
+        if (tableId === 'tblInventory') {
+          inventoryReads += 1;
+          if (inventoryReads === 1) {
             throw Object.assign(new Error('timeout of 30000ms exceeded'), {
               code: 'ECONNABORTED',
             });
           }
-          return catalogRecord();
+          return inventoryRecord();
         }
         return { record_id: 'outbound-record-1', fields: persistedFields };
       },
@@ -719,11 +723,11 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     );
     await expect(
       restarted.service.recoverUnregisteredOutbound('outbound-record-1'),
-    ).rejects.toThrow(/读取关联物品类别/u);
+    ).rejects.toThrow(/核对关联库存台账/u);
     await restarted.service.recoverUnregisteredOutbound('outbound-record-1');
 
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
-    expect(catalogReads).toBe(2);
+    expect(inventoryReads).toBe(2);
     expect(restarted.approvalService.registerPending).toHaveBeenCalledTimes(1);
   });
 
@@ -772,17 +776,15 @@ describe('InventoryOutboundWorkflowService async submission', () => {
   });
 
   it('allows a progressing cold-start preflight to outlive the write timeout', async () => {
-    gateway.ensureTextField.mockImplementation(async () => {
+    gateway.getFieldSchemas.mockImplementation(async (_appToken: string, tableId: string) => {
       await sleep(15);
-    });
-    gateway.ensureNumberField.mockImplementation(async () => {
-      await sleep(15);
+      return nativeStockFieldSchemas[tableId];
     });
     gateway.listRecords.mockImplementation(
       async (options: { tableId: string }) => {
         await sleep(15);
-        if (options.tableId === 'tbl_catalog') return [catalogRecord()];
-        if (options.tableId === 'tbl_inventory') return [inventoryRecord()];
+        if (options.tableId === 'tblCatalog') return [catalogRecord()];
+        if (options.tableId === 'tblInventory') return [inventoryRecord()];
         return [];
       },
     );
@@ -810,22 +812,22 @@ describe('InventoryOutboundWorkflowService async submission', () => {
   }, 20_000);
 
   it.each([
-    ['link_record_ids', { link_record_ids: [REQUEST.catalogRecordId] }],
-    ['record_ids', { record_ids: [REQUEST.catalogRecordId] }],
+    ['text segments', [{ type: 'text', text: REQUEST.catalogRecordId }]],
+    ['plain text', REQUEST.catalogRecordId],
   ])(
-    'completes the background task after a real Feishu link readback: %s',
-    async (_label, linkValue) => {
+    'completes the background task after a native Feishu ledger readback: %s',
+    async (_label, ledgerIdValue) => {
       gateway.getRecord.mockImplementation(
         (_appToken: string, tableId: string) => {
-          if (tableId === 'tbl_catalog') {
-            return Promise.resolve(catalogRecord());
+          if (tableId === 'tblInventory') {
+            return Promise.resolve(inventoryRecord());
           }
           if (!persistedFields) throw new Error('record not persisted');
           return Promise.resolve({
             record_id: 'outbound-record-1',
             fields: {
               ...persistedFields,
-              物品类别号: [linkValue],
+              [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: ledgerIdValue,
             },
           });
         },
@@ -1175,9 +1177,10 @@ describe('InventoryOutboundWorkflowService async submission', () => {
   it('abandons a claimed pending task on drain timeout and never writes after preparation resumes', async () => {
     const preparationStarted = deferred<void>();
     const preparationGate = deferred<void>();
-    gateway.ensureTextField.mockImplementationOnce(async () => {
+    gateway.getFieldSchemas.mockImplementationOnce(async (_appToken, tableId) => {
       preparationStarted.resolve();
       await preparationGate.promise;
+      return nativeStockFieldSchemas[tableId];
     });
     const { service, ledger } = createService(gateway, ledgerPath, {
       shutdownDrainTimeoutMs: 40,
@@ -1581,25 +1584,22 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     await seeded.service.createPending(REQUEST, ADMIN);
     const markerFields = structuredClone(persistedFields);
     gateway.createRecord.mockClear();
-    let inventoryReadFailed = false;
     gateway.listRecords.mockImplementation((options: { tableId: string }) => {
-      if (options.tableId === 'tbl_outbound') {
+      if (options.tableId === 'tblOutbound') {
         return Promise.resolve([
           { record_id: 'outbound-record-1', fields: { ...markerFields } },
         ]);
       }
-      if (options.tableId === 'tbl_inventory' && !inventoryReadFailed) {
+      return Promise.resolve([]);
+    });
+    let inventoryReadFailed = false;
+    gateway.getRecord.mockImplementation(async (_appToken: string, tableId: string) => {
+      if (tableId !== 'tblInventory') return { record_id: 'outbound-record-1', fields: { ...markerFields } };
+      if (!inventoryReadFailed) {
         inventoryReadFailed = true;
-        return Promise.reject(
-          Object.assign(new Error('snapshot read timed out'), {
-            code: 'ETIMEDOUT',
-          }),
-        );
+        throw Object.assign(new Error('snapshot read timed out'), { code: 'ETIMEDOUT' });
       }
-      if (options.tableId === 'tbl_inventory') {
-        return Promise.resolve([inventoryRecord()]);
-      }
-      return Promise.resolve([catalogRecord()]);
+      return inventoryRecord();
     });
     const { service, ledger } = createService(gateway, ledgerPath);
 
@@ -1733,6 +1733,9 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     gateway.listRecords.mockResolvedValueOnce([
       { record_id: 'rec-written', fields: { ...writtenFields } },
     ]);
+    gateway.getRecord.mockImplementation(async (_appToken: string, tableId: string, recordId?: string) =>
+      tableId === 'tblInventory' ? inventoryRecord() : { record_id: recordId || '', fields: { ...writtenFields } },
+    );
 
     await expect(
       service.getTaskStatus(
@@ -1741,18 +1744,22 @@ describe('InventoryOutboundWorkflowService async submission', () => {
         ADMIN,
         PRINCIPAL_FINGERPRINT,
       ),
-    ).resolves.toMatchObject({ task: { status: 'completed' } });
+    ).resolves.toMatchObject({ task: { status: 'completed', result: { recordId: 'rec-written' } } });
     expect(recordPost).toHaveBeenCalledTimes(1);
-    expect(gateway.listRecords).toHaveBeenCalledTimes(2);
-    expect(gateway.getRecord).toHaveBeenCalledTimes(2);
+    expect(gateway.listRecords).toHaveBeenCalledTimes(1);
+    expect(gateway.listRecords).toHaveBeenCalledWith(expect.objectContaining({ tableId: 'tblOutbound' }));
+    expect(gateway.getRecord.mock.calls.map(([, tableId, recordId]) => [tableId, recordId])).toEqual([
+      ['tblOutbound', 'rec-written'], ['tblInventory', REQUEST.catalogRecordId],
+    ]);
   });
 
   it('marks a post-zero-marker field preparation failure definitely not written', async () => {
-    gateway.ensureTextField.mockImplementation(
-      async (_appToken: string, _tableId: string, fieldName: string) => {
-        if (fieldName === '程序出库状态') {
+    gateway.getFieldSchemas.mockImplementation(
+      async (_appToken: string, tableId: string) => {
+        if (tableId === 'tblInventory') {
           throw new Error('field preparation failed');
         }
+        return nativeStockFieldSchemas[tableId];
       },
     );
     const { service, ledger } = createService(gateway, ledgerPath);
@@ -1777,11 +1784,12 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
   it('keeps a pre-marker creation-field preparation failure pending and safely resumes the same task', async () => {
     let failMarkerPreparation = true;
-    gateway.ensureTextField.mockImplementation(
-      async (_appToken: string, _tableId: string, fieldName: string) => {
-        if (fieldName === '出库创建标识' && failMarkerPreparation) {
+    gateway.getFieldSchemas.mockImplementation(
+      async (_appToken: string, tableId: string) => {
+        if (tableId === 'tblOutbound' && failMarkerPreparation) {
           throw new Error('creation marker field unavailable');
         }
+        return nativeStockFieldSchemas[tableId];
       },
     );
     const { service, ledger } = createService(gateway, ledgerPath);
@@ -1820,13 +1828,14 @@ describe('InventoryOutboundWorkflowService async submission', () => {
   });
 
   it('fails a permanent pre-marker authorization error without retrying forever', async () => {
-    gateway.ensureTextField.mockImplementation(
-      async (_appToken: string, _tableId: string, fieldName: string) => {
-        if (fieldName === '出库创建标识') {
+    gateway.getFieldSchemas.mockImplementation(
+      async (_appToken: string, tableId: string) => {
+        if (tableId === 'tblOutbound') {
           throw Object.assign(new Error('field access forbidden'), {
             response: { status: 403 },
           });
         }
+        return nativeStockFieldSchemas[tableId];
       },
     );
     const { service, ledger } = createService(gateway, ledgerPath);
@@ -1852,13 +1861,14 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
   it('keeps a timed-out preflight pending under its original id and resumes after recovery', async () => {
     let unavailable = true;
-    gateway.ensureTextField.mockImplementation(
-      async (_appToken: string, _tableId: string, fieldName: string) => {
-        if (fieldName === '出库创建标识' && unavailable) {
+    gateway.getFieldSchemas.mockImplementation(
+      async (_appToken: string, tableId: string) => {
+        if (tableId === 'tblOutbound' && unavailable) {
           throw Object.assign(new Error('marker lookup timed out'), {
             code: 'ETIMEDOUT',
           });
         }
+        return nativeStockFieldSchemas[tableId];
       },
     );
     const { service, ledger } = createService(gateway, ledgerPath, {
@@ -1901,13 +1911,14 @@ describe('InventoryOutboundWorkflowService async submission', () => {
   });
 
   it('keeps an over-age preflight timeout pending without releasing a duplicate retry', async () => {
-    gateway.ensureTextField.mockImplementation(
-      async (_appToken: string, _tableId: string, fieldName: string) => {
-        if (fieldName === '出库创建标识') {
+    gateway.getFieldSchemas.mockImplementation(
+      async (_appToken: string, tableId: string) => {
+        if (tableId === 'tblOutbound') {
           throw Object.assign(new Error('marker lookup timed out'), {
             code: 'ETIMEDOUT',
           });
         }
+        return nativeStockFieldSchemas[tableId];
       },
     );
     const { service, ledger } = createService(gateway, ledgerPath, {
@@ -2016,8 +2027,9 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
   it('clears a transient heartbeat error after the next renewal succeeds before writing', async () => {
     const preparationGate = deferred<void>();
-    gateway.ensureTextField.mockImplementationOnce(async () => {
+    gateway.getFieldSchemas.mockImplementationOnce(async (_appToken, tableId) => {
       await preparationGate.promise;
+      return nativeStockFieldSchemas[tableId];
     });
     const { service, ledger } = createService(gateway, ledgerPath, undefined, {
       taskLeaseMs: 900,
@@ -2047,8 +2059,9 @@ describe('InventoryOutboundWorkflowService async submission', () => {
 
   it('abandons a pending claim after a persistent heartbeat failure and lets the same instance rescan it', async () => {
     const preparationGate = deferred<void>();
-    gateway.ensureTextField.mockImplementationOnce(async () => {
+    gateway.getFieldSchemas.mockImplementationOnce(async (_appToken, tableId) => {
       await preparationGate.promise;
+      return nativeStockFieldSchemas[tableId];
     });
     const { service, ledger } = createService(
       gateway,
@@ -2101,8 +2114,8 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     let outboundReadFailed = false;
     gateway.getRecord.mockImplementation(
       (_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') {
-          return Promise.resolve(catalogRecord());
+        if (tableId === 'tblInventory') {
+          return Promise.resolve(inventoryRecord());
         }
         if (!outboundReadFailed) {
           outboundReadFailed = true;
@@ -2358,7 +2371,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     ]);
     gateway.getRecord.mockImplementation(
       async (_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') return catalogRecord();
+        if (tableId === 'tblInventory') return inventoryRecord();
         readStarted.resolve();
         await releaseRead.promise;
         return {
@@ -3206,13 +3219,14 @@ function createGateway(readFields: () => Record<string, unknown> | null) {
     createRecord: jest.fn(),
     ensureNumberField: jest.fn().mockResolvedValue(undefined),
     ensureTextField: jest.fn().mockResolvedValue(undefined),
+    getFieldSchemas: jest.fn(async (_appToken: string, tableId: string) => nativeStockFieldSchemas[tableId]),
     listRecords: jest
       .fn()
       .mockImplementation((options: { tableId: string }) => {
-        if (options.tableId === 'tbl_inventory') {
+        if (options.tableId === 'tblInventory') {
           return Promise.resolve([inventoryRecord()]);
         }
-        if (options.tableId === 'tbl_catalog') {
+        if (options.tableId === 'tblCatalog') {
           return Promise.resolve([catalogRecord()]);
         }
         return Promise.resolve([]);
@@ -3222,7 +3236,10 @@ function createGateway(readFields: () => Record<string, unknown> | null) {
     getRecord: jest
       .fn()
       .mockImplementation((_appToken: string, tableId: string) => {
-        if (tableId === 'tbl_catalog') {
+        if (tableId === 'tblInventory') {
+          return Promise.resolve(inventoryRecord());
+        }
+        if (tableId === 'tblCatalog') {
           return Promise.resolve(catalogRecord());
         }
         const fields = readFields();
@@ -3250,15 +3267,53 @@ function catalogRecord() {
 
 function inventoryRecord() {
   return {
-    record_id: 'inventory-a101',
+    record_id: REQUEST.catalogRecordId,
     fields: {
-      物品类别号: 'A101',
-      楼栋: 'A楼',
+      ...catalogRecord().fields,
       入库存放位置: 'A-1F-001',
+      [BORROW_FIELDS.ledgerKey]: REQUEST.catalogRecordId,
       剩余库存: 5,
     },
   };
 }
+
+function schema(fieldName: string, fieldId: string, type: number, formulaExpression?: string) {
+  return { fieldName, fieldId, type, formulaExpression, uiType: '', writable: [1, 2, 3, 18].includes(type) };
+}
+
+const nativeStockFormulaIds = {
+  ledgerTable: 'tblInventory', borrowTable: 'tblBorrow', outboundTable: 'tblOutbound',
+  ledgerKey: 'fldLedgerKey', inboundTotal: 'fldInTotal', outboundTotal: 'fldOutTotal', initial: 'fldInitial',
+  quantity: 'fldBorrowQuantity', sourceId: 'fldSource', destinationId: 'fldDestination',
+  outboundLedgerId: 'fldOutLedger', outboundLegacyLink: 'fldOutLink',
+  outboundQuantity: 'fldOutQuantity', outboundProgramStatus: 'fldOutStatus',
+};
+
+const nativeStockFieldSchemas: Record<string, ReturnType<typeof schema>[]> = {
+  tblOutbound: [
+    schema('出库创建标识', 'fldCreate', 1), schema('出库请求指纹', 'fldFingerprint', 1),
+    schema('出库确认标识', 'fldConfirm', 1), schema('程序出库申请时间', 'fldAppliedAt', 1),
+    schema('程序出库申请数量', 'fldAppliedQuantity', 2),
+    schema(NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId, nativeStockFormulaIds.outboundLedgerId, 1),
+    schema(NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink, nativeStockFormulaIds.outboundLegacyLink, 18),
+    schema(NATIVE_OUTBOUND_STOCK_FIELDS.quantity, nativeStockFormulaIds.outboundQuantity, 2),
+    schema(NATIVE_OUTBOUND_STOCK_FIELDS.status, nativeStockFormulaIds.outboundProgramStatus, 1),
+    schema(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldOutboundSku', 1),
+    ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((name, index) => schema(name, `fldMaterial${index}`, 3)),
+  ],
+  tblInventory: [
+    schema(BORROW_FIELDS.ledgerKey, nativeStockFormulaIds.ledgerKey, 1),
+    schema('初始化库存数量', nativeStockFormulaIds.initial, 2),
+    schema('当前累积入库数量', nativeStockFormulaIds.inboundTotal, 19),
+    schema('当前累积出库数量', nativeStockFormulaIds.outboundTotal, 19),
+    schema('剩余库存', 'fldRemaining', 20, nativeOutboundStockFormula(nativeStockFormulaIds)),
+  ],
+  tblBorrow: [
+    schema(BORROW_FIELDS.sourceId, nativeStockFormulaIds.sourceId, 1),
+    schema(BORROW_FIELDS.destinationId, nativeStockFormulaIds.destinationId, 1),
+    schema('借调数量', nativeStockFormulaIds.quantity, 2),
+  ],
+};
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

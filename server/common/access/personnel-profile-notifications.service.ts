@@ -65,6 +65,7 @@ export class PersonnelProfileNotificationsService {
   private timer?: NodeJS.Timeout;
   private wakeTimer?: NodeJS.Timeout;
   private running?: Promise<void>;
+  private rerunRequested = false;
   private stopped = true;
   private token?: { value: string; appId: string; expiresAt: number };
   private diagnosticAt = 0;
@@ -108,7 +109,9 @@ export class PersonnelProfileNotificationsService {
         this.resultDiagnostic();
       }
       this.stopped = false;
-      this.timer = setInterval(() => this.wake(), 30000);
+      this.timer = setInterval(() => {
+        if (!this.running) this.wake();
+      }, 30000);
       this.timer.unref();
       this.wake();
     });
@@ -122,7 +125,12 @@ export class PersonnelProfileNotificationsService {
     this.token = undefined;
   }
   wake() {
-    if (this.stopped || !enabled() || !this.store || this.wakeTimer) return;
+    if (this.stopped || !enabled() || !this.store) return;
+    if (this.running) {
+      this.rerunRequested = true;
+      return;
+    }
+    if (this.wakeTimer) return;
     this.wakeTimer = setTimeout(() => {
       this.wakeTimer = undefined;
       void this.flush();
@@ -297,14 +305,19 @@ export class PersonnelProfileNotificationsService {
   flush(): Promise<void> {
     if (this.running) return this.running;
     if (this.stopped || !enabled() || !this.store) return Promise.resolve();
-    const task = this.drain()
-      .catch(() => this.diagnostic())
-      .then(() => this.drainResults().catch(() => this.resultDiagnostic()))
-      .finally(() => {
-        if (this.running === task) this.running = undefined;
-      });
+    const task = this.drainRequested().finally(() => {
+      this.running = undefined;
+      if (this.rerunRequested) this.wake();
+    });
     this.running = task;
     return task;
+  }
+  private async drainRequested() {
+    do {
+      this.rerunRequested = false;
+      await this.drain().catch(() => this.diagnostic());
+      await this.drainResults().catch(() => this.resultDiagnostic());
+    } while (!this.stopped && this.rerunRequested);
   }
   private async drain() {
     try {

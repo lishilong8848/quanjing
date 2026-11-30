@@ -3,6 +3,7 @@ import {
   type OperationsTool,
   type OperationsToolFlow,
   type OperationsToolsSnapshot,
+  type ToolBuilding,
 } from '@shared/operations-tools.interface';
 
 export function chinaToday(now = Date.now()): string {
@@ -51,9 +52,9 @@ export function deriveTools(
   const scopedIds = building ? new Set(scopedTools.map((tool) => tool.id)) : null;
   const flows = snapshot.flows.filter(
     (f) =>
-      (!scopedIds ||
-        f.building === building ||
-        f.toolIds.some((id) => scopedIds.has(id))) &&
+      (!scopedIds || (f.building
+        ? f.building === building
+        : f.toolIds.some((id) => scopedIds.has(id)))) &&
       (!keyword ||
         f.toolIds.some((id) => ids.has(id)) ||
         [f.name, f.code, f.reason, f.recordType, f.status]
@@ -130,6 +131,8 @@ export function deriveTools(
   return { tools, flows, groups, buildings, concerns, problems };
 }
 export type ToolMetric = keyof ReturnType<typeof deriveTools>['groups'];
+export type MonthlyToolMetric = 'total' | 'maintenance' | 'inspection';
+export type MonthlyToolGroups = Record<MonthlyToolMetric, OperationsTool[]>;
 export function deriveToolsMonth(
   snapshot: Pick<OperationsToolsSnapshot, 'tools' | 'flows'>,
   building: string,
@@ -179,14 +182,26 @@ export function deriveToolsMonth(
       inMonth(tool.maintenanceDate) ||
       inMonth(tool.inspectionDate),
   );
-  return { flows, groups: { total, maintenance, inspection } };
+  const groups: MonthlyToolGroups = { total, maintenance, inspection };
+  const byBuilding = new Map<ToolBuilding | null, MonthlyToolGroups>();
+  for (const key of ['total', 'maintenance', 'inspection'] as const) {
+    for (const tool of groups[key]) {
+      let group = byBuilding.get(tool.building);
+      if (!group) {
+        group = { total: [], maintenance: [], inspection: [] };
+        byBuilding.set(tool.building, group);
+      }
+      group[key].push(tool);
+    }
+  }
+  return { flows, groups, byBuilding };
 }
 export function flowToolName(
   flow: OperationsToolFlow,
-  tools: OperationsTool[],
+  toolNames: ReadonlyMap<string, string>,
 ): string {
   const names = flow.toolIds
-    .map((id) => tools.find((t) => t.id === id)?.name)
+    .map((id) => toolNames.get(id))
     .filter(Boolean);
   return names.length ? names.join('、') : flow.name || '关联工具待完善';
 }

@@ -10,7 +10,8 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
+import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { readEnv } from '../../common/config/external-services.config';
@@ -122,6 +123,7 @@ export interface LeaveWorkflowSnapshot {
   substituteUpdatedByName?: string;
   substituteUpdatedAt?: string;
   shiftGroups?: LeaveRequestShiftGroup[];
+  approvedScheduleRecordIds?: string[];
   candidateSets?: LeaveShiftCandidateSet[];
   shiftAssignments?: LeaveShiftSubstituteAssignment[];
   assignmentRevision?: number;
@@ -281,7 +283,7 @@ export class LeaveWorkflowStore {
   private readonly normalizedApplications = new Map<string, { source: string; value: LeaveWorkflowApplicationEntry }>();
   private readonly validatedApplications = new WeakSet<LeaveWorkflowApplicationEntry>();
   private normalizationCacheCharacters = 0;
-  private ledgerReadCache: (LedgerContents & { path: string; source: Buffer }) | null = null;
+  private ledgerReadCache: (LedgerContents & { path: string; source: Buffer; generation?: string }) | null = null;
   private readonly serializedApplications = new WeakMap<LeaveWorkflowApplicationEntry, { bytes: Buffer; compactCandidates: boolean }>();
   private readonly compactCandidateStorage = /^(?:1|true|on|yes)$/iu.test(readEnv('LEAVE_WORKFLOW_COMPACT_CANDIDATES'));
   private primaryTaskBurst = 0;
@@ -409,15 +411,16 @@ export class LeaveWorkflowStore {
   async getApplication(
     recordId: string,
   ): Promise<LeaveWorkflowApplicationEntry | null> {
+    return this.enqueue(() => this.getCommittedCardApplication(recordId));
+  }
+
+  /** Read-only preview of a committed snapshot. Approval writes still go through the FIFO queue. */
+  async getCommittedCardApplication(recordId: string): Promise<LeaveWorkflowApplicationEntry | null> {
     const normalizedRecordId = requireRecordId(recordId);
-    return this.enqueue(async () => {
-      const applications = (await this.readLedgerContents(this.ledgerPath))?.parsed.applications;
-      if (!Array.isArray(applications)) return null;
-      const entry = applications.find(
-        (candidate) => candidate?.recordId === normalizedRecordId && isApplication(candidate),
-      );
-      return entry ? clone(this.normalizeApplicationForRead(entry)) : null;
-    });
+    const applications = (await this.readLedgerContents(this.ledgerPath))?.parsed.applications;
+    if (!Array.isArray(applications)) return null;
+    const entry = applications.find(candidate => candidate?.recordId === normalizedRecordId && isApplication(candidate));
+    return entry ? clone(this.normalizeApplicationForRead(entry)) : null;
   }
 
   async listApplications(): Promise<LeaveWorkflowApplicationEntry[]> {
@@ -577,6 +580,7 @@ export class LeaveWorkflowStore {
     recordId: string,
     stage: LeaveWorkflowStage,
     now: Date | number = new Date(),
+    approvedStage?: Pick<LeaveWorkflowActionEntry, 'stageKey' | 'stageVersion'>,
   ): Promise<LeaveWorkflowApplicationEntry> {
     const normalizedRecordId = requireRecordId(recordId);
     const normalizedStage = normalizeStage(stage);
@@ -606,8 +610,26 @@ export class LeaveWorkflowStore {
         payload: {
           stageKey: normalizedStage.key,
           stageVersion: normalizedStage.version,
+          ...(approvedStage ? { advancedFromApproval: true } : {}),
         },
       });
+      if (approvedStage) {
+        const { stageKey, stageVersion } = approvedStage;
+        const businessKey = `leave:${normalizedRecordId}:stage-action-cards:${stageKey}:${stageVersion}`;
+        const pending = ledger.tasks.find(task => task.businessKey === businessKey && task.status === 'pending');
+        if (pending) {
+          pending.nextAttemptAt = updated.updatedAt;
+          pending.payload = { stageKey, stageVersion };
+        } else {
+          // A prior worker may already have shown the syncing receipt. Converge it again after the state changes.
+          enqueueTask(ledger, {
+            businessKey: `${businessKey}:stage-advanced`,
+            recordId: normalizedRecordId,
+            kind: 'sync_stage_action_cards',
+            payload: { stageKey, stageVersion },
+          });
+        }
+      }
       await this.write(ledger);
       return clone(updated);
     });
@@ -1621,6 +1643,9 @@ export class LeaveWorkflowStore {
   }
 
   private async readLedgerContents(ledgerPath: string): Promise<LedgerContents | null> {
+    const before = await readLedgerFileIdentity(ledgerPath);
+    const cached = this.ledgerReadCache;
+    if (before && cached?.path === ledgerPath && cached.generation === before.generation) return cached;
     let source: Buffer;
     try {
       source = await readFile(ledgerPath);
@@ -1628,15 +1653,15 @@ export class LeaveWorkflowStore {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
-    const cached = this.ledgerReadCache;
-    if (cached?.path === ledgerPath && cached.source.equals(source)) return cached;
-    const contents = parseLedgerContents(source);
-    this.rememberLedgerRead(ledgerPath, source, contents);
+    const after = before && await readLedgerFileIdentity(ledgerPath);
+    const generation = after && after.generation === before?.generation ? after.generation : undefined;
+    const contents = cached?.path === ledgerPath && cached.source.equals(source) ? cached : parseLedgerContents(source);
+    this.rememberLedgerRead(ledgerPath, source, contents, generation);
     return contents;
   }
 
   private normalizeApplicationForRead(value: LeaveWorkflowApplicationEntry): LeaveWorkflowApplicationEntry {
-    // 比较完整输入而非mtime；每次读取仍可见外部修改，缓存不持有可变业务对象。
+    // 比较完整申请输入。文件代际变化时不复用旧对象，缓存不持有可变业务对象。
     if (!value.createdAt || !value.updatedAt) return normalizeApplication(value);
     const cached = this.normalizedApplications.get(value.recordId);
     if (cached?.value === value) {
@@ -1661,13 +1686,13 @@ export class LeaveWorkflowStore {
     return normalized;
   }
 
-  private rememberLedgerRead(path: string, source: Buffer, contents: LedgerContents): void {
+  private rememberLedgerRead(path: string, source: Buffer, { parsed, compactCandidates }: LedgerContents, generation?: string): void {
     if (source.byteLength > LEDGER_READ_CACHE_BYTES) {
       this.ledgerReadCache = null;
       return;
     }
-    freezeApplicationRead(contents.parsed);
-    this.ledgerReadCache = { path, source, ...contents };
+    freezeApplicationRead(parsed);
+    this.ledgerReadCache = { path, source, parsed, compactCandidates, generation };
   }
 
   private async mergeLegacyLedger(): Promise<void> {
@@ -1719,6 +1744,7 @@ export class LeaveWorkflowStore {
         mode: 0o600,
         flag: 'wx',
       });
+      const candidate = source.byteLength <= LEDGER_READ_CACHE_BYTES && await readLedgerFileIdentity(temporaryPath);
       for (let attempt = 0; ; attempt += 1) {
         try {
           await rename(temporaryPath, this.ledgerPath);
@@ -1728,14 +1754,26 @@ export class LeaveWorkflowStore {
           await new Promise(resolveDelay => setTimeout(resolveDelay, 25 * 2 ** attempt));
         }
       }
-      // Publish a snapshot only after the atomic replacement succeeds.
-      this.rememberLedgerRead(this.ledgerPath, source, { parsed: ledger, compactCandidates });
+      // Bind the shortcut to the file we published, not a replacement by a separate writer.
+      const installed = candidate && await readLedgerFileIdentity(this.ledgerPath);
+      const generation = installed && candidate && installed.contentIdentity === candidate.contentIdentity
+        ? installed.generation : undefined;
+      this.rememberLedgerRead(this.ledgerPath, source, { parsed: ledger, compactCandidates }, generation);
     } catch (error) {
       try { await rm(temporaryPath, { force: true }); }
       catch (cleanupError) { this.logger.warn(`请休假台账临时文件清理失败：${sanitizeError(cleanupError)}`); }
       throw error;
     }
   }
+}
+
+async function readLedgerFileIdentity(path: string): Promise<{ contentIdentity: string; generation: string } | null> {
+  let info: BigIntStats;
+  try { info = await stat(path, { bigint: true }); }
+  catch { return null; }
+  if (!info.isFile() || !(info.ino > 0n && info.mtimeNs > 0n && info.ctimeNs > 0n)) return null;
+  const contentIdentity = [info.dev, info.ino, info.size, info.mtimeNs].join(':');
+  return { contentIdentity, generation: `${contentIdentity}:${info.ctimeNs}` };
 }
 
 function parseLedgerContents(source: Buffer): LedgerContents {
@@ -1772,9 +1810,13 @@ function freezeApplicationRead(value: unknown): void {
 
 function taskPriority(task: LeaveWorkflowTaskEntry): number {
   const kind = task.kind;
+  if (kind === 'validate_stage_approval' || kind === 'apply_stage_action') return -3;
+  if (kind === 'sync_approved_leave_schedule' ||
+      (kind === 'sync_leave_shift_details' && task.businessKey.includes(':shift-details:active:')) ||
+      (kind === 'deliver_stage_cards' && task.payload.advancedFromApproval === true)) return -2;
   if (kind === 'sync_stage_action_cards') return task.payload.recovery === true ? 2 : -1;
   if (kind === 'deliver_result_cards') return 0;
-  return ['route_application', 'deliver_stage_cards', 'apply_stage_action', 'validate_stage_approval', 'repair_station_chief_route', 'sync_personnel_handover'].includes(kind) ? 0 : 1;
+  return ['route_application', 'deliver_stage_cards', 'repair_station_chief_route', 'sync_personnel_handover'].includes(kind) ? 0 : 1;
 }
 
 function emptyLedger(): Ledger {
@@ -2146,6 +2188,9 @@ function normalizeSnapshot(
     substituteUpdatedAt:
       String(snapshot?.substituteUpdatedAt || '').trim() || undefined,
     shiftGroups: normalizeShiftGroups(snapshot?.shiftGroups || []),
+    approvedScheduleRecordIds: snapshot.approvedScheduleRecordIds === undefined
+      ? undefined
+      : [...new Set(snapshot.approvedScheduleRecordIds.map(requireRecordId))].sort(),
     candidateSets: normalizeCandidateSets(snapshot?.candidateSets || []),
     shiftAssignments: normalizeShiftAssignments(
       snapshot?.shiftAssignments || [],

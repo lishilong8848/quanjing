@@ -215,6 +215,7 @@ export class InventoryManagementController {
     @Query('building') building = 'all',
     @Query('status') status = 'all',
     @Query('refresh') refresh = 'false',
+    @Query('refreshScope') refreshScope = '',
   ) {
     const principal = requirePrincipal(request);
     const parsed = parseInventoryMovementsQuery({
@@ -228,7 +229,8 @@ export class InventoryManagementController {
     });
     return this.service.getMovements(
       scopeInventoryMovementsQuery(principal, parsed.query),
-      parsed.forceRefresh,
+      parsed.forceRefresh && parsed.query.type === 'outbound' &&
+        refreshScope === 'outbound-status' ? 'outbound-status' : parsed.forceRefresh,
       principal,
     );
   }

@@ -1,29 +1,29 @@
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import type { MonthlySchedule } from '../../shared/api.interface';
 import * as personnelMovements from '../../client/src/pages/MonthlySchedule/personnel-movements';
 
 const { buildPersonnelMovementOverview } = personnelMovements;
 
 describe('personnel movement overview', () => {
-  it('keeps temporary substitute staff separate from leave substitutes', () => {
+  it('groups only explicit movements from the current business date, even when another month is loaded', () => {
+    const date = '2026-11-30';
+    const source = (scheduleDate: string, movement?: MonthlySchedule['personnelMovement']): MonthlySchedule => ({
+      scheduleDate, building: 'C', buildingText: 'C栋', shift: 'night', shiftText: '夜班', team: 'shift_c', teamText: 'C班',
+      leaveStaff: ['其他来源请假人员'], substituteStaff: ['其他来源替班人员'], dutyStaffActual: ['实际在岗人员'],
+      travelStaff: ['其他来源差旅人员'], personnelMovement: movement,
+    } as MonthlySchedule);
+    const today = { leaveStaff: ['任烁炜'], substituteStaff: ['祁金鹰'], travelStaff: ['曹雷'] };
+    const rows = personnelMovements.readSchedulePersonnelMovements([
+      source('2026-12-01', { leaveStaff: ['下月请假人员'], substituteStaff: [], travelStaff: [] }),
+      source('2026-11-29', { leaveStaff: ['前一天夜班'], substituteStaff: [], travelStaff: [] }),
+      source(date),
+      source(date, today),
+      source(date, today),
+    ], date);
     const result = buildPersonnelMovementOverview({
-      leaveData: [
-        {
-          building: 'C',
-          buildingName: 'C栋',
-          leaveStaff: ['任烁炜'],
-          substituteStaff: ['祁金鹰'],
-          temporarySubstituteStaff: ['曹雷'],
-          temporarySubstitutes: [
-            {
-              shift: 'night',
-              shiftLabel: '夜',
-              staff: ['曹雷'],
-            },
-          ],
-        },
-      ],
-      travelDetails: [],
+      schedules: rows,
+      date,
       buildingOrder: ['building_c'],
       buildingNameMap: {
         building_c: 'C栋',
@@ -36,15 +36,7 @@ describe('personnel movement overview', () => {
         buildingName: 'C栋',
         leaveStaff: ['任烁炜'],
         substituteStaff: ['祁金鹰'],
-        temporarySubstituteStaff: ['曹雷'],
-        temporarySubstitutes: [
-          {
-            shift: 'night',
-            shiftLabel: '夜',
-            staff: ['曹雷'],
-          },
-        ],
-        travelStaff: [],
+        travelStaff: ['曹雷'],
       },
     ]);
   });
@@ -212,17 +204,8 @@ describe('personnel movement overview', () => {
 
     expect(
       buildPersonnelMovementOverview({
-        leaveData: [
-          {
-            building: 'E楼',
-            buildingName: 'E楼',
-            leaveStaff: ['杨煜文'],
-            substituteStaff: ['无需替班', '潘佩胜'],
-            temporarySubstituteStaff: [],
-            temporarySubstitutes: [],
-          },
-        ],
-        travelDetails: [],
+        schedules,
+        date: '2026-08-10',
         buildingOrder: ['building_e'],
         buildingNameMap: { building_e: 'E楼' },
       })[0]?.substituteStaff,
@@ -310,22 +293,20 @@ describe('personnel movement overview', () => {
     expect(substituteConditionIndex).toBeLessThan(substituteTagIndex);
   });
 
-  it('renders each verified leave relation as one compact inline pill', () => {
+  it('renders movement lists by shift without guessing individual leave-to-substitute pairs', () => {
     const source = readFileSync(
       join(process.cwd(), 'client/src/pages/MonthlySchedule/index.tsx'),
       'utf8',
     );
     const start = source.indexOf('function TodayPersonnelMovementCard');
-    const end = source.indexOf('function TodayEngineersOnDuty', start);
+    const end = source.indexOf('interface TodayEngineersOnDutyProps', start);
     const componentSource = source.slice(start, end);
 
-    expect(componentSource).toContain(
-      'duty-leave-relation inline-flex min-w-0 flex-nowrap',
-    );
-    expect(componentSource).toContain('assignment.leaveHours');
-    expect(componentSource).toContain('assignment.substituteStaff');
-    expect(componentSource).toContain('→');
-    expect(componentSource).toContain('title={');
+    expect(componentSource).toContain('readSchedulePersonnelMovements(schedules, date)');
+    expect(componentSource).toContain('group.leaveStaff');
+    expect(componentSource).toContain('group.substituteStaff');
+    expect(componentSource).not.toContain('group.assignments');
+    expect(componentSource).not.toMatch(/getTravelStaffDetails|readTodayLeaveStaff/);
   });
 
   it('vertically centers movement labels and staff names', () => {

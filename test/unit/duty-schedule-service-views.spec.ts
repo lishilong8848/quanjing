@@ -225,6 +225,42 @@ describe('DutyScheduleService construction crew ledger views', () => {
     });
   });
 
+  it('projects only the explicit staff movement columns from the shared schedule rows', () => {
+    const directRead = require('../../server/common/feishu/bitable-direct-read');
+    const actualDirectRead = jest.requireActual('../../server/common/feishu/bitable-direct-read');
+    directRead.extractDateValue.mockImplementationOnce(actualDirectRead.extractDateValue);
+    const originalExtractValues = directRead.extractDisplayValues.getMockImplementation();
+    directRead.extractDisplayValues.mockImplementation(actualDirectRead.extractDisplayValues);
+    try {
+      const service = createServiceWithAxios({});
+      const row = service.mapFeishuScheduleRecord({
+        record_id: 'rec_monthly_movement',
+        fields: {
+          排班日期: Date.parse('2026-11-30T00:00:00+08:00'),
+          机楼: 'C楼', 班次: '夜班',
+          '请假人员（请假表）': [{ type: 'text', text: '测试请假甲、测试请假乙' }],
+          fldZnstUS3: '测试替班甲',
+          差旅人员: '测试差旅甲',
+          '值班人员（实际）程序修改': '测试实际甲',
+          __systemApprovedLeaveStaff: ['其他来源请假'],
+          __systemApprovedSubstituteStaff: ['其他来源替班'],
+          __systemApprovedTravelStaff: ['其他来源差旅'],
+          __systemLeaveApprovalVerified: true,
+        },
+      });
+      expect(row).toMatchObject({
+        scheduleDate: '2026-11-30',
+        personnelMovement: {
+          leaveStaff: ['测试请假甲', '测试请假乙'],
+          substituteStaff: ['测试替班甲'],
+          travelStaff: ['测试差旅甲'],
+        },
+      });
+    } finally {
+      directRead.extractDisplayValues.mockImplementation(originalExtractValues);
+    }
+  });
+
   it('reuses prepared monthly rows only for the same verified input snapshots', async () => {
     const approvalSource = require('../../server/common/feishu/leave-approval-source');
     const approval = { verified: true, requests: [] };

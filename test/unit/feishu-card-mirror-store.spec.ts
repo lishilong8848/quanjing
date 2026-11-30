@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, statSync, utimesSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, renameSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, basename } from 'node:path';
 import { FeishuCardMirrorStore, MirrorStoreError, type MirrorClaim } from '../../server/common/feishu-card-copy/mirror.store';
@@ -206,6 +206,46 @@ describe('isolated readonly card delivery ledger', () => {
       expect(parse).toHaveBeenCalledTimes(1);
     } finally { parse.mockRestore(); }
   });
+
+  it('reads unchanged callback ledger bytes once and keeps concurrent lookups on the verified generation', async () => {
+    await enroll('om_source');
+    await store.complete((await store.claimNext(now))!, 'om_mirror', now);
+    const restarted = new FeishuCardMirrorStore(file, identity);
+    const open = jest.spyOn(require('node:fs/promises'), 'open');
+    try {
+      await expect(Promise.all([
+        restarted.isMirrorMessageId('om_mirror'),
+        restarted.isMirrorMessageId('om_source'),
+      ])).resolves.toEqual([true, false]);
+      await expect(restarted.isMirrorMessageId('om_mirror')).resolves.toBe(true);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally { open.mockRestore(); }
+  });
+
+  it('rechecks the actual callback ledger when another generation replaces it during a read', async () => {
+    await enroll('om_source');
+    await store.complete((await store.claimNext(now))!, 'om_mirror1', now);
+    const replacement = join(directory, 'replacement.json');
+    writeFileSync(replacement, readFileSync(file, 'utf8').replace('om_mirror1', 'om_mirror2'));
+    const restarted = new FeishuCardMirrorStore(file, identity);
+    const fs = require('node:fs/promises') as typeof import('node:fs/promises');
+    const openFile = fs.open;
+    const open = jest.spyOn(fs, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await openFile(...args);
+      const close = handle.close.bind(handle);
+      jest.spyOn(handle, 'close').mockImplementationOnce(async () => {
+        await close();
+        renameSync(replacement, file);
+      });
+      return handle;
+    });
+    try {
+      await expect(restarted.isMirrorMessageId('om_mirror1')).resolves.toBe(false);
+      expect(open).toHaveBeenCalledTimes(2);
+      await expect(restarted.isMirrorMessageId('om_mirror2')).resolves.toBe(true);
+    } finally { open.mockRestore(); }
+  });
+
   it('rejects same-size same-mtime corruption after warming the validated cache', async () => {
     await enroll('om_source'); const snapshot = store.read(), before = statSync(file);
     const group = Object.values(snapshot.groups)[0], corrupted = readFileSync(file, 'utf8').replace(group.fingerprint, '0'.repeat(64));
