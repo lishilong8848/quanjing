@@ -68,6 +68,7 @@ import {
   InventoryWorkflowGateway,
   InventoryWorkflowRecordDefinitelyNotWrittenError,
   InventoryWorkflowRecordNotFoundError,
+  isBlankInventoryRecordLink,
   type InventoryWorkflowFieldSchema,
 } from './inventory-workflow.gateway';
 
@@ -115,16 +116,6 @@ function ledgerLabel(row: BitableRecordItem, name: string): string {
     throw new ConflictException(`库存台账字段“${name}”无法核对单一选项，请核对原记录`);
   }
   return read(row.fields?.[name]);
-}
-function legacyLinkIsBlank(value: unknown): boolean {
-  if (value == null || value === '') return true;
-  if (Array.isArray(value)) return value.every(legacyLinkIsBlank);
-  if (typeof value === 'object') {
-    const cell = value as Record<string, unknown>;
-    if (Array.isArray(cell.link_record_ids)) return !cell.link_record_ids.length;
-    if (Array.isArray(cell.value)) return legacyLinkIsBlank(cell.value);
-  }
-  return false;
 }
 function borrowDestinationFields(row: BitableRecordItem, building: WarehouseBuilding, sku: string) {
   const fields: Record<string, string | number> = { 楼栋: building, 物品类别号: sku, 初始化库存数量: 0 };
@@ -894,7 +885,7 @@ export class InventoryBorrowService {
       const key = text(row, names.ledgerRecordId);
       if (!ids.includes(key)) throw reconciliation();
       if (text(row, names.status) !== names.confirmedStatus) continue;
-      if (!legacyLinkIsBlank(row.fields?.[names.legacyLink])) continue;
+      if (!isBlankInventoryRecordLink(row.fields?.[names.legacyLink])) continue;
       const quantity = extractNumberValue(row.fields?.[names.quantity]);
       if (quantity === null || quantity <= 0 || !Number.isSafeInteger(quantity)) throw reconciliation();
       totals.set(key, (totals.get(key) ?? 0) + quantity);

@@ -121,6 +121,7 @@ const fieldSchemas: Record<string, ReturnType<typeof field>[]> = {
     field(NATIVE_OUTBOUND_STOCK_FIELDS.quantity, stockFormulaIds.outboundQuantity, 2),
     field(NATIVE_OUTBOUND_STOCK_FIELDS.status, stockFormulaIds.outboundProgramStatus, 1),
     field(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldOutSku', 1),
+    field('物品类别号（单选）', 'fldDisplaySku', 1),
     ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((name, index) => field(name, `fldOutMaterial${index}`, 3)),
   ],
   [TABLES.inventory]: [
@@ -258,6 +259,7 @@ describe('InventoryOutboundWorkflowService', () => {
       [
         NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId,
         INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
+        '物品类别号（单选）',
         ...INVENTORY_MOVEMENT_ITEM_FIELDS,
         '物品申请人',
         '楼栋',
@@ -280,6 +282,7 @@ describe('InventoryOutboundWorkflowService', () => {
         出库请求指纹: expect.stringMatching(/^[a-f0-9]{64}$/),
         [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: INVENTORY.record_id,
         [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: 'A101',
+        '物品类别号（单选）': 'A101',
         一级分类: '耗材',
         二级分类: '过滤器',
         名称: '测试滤芯',
@@ -451,6 +454,40 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(gateway.createRecord.mock.calls[0][2].库内外).toEqual(['库内']);
   });
 
+  it.each([
+    ['read-only lookup', 19, [], undefined],
+    ['single select with the SKU option', 3, [REQUEST.sku], REQUEST.sku],
+    ['single select without the SKU option', 3, ['OTHER'], undefined],
+  ] as const)('routes correctly when the display SKU is a %s', async (_label, type, optionNames, expectedSku) => {
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) =>
+      fieldSchemas[table].map(item => item.fieldName === '物品类别号（单选）'
+        ? { ...item, type, writable: type === 3, optionNames }
+        : item),
+    );
+    await expect(createService().createPending(REQUEST, ADMIN)).resolves.toHaveProperty('success', true);
+    const fields = gateway.createRecord.mock.calls[0][2];
+    expect(fields['物品类别号（单选）']).toBe(expectedSku);
+    expect(fields).not.toHaveProperty('物品类别号');
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a dropped display SKU on the original request before registering approval', async () => {
+    gateway.createRecord.mockImplementationOnce(async (_app, table, fields) => {
+      const { '物品类别号（单选）': _dropped, ...persisted } = fields;
+      return persistRecord(table, persisted);
+    });
+    const service = createService();
+    await expect(service.createPending(REQUEST, ADMIN)).rejects.toThrow('物品类别号（单选）');
+    expect(approvalService.registerPending).not.toHaveBeenCalled();
+    const row = recordsByTable[TABLES.outbound][0];
+    approvalService.registerPending.mockImplementationOnce(async () => {
+      expect(row.fields['物品类别号（单选）']).toBe(REQUEST.sku);
+    });
+    await expect(service.createPending(REQUEST, ADMIN)).resolves.toMatchObject({ recordId: row.record_id, alreadyProcessed: true });
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+  });
+
   it('binds an empty inventory record key to its own ID once and reuses the existing outbound marker on retry', async () => {
     delete recordsByTable[TABLES.inventory][0].fields[BORROW_FIELDS.ledgerKey];
     const service = createService();
@@ -572,16 +609,17 @@ describe('InventoryOutboundWorkflowService', () => {
   });
 
   it.each([
-    ['rich text', [{ text: REQUEST.catalogRecordId, type: 'text' }]],
-    ['wrapped rich text', { value: [{ text: REQUEST.catalogRecordId, type: 'text' }] }],
-  ])(
-    'accepts the native inventory record ID readback shape: %s',
-    async (_label, fieldValue) => {
+    ['rich text', (text: string) => [{ text, type: 'text' }]],
+    ['wrapped rich text', (text: string) => ({ value: [{ text, type: 'text' }] })],
+  ] as const)(
+    'accepts the native inventory record ID and displayed SKU readback shape: %s',
+    async (_label, wrap) => {
       gateway.getRecord.mockImplementation(
         async (appToken: string, tableId: string, recordId: string) => {
           const record = await readRecord(appToken, tableId, recordId);
           if (tableId === TABLES.outbound) {
-            record.fields[NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId] = fieldValue;
+            record.fields[NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId] = wrap(REQUEST.catalogRecordId);
+            record.fields['物品类别号（单选）'] = wrap(REQUEST.sku);
           }
           return record;
         },
@@ -603,16 +641,65 @@ describe('InventoryOutboundWorkflowService', () => {
     },
   );
 
-  it('rejects a native stock posting that unexpectedly also has a legacy catalog link', async () => {
+  it.each([
+    ['empty object', {}],
+    ['empty linked IDs', { link_record_ids: [], text_arr: [] }],
+    ['typed empty link', { type: 18, value: [] }],
+    ['empty link collection', [{ record_ids: [] }]],
+  ])('routes and confirms native outbound with a Feishu %s', async (_shape, cell) => {
+    gateway.getRecord.mockImplementation(async (appToken: string, tableId: string, recordId: string) => {
+      const record = await readRecord(appToken, tableId, recordId);
+      if (tableId === TABLES.outbound) record.fields['物品类别号'] = cell;
+      return record;
+    });
+    const service = createService();
+    const created = await service.createPending(REQUEST, ADMIN);
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+    expect(gateway.createRecord.mock.calls[0][2]).not.toHaveProperty('物品类别号');
+    approveForWarehouseConfirmation(created.recordId);
+    await expect(service.confirm(created.recordId, { clientMutationId: 'outbound-confirm-empty-link' }, ADMIN))
+      .resolves.toMatchObject({ movement: { status: '已出库' } });
+  });
+
+  it.each([undefined, '已登记的类别号'])('recovers an original routing record with display SKU %s once', async previousSku => {
+    approvalService.registerPending.mockRejectedValueOnce(new Error('首次路由失败'));
+    const service = createService();
+    await expect(service.createPending(REQUEST, ADMIN)).rejects.toThrow('首次路由失败');
+    const row = recordsByTable[TABLES.outbound][0];
+    row.fields['物品类别号'] = {};
+    if (previousSku === undefined) delete row.fields['物品类别号（单选）'];
+    else row.fields['物品类别号（单选）'] = previousSku;
+    approvalService.registerPending.mockClear();
+    approvalService.registerPending.mockImplementationOnce(async snapshot => {
+      expect(row.fields['物品类别号（单选）']).toBe(previousSku ?? REQUEST.sku);
+      await applyUpdate('app-token', TABLES.outbound, row.record_id, {
+        出库工作流状态: '待审批',
+        出库审批快照: JSON.stringify(snapshot),
+      });
+    });
+    await service.recoverUnregisteredOutbound(row.record_id);
+    await service.recoverUnregisteredOutbound(row.record_id);
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(previousSku === undefined ? 1 : 0);
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+    expect(approvalService.registerPending).toHaveBeenCalledWith(expect.objectContaining({
+      recordId: row.record_id,
+      outboundNumber: REQUEST.clientMutationId,
+    }));
+    expect(row.fields['出库工作流状态']).toBe('待审批');
+  });
+
+  it.each([
+    ['existing linked IDs', [{ link_record_ids: [REQUEST.catalogRecordId, 'catalog-other'] }]],
+    ['contradictory link fields', { link_record_ids: [], record_id: 'recCatalog' }],
+    ['unknown link representation', { unexpected: [] }],
+    ['malformed linked IDs', { link_record_ids: [{}] }],
+  ])('rejects a native stock posting with %s', async (_shape, cell) => {
     gateway.getRecord.mockImplementation(
       async (appToken: string, tableId: string, recordId: string) => {
         const record = await readRecord(appToken, tableId, recordId);
         if (tableId === TABLES.outbound) {
-          record.fields['物品类别号'] = [
-            {
-              link_record_ids: [REQUEST.catalogRecordId, 'catalog-other'],
-            },
-          ];
+          record.fields['物品类别号'] = cell;
         }
         return record;
       },
@@ -623,6 +710,7 @@ describe('InventoryOutboundWorkflowService', () => {
       '仍含历史物品类别关联',
     );
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(approvalService.registerPending).not.toHaveBeenCalled();
   });
 
   it('coordinates confirmation with deletion for the same outbound record', async () => {

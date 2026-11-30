@@ -1,12 +1,13 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, History, RefreshCw, Search } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronDown, History, Link2, RefreshCw, Search } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import type { EquipmentHistoryState } from '@shared/equipment-history.interface';
+import type { EquipmentHistoryState, EquipmentRepairHistory } from '@shared/equipment-history.interface';
 import { getEquipmentHistoryState } from './api';
 import { cachedHistory, historyCacheKey } from './history-cache';
 import type { LedgerCache } from './use-ledger-query';
+import { RepairInspectionDialog } from './RepairInspectionDialog';
 import './history.css';
 
 function time(value: string | null): string {
@@ -26,10 +27,14 @@ export function EquipmentHistoryCard({
   assetId,
   cache,
   snapshotId = '',
+  canLinkInspection = false,
+  onInspectionLinked,
 }: {
   assetId: string;
   cache?: LedgerCache;
   snapshotId?: string;
+  canLinkInspection?: boolean;
+  onInspectionLinked?: () => void;
 }) {
   const key = historyCacheKey(assetId, snapshotId);
   const [state, setState] = useState<EquipmentHistoryState | null>(() =>
@@ -39,14 +44,21 @@ export function EquipmentHistoryCard({
   const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [linking, setLinking] = useState<EquipmentRepairHistory | null>(null);
+  const forceRefresh = useRef(false);
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const current = state?.assetId === assetId ? state : null;
+  useEffect(() => {
+    setSearch('');
+    setLinking(null);
+  }, [assetId]);
   useEffect(() => {
     const cached = retry === 0 ? cachedHistory(cache, key, assetId) : null;
     if (cached) {
       setState(cached);
       setLoading(false);
       setError('');
-      setSearch('');
       return;
     }
     const controller = new AbortController();
@@ -54,7 +66,6 @@ export function EquipmentHistoryCard({
     const started = Date.now();
     setLoading(true);
     setError('');
-    setSearch('');
     async function read(refresh: boolean) {
       try {
         const next = await getEquipmentHistoryState(
@@ -101,12 +112,22 @@ export function EquipmentHistoryCard({
         }
       }
     }
-    void read(retry > 0);
+    const refresh = forceRefresh.current;
+    forceRefresh.current = false;
+    void read(refresh);
     return () => {
       controller.abort();
       if (timer) clearTimeout(timer);
     };
   }, [assetId, retry, cache, key]);
+  const refreshAfterLink = (repair: EquipmentRepairHistory) => {
+    cache?.delete(key);
+    setState((previous) => previous?.assetId === assetId
+      ? { ...previous, items: previous.items.map((item) => item.id === repair.id ? repair : item) }
+      : previous);
+    setRetry((n) => n + 1);
+    onInspectionLinked?.();
+  };
   const items = useMemo(() => {
     const query = search.trim().normalize('NFKC').toLocaleLowerCase();
     return (current?.items || []).filter(
@@ -134,7 +155,7 @@ export function EquipmentHistoryCard({
       aria-busy={loading}
     >
       <header className="equipment-history-heading">
-        <h3>
+        <h3 ref={heading} tabIndex={-1}>
           <History aria-hidden="true" />
           机历信息
           {current?.status === 'ready' ? (
@@ -146,7 +167,10 @@ export function EquipmentHistoryCard({
           size="sm"
           aria-label={error ? '重试读取机历信息' : '刷新机历信息'}
           disabled={loading}
-          onClick={() => setRetry((n) => n + 1)}
+          onClick={() => {
+            forceRefresh.current = true;
+            setRetry((n) => n + 1);
+          }}
         >
           <RefreshCw aria-hidden="true" />
           {error ? '重试' : '刷新'}
@@ -195,6 +219,9 @@ export function EquipmentHistoryCard({
                         >
                           {item.status}
                         </span>
+                        {item.inspectionIds?.length ? (
+                          <span className="equipment-inspection-tag">已关联检修</span>
+                        ) : null}
                         <ChevronDown
                           className="equipment-history-toggle"
                           aria-hidden="true"
@@ -224,6 +251,24 @@ export function EquipmentHistoryCard({
                       ))}
                     </dl>
                   </details>
+                  {canLinkInspection && !loading && !current.stale && !error &&
+                    (item.status === '未开始' || item.status === '维修中') ? (
+                    <div className="equipment-history-actions">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        aria-haspopup="dialog"
+                        onClick={(event) => {
+                          returnFocus.current = event.currentTarget;
+                          setLinking(item);
+                        }}
+                      >
+                        <Link2 aria-hidden="true" />
+                        {item.inspectionIds?.length ? '核对检修关联' : '关联检修'}
+                      </Button>
+                    </div>
+                  ) : null}
                 </li>
               ))}
             </ol>
@@ -233,6 +278,19 @@ export function EquipmentHistoryCard({
             </p>
           )}
         </>
+      ) : null}
+      {canLinkInspection && linking ? (
+        <RepairInspectionDialog
+          key={linking.id}
+          assetId={assetId}
+          repair={linking}
+          onClose={() => setLinking(null)}
+          onLinked={refreshAfterLink}
+          onRestoreFocus={() => {
+            const target = returnFocus.current?.isConnected ? returnFocus.current : heading.current;
+            target?.focus({ preventScroll: true });
+          }}
+        />
       ) : null}
     </Card>
   );

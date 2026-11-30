@@ -1168,6 +1168,20 @@ function assertListPagePayload<T>(
   }
 }
 
+export function isBlankInventoryRecordLink(value: unknown): boolean {
+  if (value == null || value === '') return true;
+  if (Array.isArray(value)) return value.every(isBlankInventoryRecordLink);
+  if (!isRecord(value)) return false;
+
+  // Feishu batch_get can return {} for an unlinked cell.
+  return Object.entries(value).every(([key, items]) => {
+    if (key === 'type') return (items === 18 || items === 21) && Array.isArray(value.value);
+    if (!Array.isArray(items)) return false;
+    if (key === 'value') return items.every(isBlankInventoryRecordLink);
+    return ['link_record_ids', 'record_ids', 'text_arr'].includes(key) && items.length === 0;
+  });
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

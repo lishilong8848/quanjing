@@ -84,6 +84,7 @@ import {
   InventoryWorkflowGateway,
   InventoryWorkflowRecordDefinitelyNotWrittenError,
   InventoryWorkflowRecordNotFoundError,
+  isBlankInventoryRecordLink,
   type InventoryWorkflowFieldSchema,
 } from './inventory-workflow.gateway';
 import {
@@ -106,6 +107,7 @@ const CONFIRMED_STATUS = '已出库';
 const APPROVED_WORKFLOW_STATUS = '已通过';
 const REJECTED_WORKFLOW_STATUS = '已驳回';
 const OUTBOUND_APPROVAL_POLICY_VERSION = 'inventory-outbound-v1';
+const OUTBOUND_DISPLAY_SKU_FIELD = '物品类别号（单选）';
 const ISO_DATE_TIME_PATTERN =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const PROGRAM_OUTBOUND_APPLICATION_FIELDS = [
@@ -724,7 +726,7 @@ export class InventoryOutboundWorkflowService
         const option = inventoryOption(identity);
         assertRoutingReadback(record, request, fingerprint, option);
         await withOutboundRecoveryStage('恢复审批路由', () =>
-          this.recoverPendingApproval(record, request, fingerprint, option),
+          this.recoverPendingApproval(config, record, request, fingerprint, option),
         );
       },
     );
@@ -870,6 +872,7 @@ export class InventoryOutboundWorkflowService
         if (identity) assertProfessionalInventory(principal, identity.inventoryRecord, identity.building);
         const option = identity ? inventoryOption(identity) : buildReconciliationOption(persisted, request);
         const recovered = await this.recoverPendingApproval(
+          config,
           persisted,
           request,
           fingerprint,
@@ -907,6 +910,9 @@ export class InventoryOutboundWorkflowService
           ...material,
           [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: option.inventoryRecordId,
           [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: option.sku,
+          ...(canWriteOutboundDisplaySku(outboundSchema, option.sku)
+            ? { [OUTBOUND_DISPLAY_SKU_FIELD]: option.sku }
+            : {}),
         },
         option,
       };
@@ -937,7 +943,7 @@ export class InventoryOutboundWorkflowService
       TABLES.outbound.name,
     );
     assertRoutingReadback(persisted, request, fingerprint, prepared.option, true);
-    for (const name of [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, ...INVENTORY_MOVEMENT_ITEM_FIELDS]) {
+    for (const name of [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, OUTBOUND_DISPLAY_SKU_FIELD, ...INVENTORY_MOVEMENT_ITEM_FIELDS]) {
       const expected = prepared.fields[name];
       if (expected !== undefined &&
           readInventoryMovementMaterialValue(persisted.fields?.[name]) !== readInventoryMovementMaterialValue(expected)) {
@@ -1379,6 +1385,7 @@ export class InventoryOutboundWorkflowService
           const option = identity ? inventoryOption(identity) : buildReconciliationOption(persisted, entry.request);
           await assertLeaseOwnership();
           const recovered = await this.recoverPendingApproval(
+            config,
             persisted,
             entry.request,
             entry.requestFingerprint,
@@ -1418,6 +1425,7 @@ export class InventoryOutboundWorkflowService
   }
 
   private async recoverPendingApproval(
+    config: OutboundConfig,
     record: BitableRecordItem,
     request: InventoryOutboundMovementCreateRequest,
     fingerprint: string,
@@ -1427,6 +1435,24 @@ export class InventoryOutboundWorkflowService
     assertCreateRecoveryReadback(record, request, fingerprint, option);
     if (!option) throw consistencyConflict('无法恢复出库物品信息');
     if (requiresPendingApprovalRegistration(record)) {
+      if (
+        fieldText(record.fields, ['出库工作流状态']) === ROUTING_STATUS &&
+        readOutboundBinding(record.fields).native &&
+        !fieldText(record.fields, ['出库审批快照']) &&
+        !fieldText(record.fields, [OUTBOUND_DISPLAY_SKU_FIELD]) &&
+        canWriteOutboundDisplaySku(await this.getOutboundSchema(config), option.sku)
+      ) {
+        const recordId = getRecordId(record);
+        await this.gateway.updateRecord(config.appToken, config.outboundTableId, recordId,
+          { [OUTBOUND_DISPLAY_SKU_FIELD]: option.sku }, TABLES.outbound.name);
+        this.managementService?.invalidateCache();
+        record = await this.getOutboundRecordOrThrow(config, recordId);
+        assertCreateRecoveryReadback(record, request, fingerprint, option);
+        if (readInventoryMovementMaterialValue(record.fields?.[OUTBOUND_DISPLAY_SKU_FIELD]) !== option.sku) {
+          throw consistencyConflict(`出库申请的「${OUTBOUND_DISPLAY_SKU_FIELD}」写入结果待核对`);
+        }
+        if (!requiresPendingApprovalRegistration(record)) return record;
+      }
       const approval = await this.registerPendingApproval(
         record,
         request,
@@ -1962,6 +1988,12 @@ function buildNativeOutboundMaterial(
   return material;
 }
 
+function canWriteOutboundDisplaySku(schema: InventoryWorkflowFieldSchema[], sku: string): boolean {
+  const field = schema.find(item => item.fieldName === OUTBOUND_DISPLAY_SKU_FIELD);
+  return Boolean(field?.fieldId && field.writable &&
+    (field.type === 1 || (field.type === 3 && field.optionNames?.includes(sku))));
+}
+
 function assertProfessionalInventory(principal: AccessPrincipal | undefined, record: BitableRecordItem, building: WarehouseBuilding) {
   assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), building);
 }
@@ -1969,14 +2001,13 @@ function assertProfessionalInventory(principal: AccessPrincipal | undefined, rec
 function readOutboundBinding(fields: Record<string, unknown> | undefined): { recordId: string; native: boolean } {
   const nativeId = fieldText(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]);
   const oldLink = fieldValue(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink]);
-  const oldIds = [...new Set(collectLinkedRecordIds(oldLink, false))];
   if (nativeId) {
-    if (!/^rec[A-Za-z0-9]+$/.test(nativeId) ||
-      (oldLink !== undefined && oldLink !== null && oldLink !== '' && !(Array.isArray(oldLink) && oldLink.length === 0))) {
+    if (!/^rec[A-Za-z0-9]+$/.test(nativeId) || !isBlankInventoryRecordLink(oldLink)) {
       throw consistencyConflict('出库库存台账标识无效或仍含历史物品类别关联');
     }
     return { recordId: nativeId, native: true };
   }
+  const oldIds = [...new Set(collectLinkedRecordIds(oldLink, false))];
   if (oldIds.length > 1) throw consistencyConflict('历史出库记录关联了多个物品类别');
   return { recordId: oldIds[0] || '', native: false };
 }
@@ -1990,7 +2021,7 @@ function readNativeOutboundSku(fields: Record<string, unknown> | undefined): str
 
 function readLegacyOutboundSku(fields: Record<string, unknown> | undefined): string {
   const nativeSku = readNativeOutboundSku(fields);
-  const projected = displayValues(fieldValue(fields, ['物品类别号（单选）']));
+  const projected = displayValues(fieldValue(fields, [OUTBOUND_DISPLAY_SKU_FIELD]));
   const link = fieldValue(fields, [NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink]);
   const linked = typeof link === 'string' ? [link] : (Array.isArray(link) ? link : [link]).flatMap(item =>
     isRecord(item) ? displayValues(item.text_arr) : [],

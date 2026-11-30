@@ -1,8 +1,10 @@
 import { ProfessionalScoped } from '../../common/access/unified-access.decorators';
 import {
   Controller,
+  Body,
   Get,
   Header,
+  Post,
   Query,
   Req,
   BadRequestException,
@@ -19,6 +21,7 @@ import {
 } from './equipment-ledger-access';
 import { EquipmentLedgerService } from './equipment-ledger.service';
 import { EquipmentHistoryService } from './equipment-history.service';
+import { EquipmentRepairLinkService } from './equipment-repair-link.service';
 import {
   LEDGER_SYSTEMS,
   LEDGER_MANAGEMENTS,
@@ -31,7 +34,20 @@ export class EquipmentLedgerController {
   constructor(
     private readonly service: EquipmentLedgerService,
     private readonly history: EquipmentHistoryService,
+    private readonly repairLinks: EquipmentRepairLinkService,
   ) {}
+  @ProfessionalScoped()
+  @Get('repair-inspections')
+  @Header('Cache-Control', 'no-store')
+  getRepairInspections(@Req() request: LedgerRequest, @Query() query: Record<string, unknown>) {
+    return this.repairLinks.list(request.accessPrincipal, query);
+  }
+  @ProfessionalScoped()
+  @Post('repair-inspection')
+  @Header('Cache-Control', 'no-store')
+  linkRepairInspection(@Req() request: LedgerRequest, @Body() body: Record<string, unknown>) {
+    return this.repairLinks.link(request.accessPrincipal, body);
+  }
   @ProfessionalScoped()
   @Get('history-devices')
   @Header('Cache-Control', 'no-store')

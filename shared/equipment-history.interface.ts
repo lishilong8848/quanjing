@@ -12,6 +12,35 @@ export interface EquipmentRepairHistory {
   result: string;
   parts: string;
   actions: string;
+  inspectionIds?: string[];
+}
+
+export interface EquipmentRepairInspectionCandidate {
+  id: string;
+  title: string;
+  building: string;
+  equipment?: string;
+  startedAt: string;
+  endedAt: string;
+  cause: string;
+  result: string;
+  linked: boolean;
+  suggested: boolean;
+}
+
+export interface EquipmentRepairInspectionPage {
+  items: EquipmentRepairInspectionCandidate[];
+  page: number;
+  totalPages: number;
+  total: number;
+  repairUrl: string;
+}
+
+export interface EquipmentRepairInspectionResult {
+  repair: EquipmentRepairHistory;
+  repairUrl: string;
+  alreadyLinked: boolean;
+  fieldsWritten: string[];
 }
 
 export interface EquipmentHistoryDevice {

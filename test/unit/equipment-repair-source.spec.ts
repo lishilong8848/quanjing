@@ -68,6 +68,20 @@ describe('repair read state and recovery', () => {
     expect(state.error).toBeTruthy();
     expect(state.refreshing).toBe(false);
   });
+  it('keeps an exactly confirmed write when an older snapshot fetch finishes late', async () => {
+    const original = { record_id: 'recRepair', fields: { 流程: '维修中' } };
+    let complete!: (value: typeof original[]) => void;
+    persisted.mockResolvedValue({ records: [original], fetchedAt: Date.now() });
+    fetchRows.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const source = new EquipmentRepairSourceService({} as never);
+    await source.getState(true);
+    source.applyConfirmedRepair({ record_id: 'recRepair', fields: { 设备检修关联: ['recInspection'], 流程: '未开始' } }, ['设备检修关联']);
+    complete([original]);
+    await settle();
+    expect((await source.getState()).snapshot?.records).toEqual([
+      { ...original, fields: { ...original.fields, 设备检修关联: ['recInspection'] } },
+    ]);
+  });
   it('refreshes after five minutes without another page request and stops on shutdown', async () => {
     jest.useFakeTimers();
     const source = new EquipmentRepairSourceService({} as never);

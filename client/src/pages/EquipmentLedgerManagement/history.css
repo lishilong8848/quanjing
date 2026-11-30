@@ -151,3 +151,126 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.equipment-history-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding-bottom: var(--history-space);
+}
+.equipment-inspection-body {
+  min-height: 0;
+}
+.equipment-inspection-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+}
+.equipment-inspection-options {
+  border: 1px solid var(--el-border);
+  border-radius: var(--el-radius);
+  margin-top: 0.75rem;
+  min-width: 0;
+  max-height: min(30dvh, 16rem);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.equipment-inspection-option {
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  padding: 0.625rem;
+  cursor: pointer;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.equipment-inspection-option + .equipment-inspection-option {
+  border-top: 1px solid var(--el-border);
+}
+.equipment-inspection-option:has(:checked) {
+  color: var(--el-blue);
+  background: hsl(211 70% 50% / 0.07);
+}
+.equipment-inspection-option input {
+  flex: none;
+  accent-color: var(--el-blue);
+}
+.equipment-inspection-option > span:nth-child(2) {
+  min-width: 0;
+  flex: 1;
+}
+.equipment-inspection-option-meta,
+.equipment-inspection-pagination,
+.equipment-inspection-preview p,
+.equipment-inspection-preview dt {
+  color: var(--el-muted);
+}
+.equipment-inspection-option-meta {
+  display: block;
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+}
+.equipment-inspection-tag {
+  flex: none;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.375rem;
+  background: hsl(162 32% 38% / 0.08);
+  color: hsl(162 55% 32%);
+  font-size: 0.75rem;
+}
+.equipment-inspection-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.375rem;
+  padding-block: 0.5rem;
+  font-size: 0.75rem;
+}
+.equipment-inspection-preview,
+.equipment-inspection-success,
+.equipment-inspection-error {
+  padding: 0.75rem;
+  border-radius: var(--el-radius);
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
+}
+.equipment-inspection-preview {
+  border: 1px solid var(--el-border);
+  background: hsl(211 70% 50% / 0.04);
+}
+.equipment-inspection-preview h3 {
+  font-weight: 600;
+}
+.equipment-inspection-preview dl {
+  display: grid;
+  gap: 0.375rem;
+  margin-top: 0.5rem;
+}
+.equipment-inspection-preview dl div {
+  display: grid;
+  grid-template-columns: minmax(5rem, auto) minmax(0, 1fr);
+  gap: 0.5rem;
+}
+.equipment-inspection-preview dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.equipment-inspection-success {
+  background: hsl(162 50% 42% / 0.08);
+  color: hsl(162 58% 29%);
+}
+.equipment-inspection-error {
+  margin-top: 0.75rem;
+  background: hsl(354 62% 49% / 0.08);
+  color: hsl(354 60% 39%);
+}
+.equipment-inspection-error button {
+  margin-inline-start: 0.5rem;
+}
+.equipment-inspection-footer {
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+.equipment-inspection-footer a {
+  margin-inline-end: auto;
+}

@@ -23,7 +23,7 @@ export const BUSINESS_PERMISSION_CATALOG = [
   { id: 'risk', label: '风险排查', page: '/risk-inspection-dashboard', scoped: true, actions: ['read', 'update', 'export', 'refresh'] },
   { id: 'quality', label: '质量评估', page: '/quality-assessment', scoped: true, actions: ['read', 'update', 'export', 'refresh'] },
   { id: 'alarms', label: '月度告警', page: '/monthly-alarm-overview', scoped: true, actions: reading },
-  { id: 'equipment_ledger', label: '设备台账', page: '/equipment-ledger-management', scoped: true, actions: reading },
+  { id: 'equipment_ledger', label: '设备台账', page: '/equipment-ledger-management', scoped: true, actions: [...reading, 'update'] },
   { id: 'equipment_lifecycle', label: '设备全生命周期', page: '/equipment-lifecycle-dashboard', scoped: true, actions: reading },
   { id: 'thresholds', label: '阈值管理', page: '/threshold-management', scoped: true, actions: ['read', 'create', 'update', 'export', 'refresh'] },
   { id: 'patrol', label: '巡检管理', page: '/equipment-patrol-dashboard', scoped: true, actions: reading },

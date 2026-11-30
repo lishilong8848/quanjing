@@ -2,6 +2,8 @@ import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBac
 import type {
   EquipmentHistoryState,
   EquipmentHistoryDevicesState,
+  EquipmentRepairInspectionPage,
+  EquipmentRepairInspectionResult,
 } from '@shared/equipment-history.interface';
 import type { EquipmentLifecycleDashboardResponse } from '@shared/equipment-lifecycle.interface';
 import type {
@@ -178,5 +180,58 @@ export async function getEquipmentHistoryDevices(
     typeof value.refreshing !== 'boolean'
   )
     throw new Error('维修设备读取失败，请重试');
+  return value;
+}
+
+export async function getRepairInspections(
+  query: { assetId: string; repairId: string; search: string; page: number },
+  signal: AbortSignal,
+): Promise<EquipmentRepairInspectionPage> {
+  const value = await get<EquipmentRepairInspectionPage>('repair-inspections', query, signal);
+  if (
+    !Array.isArray(value.items) ||
+    !Number.isSafeInteger(value.page) || value.page < 1 ||
+    !Number.isSafeInteger(value.totalPages) || value.totalPages < 1 || value.page > value.totalPages ||
+    !Number.isSafeInteger(value.total) || value.total < value.items.length ||
+    typeof value.repairUrl !== 'string' ||
+    value.items.some((item) => (
+      !item?.id ||
+      [item.id, item.title, item.building, item.startedAt, item.endedAt, item.cause, item.result]
+        .some((field) => typeof field !== 'string') ||
+      (item.equipment !== undefined && typeof item.equipment !== 'string') ||
+      typeof item.linked !== 'boolean' || typeof item.suggested !== 'boolean'
+    ))
+  ) {
+    throw new Error('检修清单返回异常，请重试');
+  }
+  return value;
+}
+
+export async function linkRepairInspection(input: {
+  assetId: string;
+  repairId: string;
+  inspectionId: string;
+}): Promise<EquipmentRepairInspectionResult> {
+  const response = await axiosForBackend({
+    url: '/api/equipment-ledger/repair-inspection',
+    method: 'POST',
+    data: input,
+    timeout: 30000,
+  });
+  const value = response.data as EquipmentRepairInspectionResult | null;
+  if (
+    !value ||
+    value.repair?.id !== input.repairId ||
+    !Array.isArray(value.repair.inspectionIds) ||
+    !value.repair.inspectionIds.includes(input.inspectionId) ||
+    typeof value.repair.status !== 'string' ||
+    typeof value.repair.fault !== 'string' ||
+    typeof value.repairUrl !== 'string' ||
+    typeof value.alreadyLinked !== 'boolean' ||
+    !Array.isArray(value.fieldsWritten) ||
+    value.fieldsWritten.some((field) => typeof field !== 'string')
+  ) {
+    throw new Error('关联回执未核对，请使用原检修记录重试');
+  }
   return value;
 }

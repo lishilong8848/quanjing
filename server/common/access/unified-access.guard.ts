@@ -398,6 +398,8 @@ export class UnifiedAccessGuard implements CanActivate {
       }
       return (
         (method === 'GET' && /^\/api\/equipment-ledger\/(dashboard|items|lifecycle|lifecycle-dashboard|history|history-devices)$/.test(path)) ||
+        (method === 'GET' && path === '/api/equipment-ledger/repair-inspections') ||
+        (method === 'POST' && path === '/api/equipment-ledger/repair-inspection') ||
         canInventoryAdministratorAccess(method, path) ||
         isPurchaseInventoryPath(path) ||
         (method === 'GET' &&

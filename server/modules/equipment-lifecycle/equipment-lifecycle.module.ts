@@ -6,6 +6,8 @@ import { EquipmentLedgerService } from './equipment-ledger.service';
 import { EquipmentLedgerController } from './equipment-ledger.controller';
 import { EquipmentHistoryService } from './equipment-history.service';
 import { EquipmentRepairSourceService } from './equipment-repair-source.service';
+import { EquipmentRepairLinkGateway } from './equipment-repair-link.gateway';
+import { EquipmentRepairLinkService } from './equipment-repair-link.service';
 
 @Module({
   imports: [HttpModule.register({ timeout: 60_000, maxRedirects: 5 })],
@@ -15,6 +17,8 @@ import { EquipmentRepairSourceService } from './equipment-repair-source.service'
     EquipmentLedgerService,
     EquipmentRepairSourceService,
     EquipmentHistoryService,
+    EquipmentRepairLinkGateway,
+    EquipmentRepairLinkService,
   ],
   exports: [EquipmentLifecycleService],
 })

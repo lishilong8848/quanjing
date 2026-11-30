@@ -1,7 +1,7 @@
 import { HttpService } from '@nestjs/axios';
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { createBitableBackgroundRefresh, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
+import { createBitableBackgroundRefresh, getRecordId, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { cancelHotfixInitialization, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
 import {
   fetchEquipmentRepairRecords,
@@ -30,6 +30,7 @@ export class EquipmentRepairSourceService implements OnModuleInit, OnModuleDestr
   private snapshot: RepairSourceSnapshot | null = null;
   private inFlight: Promise<void> | null = null;
   private warm: Promise<void> | null = null;
+  private writeVersion = 0;
   private lastFailureAt = 0;
   private destroyed = false;
   private readonly background = createBitableBackgroundRefresh({
@@ -94,18 +95,30 @@ export class EquipmentRepairSourceService implements OnModuleInit, OnModuleDestr
         .digest('hex'),
     };
   }
+  applyConfirmedRepair(record: BitableRecordItem, confirmedFields: readonly string[]): void {
+    this.writeVersion += 1;
+    const snapshot = this.snapshot;
+    const id = getRecordId(record);
+    if (!snapshot || !id || !snapshot.records.some(row => getRecordId(row) === id)) return;
+    const fields = Object.fromEntries(confirmedFields.map(name => [name, record.fields?.[name]]));
+    this.set(snapshot.records.map(row => getRecordId(row) === id
+      ? { ...row, fields: { ...row.fields, ...fields } }
+      : row), snapshot.fetchedAt);
+  }
   private async warmSnapshot(): Promise<void> {
+    const writeVersion = this.writeVersion;
     try {
       const cached = await readPersistedRepairSnapshot();
-      if (cached) this.set(cached.records, cached.fetchedAt);
+      if (cached && !this.destroyed && writeVersion === this.writeVersion) this.set(cached.records, cached.fetchedAt);
     } catch {
       this.logger.warn('维修记录缓存不可用');
     }
   }
   private async read(): Promise<void> {
+    const writeVersion = this.writeVersion;
     try {
       const records = await fetchEquipmentRepairRecords(this.http);
-      if (this.destroyed) return;
+      if (this.destroyed || writeVersion !== this.writeVersion) return;
       this.set(records, Date.now());
       this.lastFailureAt = 0;
       try {
@@ -114,6 +127,7 @@ export class EquipmentRepairSourceService implements OnModuleInit, OnModuleDestr
         this.logger.warn('维修记录缓存写入失败');
       }
     } catch {
+      if (this.destroyed || writeVersion !== this.writeVersion) return;
       this.lastFailureAt = Date.now();
       this.logger.warn('维修记录读取失败');
     }

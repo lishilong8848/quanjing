@@ -45,10 +45,12 @@ export function RepairDevicesCard({
   cache,
   building,
   onAsset,
+  revision = 0,
 }: {
   cache: LedgerCache;
   building: string;
   onAsset: (asset: LedgerAsset) => void;
+  revision?: number;
 }) {
   const forceRefresh = useRef(false);
   const query = useLedgerQuery<EquipmentHistoryDevicesState>(
@@ -72,6 +74,12 @@ export function RepairDevicesCard({
     },
     [retry],
   );
+  const lastRevision = useRef(revision);
+  useEffect(() => {
+    if (lastRevision.current === revision) return;
+    lastRevision.current = revision;
+    beginRefresh(false);
+  }, [revision, beginRefresh]);
   const refreshing = Boolean(
     query.data?.refreshing || query.data?.status === 'loading',
   );

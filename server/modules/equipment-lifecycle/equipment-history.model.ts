@@ -12,6 +12,16 @@ export interface RepairAssociation {
   assetId: string | null;
   reason: string;
 }
+export const EQUIPMENT_HISTORY_RECORD_ID = /^rec[A-Za-z0-9_]{1,124}$/u;
+
+export function equipmentRepairInspectionIds(value: unknown): string[] | null {
+  if (value == null) return [];
+  if (!Array.isArray(value)) return null;
+  const ids = value.map(item => typeof item === 'string' ? item : (item as { id?: unknown } | null)?.id);
+  if (ids.some(id => typeof id !== 'string' || !EQUIPMENT_HISTORY_RECORD_ID.test(id))) return null;
+  return [...new Set(ids as string[])];
+}
+
 const text = (v: unknown) => extractDisplayText(v).trim();
 const norm = (v: unknown) =>
   text(v)
@@ -169,17 +179,19 @@ export function mapEquipmentRepair(
     keys.map((k) => text(f[k])).find(Boolean) || '';
   const date = (...keys: string[]) =>
     keys.map((k) => extractDateTimeIso(f[k])).find(Boolean) || null;
+  const inspectionIds = equipmentRepairInspectionIds(f['设备检修关联']);
   return {
     id: getRecordId(record),
     repairNumber: value('维修单号'),
     status: value('流程') || '待确认',
     faultAt: date('故障发生时间-L'),
     startedAt: date('维修开始时间-L', '维修开始时间'),
-    endedAt: date('维修结束时间（2026）-L', '维修结束时间'),
+    endedAt: date('维修结束时间（2026）-L', '维修结束时间', '维修结束时间（2026）'),
     fault: value('故障发生现象描述-L', '故障发生现象描述'),
     cause: value('故障维修原因-L', '故障维修原因'),
     result: value('维修进展描述-L', '维修进展描述'),
     parts: value('更换备件名称-L', '更换备件名称'),
     actions: value('后续整改措施-L', '后续整改措施'),
+    ...(inspectionIds?.length ? { inspectionIds } : {}),
   };
 }

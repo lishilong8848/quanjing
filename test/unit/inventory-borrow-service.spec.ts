@@ -572,7 +572,8 @@ describe('跨楼栋借调收支', () => {
     source.fields['当前累积出库数量'] = 2;
     source.fields[INVENTORY_ADJUSTMENT_FIELDS.delta] = 2;
     rows[tables.outbound].push(
-      { record_id: 'recNativeOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 4, [O.legacyLink]: { link_record_ids: [] } } },
+      { record_id: 'recNativeOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 2, [O.legacyLink]: { link_record_ids: [] } } },
+      { record_id: 'recNativeOutEmptyLink', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 2, [O.legacyLink]: {} } },
       { record_id: 'recPendingOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '待审批', [O.quantity]: 20 } },
       { record_id: 'recRejectOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已驳回', [O.quantity]: 20 } },
       { record_id: 'recOldOut', fields: { [O.ledgerRecordId]: 'recSource', [O.status]: '已出库', [O.quantity]: 2, [O.legacyLink]: { link_record_ids: ['recFormerCatalog'] } } },

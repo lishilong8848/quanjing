@@ -8,37 +8,10 @@ import {
 } from '../../common/feishu/bitable-direct-read';
 import { replaceCacheFile } from '../../common/feishu/cache-file-replacement';
 
-export const EQUIPMENT_REPAIR_FIELDS = [
-  '维修单号',
-  '设备编号',
-  '设备编号-L',
-  '设备名称',
-  '设备名称-L',
-  '所属数据中心/楼栋-使用',
-  '所属数据中心/楼栋-使用-L',
-  '流程',
-  '流程-L',
-  '故障发生现象描述-L',
-  '故障发生现象描述',
-  '故障发生时间-L',
-  '维修开始时间-L',
-  '维修开始时间',
-  '维修结束时间（2026）-L',
-  '维修结束时间',
-  '故障维修原因-L',
-  '故障维修原因',
-  '维修进展描述-L',
-  '维修进展描述',
-  '更换备件名称-L',
-  '更换备件名称',
-  '后续整改措施-L',
-  '后续整改措施',
-  '台账关联状态',
-  '台账关联说明',
-  '关联台账记录ID',
-] as const;
-const SOURCE =
-  'https://open.feishu.cn/open-apis/base/v3/bases/RR4Sbm81xaII07sW0kacCb9xnih/tables/tblschT48zXwigUG';
+import { EQUIPMENT_REPAIR_BASE, EQUIPMENT_REPAIR_FIELDS, EQUIPMENT_REPAIR_TABLE } from './equipment-repair-link.gateway';
+
+export { EQUIPMENT_REPAIR_FIELDS } from './equipment-repair-link.gateway';
+const SOURCE = `https://open.feishu.cn/open-apis/base/v3/bases/${EQUIPMENT_REPAIR_BASE}/tables/${EQUIPMENT_REPAIR_TABLE}`;
 const fingerprint = createHash('sha256')
   .update(JSON.stringify({ SOURCE, fields: EQUIPMENT_REPAIR_FIELDS }))
   .digest('hex');

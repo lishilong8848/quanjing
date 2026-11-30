@@ -133,6 +133,8 @@ export function AssetDetail({
   asset,
   historyCache,
   historySnapshotId,
+  canLinkInspection,
+  onInspectionLinked,
   lifecycle,
   lifecycleLoading,
   lifecycleError,
@@ -146,6 +148,8 @@ export function AssetDetail({
   asset: LedgerAsset | null;
   historyCache?: LedgerCache;
   historySnapshotId?: string;
+  canLinkInspection?: boolean;
+  onInspectionLinked?: () => void;
   lifecycle?: LedgerLifecycle;
   lifecycleLoading: boolean;
   lifecycleError: string;
@@ -298,6 +302,8 @@ export function AssetDetail({
                 assetId={asset.id}
                 cache={historyCache}
                 snapshotId={historySnapshotId}
+                canLinkInspection={canLinkInspection}
+                onInspectionLinked={onInspectionLinked}
               />
             ) : null}
             {detailTab === 'history' && asset.kind === 'collection' ? (

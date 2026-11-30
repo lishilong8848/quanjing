@@ -1,5 +1,5 @@
 import { accessBuildings } from '@shared/building-access';
-import { businessBuildingsForAction } from '@shared/business-permissions';
+import { businessBuildingsForAction, canPerformBusinessAction } from '@shared/business-permissions';
 import { canUsePageAction } from '../business-action-access';
 import {
   lazy,
@@ -77,6 +77,12 @@ export default function EquipmentLedgerManagement() {
       canForceRefresh={canForceRefresh}
       allowedBuildings={allowedBuildings}
       scopedBuilding={scopedBuilding || undefined}
+      canLinkInspection={(asset) => canPerformBusinessAction(access, {
+        module: 'equipment_ledger',
+        action: 'update',
+        building: asset.building,
+        specialty: asset.specialty,
+      })}
     />
   );
 }
@@ -85,11 +91,13 @@ export function LedgerPage({
   canForceRefresh,
   readTiming,
   scopedBuilding, allowedBuildings = BUILDINGS,
+  canLinkInspection,
 }: {
   canForceRefresh: boolean;
   readTiming?: LedgerReadTiming;
   scopedBuilding?: string;
   allowedBuildings?: string[];
+  canLinkInspection?: (asset: LedgerAsset) => boolean;
 }) {
   const [params, setParams] = useSearchParams();
   const requestedBuilding = params.get('building') || '';
@@ -123,6 +131,7 @@ export function LedgerPage({
   const deferredSearch = useDeferredValue(search);
   const [selection, setSelection] = useState<LedgerSelection | null>(null);
   const [asset, setAsset] = useState<LedgerAsset | null>(null);
+  const [repairRevision, setRepairRevision] = useState(0);
   const assetSnapshot = useRef('');
   const selectionFocus = useRef<HTMLElement | SVGElement | null>(null);
   const assetFocus = useRef<HTMLElement | null>(null);
@@ -191,6 +200,7 @@ export function LedgerPage({
       [key]: value || undefined,
       page: 1,
     }));
+  const currentAsset = refreshedAsset.data?.items[0] || asset;
 
   return (
     <main className="equipment-ledger-page min-h-screen bg-slate-50 font-sans text-slate-800 [--el-bg:hsl(216_45%_97%)] [--el-surface:hsl(216_38%_99%)] [--el-text:hsl(222_47%_15%)] [--el-muted:hsl(220_12%_43%)] [--el-border:hsl(214_25%_88%)] [--el-blue:hsl(211_52%_48%)] [--el-success:hsl(162_43%_42%)] [--el-warning:hsl(35_65%_35%)] [--el-error:hsl(354_50%_43%)] [--el-radius:0.5rem] [--el-space:1rem]">
@@ -347,6 +357,7 @@ export function LedgerPage({
                       cache={cache}
                       building={building}
                       onAsset={openAsset}
+                      revision={repairRevision}
                     />
                     <LedgerCharts
                       summary={summary}
@@ -479,7 +490,16 @@ export function LedgerPage({
         historySnapshotId={
           data ? `${data.snapshotId}:${data.stale ? 'stale' : 'fresh'}` : ''
         }
-        asset={refreshedAsset.data?.items[0] || asset}
+        asset={currentAsset}
+        canLinkInspection={Boolean(
+          currentAsset && !data?.stale && !refreshedAsset.error &&
+          (!refreshedAsset.data || refreshedAsset.data.items.length > 0) &&
+          canLinkInspection?.(currentAsset),
+        )}
+        onInspectionLinked={() => {
+          cache.delete('repair-devices');
+          setRepairRevision((n) => n + 1);
+        }}
         detailLoading={refreshedAsset.loading}
         detailError={
           refreshedAsset.error ||
