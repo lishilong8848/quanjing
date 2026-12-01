@@ -319,6 +319,46 @@ describe('monthly stocktake generation', () => {
     expect(source.snapshot).toHaveBeenCalledTimes(3);
     await generation.onModuleDestroy();
   });
+  it('recovers an exhausted December generation on the same day without restarting', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-01T02:30:00+08:00'));
+    const { generation, source, store, month } = setup();
+    source.snapshot
+      .mockRejectedValueOnce(new Error('source failure'))
+      .mockRejectedValueOnce(new Error('source failure'))
+      .mockRejectedValueOnce(new Error('source failure'));
+
+    await generation.onModuleInit();
+    try {
+      await jest.advanceTimersByTimeAsync(4 * 60_000);
+      expect(source.snapshot).toHaveBeenCalledTimes(3);
+      expect(store.read().generationJobs).toMatchObject([
+        { month, status: 'error', attempts: 3, retryAt: null },
+      ]);
+      expect(store.read().sheets).toHaveLength(0);
+
+      // The first recovery check is still inside the exhausted job's cooldown.
+      await jest.advanceTimersByTimeAsync(26 * 60_000 + 1);
+      expect(source.snapshot).toHaveBeenCalledTimes(3);
+      await jest.advanceTimersByTimeAsync(30 * 60_000);
+      expect(source.snapshot).toHaveBeenCalledTimes(4);
+      expect(source.snapshot).toHaveBeenLastCalledWith(undefined, '2026-12');
+      const recovered = store.read();
+      expect(recovered.generationJobs).toMatchObject([
+        { month, status: 'error', attempts: 3 },
+        { month, status: 'success', attempts: 1 },
+      ]);
+      expect(recovered.sheets).toHaveLength(7);
+      expect(new Set(recovered.sheets.map(sheet => sheet.building)).size).toBe(7);
+      expect(recovered.sheets.every(sheet => sheet.month === month && sheet.review)).toBe(true);
+      expect(recovered.receipts.filter(receipt => receipt.key.includes('-recovery-'))).toHaveLength(1);
+
+      await jest.advanceTimersByTimeAsync(30 * 60_000);
+      expect(source.snapshot).toHaveBeenCalledTimes(4);
+      expect(store.read().sheets).toEqual(recovered.sheets);
+    } finally {
+      await generation.onModuleDestroy();
+    }
+  });
   it('recovers a previous exhausted monthly job on restart without touching existing plans', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-11-01T02:30:00+08:00'));
     const { generation, source, store, service, Type, item } = setup();

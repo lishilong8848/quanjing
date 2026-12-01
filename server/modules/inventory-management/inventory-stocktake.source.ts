@@ -3,7 +3,7 @@ import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, HttpException, Injectable, Logger, ServiceUnavailableException } from '@nestjs/common';
 import type {
   InventoryManagementItem,
   InventorySourceKey,
@@ -18,10 +18,12 @@ import {
   extractDisplayText,
   extractNumberValue,
   fetchBitableRecords,
+  getBitableRecordCacheGeneration,
   pickField,
   resolveBitableAppToken,
   type BitableRecordItem,
   type BitableRecordSearchFilter,
+  type FetchBitableRecordsOptions,
 } from '../../common/feishu/bitable-direct-read';
 import { buildInventoryManagementSnapshot } from './inventory-management.mapper';
 import {
@@ -32,6 +34,8 @@ import {
 import { InventoryWorkflowGateway } from './inventory-workflow.gateway';
 
 const SNAPSHOT_TIMEOUT_MS = 180_000;
+const BITABLE_READ_CONFLICT = '数据在读取期间已变更，请重新读取';
+const STOCKTAKE_READ_RETRY_DELAYS_MS = [250, 800];
 
 function stocktakeMovementFilter(
   field: string,
@@ -58,6 +62,8 @@ function stocktakeMovementFilter(
 
 @Injectable()
 export class InventoryStocktakeSource {
+  private readonly logger = new Logger(InventoryStocktakeSource.name);
+
   constructor(
     private readonly http: HttpService,
     private readonly gateway: InventoryWorkflowGateway,
@@ -109,35 +115,39 @@ export class InventoryStocktakeSource {
       ['inbound', 'FEISHU_WAREHOUSE_INBOUND_TABLE_ID', '入库填写', '入库日期'],
       ['outbound', 'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID', '出库填写', '出库时间'],
     ] as const;
-    const entries = await Promise.all(
-      sources.map(async ([key, env, name, dateField]) => {
-        if ((key === 'inbound' || key === 'outbound') && !month)
-          return [key, []] as const;
-        const tableId = readEnv(env);
-        if (!tableId)
-          throw new BadRequestException(`${name}未配置，无法生成盘点清单`);
-        if (key === 'inventory' && inventoryIds)
-          return [key, await this.gateway.getRecords(config.appToken, tableId, inventoryIds, name, { allowMissing })] as const;
-        return [
-          key,
-          await fetchBitableRecords(this.http, {
-            appToken: config.appToken,
-            tableId,
-            tableName: name,
-            forceRefresh: true,
-            strict: true,
-            allowStale: false,
-            filter: dateField && month
-              ? stocktakeMovementFilter(dateField, month)
-              : undefined,
-          }),
-        ] as const;
-      }),
-    );
-    const records = Object.fromEntries(entries) as Record<
-      'inventory' | 'inbound' | 'outbound',
-      BitableRecordItem[]
-    >;
+    const records: Record<'inventory' | 'inbound' | 'outbound', BitableRecordItem[]> =
+      { inventory: [], inbound: [], outbound: [] };
+    if (inventoryIds) {
+      const [key, env, name] = sources[0];
+      const tableId = readEnv(env);
+      if (!tableId)
+        throw new BadRequestException(`${name}未配置，无法生成盘点清单`);
+      records[key] = await this.gateway.getRecords(config.appToken, tableId, inventoryIds, name, { allowMissing });
+    } else {
+      const queries = sources.filter(([, , , dateField]) => !dateField || month).map(
+        ([key, env, name, dateField]) => {
+          const tableId = readEnv(env);
+          if (!tableId)
+            throw new BadRequestException(`${name}未配置，无法生成盘点清单`);
+          return [
+            key,
+            {
+              appToken: config.appToken,
+              tableId,
+              tableName: name,
+              forceRefresh: true,
+              strict: true,
+              allowStale: false,
+              filter: dateField && month
+                ? stocktakeMovementFilter(dateField, month)
+                : undefined,
+            },
+          ] as const;
+        },
+      );
+      const rows = await this.readFreshTables(queries.map(([, query]) => query));
+      queries.forEach(([key], index) => { records[key] = rows[index]; });
+    }
     const status = Object.fromEntries(
       [
         'inventory',
@@ -236,6 +246,45 @@ export class InventoryStocktakeSource {
       }));
     });
     return { items: snapshot.items, movements };
+  }
+
+  private async readFreshTables(queries: FetchBitableRecordsOptions[]): Promise<BitableRecordItem[][]> {
+    const verified = new Map<number, { generation: number; rows: BitableRecordItem[] }>();
+    const revision = ({ appToken, tableId }: FetchBitableRecordsOptions) =>
+      getBitableRecordCacheGeneration(appToken, tableId);
+    for (let attempt = 0; ; attempt++) {
+      const generations = queries.map(revision);
+      await Promise.all(queries.map(async (query, index) => {
+        const generation = generations[index];
+        if (verified.get(index)?.generation === generation) return;
+        try {
+          const rows = await fetchBitableRecords(this.http, query);
+          if (revision(query) === generation) verified.set(index, { generation, rows });
+        } catch (error) {
+          if (error instanceof Error && error.message === BITABLE_READ_CONFLICT) return;
+          if (error instanceof HttpException) throw error;
+          const upstream = error as {
+            code?: unknown;
+            feishuCode?: unknown;
+            status?: unknown;
+            response?: { data?: { code?: unknown }; status?: unknown };
+          } | null;
+          const code = String(upstream?.feishuCode ?? upstream?.response?.data?.code
+            ?? upstream?.code ?? upstream?.response?.status ?? upstream?.status ?? '');
+          this.logger.warn(`${query.tableName}读取失败（${/^(?:[A-Z_]{2,32}|\d{3,9})$/.test(code) ? code : '读取异常'}）`);
+          if (code === 'ETIMEDOUT' || code === 'ECONNABORTED')
+            throw new ServiceUnavailableException(`读取${query.tableName}超时，请重试生成`);
+          throw new ServiceUnavailableException(`读取${query.tableName}失败，请稍后重试`);
+        }
+      }));
+      // All tables must still be current before the snapshot becomes a count.
+      const changed = queries.filter((query, index) => verified.get(index)?.generation !== revision(query));
+      if (!changed.length) return queries.map((_, index) => verified.get(index)!.rows);
+      const delay = STOCKTAKE_READ_RETRY_DELAYS_MS[attempt];
+      if (delay === undefined)
+        throw new ServiceUnavailableException(`${changed.map(query => query.tableName).join('、')}正在更新，请稍后重试生成`);
+      await new Promise<void>(resolve => setTimeout(resolve, delay));
+    }
   }
 
   async current(

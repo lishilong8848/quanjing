@@ -123,6 +123,41 @@ describe('stocktake source field adaptation', () => {
     }
     expect(calls.filter((call) => !call.filter).map((call) => call.tableName)).toEqual(['库存台账']);
   });
+  it('retries a December snapshot conflict without rereading unchanged sources', async () => {
+    jest.useFakeTimers();
+    const source = new InventoryStocktakeSource({} as any, {} as any);
+    jest.spyOn(source as any, 'config').mockResolvedValue({ appToken: 'test', url: '' });
+    let inventoryRevision = 0;
+    jest.spyOn(bitable, 'getBitableRecordCacheGeneration')
+      .mockImplementation((_app, table) => table === envNames[0] ? inventoryRevision : 0);
+    let finishOutbound: (rows: bitable.BitableRecordItem[]) => void = () => {};
+    const outbound = new Promise<bitable.BitableRecordItem[]>(resolve => { finishOutbound = resolve; });
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, { tableName }) => {
+      if (tableName === '出库填写') return outbound;
+      if (tableName === '入库填写') return [];
+      return [{ record_id: 'stock1', fields: { 楼栋: 'A楼', 物品类别号: 'A2000', 剩余库存: 3 + inventoryRevision } }];
+    });
+    const result = source.snapshot(undefined, '2026-12');
+    await jest.advanceTimersByTimeAsync(0);
+    inventoryRevision++;
+    finishOutbound([]);
+    await jest.advanceTimersByTimeAsync(250);
+    await expect(result).resolves.toMatchObject({ items: [{ recordId: 'stock1', quantity: 4 }] });
+    expect(fetch.mock.calls.map(([, query]) => query.tableName))
+      .toEqual(['库存台账', '入库填写', '出库填写', '库存台账']);
+    expect(fetch.mock.calls.every(([, query]) => query.strict && query.forceRefresh && !query.allowStale)).toBe(true);
+  });
+  it('identifies a failed source table and does not accept missing movement data', async () => {
+    const source = new InventoryStocktakeSource({} as any, {} as any);
+    jest.spyOn(source as any, 'config').mockResolvedValue({ appToken: 'test', url: '' });
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, { tableName }) => {
+      if (tableName === '出库填写')
+        throw Object.assign(new Error('raw upstream reply'), { feishuCode: 1254045 });
+      return [];
+    });
+    await expect(source.snapshot(undefined, '2026-12')).rejects.toThrow('读取出库填写失败');
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
   it('bounds an incomplete snapshot without cancelling a shared source read', async () => {
     jest.useFakeTimers();
     let finishSharedRead: (records: bitable.BitableRecordItem[]) => void = () => {};

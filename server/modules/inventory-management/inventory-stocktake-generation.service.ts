@@ -34,7 +34,7 @@ import {
 } from './inventory-stocktake.store';
 
 const MAX_ATTEMPTS = 3;
-const AUTOMATIC_RECOVERY_INTERVAL_MS = 24 * 3600_000;
+const AUTOMATIC_RECOVERY_INTERVAL_MS = 30 * 60_000;
 const SYSTEM = { role: 'admin', purchaseBuilding: null } as AccessPrincipal;
 
 @Injectable()
