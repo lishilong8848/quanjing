@@ -612,6 +612,7 @@ describe('inventory movement command rules', () => {
       入库数量: 3,
       楼栋: 'A楼',
       入库日期: Date.parse('2026-07-12T10:00:00.000Z'),
+      '存放位置（提交时）': 'A-1F-001',
     });
   });
 
@@ -641,6 +642,7 @@ describe('inventory movement command rules', () => {
       程序出库申请时间: '2026-07-12T10:00:00.000Z',
       出库创建标识: 'outbound-create-1',
       出库请求指纹: 'sha256-fingerprint',
+      '存放位置（提交时）': 'A-1F-001',
     });
     expect(fields).not.toHaveProperty('出库数量');
     expect(fields).not.toHaveProperty('出库时间');
@@ -672,6 +674,7 @@ describe('inventory movement command rules', () => {
       借调时间: Date.parse('2026-07-12T10:00:00.000Z'),
       预期归还时间: Date.parse('2026-07-20T10:00:00.000Z'),
       借调原因: 'B楼现场更换',
+      '存放位置（提交时）': 'A-1F-001',
       物品状态: '未归还',
     });
   });

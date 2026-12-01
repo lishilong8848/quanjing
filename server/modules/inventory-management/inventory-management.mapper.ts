@@ -27,7 +27,7 @@ import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
-import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
+import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { describeInventoryLedgerImages, INVENTORY_PHOTO_FIELD } from './inventory-inbound-photo.service';
 import {
   extractDisplayText,
@@ -761,7 +761,7 @@ function buildMovements(
         building: movementBuilding,
         destinationBuilding: borrow?.destinationBuilding ?? '',
         ...(borrow ? { requiresReturn: borrow.requiresReturn } : {}),
-        location: (nativeLedger && sameBuildingLedger
+        location: text(fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) || (nativeLedger && sameBuildingLedger
           ? text(sameBuildingLedger, getWarehouseInventoryLocationReadFieldNames()) : '') || resolveMovementLocation(
           fields,
           movementBuilding,

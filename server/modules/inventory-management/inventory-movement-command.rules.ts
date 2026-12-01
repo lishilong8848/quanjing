@@ -7,7 +7,7 @@ import type {
   InventoryOutboundMovementCreateRequest,
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
-import { getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
+import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { INVENTORY_LEDGER_SPECIALTY_FIELD } from './inventory-inbound-catalog.rules';
 
 interface MovementSourceRecord {
@@ -54,10 +54,7 @@ export function buildMovementOptions(input: {
     const stock: Stock = {
       recordId,
       quantity: numberValue(fieldValue(fields, ['剩余库存'])),
-      location: firstNonEmptyFieldText(
-        fields,
-        getWarehouseInventoryLocationReadFieldNames(),
-      ),
+      location: readInventoryMovementSourceLocation(fields),
     };
     if (current) current.push(stock);
     else inventoryByKey.set(key, [stock]);
@@ -212,14 +209,9 @@ export function validateMovementCreateRequest(
     if (!option.inventoryRecordId) {
       throw new BadRequestException('当前楼栋未配置库存台账，请先配置库位');
     }
-    if (!option.location.trim()) {
-      throw new BadRequestException(
-        '当前楼栋库存台账缺少存放位置，请先配置库位',
-      );
-    }
   }
 
-  if (request.type === 'outbound' && !option.location.trim()) {
+  if (!option.location.trim()) {
     throw new BadRequestException('当前楼栋库存台账缺少存放位置，请先配置库位');
   }
 
@@ -298,6 +290,7 @@ export function buildMovementCreateFields(
       入库数量: request.quantity,
       楼栋: request.building,
       入库日期: occurredAt,
+      [INVENTORY_MOVEMENT_LOCATION_FIELD]: option.location,
     };
   }
 
@@ -317,6 +310,7 @@ export function buildMovementCreateFields(
       程序出库申请时间: new Date(request.occurredAt).toISOString(),
       出库创建标识: request.clientMutationId,
       出库请求指纹: fingerprint,
+      [INVENTORY_MOVEMENT_LOCATION_FIELD]: option.location,
     };
   }
 
@@ -329,6 +323,7 @@ export function buildMovementCreateFields(
     借调时间: occurredAt,
     ...(request.requiresReturn === false ? {} : { 预期归还时间: Date.parse(request.expectedReturnAt || '') }),
     借调原因: clean(request.reason),
+    [INVENTORY_MOVEMENT_LOCATION_FIELD]: option.location,
     ...(request.requiresReturn === false ? {} : { 物品状态: '未归还' }),
   };
 }
@@ -337,6 +332,10 @@ function formatQuantity(value: number): string {
   return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(
     value,
   );
+}
+
+export function readInventoryMovementSourceLocation(fields: Record<string, unknown>): string {
+  return firstNonEmptyFieldText(fields, getWarehouseInventoryLocationReadFieldNames());
 }
 
 function fieldText(fields: Record<string, unknown>, names: string[]): string {

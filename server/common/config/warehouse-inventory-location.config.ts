@@ -3,6 +3,7 @@ export const WAREHOUSE_INVENTORY_LOCATION_FIELD_NAME_ENV =
 export const LEGACY_WAREHOUSE_INVENTORY_LOCATION_FIELD_NAME = '存放位置';
 export const FORMAL_WAREHOUSE_INVENTORY_LOCATION_FIELD_NAME = '存放位置（程序）';
 export const INBOUND_WAREHOUSE_INVENTORY_LOCATION_FIELD_NAME = '入库存放位置';
+export const INVENTORY_MOVEMENT_LOCATION_FIELD = '存放位置（提交时）';
 
 export function getWarehouseInventoryLocationFieldName(): string {
   return (

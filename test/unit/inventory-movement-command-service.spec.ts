@@ -1031,6 +1031,7 @@ describe('InventoryMovementCommandService', () => {
         楼栋: 'A楼',
         入库日期: Date.parse('2026-07-12T10:00:00.000Z'),
         入库来源: '手工:manual-new-1',
+        '存放位置（提交时）': 'A-1F-001',
         入库请求指纹: expect.stringMatching(/^[a-f0-9]{64}$/),
       },
       '入库填写',
@@ -1151,6 +1152,7 @@ describe('InventoryMovementCommandService', () => {
         return [
           ...MOVEMENT_MATERIAL_SCHEMAS,
           { fieldName: '入库来源', type: 1, uiType: 'Text', writable: true },
+          { fieldName: '存放位置（提交时）', type: 1, uiType: 'Text', writable: true },
           {
             fieldName: '入库请求指纹',
             type: 1,

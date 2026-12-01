@@ -36,6 +36,7 @@ import {
   readEnv,
 } from '../../common/config/external-services.config';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
+import { INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { assertProfessionalRecordScope, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import {
   extractDisplayText,
@@ -62,6 +63,7 @@ import {
 } from './inventory-movement-operation-coordinator';
 import {
   buildMovementOptions,
+  readInventoryMovementSourceLocation,
   validateMovementCreateRequest,
 } from './inventory-movement-command.rules';
 import {
@@ -622,6 +624,7 @@ export class InventoryBorrowService {
       sourceInventoryId: getRecordId(stock),
       ledgerFields,
       movementItemFields: borrowMovementItemFields(stock, request.sku, zoneFieldType),
+      sourceLocation: option.location,
       unit: option.unit,
       itemName: option.name,
       specialty,
@@ -650,6 +653,7 @@ export class InventoryBorrowService {
     if (!plan.ledgerFields || getRecordId(origin) !== plan.sourceInventoryId || text(origin, '楼栋') !== request.building ||
       text(origin, '物品类别号').toUpperCase() !== request.sku || borrowLedgerSpecialty(origin) !== plan.specialty ||
       digest(borrowDestinationFields(origin, request.destinationBuilding, request.sku)) !== digest(plan.ledgerFields) ||
+      (plan.sourceLocation && readInventoryMovementSourceLocation(origin.fields || {}) !== plan.sourceLocation) ||
       (plan.movementItemFields && digest(borrowMovementItemFields(origin, request.sku, zoneFieldType)) !== digest(plan.movementItemFields)))
       throw new ConflictException('借出库存台账资料已变化，请重新选择物品');
   }
@@ -691,6 +695,7 @@ export class InventoryBorrowService {
       const destinationId = destId;
       const fields = {
         ...plan.movementItemFields,
+        ...(plan.sourceLocation ? { [INVENTORY_MOVEMENT_LOCATION_FIELD]: plan.sourceLocation } : {}),
         [BORROW_RETURN_FIELDS.stageLabel]: BORROW_RETURN_STAGE_LABELS[request.requiresReturn ? 'awaiting-return' : 'not-required'],
         物品申请人: [{ id: request.applicantOpenId }],
         经办人: [{ id: request.operatorOpenId }],
@@ -717,6 +722,9 @@ export class InventoryBorrowService {
         marker,
         async () => {
           authorize();
+          if (plan.sourceLocation) {
+            await this.gateway.ensureTextField(s.appToken, s.borrow, INVENTORY_MOVEMENT_LOCATION_FIELD, tableNames.borrow);
+          }
           const originalFields = plan.ledgerFields;
           if (!originalFields) throw reconciliation();
           const [origin] = await Promise.all([
@@ -1062,6 +1070,7 @@ export class InventoryBorrowService {
     if (
       step === 'borrow' &&
       (text(row, BORROW_FIELDS.sourceId) !== plan.sourceInventoryId ||
+        (plan.sourceLocation && text(row, INVENTORY_MOVEMENT_LOCATION_FIELD) !== plan.sourceLocation) ||
         text(row, BORROW_FIELDS.destinationId) !==
           fields[BORROW_FIELDS.destinationId] ||
         text(row, BORROW_FIELDS.destination) !==

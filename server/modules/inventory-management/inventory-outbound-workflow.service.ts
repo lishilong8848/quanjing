@@ -43,7 +43,7 @@ import {
   parseFeishuBitableLink,
   readEnv,
 } from '../../common/config/external-services.config';
-import { getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
+import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import {
   resolveBitableAppToken,
   type BitableRecordItem,
@@ -901,6 +901,7 @@ export class InventoryOutboundWorkflowService
       const option = inventoryOption({ ...request, inventoryRecord });
       validateMovementCreateRequest(request, option);
       const material = buildNativeOutboundMaterial(outboundSchema, inventoryRecord.fields);
+      await this.gateway.ensureTextField(config.appToken, config.outboundTableId, INVENTORY_MOVEMENT_LOCATION_FIELD, TABLES.outbound.name);
       await this.ensureNativeLedgerKey(config, inventoryRecord, request);
       const { 物品类别号: _legacyLink, ...fields } = buildMovementCreateFields(request, option, fingerprint);
       return {
@@ -943,7 +944,12 @@ export class InventoryOutboundWorkflowService
       TABLES.outbound.name,
     );
     assertRoutingReadback(persisted, request, fingerprint, prepared.option, true);
-    for (const name of [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, OUTBOUND_DISPLAY_SKU_FIELD, ...INVENTORY_MOVEMENT_ITEM_FIELDS]) {
+    for (const name of [
+      INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
+      OUTBOUND_DISPLAY_SKU_FIELD,
+      INVENTORY_MOVEMENT_LOCATION_FIELD,
+      ...INVENTORY_MOVEMENT_ITEM_FIELDS,
+    ]) {
       const expected = prepared.fields[name];
       if (expected !== undefined &&
           readInventoryMovementMaterialValue(persisted.fields?.[name]) !== readInventoryMovementMaterialValue(expected)) {
@@ -2205,7 +2211,7 @@ function mapOutboundMovement(
     unit: option.unit,
     building: fieldBuilding(fields, ['楼栋']) || option.building,
     destinationBuilding: '',
-    location: option.location,
+    location: fieldText(fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) || option.location,
     reason: fieldText(fields, ['出库原因/出库后使用地点']),
     approvalRejectionReason: fieldText(fields, ['出库驳回原因']),
     operator: fieldText(

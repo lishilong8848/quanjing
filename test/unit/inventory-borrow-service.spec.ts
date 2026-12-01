@@ -121,6 +121,7 @@ describe('跨楼栋借调收支', () => {
   }
   const gateway = {
     invalidateRecordsCache: jest.fn(),
+    ensureTextField: jest.fn().mockResolvedValue(undefined),
     getRecords: jest.fn(async (_: string, table: string, ids: string[]) =>
       ids.map((rid) =>
         project(table, rows[table].find((r) => r.record_id === rid)!),
@@ -344,6 +345,7 @@ describe('跨楼栋借调收支', () => {
     expect(gateway.searchRecords.mock.calls.some(([call]) => call.tableId === tables.outbound)).toBe(false);
     expect(gateway.getFieldSchemas.mock.calls.some((call) => call[1] === tables.outbound)).toBe(false);
     expect(gateway.createRecord.mock.calls.map((call) => call[1])).toEqual([tables.inventory, tables.borrow]);
+    expect(rows[tables.borrow][0].fields['存放位置（提交时）']).toBe('E-1');
     expect(rows[tables.catalog]).toHaveLength(1);
     expect(rows[tables.borrow]).toHaveLength(1);
     expect(rows[tables.borrow][0].fields).toMatchObject({
@@ -407,7 +409,7 @@ describe('跨楼栋借调收支', () => {
   it('按指定的来源库位扣减，即使同楼有另一个库存记录', async () => {
     rows[tables.inventory].push({
       record_id: 'recSecond',
-      fields: { ...itemFields, 楼栋: 'E楼', 初始化库存数量: 11 },
+      fields: { ...itemFields, 楼栋: 'E楼', 初始化库存数量: 11, 存放位置: 'E-2' },
     });
     await createService().create(
       { ...request, inventoryRecordId: 'recSecond' },
@@ -418,6 +420,7 @@ describe('跨楼栋借调收支', () => {
         (r) => project(tables.inventory, r).fields['剩余库存'],
       ),
     ).toEqual([15, 3, 8]);
+    expect(rows[tables.borrow][0].fields['存放位置（提交时）']).toBe('E-2');
   });
   it('派发前连接丢失时从原标识恢复，重试沿用同一飞书 client_token', async () => {
     gateway.createRecord.mockRejectedValueOnce(Error('before dispatch'));
@@ -609,7 +612,7 @@ describe('跨楼栋借调收支', () => {
   it('同一物品在另外两栋楼可同时办理，涉及待核对楼栋的申请仍会被拦住', async () => {
     rows[tables.inventory].push({
       record_id: 'recA',
-      fields: { ...itemFields, 楼栋: 'A楼', 初始化库存数量: 20 },
+      fields: { ...itemFields, 楼栋: 'A楼', 初始化库存数量: 20, 存放位置: 'A-1' },
     });
     rows[tables.catalog].push({
       record_id: 'catalogA',

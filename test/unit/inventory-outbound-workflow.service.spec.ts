@@ -260,6 +260,7 @@ describe('InventoryOutboundWorkflowService', () => {
         NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId,
         INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
         '物品类别号（单选）',
+        '存放位置（提交时）',
         ...INVENTORY_MOVEMENT_ITEM_FIELDS,
         '物品申请人',
         '楼栋',
@@ -283,6 +284,7 @@ describe('InventoryOutboundWorkflowService', () => {
         [NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]: INVENTORY.record_id,
         [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: 'A101',
         '物品类别号（单选）': 'A101',
+        '存放位置（提交时）': 'A-1F-001',
         一级分类: '耗材',
         二级分类: '过滤器',
         名称: '测试滤芯',
@@ -297,7 +299,7 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(fields).not.toHaveProperty('出库数量');
     expect(fields).not.toHaveProperty('流程');
     expect(fields).not.toHaveProperty('物品类别号');
-    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    expect(gateway.ensureTextField).toHaveBeenCalledWith('app-token', TABLES.outbound, '存放位置（提交时）', '出库填写');
     expect(gateway.ensureNumberField).not.toHaveBeenCalled();
     expect(gateway.getRecord).not.toHaveBeenCalledWith(expect.anything(), TABLES.catalog, expect.anything(), expect.anything());
     expect(result).toMatchObject({

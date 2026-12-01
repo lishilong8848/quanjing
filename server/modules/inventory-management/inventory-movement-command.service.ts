@@ -35,6 +35,7 @@ import {
   getWarehouseInventoryFormalLocationReadFieldNames,
   getWarehouseInventoryLocationFieldName,
   getWarehouseInventoryLocationReadFieldNames,
+  INVENTORY_MOVEMENT_LOCATION_FIELD,
 } from '../../common/config/warehouse-inventory-location.config';
 import {
   fetchBitableRecords,
@@ -383,6 +384,7 @@ export class InventoryMovementCommandService {
     const ledger = inventory.find(record => getRecordId(record) === option.inventoryRecordId);
     if (!ledger) throw new BadRequestException('未找到对应库存台账，请刷新后重新选择物品');
     const zoneFieldType = await this.validateInboundMaterialSchema(appToken, tableId);
+    await this.gateway.ensureTextField(appToken, tableId, INVENTORY_MOVEMENT_LOCATION_FIELD, table.name);
     const recordId = await this.gateway.createRecord(
       appToken,
       tableId,
@@ -724,6 +726,7 @@ export class InventoryMovementCommandService {
       request,
       catalogItem.sku,
       inventoryRecord,
+      inventoryItem.location,
       zoneFieldType,
       sourceKey,
       inboundMarkerFingerprint(fingerprint, request.photoIds),
@@ -817,6 +820,7 @@ export class InventoryMovementCommandService {
       request,
       catalogItem.sku,
       inventoryRecord,
+      inventoryItem.location,
       zoneFieldType,
       sourceKey,
       inboundMarkerFingerprint(fingerprint, request.photoIds),
@@ -877,6 +881,7 @@ export class InventoryMovementCommandService {
       | InventoryExistingInboundMovementCreateRequest,
     sku: string,
     ledger: BitableRecordItem,
+    location: string,
     zoneFieldType: InventoryMovementZoneFieldType,
     sourceKey: string,
     fingerprint: string,
@@ -919,6 +924,7 @@ export class InventoryMovementCommandService {
     }
     const fields = {
       ...material,
+      [INVENTORY_MOVEMENT_LOCATION_FIELD]: location,
       物品类别号: sku,
       入库数量: request.quantity,
       楼栋: request.building,
@@ -953,7 +959,10 @@ export class InventoryMovementCommandService {
       TABLES.inbound.name,
     );
     assertInventoryPhotoReceipt(created.fields?.[INVENTORY_PHOTO_FIELD], photos);
-    for (const [fieldName, expected] of Object.entries(material)) {
+    for (const [fieldName, expected] of Object.entries({
+      ...material,
+      [INVENTORY_MOVEMENT_LOCATION_FIELD]: location,
+    })) {
       assertPersistedEqual(
         readInventoryMovementMaterialValue(created.fields?.[fieldName]),
         readInventoryMovementMaterialValue(expected),
@@ -1200,6 +1209,7 @@ export class InventoryMovementCommandService {
       TABLES.inbound.name,
       [
         { fieldName: '入库来源', type: 1 },
+        { fieldName: INVENTORY_MOVEMENT_LOCATION_FIELD, type: 1 },
         { fieldName: '入库请求指纹', type: 1 },
       ],
       inboundSchemas,

@@ -1153,6 +1153,7 @@ export function InventoryMovementCreateDialog({
     const next: Record<string, string> = {};
     if (!selectedItem) next.item = '请选择物品';
     else if (!selectedItem.inventoryRecordId?.trim() || selectedItem.building !== form.building) next.item = '请重新选择来源楼栋的库存记录';
+    else if (!selectedItem.location.trim()) next.item = '来源库存台账缺少存放位置，请先配置库位';
     if (!Number.isInteger(quantity) || quantity <= 0)
       next.quantity = '数量必须为正整数';
     if (overStock)

@@ -89,6 +89,7 @@ interface BorrowPlanBase {
   unit: string;
   specialty: string;
   movementItemFields?: Record<string, string | string[]>;
+  sourceLocation?: string;
   sourceInventoryId: string;
   createdDestinationInventory: boolean;
   records: Partial<Record<BorrowStep, string>>;

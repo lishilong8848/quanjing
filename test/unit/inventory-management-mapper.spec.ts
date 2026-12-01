@@ -285,6 +285,7 @@ describe('inventory management mapper', () => {
           预期归还时间: '2026-07-09 18:00:00',
           借出楼栋: ['D楼'],
           借调原因: 'B楼临时使用',
+          '存放位置（提交时）': 'D-借出时库位',
           物品状态: ['未归还'],
         }),
       ],
@@ -384,6 +385,7 @@ describe('inventory management mapper', () => {
       type: 'borrow',
       sku: 'A1001',
       name: '保险管',
+      location: 'D-借出时库位',
       status: '未归还',
       overdue: true,
     });
