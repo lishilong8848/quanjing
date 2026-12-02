@@ -24,6 +24,7 @@ export function useChartDetails(
   series: Series[],
   unit = '',
   title = '图表数据',
+  onSelectSeries?: (name: string, key: string, trigger?: HTMLElement | null) => void,
 ) {
   const [selected, setSelected] = useState<string | null | undefined>(
     undefined,
@@ -31,6 +32,7 @@ export function useChartDetails(
   const [page, setPage] = useState(1);
   const fallback = useRef<HTMLButtonElement | null>(null);
   const focus = useRef<HTMLElement | null>(null);
+  const openingRecords = useRef(false);
   const open = (name: string | null = null) => {
     focus.current =
       document.activeElement instanceof HTMLElement &&
@@ -73,6 +75,10 @@ export function useChartDetails(
           className="monthly-operations mo-chart-data-dialog"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
+            if (openingRecords.current) {
+              openingRecords.current = false;
+              return;
+            }
             (focus.current?.isConnected
               ? focus.current
               : fallback.current
@@ -109,7 +115,20 @@ export function useChartDetails(
                       <TableCell>{row.name}</TableCell>
                       {series.map((s) => (
                         <TableCell key={s.key}>
-                          {typeof row[s.key] === 'number'
+                          {onSelectSeries && typeof row[s.key] === 'number' ? (
+                            <button
+                              type="button"
+                              className="mo-text-button"
+                              aria-label={`${row.name} · ${s.name} · ${row[s.key]} 条，查看告警明细`}
+                              onClick={() => {
+                                openingRecords.current = true;
+                                setSelected(undefined);
+                                onSelectSeries(String(row.name), s.key, fallback.current);
+                              }}
+                            >
+                              {Number(row[s.key]).toLocaleString('zh-CN')}
+                            </button>
+                          ) : typeof row[s.key] === 'number'
                             ? (row[s.key] as number).toLocaleString('zh-CN', {
                                 maximumFractionDigits: 3,
                               })

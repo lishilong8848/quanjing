@@ -18,6 +18,7 @@ import type {
   TrainingSharingSessionDetail,
   TrainingSummary,
 } from '@shared/campus-training-dashboard.interface';
+import { MONTHLY_OPERATION_BUILDINGS } from '@shared/monthly-patrol-progress';
 
 export type {
   ActiveTrainingCoursePlanDetail,
@@ -335,6 +336,15 @@ function isTrainingDashboardDetails(
 
 export function isTrainingMonth(value: unknown): value is string {
   return typeof value === 'string' && TRAINING_MONTH_PATTERN.test(value);
+}
+
+export function parseTrainingProgressLink(search: string) {
+  const query = new URLSearchParams(search);
+  const month = query.get('month');
+  return {
+    month: isTrainingMonth(month) && month <= currentTrainingMonth() ? month : undefined,
+    building: MONTHLY_OPERATION_BUILDINGS.find(name => name === query.get('building')),
+  };
 }
 
 export function currentTrainingMonth(now: Date = new Date()): string {

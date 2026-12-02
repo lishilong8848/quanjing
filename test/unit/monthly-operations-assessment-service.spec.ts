@@ -12,6 +12,7 @@ import {
   ASSESSMENT_SOURCES,
 } from '../../server/modules/bitable-sync/monthly-operations-assessment.service';
 import { HttpService } from '@nestjs/axios';
+import { assessmentScope } from '../../client/src/pages/MonthlyOperations/assessment-model';
 describe('智航四源只读边界', () => {
   beforeEach(() => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-14'));
@@ -22,11 +23,8 @@ describe('智航四源只读边界', () => {
       .mockResolvedValue(null);
   });
   afterEach(() => jest.useRealTimers());
-  it('按简报业务日期从25日启用，只读取同一智航多维表的三项必要来源', async () => {
+  it('从月初按简报业务日期读取同一智航多维表的三项必要来源', async () => {
     const service = new MonthlyOperationsAssessmentService(new HttpService());
-    expect(await service.getMonthEndProgress('2026-11-24')).toBeUndefined();
-    expect(await service.getMonthEndProgress('2026-12-01')).toBeUndefined();
-    expect(fetchBitableRecords).not.toHaveBeenCalled();
     jest.mocked(fetchBitableRecords).mockImplementation(async (_http, options) => {
       if (options.tableId !== ASSESSMENT_SOURCES.drill.tableId) throw Error('risk offline');
       return [{
@@ -36,9 +34,9 @@ describe('智航四源只读边界', () => {
         },
       }];
     });
-    const result = await service.getMonthEndProgress('2026-12-25');
-    expect(result?.drill).toEqual([expect.stringContaining('C楼')]);
-    expect(result?.risk).toEqual([expect.stringContaining('暂未核实')]);
+    const result = await service.getMonthlyPatrolProgress('2026-12-01');
+    expect(result.drill).toMatchObject({ summary: '完成 0/1 项，剩余 1 项', rows: [{ building: 'C楼' }] });
+    expect(result.risk).toEqual({ summary: '数据待核对', rows: [] });
     const sources = jest.mocked(fetchBitableRecords).mock.calls.map(([, options]) => options);
     expect(sources.map(s => s.tableId).sort()).toEqual([
       ASSESSMENT_SOURCES.risk.tableId, 'tblNddknaoXp2ASG', ASSESSMENT_SOURCES.drill.tableId,
@@ -54,15 +52,62 @@ describe('智航四源只读边界', () => {
   });
   it('演练读取超时仍返回本期风险核对结果，并且清理两项定时器', async () => {
     const service = new MonthlyOperationsAssessmentService(new HttpService());
-    jest.mocked(fetchBitableRecords).mockImplementation(async (_http, source) =>
-      source.tableId === ASSESSMENT_SOURCES.drill.tableId ? new Promise(() => {}) : []);
-    const task = service.getMonthEndProgress('2026-11-30');
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_http, source) => {
+      if (source.tableId === ASSESSMENT_SOURCES.drill.tableId) return new Promise(() => {});
+      if (source.tableId === ASSESSMENT_SOURCES.risk.tableId) {
+        await new Promise<void>(resolve => setTimeout(resolve, 34_999));
+        return ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'].map(楼栋 => ({
+          record_id: 楼栋,
+          fields: { 楼栋, 审核截止时间: '2026-11-30', 应完成条目: 2, 排查完成数量: 0, 审核完成数量: 0 },
+        }));
+      }
+      return [];
+    });
+    const task = service.getMonthlyPatrolProgress('2026-11-30');
     await jest.advanceTimersByTimeAsync(35_001);
     const result = await task;
-    expect(result?.drill).toEqual([expect.stringContaining('暂未核实')]);
-    expect(result?.risk.length).toBeGreaterThan(0);
-    expect(result?.risk).not.toEqual(result?.drill);
+    expect(result.drill).toEqual({ summary: '数据待核对', rows: [] });
+    expect(result.risk.rows).toHaveLength(5);
+    expect(result.risk.summary).toBe('未排查 10 项，待审核 0 项');
     expect(jest.getTimerCount()).toBe(0);
+  });
+  it('月度演练下钻按演练年月筛选，联合计划可在每个实施楼栋查看', async () => {
+    jest.setSystemTime(new Date('2026-12-25T01:30:00Z'));
+    const service = new MonthlyOperationsAssessmentService(new HttpService());
+    jest.mocked(fetchBitableRecords).mockResolvedValue([
+      { record_id: 'joint', fields: {
+        计划ID: 'joint', 演练年份: '2026年', 演练月份: 'Dec', 计划演练时间: '2026-11-28',
+        实施区域: 'A楼、Ｂ楼', 演练状态: '待评估',
+      } },
+      { record_id: 'other-month', fields: {
+        计划ID: 'other-month', 演练年份: '2027', 演练月份: '01', 计划演练时间: '2026-12-12',
+        实施区域: 'B楼', 演练状态: '未开始',
+      } },
+      { record_id: 'future', fields: {
+        计划ID: 'future', 演练年份: '2026', 演练月份: '12', 计划演练时间: '2026-12-31',
+        实施区域: 'B楼', 演练状态: '未开始',
+      } },
+      { record_id: 'stopped', fields: {
+        计划ID: 'stopped', 演练年份: '2026', 演练月份: '12', 计划演练时间: '2026-12-18',
+        实施区域: 'B楼', 演练状态: '未开始', 执行状态: '已终止',
+      } },
+      ...['已完成', '待评估'].map((演练状态, index) => ({
+        record_id: 'ambiguous-' + index, fields: {
+          计划ID: 'ambiguous', 演练年份: '2026', 演练月份: '12', 计划演练时间: '2026-12-25',
+          实施区域: 'B楼', 演练状态, 最后更新: '2026-12-25',
+        },
+      })),
+    ]);
+    const data = await service.get('drill', '2026-12-01', '2026-12-31');
+    expect(data.range.asOf).toBe('2026-12-25');
+    expect(data.dataIncomplete).toBe(true);
+    expect(data.records.map(row => row.id).sort()).toEqual(['future', 'joint']);
+    expect(assessmentScope(data.records, 'A楼').map(row => row.id)).toEqual(['joint']);
+    expect(assessmentScope(data.records, 'B楼').map(row => row.id).sort()).toEqual(['future', 'joint']);
+    expect(assessmentScope(data.records, 'C楼')).toHaveLength(0);
+    const shorter = await service.get('drill', '2026-12-01', '2026-12-25');
+    expect(shorter.records.some(row => row.id === 'stopped')).toBe(true);
+    expect(shorter.records.some(row => row.id === 'future')).toBe(false);
   });
   it('其他三表固定投影，巡检全字段只映射业务明细；人员账号附件不会进入响应', async () => {
     const service = new MonthlyOperationsAssessmentService(new HttpService());

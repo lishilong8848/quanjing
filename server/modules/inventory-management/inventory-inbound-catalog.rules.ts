@@ -78,6 +78,17 @@ export function readInventoryLedgerPreparationText(record: BitableRecordItem): s
   return rawText(record.fields?.['采购入库准备参数']).trim();
 }
 
+export function readCommittedInventoryOriginalLocation(record: BitableRecordItem): string {
+  try {
+    const preparation = JSON.parse(readInventoryLedgerPreparationText(record));
+    const location = preparation?.request?.newItem?.location;
+    return preparation?.version === 1 && preparation.status === 'committed' && typeof location === 'string'
+      ? location.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 export interface InventoryCatalogSkuRecord {
   building?: string;
   secondaryCategory: string;

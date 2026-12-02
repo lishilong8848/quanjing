@@ -506,7 +506,6 @@ export default function OperationsToolsManagementPage() {
                 <ToolList
                   key={filterKey}
                   tools={ledgerTools}
-                  today={today}
                   onSelect={selectTool}
                 />
               ) : (
@@ -599,7 +598,6 @@ export default function OperationsToolsManagementPage() {
                     key={selectedMetric.key}
                     tools={selectedGroups?.[selectedMetric.key] ?? []}
                     pageSize={12}
-                    today={today}
                     onSelect={selectTool}
                   />
                 ) : (
@@ -637,10 +635,8 @@ export default function OperationsToolsManagementPage() {
                     ['检查结论', selectedTool.conclusion],
                     ['维护日期', selectedTool.maintenanceDate],
                     ['维护周期', selectedTool.maintenanceCycle],
-                    ['维护到期', selectedTool.maintenanceDue],
                     ['送检日期', selectedTool.inspectionDate],
                     ['送检周期', selectedTool.inspectionCycle],
-                    ['送检到期', selectedTool.inspectionDue],
                   ].map(([label, value]) => (
                     <div key={label}>
                       <dt>{label}</dt>

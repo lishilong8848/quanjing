@@ -5,9 +5,11 @@ import type {
   TrainingParticipation,
 } from '../../../shared/campus-training-dashboard.interface';
 import {
+  formatTrainingParticipationPercent,
   summarizeTrainingParticipation,
   trainingParticipationRate,
 } from '../../../shared/training-participation-progress';
+import type { MonthlyPatrolProgressSection } from '../../../shared/monthly-patrol-progress';
 import { readEnv } from '../../common/config/external-services.config';
 import {
   type BitableRecordItem,
@@ -114,7 +116,7 @@ export class TrainingDashboardService {
 
   async getMonthlyPatrolParticipation(
     month: string,
-  ): Promise<TrainingParticipation[]> {
+  ): Promise<Array<TrainingParticipation & { assignments: number; signedIn: number; passed: number }>> {
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
       throw new Error('月度培训月份无效');
     }
@@ -154,8 +156,28 @@ export class TrainingDashboardService {
         ...item,
         trainingCompletionRate: trainingParticipationRate(counts.signedIn, counts.total)!,
         assessmentPassRate: trainingParticipationRate(counts.passed, counts.total),
+        assignments: counts.total,
+        signedIn: counts.signedIn,
+        passed: counts.passed,
       }];
     });
+  }
+
+  async getMonthlyPatrolProgress(month: string): Promise<MonthlyPatrolProgressSection> {
+    const participation = await this.getMonthlyPatrolParticipation(month);
+    const totals = participation.reduce((sum, row) => ({
+      assignments: sum.assignments + row.assignments,
+      signedIn: sum.signedIn + row.signedIn,
+      passed: sum.passed + row.passed,
+    }), { assignments: 0, signedIn: 0, passed: 0 });
+    const rates = ({ signedIn, passed, assignments }: typeof totals) =>
+      `签到 ${formatTrainingParticipationPercent(signedIn, assignments)}，考核通过 ${formatTrainingParticipationPercent(passed, assignments)}`;
+    return {
+      summary: totals.assignments ? rates(totals) : '本月无应训人次',
+      rows: participation
+        .filter(row => row.signedIn < row.assignments || row.passed < row.assignments)
+        .map(row => ({ building: row.building, text: rates(row) })),
+    };
   }
 
   private async loadDashboard(

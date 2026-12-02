@@ -33,6 +33,16 @@ export function weakCurrentAlertType(section: string) {
   if (type === '过高报警' || type === '过低报警') return type.replace('报警', '告警');
   return type || '待核对';
 }
+export function weakCurrentConvergenceName(record: ThresholdRecord) {
+  return record.parameter.trim() || '收敛名称待核对';
+}
+
+export function weakCurrentConvergenceRules(records: ThresholdRecord[], name: string) {
+  const names = [...new Set(records.map(weakCurrentConvergenceName))];
+  const selectedName = names.includes(name) ? name : '';
+  const matches = selectedName ? records.filter((r) => weakCurrentConvergenceName(r) === selectedName) : records;
+  return { names, selectedName, matches, alertTypes: [...new Set(matches.map((r) => weakCurrentAlertType(r.section)))] };
+}
 
 export function weakCurrentAlarmLevel(record: ThresholdRecord) {
   return /^告警等级[：:][ \t]*([^\r\n]+)/m.exec(record.note)?.[1].trim() || '等级待核对';

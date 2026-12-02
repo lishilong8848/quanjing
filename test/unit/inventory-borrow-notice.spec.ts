@@ -28,7 +28,7 @@ describe('跨楼借调通知', () => {
     let now = Date.parse(date + 'T09:00:00+08:00');
     const options = { now: () => now, enabled: () => true, directory, appId: () => 'cli_warehouse' };
     const borrow = { listCompleted: jest.fn().mockResolvedValue([receipt]), listAwaitingSource:jest.fn().mockResolvedValue([]),
-      getByBorrowRecord:jest.fn(),
+      getByBorrowRecord:jest.fn(), getCancellation:jest.fn(),
       onReturnChanged: jest.fn((_listener:(item:InventoryBorrowReturnNoticeItem)=>void)=>jest.fn()),
       onCompleted: jest.fn((_listener: (receipt: InventoryBorrowReceipt) => void) => jest.fn()) };
     const roles = { resolveApprovers: jest.fn().mockResolvedValue([{ openId:'ou_D1' }, { openId:'ou_D1' }, { openId:'ou_D2' }]) };
@@ -45,6 +45,17 @@ describe('跨楼借调通知', () => {
   const pendingRecord = (revision=pending.revision) => row({去向楼栋:'D楼', 借调创建标识:'借调:fixture',
     [F.stageLabel]:BORROW_RETURN_STAGE_LABELS['awaiting-receipt'], [F.returnedAt]:Date.parse(reportedAt),
     [F.evidence]:version(pending.stage,revision)});
+
+  it('撤销受理后屏蔽已排队的建账、到期及归还待确认提醒', async () => {
+    const f = setup();
+    f.borrow.getCancellation.mockResolvedValue({ recordId: receipt.recordId });
+    f.borrow.listAwaitingSource.mockResolvedValue([pending]);
+    f.source.searchRecords.mockResolvedValue([row({ 去向楼栋: 'D楼' })]);
+    await f.service().runPending();
+    expect(f.borrow.getCancellation).toHaveBeenCalledTimes(3);
+    expect(f.source.getRecord).not.toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
 
   it('飞书首次回读旧轮次时保留本地待办，下一分钟读到正确轮次即发，不等待重扫历史',async()=>{
     const f=setup(), service=f.service();

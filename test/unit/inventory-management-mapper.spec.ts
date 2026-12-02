@@ -153,7 +153,6 @@ const sectionStatus = Object.fromEntries(
       'borrow',
       'catalog',
       'prices',
-      'stocktake',
       'managers',
     ] satisfies InventorySourceKey[]
   ).map((key) => [
@@ -163,56 +162,7 @@ const sectionStatus = Object.fromEntries(
 ) as Record<InventorySourceKey, InventoryManagementSourceStatus>;
 
 describe('inventory management mapper', () => {
-  it('retains month history across Shanghai year boundaries and selects the latest building snapshot', () => {
-    const snapshot = buildInventoryManagementSnapshot({
-      generatedAt: '2026-10-01T00:00:00Z',
-      sourceUrl: '',
-      inventory: [],
-      catalog: [],
-      inbound: [],
-      outbound: [],
-      borrow: [],
-      prices: [],
-      managers: [],
-      sectionStatus,
-      now: new Date('2026-10-01T00:00:00Z'),
-      stocktakeSummaries: [
-        record('dec', {
-          楼栋: 'A楼',
-          日期: '2025-12-01T00:00:00+08:00',
-          盘点月份: 12,
-          盘点总数: 10,
-          已盘点数量: 10,
-        }),
-        record('jan-old', {
-          楼栋: 'A楼',
-          日期: '2026-01-01T00:00:00+08:00',
-          盘点月份: 1,
-          盘点总数: 12,
-          已盘点数量: 1,
-        }),
-        record('jan-new', {
-          楼栋: 'A楼',
-          日期: '2026-01-02T00:00:00+08:00',
-          盘点月份: 1,
-          盘点总数: 12,
-          已盘点数量: 9,
-        }),
-        record('future', {
-          楼栋: 'A楼',
-          日期: '2026-11-01T00:00:00+08:00',
-          盘点月份: 11,
-          盘点总数: 99,
-          已盘点数量: 99,
-        }),
-      ],
-    });
-    expect(Reflect.get(snapshot.dashboard, 'stocktakeHistory')).toMatchObject([
-      { year: 2026, month: 1, total: 12, completed: 9 },
-      { year: 2025, month: 12, total: 10, completed: 10 },
-    ]);
-  });
-  it('uses the warehouse Base fields for inventory risks, movements, and stocktake', () => {
+  it('uses the warehouse Base fields for inventory risks and movements', () => {
     const snapshot = buildInventoryManagementSnapshot({
       generatedAt: '2026-07-10T06:00:00.000Z',
       sourceUrl: 'https://vnet.feishu.cn/base/QmxAbhXNJaA9YKsbfZyclzhGnSd',
@@ -290,23 +240,6 @@ describe('inventory management mapper', () => {
         }),
       ],
       prices: [],
-      stocktakeSummaries: [
-        record('stocktake-1', {
-          盘点月份: 7,
-          楼栋: ['D楼'],
-          盘点总数: '10',
-          已盘点数量: '8',
-          日期: '2026-07-01 01:00:00',
-          责任人: '赵震兴 陶必亮',
-        }),
-        record('stocktake-old', {
-          盘点月份: 6,
-          楼栋: ['D楼'],
-          盘点总数: '9',
-          已盘点数量: '9',
-          日期: '2026-06-01 01:00:00',
-        }),
-      ],
       managers: [
         record('manager-a', {
           楼栋: 'A楼',
@@ -351,18 +284,11 @@ describe('inventory management mapper', () => {
       lowStockItems: 1,
       negativeStockItems: 1,
     });
-    expect(snapshot.dashboard.stocktake).toMatchObject({
-      year: 2026,
-      month: 7,
-      total: 10,
-      completed: 8,
-      completionRate: 80,
-    });
     expect(
-      snapshot.dashboard.stocktake.buildings.find(
+      snapshot.dashboard.buildings.find(
         (item) => item.building === 'A楼',
       ),
-    ).toMatchObject({ responsible: '责任人甲、责任人乙' });
+    ).toMatchObject({ owners: ['责任人甲', '责任人乙'] });
     expect(snapshot.dashboard.movements.inbound[0]).toMatchObject({
       type: 'inbound',
       sku: 'A1001',
@@ -425,7 +351,6 @@ describe('inventory management mapper', () => {
         outbound: [],
         borrow: [],
         prices: [],
-        stocktakeSummaries: [],
         managers: [],
         sectionStatus,
       });
@@ -528,7 +453,6 @@ describe('inventory management mapper', () => {
       ],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
       now: new Date('2026-08-11T06:00:00.000Z'),
@@ -644,7 +568,6 @@ describe('inventory management mapper', () => {
       ),
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
     });
@@ -710,7 +633,6 @@ describe('inventory management mapper', () => {
       ],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
     });
@@ -763,7 +685,6 @@ describe('inventory management mapper', () => {
       ],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
     });
@@ -829,7 +750,6 @@ describe('inventory management mapper', () => {
       ],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
     });
@@ -900,7 +820,6 @@ describe('inventory management mapper', () => {
       outbound: [],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sectionStatus,
     });

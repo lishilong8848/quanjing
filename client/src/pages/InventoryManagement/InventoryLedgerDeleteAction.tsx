@@ -7,8 +7,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import type { InventoryManagementItem, WarehouseBuilding } from '@shared/inventory-management.interface';
 import type { InventoryLedgerDeletionRequest, InventoryLedgerDeletionTask } from '@shared/inventory-ledger-deletion.interface';
 import { canPerformBusinessAction } from '@shared/business-permissions';
-import { stocktakeDraftJournalIdentity } from './stocktake-draft-journal';
-import { stocktakeError } from './inventory-stocktake.logic';
+import { inventoryCommandIdentity, inventoryCommandError } from './inventory-command-context';
 import { createLedgerDeletePolling, ledgerDeleteRequestMode, ledgerDeleteTaskMessage, validLedgerDeleteTask, type LedgerDeleteJournal } from './inventory-ledger-delete-polling';
 
 const endpoint = '/api/inventory-management/ledger-deletions';
@@ -27,7 +26,7 @@ function stored(key: string, recordId: string): LedgerDeleteJournal | null {
 
 export function InventoryLedgerDeleteAction({ item, onDeleted }: { item: InventoryManagementItem; onDeleted: (id: string) => void }) {
   const principal = useAccess();
-  const key = journalKey(stocktakeDraftJournalIdentity(principal), item.recordId);
+  const key = journalKey(inventoryCommandIdentity(principal), item.recordId);
   const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [message, setMessage] = useState('');
   const [journal, setJournal] = useState<LedgerDeleteJournal | null>(() => stored(key, item.recordId));
   const locked = useRef(false), selection = useRef(key), generation = useRef(0), submitting = useRef<AbortController | null>(null);
@@ -46,7 +45,7 @@ export function InventoryLedgerDeleteAction({ item, onDeleted }: { item: Invento
       remember({ request, status: task.status, task }); setMessage(ledgerDeleteTaskMessage(task));
       if (task.status === 'completed') { setOpen(false); callback.current(item.recordId); }
     },
-    error(error) { if (selection.current === key) setMessage(`暂时无法核对删除结果，原申请已保留：${stocktakeError(error)}`); },
+    error(error) { if (selection.current === key) setMessage(`暂时无法核对删除结果，原申请已保留：${inventoryCommandError(error)}`); },
     waiting() { if (selection.current === key) setMessage('后台仍在核对，原申请已保留，可稍后核对结果'); },
   };
   const polling = useRef<ReturnType<typeof createLedgerDeletePolling> | null>(null);
@@ -108,7 +107,7 @@ export function InventoryLedgerDeleteAction({ item, onDeleted }: { item: Invento
       handlers.current.task(request, task);
       if (['pending', 'running', 'uncertain'].includes(task.status)) polling.current?.start(request);
     } catch (error) {
-      if (current()) { setMessage(`删除受理结果待核对，原申请已保留：${stocktakeError(error)}`); polling.current?.start(request); }
+      if (current()) { setMessage(`删除受理结果待核对，原申请已保留：${inventoryCommandError(error)}`); polling.current?.start(request); }
     } finally {
       if (current()) { submitting.current = null; locked.current = false; setBusy(false); }
     }

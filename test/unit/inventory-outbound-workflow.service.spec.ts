@@ -415,7 +415,7 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['native SKU is absent', 'material is still a lookup', 'trusted select option is absent'])(
+  it.each(['native SKU is absent', 'material is still a lookup', 'material select is read-only'])(
     'stops before the first stock or movement write when %s',
     async (condition) => {
       delete recordsByTable[TABLES.inventory][0].fields[BORROW_FIELDS.ledgerKey];
@@ -426,13 +426,61 @@ describe('InventoryOutboundWorkflowService', () => {
         }
         return fieldSchemas[table].map((item) => item.fieldName !== '品牌' ? item :
           condition === 'material is still a lookup' ? { ...item, type: 19, writable: false } :
-            { ...item, optionNames: ['另一品牌'] });
+            { ...item, writable: false });
       });
       await expect(createService().createPending(REQUEST, ADMIN)).rejects.toBeInstanceOf(BadRequestException);
       expect(gateway.createRecord).not.toHaveBeenCalled();
       expect(gateway.updateRecord).not.toHaveBeenCalled();
     },
   );
+
+  it('submits the verified ledger labels in the same create when outbound select options lag behind', async () => {
+    const stock = recordsByTable[TABLES.inventory][0].fields;
+    stock.计数单位 = { type: 3, value: ['箱'] };
+    gateway.getFieldSchemas.mockImplementation(async (_app: string, table: string) =>
+      fieldSchemas[table].map(item => {
+        if (item.fieldName === '计数单位') return { ...item, optionNames: ['件', '个'] };
+        if (item.fieldName === '品牌') return { ...item, optionNames: [] };
+        if (item.fieldName === '库内外') return { ...item, type: 4, writable: true, optionNames: ['库外'] };
+        return item;
+      }),
+    );
+    await expect(createService().createPending(REQUEST, ADMIN)).resolves.toMatchObject({
+      movement: { unit: '箱', quantity: REQUEST.quantity },
+    });
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(recordsByTable[TABLES.outbound][0].fields).toMatchObject({
+      计数单位: '箱', 品牌: '测试品牌', 库内外: ['库内'],
+    });
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+    expect(approvalService.registerPending).toHaveBeenCalledWith(expect.objectContaining({ unit: '箱' }));
+  });
+
+  it.each([null, { type: 3, value: ['箱', '个'] }])('rejects missing or ambiguous ledger units before creating the outbound', async cell => {
+    recordsByTable[TABLES.inventory][0].fields.计数单位 = cell;
+    await expect(createService().createPending(REQUEST, ADMIN)).rejects.toThrow('计数单位');
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(approvalService.registerPending).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, '个'])('holds an unconfirmed unit on the original outbound before initial or retried approval', async actual => {
+    recordsByTable[TABLES.inventory][0].fields.计数单位 = '箱';
+    gateway.createRecord.mockImplementationOnce(async (_app, table, fields) =>
+      persistRecord(table, { ...fields, 计数单位: actual }));
+    const service = createService();
+    await expect(service.createPending(REQUEST, ADMIN)).rejects.toThrow('计数单位');
+    const row = recordsByTable[TABLES.outbound][0];
+    await expect(service.recoverUnregisteredOutbound(row.record_id)).rejects.toThrow('计数单位');
+    expect(approvalService.registerPending).not.toHaveBeenCalled();
+    row.fields.计数单位 = { type: 3, value: ['箱'] };
+    await expect(service.createPending(REQUEST, ADMIN)).resolves.toMatchObject({
+      recordId: row.record_id, alreadyProcessed: true, movement: { unit: '箱' },
+    });
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
+  });
 
   it('does not invent blank or multi-value single-select fields and keeps the exact native SKU', async () => {
     const stock = recordsByTable[TABLES.inventory][0].fields;

@@ -78,10 +78,10 @@ describe('权限矩阵与当前有效策略一致', () => {
     expect(result.read).toBe('all'); expect(result.operations).toBe('conditional'); expect(result.approval).toBe('unknown');
     expect(result.actions.find(item => item.action === 'update')?.note).toContain('当前单据');
   });
-  it('页面可打开与其业务数据范围区别显示，库存和盘点动作保留不同模块身份', () => {
+  it('库存确认动作只列全景仍承办的模块', () => {
     const result = cell({}, '/inventory-management');
     expect(result.read).toBe('partial');
-    expect(result.actions.filter(item => item.action === 'confirm').map(item => item.module)).toEqual(['inventory','stocktake']);
+    expect(result.actions.filter(item => item.action === 'confirm').map(item => item.module)).toEqual(['inventory']);
     expect(cell({}, '/inventory-management', { building:'B楼', specialty:'电气' }).read).toBe('all');
     expect(cell({}, '/inventory-management', { building:'A楼', specialty:'电气' }).read).toBe('none');
   });
@@ -101,7 +101,7 @@ describe('权限矩阵与当前有效策略一致', () => {
     expect(result.actions.every(item => item.action !== 'read')).toBe(true);
     expect(result.operations).toBe('none');
   });
-  it('库存和盘点查看分别保留实际范围与来源，读取不进入操作汇总', () => {
+  it('历史盘点授权不扩大库存范围，矩阵只展示全景库存操作', () => {
     const effectiveAuthorization = readProfile(
       [{ id: 'inventory-a', module: 'inventory', effect: 'allow', actions: ['read'], buildings: ['A楼'], specialties: ['电气'] }],
       [{ id: 'stocktake-b', module: 'stocktake', effect: 'allow', actions: ['read'], buildings: ['B楼'], specialties: ['暖通'] }],
@@ -109,12 +109,13 @@ describe('权限矩阵与当前有效策略一致', () => {
     const result = cell({ role: 'guest', effectiveAuthorization }, '/inventory-management');
     expect(result.readDetails).toEqual([
       expect.objectContaining({ module: 'inventory', state: 'partial', allowed: [{ building: 'A楼', specialty: '电气' }], sources: ['角色默认'] }),
-      expect.objectContaining({ module: 'stocktake', state: 'partial', allowed: [{ building: 'B楼', specialty: '暖通' }], sources: ['个人增补'] }),
     ]);
     expect(result.operations).toBe('none');
     const filtered = cell({ role: 'guest', effectiveAuthorization }, '/inventory-management', { building: 'A楼', specialty: '电气' });
     expect(filtered.readDetails.find(item => item.module === 'inventory')?.state).toBe('all');
-    expect(filtered.readDetails.find(item => item.module === 'stocktake')?.state).toBe('none');
+    expect(filtered.readDetails.find(item => item.module === 'stocktake')).toBeUndefined();
+    const archivedOnly = cell({ role: 'guest', effectiveAuthorization: readProfile([], [{ id: 'archived', module: 'stocktake', effect: 'allow', actions: ['read'], buildings: null, specialties: null }]) }, '/inventory-management');
+    expect(archivedOnly.read).toBe('none');
   });
   it('单功能只读页面仍无操作，停用账号的所有查看明细均停用', () => {
     const result = cell({ role: 'admin', building: null }, '/operations-kb');

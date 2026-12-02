@@ -93,6 +93,8 @@ import { doesCommandResultMatchExpected, PurchaseWorkflowService } from './purch
 import {
   PurchaseWorkflowStore,
   isFailedUnattemptedMigratedOrderCard,
+  matchesLegacyReceiptSnapshot,
+  MANAGER_DELIVERY_UNKNOWN_WINDOW_MS,
   managerBatchDeliveries,
   managerBatchCardView,
   type PurchaseManagerApprovalActionEntry,
@@ -1563,6 +1565,8 @@ export class PurchaseManagerApprovalService {
       const recoveryBatchId =
         persistedBatchIds[0] ||
         `purchase-receipt-record-v1-${shortStableId(group[0]!.recordId)}`;
+      const first = group[0]!;
+      const repairUnsentRegistration = Boolean(webOrder && group.length === 1 && hasUnsentReceiptRegistrationConflict(first));
       const recordIds = group.map((record) => record.recordId);
       try {
         if (
@@ -1608,7 +1612,8 @@ export class PurchaseManagerApprovalService {
           ) ||
           (!hasDelivered && messageIds.length > 0);
         if (
-          (hasDelivered && messageIds.length !== 1) ||
+          (hasDelivered && (messageIds.length !== 1 || !group.some(record =>
+            record.receiptCardDeliveryStatus === '已送达' && record.receiptCardMessageId?.trim() === messageIds[0]))) ||
           deliveryUuids.length > 1
         ) {
           throw new ConflictException('采购签收卡送达证据不完整或相互冲突');
@@ -1629,7 +1634,11 @@ export class PurchaseManagerApprovalService {
               serializePurchaseManagerBatchApprovalCardContext(input),
             batchIdSource:
               persistedBatchIds.length === 1 ? 'persisted' : 'derived',
-            ...(webOrder ? { webOrderKey: webOrder.key } : {}),
+            ...(webOrder ? { webOrderKey: webOrder.key, webApproval: {
+              batchId: first.approvalBatchId || '', actionId: first.approvalActionId || '',
+              method: first.purchaseMethod, target: purchaseAuthorityTarget(first), repairUnsentRegistration,
+            } } : {}),
+            sourceReceiptUuid: deliveryUuids[0], sourceReceiptMessageId: messageIds[0],
             createIfMissing: hasDelivered
               ? persistedBatchIds.length === 1
               : !hasUncertainDelivery,
@@ -1663,6 +1672,31 @@ export class PurchaseManagerApprovalService {
           },
           now,
         );
+        if (recovered.outcome === 'repair_registration' && recovered.batch && webOrder) {
+          const ownerId = recovered.batch.approvalBatchId;
+          const sameWebOrder = (current: PurchaseWorkflowRecord) =>
+            current.recordId === first.recordId && current.approvalBatchId === ownerId &&
+            current.approvalActionId === first.approvalActionId && current.purchaseMethod === first.purchaseMethod &&
+            current.building === first.building && current.specialty === first.specialty && current.requestCode === first.requestCode &&
+            current.requesterOpenId === first.requesterOpenId && current.purchaserOpenId === first.purchaserOpenId &&
+            resolvePurchaseStage(current.status) === 'receipt' && !current.receiptConfirmed &&
+            doesCommandResultMatchExpected('order', current, webOrder.expectedResultFingerprint);
+          const before = await this.gateway.getExecutionRecordAsApp(first.recordId);
+          if (!sameWebOrder(before) || !hasUnsentReceiptRegistrationConflict(before)) throw new ConflictException('原签收批次登记信息已变化');
+          await this.updateProgramApprovalFieldsStrict(recordIds, {
+            [PURCHASE_MANAGER_APPROVAL_FIELDS.receiptBatchId]: ownerId,
+            [PURCHASE_MANAGER_APPROVAL_FIELDS.receiptDeliveryState]: '待投递',
+            [PURCHASE_MANAGER_APPROVAL_FIELDS.receiptDeliveryError]: '',
+          });
+          const current = await this.gateway.getExecutionRecordAsApp(first.recordId);
+          if (!sameWebOrder(current) || current.receiptCardBatchId !== ownerId ||
+              current.receiptCardDeliveryStatus !== '待投递' || current.receiptCardMessageId || current.receiptCardDeliveryUuid ||
+              current.receiptCardDeliveryAttempts || current.receiptCardLastAttemptAt || current.receiptCardDeliveredAt) {
+            throw new ConflictException('原签收批次登记尚未确认');
+          }
+          await this.reconcileReceiptRecords([current], result, now, webOrder);
+          continue;
+        }
         if (recovered.outcome === 'missing' || !recovered.notification) {
           await this.markBaseReceiptDeliveryManualReview(
             recordIds,
@@ -1685,12 +1719,14 @@ export class PurchaseManagerApprovalService {
           result,
         );
       } catch (error) {
-        await this.markBaseReceiptDeliveryManualReview(
-          recordIds,
-          recoveryBatchId,
-          group,
-          safeErrorMessage(error),
-          result,
+        // A registration conflict precedes any send. Preserve the actual delivery evidence.
+        const unattempted = group.filter(record => !record.receiptCardDeliveryStatus && !record.receiptCardDeliveryError &&
+          !record.receiptCardDeliveryUuid && !record.receiptCardMessageId && !record.receiptCardDeliveryAttempts &&
+          !record.receiptCardLastAttemptAt && !record.receiptCardDeliveredAt);
+        if (unattempted.length) await this.updateProgramApprovalFieldsBestEffort(
+          unattempted.map(record => record.recordId),
+          { [PURCHASE_MANAGER_APPROVAL_FIELDS.receiptDeliveryError]: `签收任务登记失败：${safeErrorMessage(error)}`.slice(0, 500) },
+          'purchase-receipt-registration-error', result,
         );
         recordTaskFailure(
           result,
@@ -3254,6 +3290,7 @@ export class PurchaseManagerApprovalService {
     result: PurchaseManagerApprovalTaskRunResult,
   ): Promise<boolean> {
     let outboundAnchored = false;
+    let receiptEvidenceChecked = false;
     let receiptDeliveryRecordIds: string[] = [];
     try {
       const context = parsePurchaseManagerBatchApprovalCardContext(
@@ -3310,6 +3347,19 @@ export class PurchaseManagerApprovalService {
           if (!receiptDeliveryRecordIds.length) {
             throw new ConflictException('采购签收卡没有可写入投递围栏的明细');
           }
+          const existingMessage = checkReceiptDeliveryBeforeSend(
+            batch, notification, receiptDeliveryRecordIds.map(id => fulfillmentRecords.get(id)!),
+            this.currentNotificationTime(notification, now),
+          );
+          if (existingMessage) {
+            const completed = await this.store.completeNotification(notification.key, notification.claimToken, { messageId: existingMessage }, now);
+            if (!completed) throw new ConflictException('原签收卡投递任务已变化，请重新核对');
+            return true;
+          }
+          if (notification.firstSendAttemptAt && notification.cardContext !== batch.cardContext) {
+            throw new ConflictException('原签收卡已尝试发送且明细发生变化，请先核对原消息');
+          }
+          receiptEvidenceChecked = true;
           await this.updateProgramApprovalFieldsStrict(
             receiptDeliveryRecordIds,
             buildReceiptDeliverySnapshotFields(notification, now),
@@ -3326,7 +3376,7 @@ export class PurchaseManagerApprovalService {
         const anchored = await this.store.markManagerApprovalBatchSendStarted(
           notification.key,
           notification.claimToken,
-          batch.cardContext,
+          matchesLegacyReceiptSnapshot(batch, notification) ? notification.cardContext : batch.cardContext,
           this.currentNotificationTime(notification, now),
           undefined,
           purchaseOrderLinks,
@@ -3460,6 +3510,7 @@ export class PurchaseManagerApprovalService {
       if (
         notification.kind === 'manager_batch_receipt_requested' &&
         failedNotification &&
+        receiptEvidenceChecked &&
         receiptDeliveryRecordIds.length
       ) {
         await this.updateProgramApprovalFieldsBestEffort(
@@ -3670,7 +3721,7 @@ export class PurchaseManagerApprovalService {
     entry: PurchaseWorkflowNotificationEntry,
   ): boolean {
     const transition = batch.stageCardTransition;
-    if (!transition) return entry.cardContext === batch.cardContext;
+    if (!transition) return entry.cardContext === batch.cardContext || matchesLegacyReceiptSnapshot(batch, entry);
     return !entry.lifecycleBinding && !transition.archivedMessageIds.includes(entry.messageId) &&
       (entry.cardContext === batch.cardContext || entry.cardContext === transition.originalCardContext);
   }
@@ -4238,6 +4289,14 @@ function toRecoveredReceiptBatchCardInput(
   };
 }
 
+function hasUnsentReceiptRegistrationConflict(record: PurchaseWorkflowRecord): boolean {
+  return Boolean(record.approvalBatchId &&
+    record.receiptCardBatchId === `purchase-receipt-record-v1-${shortStableId(record.recordId)}` &&
+    record.receiptCardDeliveryStatus === '送达待核对' && record.receiptCardDeliveryAttempts === 0 &&
+    !record.receiptCardDeliveryUuid && !record.receiptCardMessageId && !record.receiptCardLastAttemptAt &&
+    !record.receiptCardDeliveredAt && record.receiptCardDeliveryError?.trim() === '采购签收恢复批次与已有台账冲突');
+}
+
 function purchaseMethodToRecoveredChoice(
   value: PurchaseWorkflowRecord['purchaseMethod'],
 ): 'comprehensive' | 'building_self' | null {
@@ -4524,6 +4583,56 @@ function shouldPersistManagerBatchDeliverySnapshot(
       notification.status === 'manual_reconciliation' ||
       notification.lastError),
   );
+}
+
+/** The send worker can claim a pending task before the periodic Base reconciliation runs. */
+function checkReceiptDeliveryBeforeSend(
+  batch: PurchaseManagerApprovalBatchEntry,
+  task: PurchaseWorkflowNotificationEntry,
+  records: PurchaseWorkflowRecord[],
+  now: Date,
+): string | undefined {
+  const conflict = () => new ConflictException('签收卡已有其他或不完整的投递凭证，请核对原消息');
+  const createdAt = Date.parse(task.createdAt);
+  let delivered: string | undefined;
+  let uncertain = false;
+  for (const record of records) {
+    if (record.requesterOpenId !== task.recipientOpenId || batch.requesterOpenId !== task.recipientOpenId) throw conflict();
+    const state = record.receiptCardDeliveryStatus?.trim();
+    const batchId = record.receiptCardBatchId?.trim();
+    const uuid = record.receiptCardDeliveryUuid?.trim();
+    const message = record.receiptCardMessageId?.trim();
+    if (state === '已送达' && message && batch.stageCardTransition?.archivedMessageIds.includes(message)) continue;
+    if ((batchId && batchId !== batch.approvalBatchId) || (uuid && uuid !== task.deliveryUuid)) throw conflict();
+    const sameDelivery = batchId === batch.approvalBatchId && !!uuid && uuid === task.deliveryUuid;
+    if (state === '已送达') {
+      if (!sameDelivery || !message || (delivered && delivered !== message)) throw conflict();
+      delivered = requireMessageId(message);
+    } else {
+      if (message || record.receiptCardDeliveredAt) throw conflict();
+      if (!state || state === '待投递' || state === '投递异常') {
+        if (!sameDelivery && (record.receiptCardLastAttemptAt || record.receiptCardDeliveryAttempts)) throw conflict();
+      } else if (state === '投递中' || state === '送达待核对') {
+        if (!sameDelivery) throw conflict();
+        // A worker can stop after writing its own Base fence, before recording send_started.
+        const priorAttemptAt = record.receiptCardLastAttemptAt;
+        const ownPreparation = state === '投递中' && task.sendOutcome === 'unattempted' && !task.firstSendAttemptAt &&
+          task.attempts > 1 && record.receiptCardDeliveryAttempts === task.attempts - 1 && !!priorAttemptAt &&
+          priorAttemptAt === Date.parse(task.reclaimedReceiptAttemptAt || '') &&
+          priorAttemptAt >= createdAt && priorAttemptAt <= now.getTime() && now.getTime() - createdAt < MANAGER_DELIVERY_UNKNOWN_WINDOW_MS &&
+          !task.deliveryAudit.some(entry => entry.action === 'send_started' && entry.generation === task.deliveryGeneration);
+        if (!ownPreparation) uncertain = true;
+      } else throw conflict();
+    }
+  }
+  if (!delivered && uncertain) {
+    const age = now.getTime() - Date.parse(task.firstSendAttemptAt);
+    const sameAttempt = task.sendOutcome === 'unknown' && age >= 0 && age < MANAGER_DELIVERY_UNKNOWN_WINDOW_MS &&
+      task.deliveryAudit.some(entry => entry.action === 'send_started' && entry.generation === task.deliveryGeneration &&
+        entry.deliveryUuid === task.deliveryUuid);
+    if (!sameAttempt) throw conflict();
+  }
+  return delivered;
 }
 
 function buildReceiptDeliverySnapshotFields(

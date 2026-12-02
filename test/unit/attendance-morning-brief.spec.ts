@@ -4,6 +4,7 @@ import {
   buildLiveAttendanceWindow,
 } from '../../server/modules/duty-schedule/attendance-automation.scheduler';
 import { getTodayAttendanceFinalTasks } from '../../server/modules/duty-schedule/today-attendance.tasks';
+import { summarizeMonthlyDrills } from '../../server/modules/bitable-sync/month-end-progress.model';
 
 const input = {
   reportDate: '2026-09-08',
@@ -175,142 +176,86 @@ it('labels attendance unavailable without hiding available patrol checks', () =>
   expect(card.header.template).toBe('orange');
 });
 
-it('monthly training appears from the 25th for incomplete assessments only', () => {
-  const trainingParticipation = [
-    {
-      building: 'A楼',
-      people: 11,
-      target: 11,
-      trainingCompletionRate: 100,
-      assessmentPassRate: 100,
-    },
-    {
-      building: 'B楼',
-      people: 10,
-      target: 10,
-      trainingCompletionRate: 75,
-      assessmentPassRate: 0,
-    },
-    {
-      building: 'D楼',
-      people: 13,
-      target: 13,
-      trainingCompletionRate: 58.333,
-      assessmentPassRate: 0,
-    },
-    {
-      building: 'H楼',
-      people: 8,
-      target: 8,
-      trainingCompletionRate: 66.7,
-      assessmentPassRate: null,
-    },
-  ];
-  const before = JSON.stringify(
-    buildAttendanceMorningBrief({
-      ...input,
-      reportDate: '2026-09-24',
-      trainingParticipation,
-    }),
-  );
-  const due = JSON.stringify(
-    buildAttendanceMorningBrief({
-      ...input,
-      reportDate: '2026-09-25',
-      trainingParticipation,
-    }),
-  );
-  const nextMonth = JSON.stringify(
-    buildAttendanceMorningBrief({
-      ...input,
-      reportDate: '2026-10-01',
-      trainingParticipation,
-    }),
-  );
+const monthlyProgress = {
+  maintenance: { summary: '计划 8 项，已完成 5 项（62.5%），进行中 2 项，逾期未完成 1 项',
+    rows: [{ building: 'A楼', text: '计划 3 项，已完成 1 项，进行中 1 项，逾期未完成 1 项' }] },
+  unplanned: { summary: '本月无非计划性维护', rows: [] },
+  training: { summary: '签到 83%，考核通过 72%',
+    rows: [{ building: 'B楼', text: '签到 75%，考核通过 50%' }] },
+  risk: { summary: '未排查 2 项，待审核 1 项',
+    rows: [{ building: 'A楼', text: '未排查 2 项，待审核 1 项' }] },
+  drill: { summary: '完成 1/3 项，剩余 2 项',
+    rows: [{ building: 'C楼', text: '完成 1/3 项，剩余 2 项' }] },
+};
+const monthlyProgressLinks = {
+  monthlyOperations: 'https://example.test/monthly-operations',
+  training: 'https://example.test/campus-training-dashboard',
+};
+describe('unified monthly morning progress', () => {
+  const build = (reportDate: string) =>
+    buildAttendanceMorningBrief({ ...input, reportDate, monthlyProgress, monthlyProgressLinks });
 
-  expect(before).not.toContain('月度培训进展');
-  expect(nextMonth).not.toContain('月度培训进展');
-  expect(due).toContain('月度培训进展 · 2026-09');
-  expect(due).toContain('**B楼**　培训 75%　考核 0%');
-  expect(due).toContain('**D楼**　培训 58.3%　考核 0%');
-  expect(due).not.toContain('**A楼**　培训');
-  expect(due).not.toContain('**H楼**　培训');
-  expect(due).toContain('异常跟进');
-});
-
-it('monthly training omits the section when every assessment is complete', () => {
-  const text = JSON.stringify(
-    buildAttendanceMorningBrief({
-      ...input,
-      reportDate: '2026-09-26',
-      trainingParticipation: [
-        {
-          building: 'A楼',
-          people: 11,
-          target: 11,
-          trainingCompletionRate: 100,
-          assessmentPassRate: 100,
-        },
-      ],
-    }),
-  );
-  expect(text).not.toContain('月度培训进展');
-});
-
-describe('month-end risk inspection and drill reminders', () => {
-  const progress = {
-    risk: ['A楼　未排查 2 项，待审核 1 项'],
-    drill: ['C楼　完成 1/3 项，剩余 2 项'],
-  };
-  const build = (reportDate: string, monthEndProgress = progress) =>
-    buildAttendanceMorningBrief({ ...input, reportDate, monthEndProgress });
-
-  it.each(['2026-11-24', '2026-12-01'])('omits the progress on business date %s', date => {
-    expect(build(date)).toEqual(buildAttendanceMorningBrief({ ...input, reportDate: date }));
+  it('labels the monthly drill count and counts a joint plan for each included building', () => {
+    const drill = summarizeMonthlyDrills('2026-11', [
+      { record_id: 'joint', fields: { 计划ID: 'joint', 演练年份: '2026', 演练月份: '11', 演练状态: '未开始', 实施区域: 'A楼、B楼' } },
+      { record_id: 'other-area', fields: { 计划ID: 'other-area', 演练年份: '2026', 演练月份: '11', 演练状态: '未开始', 实施区域: 'H楼' } },
+    ]);
+    const card = JSON.stringify(buildAttendanceMorningBrief({
+      ...input, reportDate: '2026-11-25', monthlyProgress: { ...monthlyProgress, drill }, monthlyProgressLinks,
+    }));
+    expect(card).toContain('演练（A–E 楼按实施楼栋计）');
+    expect(card).toContain('完成 0/2 项，剩余 2 项');
+    expect(drill.rows.map(row => row.building)).toEqual(['A楼', 'B楼']);
   });
 
-  it.each(['2026-11-25', '2026-11-30', '2026-12-31'])('lists outstanding work in the dated morning card on %s', date => {
+  it.each(['2026-11-01', '2026-11-24', '2026-12-01'])('includes all category summaries without building breakdown on %s', date => {
     const card = build(date);
     const text = JSON.stringify(card);
-    expect(card.header.title.content).toBe(`南通每日运维巡视同步 · ${date}`);
-    expect(text).toContain(`风险排查与演练推进 · ${date.slice(0, 7)}`);
-    expect(text).toContain(progress.risk[0]);
-    expect(text).toContain(progress.drill[0]);
+    expect(text.match(/本月任务进展/g)).toHaveLength(1);
+    expect(text).toContain(`本月任务进展 · ${date.slice(0, 7)}`);
+    for (const section of Object.values(monthlyProgress)) expect(text).toContain(section.summary);
+    expect(text).not.toContain('building=');
+    expect(text).not.toContain(monthlyProgress.training.rows[0].text);
+    expect(text).not.toContain('月度培训进展');
+    expect(text).not.toContain('风险排查与演练推进');
     expect(findButton(card, '异常跟进')).toBeDefined();
   });
 
-  it('omits completed sections and preserves the original card when both are complete', () => {
-    const date = '2026-11-25';
-    expect(build(date, { risk: [], drill: [] })).toEqual(buildAttendanceMorningBrief({ ...input, reportDate: date }));
-    expect(JSON.stringify(build(date, { risk: [], drill: progress.drill }))).not.toContain('**风险排查**');
-    expect(JSON.stringify(build(date, { risk: progress.risk, drill: [] }))).not.toContain('**演练**');
+  it.each(['2026-11-25', '2026-11-30', '2026-12-31'])('links incomplete buildings to their business month and category on %s', date => {
+    const card = build(date);
+    const text = JSON.stringify(card);
+    expect(card.header.title.content).toBe(`南通每日运维巡视同步 · ${date}`);
+    expect(text).toContain(monthlyProgress.training.rows[0].text);
+    expect(text).toContain(`https://example.test/monthly-operations?month=${date.slice(0, 7)}&topic=assessment&kind=drill&building=C%E6%A5%BC`);
+    expect(text).toContain(`https://example.test/campus-training-dashboard?month=${date.slice(0, 7)}&building=B%E6%A5%BC`);
+    expect(findButton(card, '异常跟进')).toBeDefined();
   });
 
-  it('keeps unavailable data visible alongside known counts and the original attendance details', () => {
-    const text = JSON.stringify(build('2026-11-25', { ...progress, risk: ['风险排查数据待核验'] }));
-    expect(text).toContain('风险排查数据待核验');
-    expect(text).toContain(progress.drill[0]);
+  it('retains partial results and attendance when source data or links are unavailable', () => {
+    const card = buildAttendanceMorningBrief({
+      ...input, reportDate: '2026-11-25',
+      monthlyProgressLinks: { monthlyOperations: 'https://[', training: 'https://user:secret@example.test' },
+      monthlyProgress: { ...monthlyProgress, risk: { summary: '风险排查数据待核对', rows: [] } },
+    });
+    const text = JSON.stringify(card);
+    expect(text).toContain('风险排查数据待核对');
+    expect(text).toContain(monthlyProgress.drill.rows[0].text);
     expect(text).toContain('测试甲');
+    expect(text).not.toContain('user:secret');
+    expect(text).not.toContain('https://[');
   });
 
-  it('keeps the morning brief deliverable at the card-size limit', () => {
-    const date = '2026-11-25';
-    const base = { ...input, reportDate: date };
+  it('keeps the original attendance and actions at the card-size limit', () => {
+    const base = { ...input, reportDate: '2026-11-25' };
     const spareBytes = 30 * 1024 - Buffer.byteLength(JSON.stringify(buildAttendanceMorningBrief(base)));
     const dashboardUrl = base.dashboardUrl + '?q=' + 'x'.repeat(spareBytes - 3);
-    const card = buildAttendanceMorningBrief({ ...base, dashboardUrl, monthEndProgress: progress });
+    const card = buildAttendanceMorningBrief({ ...base, dashboardUrl, monthlyProgress, monthlyProgressLinks });
     const text = JSON.stringify(card);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(30 * 1024);
     expect(text).toContain('测试甲');
     expect(text).toContain('上班');
-    expect(text).toContain(progress.risk[0]);
-    expect(text).toContain(progress.drill[0]);
+    expect(findButton(card, '异常跟进')).toBeDefined();
     expect(findButton(card, '查看全景看板').behaviors[0].default_url).toBe(dashboardUrl);
-    const longLines = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'].map(place => place + '待核对'.repeat(60));
-    const compact = buildAttendanceMorningBrief({ ...base, dashboardUrl, monthEndProgress: { risk: longLines, drill: longLines } });
-    expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(30 * 1024);
-    expect(JSON.stringify(compact)).toContain('请在「智航考核」查看');
-    expect(findButton(compact, '异常跟进')).toBeDefined();
   });
 });
 

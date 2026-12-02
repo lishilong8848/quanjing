@@ -13,7 +13,9 @@ import {
 import { addDays, resourceRange } from './monthly-operations-resources.model';
 import { mapAssessment } from './monthly-operations-assessment.model';
 import { mapOpenRisks } from './monthly-operations-open-risks.model';
-import { monthEndDrillProgress, monthEndRiskProgress, type MonthEndProgress } from './month-end-progress.model';
+import type { MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
+import { selectMonthlyDrillPlans, summarizeMonthlyDrills, summarizeMonthlyRisk } from './month-end-progress.model';
+import { readMonthlyPatrolSource } from './monthly-patrol-source';
 
 const ASSESSMENT_APP_TOKEN = 'IrIibPkUOa6udGsMhu2cbOqhnWg';
 function assessmentAuth() {
@@ -27,21 +29,6 @@ function assessmentAuth() {
     : undefined;
 }
 
-async function readProgressSection(read: Promise<string[]>): Promise<string[]> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      read,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Error('读取超时')), 35_000);
-      }),
-    ]);
-  } catch {
-    return ['数据暂未核实，请核对智航台账。'];
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
-}
 export const ASSESSMENT_SOURCES = {
   risk: {
     tableId: 'tblkSEwsxqGKQDIw',
@@ -70,9 +57,12 @@ export const ASSESSMENT_SOURCES = {
       '演练场景',
       '演练类别',
       '演练类型',
+      '演练年份',
+      '演练月份',
       '计划演练时间',
       '计划结束时间',
       '实际演练时间',
+      '创建时间',
       '审批状态',
       '执行状态',
       '演练状态',
@@ -142,8 +132,7 @@ const RISK_INSPECTION_SOURCE = {
 export class MonthlyOperationsAssessmentService {
   constructor(@Inject(HttpService) private readonly http: HttpService) {}
 
-  async getMonthEndProgress(businessDate: string): Promise<MonthEndProgress | undefined> {
-    if (Number(businessDate.slice(8)) < 25) return undefined;
+  async getMonthlyPatrolProgress(businessDate: string): Promise<Pick<MonthlyPatrolProgress, 'risk' | 'drill'>> {
     const month = businessDate.slice(0, 7);
     const auth = assessmentAuth();
     const read = (source: Pick<FetchBitableRecordsOptions, 'tableId' | 'tableName' | 'fieldNames'>) =>
@@ -152,20 +141,20 @@ export class MonthlyOperationsAssessmentService {
         cacheTtlMs: 300_000,
       });
     const [risk, drill] = await Promise.all([
-      readProgressSection(Promise.all([
+      readMonthlyPatrolSource(() => Promise.all([
         read(ASSESSMENT_SOURCES.risk),
         read({
           ...RISK_INSPECTION_SOURCE,
           fieldNames: ['楼栋', '风险编号', '检查项目', '检查地点', '排查周期', '排查时间', '审核时间'],
         }),
-      ]).then(([summaries, details]) => monthEndRiskProgress(month, summaries, details))),
-      readProgressSection(read({
+      ]).then(([summaries, details]) => summarizeMonthlyRisk(month, summaries, details))),
+      readMonthlyPatrolSource(() => read({
         ...ASSESSMENT_SOURCES.drill,
         fieldNames: [
           '计划ID', '计划编号', '最后更新', '计划演练时间', '实际演练时间', '创建时间', '演练年份', '演练月份',
           '实施区域', '演练状态', '执行状态', '审批状态',
         ],
-      }).then(plans => monthEndDrillProgress(month, plans))),
+      }).then(plans => summarizeMonthlyDrills(month, plans))),
     ]);
     return { risk, drill };
   }
@@ -252,6 +241,13 @@ export class MonthlyOperationsAssessmentService {
           ])
         : null;
     const project = (records: Parameters<typeof mapAssessment>[1]) => {
+      const month = range.start.slice(0, 7);
+      const wholeMonth = range.start.endsWith('-01') &&
+        range.end.startsWith(month) && addDays(range.end, 1).endsWith('-01');
+      if (key === 'drill' && wholeMonth) {
+        const { selected, incomplete } = selectMonthlyDrillPlans(month, records);
+        return { ...mapAssessment(key, selected.map(({ row }) => row)), ...(incomplete ? { dataIncomplete: true as const } : {}) };
+      }
       const mapped = mapAssessment(key, records);
       return {
         ...mapped,

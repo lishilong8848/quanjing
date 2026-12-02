@@ -10,7 +10,9 @@ import {
   readLatestPersistedBitableRecordSnapshot,
 } from '../../common/feishu/bitable-direct-read';
 import { resourceRange } from './monthly-operations-resources.model';
-import { mapMaintenance } from './monthly-operations-maintenance.model';
+import { mapMaintenance, summarizeMonthlyMaintenance } from './monthly-operations-maintenance.model';
+import type { MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
+import { readMonthlyPatrolSource } from './monthly-patrol-source';
 const common = [
   '维护总项',
   '维护项目',
@@ -40,6 +42,21 @@ export const MAINTENANCE_SOURCES = {
 @Injectable()
 export class MonthlyOperationsMaintenanceService {
   constructor(@Inject(HttpService) private readonly http: HttpService) {}
+  async getMonthlyPatrolProgress(businessDate: string): Promise<Pick<MonthlyPatrolProgress, 'maintenance' | 'unplanned'>> {
+    const month = businessDate.slice(0, 7);
+    const [year, number] = month.split('-').map(Number);
+    const start = `${month}-01`;
+    const end = new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
+    const read = (kind: MaintenanceType) => readMonthlyPatrolSource(() =>
+      this.get(kind, start, end, true).then(source => summarizeMonthlyMaintenance(source, businessDate)),
+    );
+    const [planned, unplanned] = await Promise.all([read('planned'), read('unplanned')]);
+    return {
+      maintenance: planned,
+      unplanned,
+    };
+  }
+
   async get(
     kind: unknown,
     start: unknown,
@@ -62,15 +79,8 @@ export class MonthlyOperationsMaintenanceService {
           appSecret: readEnv(prefix + '_APP_SECRET'),
         }
       : undefined;
-    const project = (items: Parameters<typeof mapMaintenance>[1]) => {
-      const result = mapMaintenance(key, items);
-      return {
-        ...result,
-        records: result.records.filter(
-          (r) => r.date && r.date >= range.start && r.date <= range.end,
-        ),
-      };
-    };
+    const project = (items: Parameters<typeof mapMaintenance>[1]) =>
+      mapMaintenance(key, items, range);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const records = await Promise.race([

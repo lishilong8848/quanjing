@@ -104,8 +104,14 @@ describe('effective policy precedence and isolated handover sources',()=>{
     policy.baseline.grantSnapshots=[{...source,baseline:{...source.baseline,grantSnapshots:[]} as never}];
     expect(validEffectiveAuthorization(policy)).toBe(false);
   });
+  it('retains old stocktake requests for history and excludes them from new grants',()=>{
+    const requested = [{ kind: 'action', module: 'stocktake', action: 'confirm', buildings: ['A楼'], specialties: null }];
+    expect(validRequestedPermissions(requested, true)).toBe(true);
+    expect(validRequestedPermissions(requested)).toBe(false);
+    expect(validRequestedPermissions([{...requested[0], action:'approve'}], true)).toBe(false);
+  });
   it('parent pages include all independently authorized submodules',()=>{
-    expect(businessModulesForPage('/inventory-management')).toEqual(['inventory','stocktake']);
+    expect(businessModulesForPage('/inventory-management')).toEqual(['inventory']);
     expect(businessModulesForPage('/training-certification-management')).toEqual(['training','certification']);
   });
 });

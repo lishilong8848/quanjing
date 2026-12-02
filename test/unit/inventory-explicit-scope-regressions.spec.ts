@@ -25,7 +25,7 @@ function snapshot(actor: AccessPrincipal) {
     })),
     catalog: [],
     inbound: rows.map(([id, building]) => raw(`inbound-${id}`, { 物品类别号: id, 楼栋: building, 入库数量: 1, 入库日期: '2026-10-26T00:00:00Z' })),
-    outbound: [], borrow: [], prices: [], stocktakeSummaries: [], managers: [],
+    outbound: [], borrow: [], prices: [], managers: [],
     sectionStatus: Object.fromEntries(sourceKeys.map(key => [key, { configured: true, count: rows.length }])) as never,
   });
 }

@@ -96,7 +96,7 @@ const MAX_OPEN_ID_LENGTH = 128;
 const MAX_DELIVERY_ID_LENGTH = 256;
 const MAX_CARD_CONTEXT_LENGTH = 8_000;
 const MAX_DELIVERY_AUDIT_ENTRIES = 1_000;
-const MANAGER_DELIVERY_UNKNOWN_WINDOW_MS = 60 * 60 * 1000;
+export const MANAGER_DELIVERY_UNKNOWN_WINDOW_MS = 60 * 60 * 1000;
 const MANAGER_CARD_RESOLVED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const RECEIPT_UPLOAD_INTENT_TTL_MS = 10 * 60 * 1000;
 const RECORD_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
@@ -523,6 +523,9 @@ export interface PurchaseManagerApprovalBatchRegistrationInput {
 export interface PurchaseManagerReceiptBatchRecoveryInput extends PurchaseManagerApprovalBatchRegistrationInput {
   /** Only a newly completed web order can claim the targeted handoff. */
   webOrderKey?: string;
+  webApproval?: { batchId: string; actionId: string; method: PurchaseWorkflowMethod; target?: PurchaseAuthorityTarget; repairUnsentRegistration: boolean };
+  sourceReceiptUuid?: string;
+  sourceReceiptMessageId?: string;
   cardContext: string;
   batchIdSource?: 'derived' | 'persisted';
   createIfMissing?: boolean;
@@ -549,6 +552,7 @@ export type PurchaseManagerReceiptBatchRecoveryOutcome =
   | 'existing_pending'
   | 'existing_delivered'
   | 'rehydrated_delivered'
+  | 'repair_registration'
   | 'missing';
 
 export interface PurchaseManagerApprovalBatchCardIdentity {
@@ -590,6 +594,8 @@ export interface PurchaseWorkflowNotificationInput {
 }
 
 export interface PurchaseWorkflowNotificationEntry {
+  /** Prior expired receipt lease, returned to its successor without persisting it. */
+  reclaimedReceiptAttemptAt?: string;
   lifecycleBinding?: { appId: string; deliveryUuid: string; generation: number; revision: number; messageId: string };
   webReceipt?: PurchaseWebReceiptCommand;
   approvalHandover?: PurchaseSingleManagerHandover;
@@ -3098,7 +3104,6 @@ export class PurchaseWorkflowStore {
       : null;
     const batchIdSource =
       inputValue.batchIdSource === 'persisted' ? 'persisted' : 'derived';
-    const createIfMissing = inputValue.createIfMissing !== false;
     return this.enqueue(async () => {
       const ledger = await this.read();
       const timestamp = resolveNow(now).toISOString();
@@ -3119,7 +3124,29 @@ export class PurchaseWorkflowStore {
       if (owners.length > 1) {
         throw new ConflictException('采购签收记录存在多个批次所有者');
       }
-      let batch = owners[0] || null;
+      const owner = owners[0];
+      let batch = owner || null;
+      const item = owner?.items.find(row => row.executionRecordId === webOrder?.recordId);
+      const approval = inputValue.webApproval;
+      const handoff = webOrder?.orderNotice?.receiptCardHandoff;
+      const claim = item && (ledger.platformLegacyApprovalClaims || []).find(entry => entry.eventId === item.actionEventId);
+      const legacyOwner = owner && !owner.stageCardTransition && owner.flowVersion !== 'lifecycle_v1';
+      const verifiedApproval = Boolean(legacyOwner && item?.status === 'approved' && claim?.phase === 'completed' &&
+        claim.decision === 'approved' && handoff && claim.appId === handoff.appId && webOrder?.expectedResultFingerprint &&
+        claim.recordId === webOrder.recordId && approval?.target && claim.serverActionId === approval.actionId &&
+        claim.originalBatchId === owner.approvalBatchId && approval.batchId === owner.approvalBatchId &&
+        claim.originalRequesterOpenId === owner.requesterOpenId && owner.requesterOpenId === registration.requesterOpenId &&
+        claim.authorityTarget.building === approval.target.building && claim.authorityTarget.specialty === approval.target.specialty &&
+        platformLegacyCardMethod(claim) === approval.method && platformLegacyCardChoice(claim) === item.choice);
+      if (legacyOwner && claim && approval && !verifiedApproval) throw new ConflictException('采购签收恢复批次与已有台账冲突');
+      // Older reconciliation wrote this per-record fallback and "送达待核对" before any receipt existed.
+      const repairUnsent = Boolean(verifiedApproval && webOrder && approval?.repairUnsentRegistration && !sourceDelivery && owner &&
+        registration.approvalBatchId === 'purchase-receipt-record-v1-' + createHash('sha256').update(webOrder.recordId).digest('hex').slice(0, 20) &&
+        !ledger.managerApprovalBatches.some(other => other.approvalBatchId === registration.approvalBatchId && other !== owner) &&
+        !ledger.notifications.some(row => row.kind === 'manager_batch_receipt_requested' &&
+          (owner.recordIds.includes(row.recordId) || [owner.approvalBatchId, registration.approvalBatchId].some(id =>
+            row.businessEventId === 'manager_batch_receipt_requested:' + id || row.businessEventId.startsWith('manager_batch_receipt_requested:' + id + ':')))));
+      const createIfMissing = inputValue.createIfMissing !== false || repairUnsent;
       const delivered = webOrder && sourceDelivery && batch?.stageCardTransition?.archivedMessageIds.includes(sourceDelivery.messageId)
         ? null : sourceDelivery;
       if (webOrder && (batch?.flowVersion === 'lifecycle_v1' ||
@@ -3127,10 +3154,10 @@ export class PurchaseWorkflowStore {
         throw new ConflictException('采购卡片归属已变化，请重新核对');
       if (batch) {
         if (
-          (batchIdSource === 'persisted' &&
+          (batchIdSource === 'persisted' && !repairUnsent &&
             batch.approvalBatchId !== registration.approvalBatchId) ||
           batch.requesterOpenId !== registration.requesterOpenId ||
-          batch.state !== 'resolved' ||
+          (batch.state !== 'resolved' && !(verifiedApproval && batch.state === 'active')) ||
           !batch.cardContext ||
           registration.recordIds.some((recordId) => {
             const item = batch!.items.find(
@@ -3144,11 +3171,15 @@ export class PurchaseWorkflowStore {
               !expected ||
               item.status !== 'approved' ||
               item.choice !== expected.entry.choice ||
-              item.purchaserOpenId !== expected.entry.purchaserOpenId
+              (item.purchaserOpenId !== expected.entry.purchaserOpenId && !(verifiedApproval && !item.purchaserOpenId))
             );
           })
         ) {
           throw new ConflictException('采购签收恢复批次与已有台账冲突');
+        }
+        if (verifiedApproval && item && !item.purchaserOpenId && createIfMissing) {
+          item.purchaserOpenId = normalizedItems[0]!.entry.purchaserOpenId;
+          item.purchaserName = normalizedItems[0]!.entry.purchaserName;
         }
       } else {
         const conflictingBatchId = ledger.managerApprovalBatches.find(
@@ -3269,13 +3300,25 @@ export class PurchaseWorkflowStore {
       if (receiptOwners.length > 1) {
         throw new ConflictException('采购签收恢复通知标识不唯一');
       }
+      if (repairUnsent) {
+        // Keep the original handoff and let the scheduler retry after a crash or a failed Base write.
+        // No sendable notification exists until the corrected batch and routing status are read back.
+        return { outcome: 'repair_registration', created: false, batch: effectiveBatch, notification: null };
+      }
       let notification = receiptOwners[0];
       if (notification) {
         if (
           notification.recipientOpenId !== notificationInput.recipientOpenId ||
-          (notification.cardContext !== effectiveCardContext && !(webOrder && stageReceipt?.key === notification.key))
+          (notification.cardContext !== effectiveCardContext && !matchesLegacyReceiptSnapshot(effectiveBatch, notification) &&
+            !(webOrder && stageReceipt?.key === notification.key))
         ) {
           throw new ConflictException('采购签收恢复通知与已有台账冲突');
+        }
+        const archivedDelivery = sourceDelivery && !delivered;
+        if (!archivedDelivery && ((inputValue.sourceReceiptUuid && notification.deliveryUuid !== inputValue.sourceReceiptUuid) ||
+            (inputValue.sourceReceiptMessageId && notification.messageId !== inputValue.sourceReceiptMessageId && !delivered) ||
+            (!createIfMissing && !delivered && !(notification.sendOutcome === 'delivered' && notification.messageId)))) {
+          throw new ConflictException('原签收卡投递结果待核对，已保留原投递记录');
         }
         if (delivered) {
           if (
@@ -6300,6 +6343,10 @@ export class PurchaseWorkflowStore {
       };
       ledger.notifications[index] = updated;
       await this.write(ledger);
+      if (current.kind === 'manager_batch_receipt_requested' && current.status === 'processing' &&
+          current.sendOutcome === 'unattempted' && !current.firstSendAttemptAt) {
+        return { ...updated, reclaimedReceiptAttemptAt: current.updatedAt };
+      }
       return updated;
     });
   }
@@ -9389,7 +9436,8 @@ function requirePurchaseBatchFulfillmentSource(
       entry.status === 'completed' &&
       entry.sendOutcome === 'delivered' &&
       (batch.flowVersion === 'lifecycle_v1' ? lifecycleFulfillmentContextMatches(entry.cardContext, batch, entry.recordId)
-        : entry.cardContext === batch.cardContext || (transition && entry.cardContext === transition.originalCardContext)),
+        : entry.cardContext === batch.cardContext || matchesLegacyReceiptSnapshot(batch, entry) ||
+          (transition && entry.cardContext === transition.originalCardContext)),
   );
   if (matches.length !== 1 || !matches[0]) {
     throw new ConflictException('采购履约卡片消息映射不存在');
@@ -9588,6 +9636,24 @@ function enqueueCutoverStageCards(
     businessEventId: eventId, recordId: firstReceipt.executionRecordId,
     recipientOpenId: batch.requesterOpenId, kind: 'manager_batch_receipt_requested', cardContext: batch.cardContext,
   }, timestamp));
+}
+
+/** Only item decisions may evolve while other items on the original request are being approved. */
+export function matchesLegacyReceiptSnapshot(batch: PurchaseManagerApprovalBatchEntry, entry: PurchaseWorkflowNotificationEntry): boolean {
+  if (batch.flowVersion === 'lifecycle_v1' || batch.stageCardTransition || entry.lifecycleBinding ||
+      entry.kind !== 'manager_batch_receipt_requested' || entry.recipientOpenId !== batch.requesterOpenId ||
+      entry.businessEventId !== 'manager_batch_receipt_requested:' + batch.approvalBatchId ||
+      batch.recordIds[0] !== entry.recordId) return false;
+  try {
+    const original = parsePurchaseManagerBatchApprovalCardContext(entry.cardContext);
+    if (original.items.some(previous => {
+      if (previous.status !== 'approved' && previous.status !== 'rejected') return false;
+      const latest = batch.items.find(item => item.executionRecordId === previous.executionRecordId);
+      return latest?.status !== previous.status || latest.choice !== previous.choice ||
+        latest.rejectionReason !== previous.rejectionReason || latest.decisionSource !== previous.decisionSource;
+    })) return false;
+    return withManagerApprovalBatchContext({ ...batch, cardContext: entry.cardContext }).cardContext === batch.cardContext;
+  } catch { return false; }
 }
 
 function withManagerApprovalBatchContext(

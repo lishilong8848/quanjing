@@ -31,8 +31,8 @@ import {
 } from './charts';
 import { MetricCard } from './components';
 import { BUILDINGS } from './model';
-import { refreshAlarmReview, useAlarms } from './alarm-data';
-import { repeatAlarms, alarmGroups, alarmDate } from './alarm-model';
+import { useAlarmQuery, useAlarms } from './alarm-data';
+import { repeatAlarms, alarmGroups, alarmDate, alarmTrendRows } from './alarm-model';
 import { AlarmList } from './AlarmList';
 import { useSourceStamp } from './SourceStamp';
 import { FeishuSourceLinks } from './FeishuSourceLinks';
@@ -80,6 +80,7 @@ function AlarmSource({
   building: string;
 }) {
   const { data, loading, error, retry } = useAlarms(range);
+  const query = useAlarmQuery();
   useSourceStamp('alarms', data?.syncedAt);
   const records = useMemo(
     () =>
@@ -119,21 +120,27 @@ function AlarmSource({
     [tagDialogBuilding, setTagDialogBuilding] = useState<string | null>(null),
     [selection, setSelection] = useState<{
       title: string;
-      rows: MonthlyAlarm[];
+      ids: Set<string>;
     } | null>(null);
+  useEffect(() => {
+    if (!data) {
+      setSelection(null);
+      setTagDialogBuilding(null);
+    }
+  }, [data]);
   const trigger = useRef<HTMLElement | null>(null);
   useEffect(() => {
     const review = data?.tagReview;
     if (!review || (review.state !== 'processing' && !['connecting', 'error', 'unverified'].includes(review.connection ?? 'unverified'))) return;
     const timer = window.setInterval(
-      () => { void refreshAlarmReview(range); },
+      () => { void query?.load(range, true, false); },
       review.connection === 'error' ? 60_000 : 15_000,
     );
     return () => window.clearInterval(timer);
-  }, [data?.tagReview?.state, data?.tagReview?.connection, range.start, range.end]);
-  const open = (title: string, rows = records) => {
-    trigger.current = document.activeElement as HTMLElement;
-    setSelection({ title, rows });
+  }, [query, data?.tagReview?.state, data?.tagReview?.connection, range.start, range.end]);
+  const open = (title: string, rows = records, returnFocus?: HTMLElement | null) => {
+    trigger.current = returnFocus ?? document.activeElement as HTMLElement;
+    setSelection({ title, ids: new Set(rows.map((row) => row.id)) });
   };
   const openTags = (selectedBuilding = 'all') => {
     trigger.current = document.activeElement as HTMLElement;
@@ -193,9 +200,7 @@ function AlarmSource({
   const quick = subset('预期外5分钟内恢复'),
     quickNames = [...new Set(quick.map((r) => r.category))];
   const long = subset('未恢复超过48小时');
-  const monthly =
-    range.end.slice(0, 4) !== range.start.slice(0, 4) ||
-    Date.parse(range.end) - Date.parse(range.start) > 100 * 86400000;
+  const monthly = Date.parse(range.end) - Date.parse(range.start) > 100 * 86400000;
   const trends = useMemo(() => {
     const map = new Map<
       string,
@@ -210,7 +215,7 @@ function AlarmSource({
       map.set(name, { name, total: 0, unexpected: 0 });
     }
     for (const r of records) {
-      const name = r.date!.slice(0, monthly ? 7 : 10),
+      const name = r.date.slice(0, monthly ? 7 : 10),
         row = map.get(name) ?? { name, total: 0, unexpected: 0 };
       row.total++;
       if (r.expected === '预期外') row.unexpected++;
@@ -219,6 +224,12 @@ function AlarmSource({
     return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
   }, [records, monthly, range.start, range.end, data?.range.asOf]);
   const repeatPages = Math.max(1, Math.ceil(repeat.length / 5));
+  const currentRepeatPage = Math.min(repeatPage, repeatPages);
+  const openTrend = (period: string, series?: string, returnFocus?: HTMLElement | null) => open(
+    `${period} · ${series === 'unexpected' ? '预期外告警' : '有效告警'}`,
+    alarmTrendRows(records, period, series),
+    returnFocus,
+  );
   const warning =
     error ||
     (data?.status === 'stale' && data.message !== '后台更新中'
@@ -370,12 +381,8 @@ function AlarmSource({
                         },
                       ]}
                       unit="条"
-                      onSelect={(name) =>
-                        open(
-                          name + '告警',
-                          records.filter((r) => r.date?.startsWith(name)),
-                        )
-                      }
+                      onSelect={openTrend}
+                      onSelectSeries={openTrend}
                     />
                   </Panel>
                 </>
@@ -442,7 +449,7 @@ function AlarmSource({
                   </TableHeader>
                   <TableBody>
                     {repeat
-                      .slice((repeatPage - 1) * 5, repeatPage * 5)
+                      .slice((currentRepeatPage - 1) * 5, currentRepeatPage * 5)
                       .map((g) => (
                         <TableRow key={g.key}>
                           <TableCell>
@@ -474,14 +481,19 @@ function AlarmSource({
                             {alarmDate(g.latest.occurredAt)}
                           </TableCell>
                           <TableCell>
-                            <Badge
-                              variant="outline"
-                              className={
-                                g.pending ? 'mo-assessment-attention' : ''
-                              }
+                            <button
+                              type="button"
+                              disabled={!g.pending}
+                              aria-label={`${g.latest.title} · 查看 ${g.pending} 条待关注告警`}
+                              onClick={() => open('重复告警待关注 · ' + g.latest.title, g.pendingRows)}
                             >
-                              {g.pending} 条
-                            </Badge>
+                              <Badge
+                                variant="outline"
+                                className={g.pending ? 'mo-assessment-attention' : ''}
+                              >
+                                {g.pending} 条
+                              </Badge>
+                            </button>
                           </TableCell>
                         </TableRow>
                       ))}
@@ -491,21 +503,21 @@ function AlarmSource({
               {repeatPages > 1 && (
                 <div className="mo-pagination">
                   <span>
-                    {repeatPage} / {repeatPages}
+                    {currentRepeatPage} / {repeatPages}
                   </span>
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={repeatPage === 1}
-                    onClick={() => setRepeatPage(repeatPage - 1)}
+                    disabled={currentRepeatPage === 1}
+                    onClick={() => setRepeatPage(currentRepeatPage - 1)}
                   >
                     上一页
                   </Button>
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={repeatPage === repeatPages}
-                    onClick={() => setRepeatPage(repeatPage + 1)}
+                    disabled={currentRepeatPage === repeatPages}
+                    onClick={() => setRepeatPage(currentRepeatPage + 1)}
                   >
                     下一页
                   </Button>
@@ -566,14 +578,14 @@ function AlarmSource({
   return (
     <>
       {content}
-      {selection && (
+      {data && selection && (
         <SourceModal
-          title={selection.title}
+          title={`${selection.title} · ${building === 'all' ? '全部楼栋' : building} · ${range.start} 至 ${data?.range.asOf ?? range.end}`}
           trigger={trigger.current}
           onClose={() => setSelection(null)}
         >
           <div className="mo-assessment-sheet-body">
-            <AlarmList records={selection.rows} />
+            <AlarmList records={records.filter((row) => selection.ids.has(row.id))} />
           </div>
         </SourceModal>
       )}

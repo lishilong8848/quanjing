@@ -2,12 +2,36 @@ import {
   buildThresholdMatrix,
   matrixSectionLabel,
   weakCurrentAlarmLevel,
+  weakCurrentConvergenceRules,
 } from '../../client/src/pages/ThresholdManagement/matrix-model';
 import type { ThresholdRecord } from '../../shared/threshold-management.interface';
 import seed from '../../shared/electrical-thresholds.seed.json';
 import hvac from '../../shared/hvac-thresholds.seed.json';
 import weakCurrent from '../../shared/weak-current-thresholds.seed.json';
 import { buildThresholdComparisonGroups } from '../../client/src/pages/ThresholdManagement/comparison-groups';
+
+test('选择收敛名只展示该名的类型，保留同一类型下的多个级别和判断条件', () => {
+  const rule = (id: string, parameter: string, section: string, value: string, note: string) =>
+    ({ id, parameter, section, value, note }) as ThresholdRecord;
+  const records = [
+    rule('high-1', 'ATS_线电压', '过高报警', '> 420V', '告警等级：严重'),
+    rule('high-2', 'ATS_线电压', '过高告警', '> 405V', '告警等级：预警'),
+    rule('low', 'ATS_线电压', '过低报警', '< 360V', '告警等级：重要'),
+    rule('state', 'ATS_位置', '不正常值', '!=1', ''),
+  ];
+  const { matches, alertTypes } = weakCurrentConvergenceRules(records, 'ATS_线电压');
+  expect(alertTypes).toEqual(['过高告警', '过低告警']);
+  expect(matches.map((r) => [r.value, weakCurrentAlarmLevel(r)])).toEqual([
+    ['> 420V', '严重'], ['> 405V', '预警'], ['< 360V', '重要'],
+  ]);
+  expect(weakCurrentConvergenceRules(records, 'ATS_位置').matches).toEqual([records[3]]);
+  expect(weakCurrentConvergenceRules(records, '').matches).toEqual(records);
+  const afterRefresh = weakCurrentConvergenceRules([records[3]], 'ATS_线电压');
+  expect(afterRefresh.selectedName).toBe('');
+  expect(afterRefresh.names).toEqual(['ATS_位置']);
+  expect(afterRefresh.matches).toEqual([records[3]]);
+  expect(afterRefresh.alertTypes).toEqual(['不正常值']);
+});
 
 test('弱电先按收敛名称，再按告警类型合并展示各档真实条件与等级', () => {
   const all = weakCurrent.records as ThresholdRecord[];

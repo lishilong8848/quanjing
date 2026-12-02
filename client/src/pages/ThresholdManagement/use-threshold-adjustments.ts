@@ -7,11 +7,13 @@ import type {
 } from '@shared/threshold-adjustment.interface';
 import type { ThresholdRecord } from '@shared/threshold-management.interface';
 import { thresholdError } from './api';
+import { isAlarmReadDenied } from '../alarm-read-access';
 
 export function useThresholdAdjustments(
   identity: string,
   onApplied: (record: ThresholdRecord) => void,
   enabled = true,
+  canReadContext = true,
 ) {
   const [context, setContext] = useState<ThresholdAdjustmentContext>({
     engineers: [],
@@ -21,11 +23,14 @@ export function useThresholdAdjustments(
   const [error, setError] = useState('');
   const applied = useRef(new Map<string, number>());
   const epoch = useRef(0);
+  const historyRead = useRef(0);
+  const lastHistoryRead = useRef(0);
   const mounted = useRef(true);
   const merge = useCallback(
-    (values: ThresholdAdjustment[]) => {
+    (values: ThresholdAdjustment[], fullList = false) => {
       setRecords((previous) => {
-        const next = new Map(previous.map((a) => [a.id, a]));
+        const visible = fullList ? new Set(values.map((a) => a.id)) : null;
+        const next = new Map(previous.filter((a) => !visible || visible.has(a.id)).map((a) => [a.id, a]));
         for (const value of values)
           if (
             !next.has(value.id) ||
@@ -65,6 +70,7 @@ export function useThresholdAdjustments(
   const refresh = useCallback(
     async (signal?: AbortSignal) => {
       const started = epoch.current;
+      const sequence = ++historyRead.current;
       try {
         const { data } = await axiosForBackend({
           url: '/api/threshold-management/adjustments',
@@ -73,41 +79,45 @@ export function useThresholdAdjustments(
           timeout: 10000,
         });
         if (!Array.isArray(data)) throw new Error('调整记录返回异常');
-        if (!signal?.aborted && mounted.current && started === epoch.current) {
-          merge(data);
+        if (!signal?.aborted && mounted.current && started === epoch.current && sequence > lastHistoryRead.current) {
+          lastHistoryRead.current = sequence;
+          merge(data, true);
           setError('');
         }
       } catch (cause) {
-        if (!signal?.aborted && mounted.current && started === epoch.current)
+        if (!signal?.aborted && mounted.current && started === epoch.current && sequence > lastHistoryRead.current) {
+          lastHistoryRead.current = sequence;
+          if (isAlarmReadDenied(cause)) setRecords([]);
           setError(thresholdError(cause));
+        }
       }
     },
     [merge],
   );
   useEffect(() => {
-    if (!enabled) return;
-    mounted.current = true;
+    mounted.current = enabled;
     epoch.current++;
     setRecords([]);
     setContext({ engineers: [], roles: [] });
     setError('');
     applied.current.clear();
+    if (!enabled) return;
     const controller = new AbortController();
     void refresh(controller.signal);
-    void refreshContext();
+    if (canReadContext) void refreshContext();
     const timer = setInterval(() => {
       void refresh(controller.signal);
-      void refreshContext();
+      if (canReadContext) void refreshContext();
     }, 30000);
     return () => {
       mounted.current = false;
       controller.abort();
       clearInterval(timer);
     };
-  }, [identity, refresh, refreshContext, enabled]);
+  }, [identity, refresh, refreshContext, enabled, canReadContext]);
   useEffect(() => {
     if (
-      !records.some(
+      !enabled || !records.some(
         (a) =>
           a.syncState !== 'success' ||
           [
@@ -127,7 +137,7 @@ export function useThresholdAdjustments(
       controller.abort();
       clearInterval(timer);
     };
-  }, [records, refresh]);
+  }, [enabled, records, refresh]);
   const submit = useCallback(
     async (input: ThresholdAdjustmentInput) => {
       const started = ++epoch.current;

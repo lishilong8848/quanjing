@@ -398,6 +398,25 @@ describe('TrainingDashboardService', () => {
   it('does not use last-month scores or summary percentages for an empty current month', async () => {
     const service = new TrainingDashboardService({ axiosRef: {} } as never);
     await expect(service.getMonthlyPatrolParticipation('2026-09')).resolves.toEqual([]);
+    await expect(service.getMonthlyPatrolProgress('2026-09')).resolves.toEqual({
+      summary: '本月无应训人次', rows: [],
+    });
+  });
+
+  it('weights both monthly rates by person-course assignments and includes a building with only attendance incomplete', async () => {
+    const service = new TrainingDashboardService({ axiosRef: {} } as never);
+    jest.spyOn(service, 'getMonthlyPatrolParticipation').mockResolvedValue([
+      { building: 'A楼', people: 2, target: 2, trainingCompletionRate: 100, assessmentPassRate: 100, assignments: 6, signedIn: 6, passed: 6 },
+      { building: 'B楼', people: 1, target: 1, trainingCompletionRate: 0, assessmentPassRate: 100, assignments: 2, signedIn: 0, passed: 2 },
+      { building: 'H楼', people: 1, target: 1, trainingCompletionRate: 100, assessmentPassRate: 50, assignments: 2, signedIn: 2, passed: 1 },
+    ]);
+    await expect(service.getMonthlyPatrolProgress('2026-09')).resolves.toEqual({
+      summary: '签到 80%，考核通过 90%',
+      rows: [
+        { building: 'B楼', text: '签到 0%，考核通过 100%' },
+        { building: 'H楼', text: '签到 100%，考核通过 50%' },
+      ],
+    });
   });
 
   it('does not publish percentages when the personnel directory cannot be verified', async () => {

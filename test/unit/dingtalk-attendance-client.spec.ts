@@ -189,20 +189,16 @@ describe('DingTalkAttendanceClient', () => {
     ).toBe(true);
   });
 
-  it('paginates attendance results in DingTalk batches', async () => {
+  it.each([false, true])('paginates attendance results in DingTalk batches (nested=%s)', async (nested) => {
     const post = jest.fn(async (url: string, body: Record<string, unknown>) => {
       if (url.endsWith('/v1.0/oauth2/accessToken')) {
         return { data: { accessToken: 'access-token', expireIn: 7200 } };
       }
       if (url.includes('/attendance/list')) {
         const offset = Number(body.offset || 0);
-        return {
-          data: {
-            errcode: 0,
-            recordresult: offset === 0 ? [{ id: 1, userid: 'u1' }] : [],
-            hasMore: offset === 0,
-          },
-        };
+        const records = { recordresult: offset === 0 ? [{ id: 1, userid: 'u1' }] : [] };
+        return { data: nested ? { errcode: 0, result: { ...records, has_more: offset === 0 ? 'true' : 'false' } } :
+          { errcode: 0, ...records, hasMore: offset === 0 } };
       }
       throw new Error(`unexpected url: ${url}`);
     });

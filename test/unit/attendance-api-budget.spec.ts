@@ -503,6 +503,7 @@ describe('DingTalk attendance daily API budget', () => {
 
     expect(dingTalkClient.listAllUsers).toHaveBeenCalledTimes(2);
     expect(dingTalkClient.listAttendanceDetails).toHaveBeenCalledTimes(1);
+    await service.recoverPendingAttendanceArchives();
     expect(feishuGateway.archiveAttendance).toHaveBeenCalledTimes(1);
   });
 });

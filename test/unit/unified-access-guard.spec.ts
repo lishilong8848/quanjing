@@ -82,17 +82,13 @@ describe('UnifiedAccessGuard', () => {
     authenticateAs('editor');
     expect(guard.canActivate(makeContext(path, guestReadableTarget()).context)).toBe(true);
   });
-  it('allows the exact stocktake batch endpoint for inventory admins and blocks nearby paths and methods', () => {
+  it('denies retired stocktake endpoints under the regular inventory administrator credentials', () => {
     authenticateAs('inventory_admin' as never, 'A楼');
-    const statusPath = '/api/inventory-management/stocktake/bulk-status';
-    expect(guard.canActivate(makeContext(statusPath, { method: 'GET', cookie: `${COOKIE_NAME}=inventory-admin-token` }).context)).toBe(true);
-    for (const [url, method] of [[statusPath, 'POST'], [statusPath + '/extra', 'GET']])
-      expect(guard.canActivate(makeContext(url, { method, cookie: `${COOKIE_NAME}=inventory-admin-token` }).context)).toBe(false);
-    for (const action of ['bulk-confirm', 'bulk-undo', 'retry-sync']) {
-    const path = `/api/inventory-management/stocktake/${action}`;
-    expect(guard.canActivate(makeContext(path, { method: 'POST', cookie: `${COOKIE_NAME}=inventory-admin-token` }).context)).toBe(true);
-    for (const [url, method] of [[path, 'GET'], [path + '/extra', 'POST']])
-      expect(guard.canActivate(makeContext(url, { method, cookie: `${COOKIE_NAME}=inventory-admin-token` }).context)).toBe(false);
+    const cookie = `${COOKIE_NAME}=inventory-admin-token`;
+    expect(guard.canActivate(makeContext('/api/inventory-management/dashboard', { method: 'GET', cookie }).context)).toBe(true);
+    for (const [action, method] of [['bulk-status', 'GET'], ['bulk-confirm', 'POST'], ['bulk-undo', 'POST'], ['retry-sync', 'POST']]) {
+      const url = `/api/inventory-management/stocktake/${action}`;
+      expect(guard.canActivate(makeContext(url, { method, cookie }).context)).toBe(false);
     }
   });
   const originalCookieSecure = process.env.LOCAL_ACCESS_COOKIE_SECURE;

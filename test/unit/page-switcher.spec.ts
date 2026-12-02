@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createPermissionCatalog } from '../../shared/permission-catalog';
+import { canReadPage, PAGE_ACCESS_ROLES } from '../../shared/page-access';
 
 import {
   NAVIGATION_DOMAINS,
@@ -19,6 +21,22 @@ const EXPECTED_DOMAIN_LABELS = [
   '采‑供‑存',
   '知识交付',
 ] as const;
+
+it('registers the empty training sandbox as a separately grantable knowledge-delivery page', () => {
+  const path = '/immersive-sandbox';
+  expect(findNavigationPage(path)).toMatchObject({ label: '实境沙盘', domainKey: 'knowledge' });
+  expect(getNavigationBrowserTitle(path)).toContain('知识交付 · 实境沙盘');
+  expect(createPermissionCatalog().pages.find((page) => page.path === path)).toMatchObject({
+    label: '实境沙盘', kind: 'static', modules: [],
+  });
+  for (const role of PAGE_ACCESS_ROLES) {
+    expect(canReadPage(role, path)).toBe(canReadPage(role, '/operations-kb'));
+  }
+  expect(getAccessibleSwitcherPages('site_member', [path]).map((page) => page.path)).toContain(path);
+  expect(getAccessibleSwitcherPages('site_member', ['/operations-kb']).map((page) => page.path)).not.toContain(path);
+  const router = readFileSync(resolve(process.cwd(), 'client/src/app.tsx'), 'utf8');
+  expect(router).toContain('path="/immersive-sandbox" element={<ImmersiveSandboxPage />}');
+});
 
 const EXPECTED_ADMIN_PATHS = [
   '/nantong-base',
@@ -46,6 +64,7 @@ const EXPECTED_ADMIN_PATHS = [
   '/contract-management',
   '/operations-kb',
   '/file-publication',
+  '/immersive-sandbox',
   '/meeting-management',
   '/system-monthly-report',
   '/ali-monthly-report',
@@ -93,7 +112,7 @@ describe('global page navigation directory', () => {
       EXPECTED_DOMAIN_LABELS,
     );
     expect(groupedPages.map((domain) => domain.pages.length)).toEqual([
-      2, 3, 3, 4, 4, 4, 5,
+      2, 3, 3, 4, 4, 4, 6,
     ]);
     expect(
       groupedPages.flatMap((domain) => domain.pages.map((page) => page.path)),

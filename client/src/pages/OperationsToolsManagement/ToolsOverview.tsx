@@ -26,9 +26,9 @@ export const MONTHLY_TOOL_METRICS = [
   },
   {
     key: 'inspection',
-    label: '送检到期',
+    label: '涉及送检',
     icon: ClipboardCheck,
-    detail: '按送检到期日统计',
+    detail: '按送检截止日所在月份统计',
     color: 'amber',
   },
 ] as const;

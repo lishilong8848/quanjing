@@ -2,6 +2,7 @@ import {
   monthlyAlarmTotals,
   monthlyAlarmUnrestoredRate,
   sortUnexpectedAlarms,
+  alarmClosureLabel,
 } from '../../client/src/pages/MonthlyAlarmOverview/model';
 import type { MonthlyAlarmOverviewRecord } from '../../shared/monthly-alarm-overview.interface';
 
@@ -9,6 +10,11 @@ const row = (building: string, metric: string, quantity: number) =>
   ({ building, metric, quantity }) as MonthlyAlarmOverviewRecord;
 
 describe('月度告警总览汇总口径', () => {
+  it('缺少闭环依据时保持待核实，恢复状态不能作为闭环依据', () => {
+    expect(['是', '否', '已销项', '未销项', '已恢复', ''].map(alarmClosureLabel)).toEqual([
+      '已闭环', '未闭环', '已闭环', '未闭环', '待核实', '待核实',
+    ]);
+  });
   it('uses the park total once and sums buildings when the park metric is absent', () => {
     const summary = [
       row('园区', '告警总数', 948),

@@ -2,6 +2,12 @@ import type { MonthlyAlarmOverviewRecord } from '@shared/monthly-alarm-overview.
 
 const BUILDINGS = ['A', 'B', 'C', 'D', 'E'];
 
+export function alarmClosureLabel(value: string) {
+  if (['是', '已闭环', '已销项'].includes(value)) return '已闭环';
+  if (['否', '未闭环', '未销项'].includes(value)) return '未闭环';
+  return '待核实';
+}
+
 export function monthlyAlarmTotals(
   summary: MonthlyAlarmOverviewRecord[],
   building: string,

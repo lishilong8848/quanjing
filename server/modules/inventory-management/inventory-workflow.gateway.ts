@@ -136,6 +136,9 @@ export class InventoryWorkflowRecordDefinitelyNotDeletedError extends Error {
   }
 }
 
+/** A successful DELETE may briefly remain visible to Bitable readers. */
+export class InventoryWorkflowRecordStillVisibleAfterDeleteError extends InventoryWorkflowRecordDefinitelyNotDeletedError {}
+
 @Injectable()
 export class InventoryWorkflowGateway {
   private readonly logger = new Logger(InventoryWorkflowGateway.name);
@@ -604,7 +607,7 @@ export class InventoryWorkflowGateway {
       throw new InventoryWorkflowRecordDeleteUncertainError(tableName, error);
     }
     if (persisted) {
-      throw new InventoryWorkflowRecordDefinitelyNotDeletedError(
+      throw new InventoryWorkflowRecordStillVisibleAfterDeleteError(
         tableName,
         new Error('删除后回读仍存在'),
       );

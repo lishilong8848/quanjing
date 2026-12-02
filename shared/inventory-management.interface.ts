@@ -53,7 +53,6 @@ export type InventorySourceKey =
   | 'borrow'
   | 'catalog'
   | 'prices'
-  | 'stocktake'
   | 'managers';
 
 export interface InventoryManagementSourceStatus {
@@ -135,6 +134,7 @@ export interface InventoryRecordEditField {
   key: string;
   label: string;
   input: 'text' | 'note' | 'number' | 'select' | 'datetime';
+  directory?: 'storage-location';
   value: InventoryRecordEditValue;
   options?: string[];
   required?: boolean;
@@ -165,6 +165,7 @@ export interface InventoryLedgerAdjustmentSummary {
 export interface InventoryRecordEditRequest {
   revision: string;
   values: Record<string, InventoryRecordEditValue>;
+  locationRecordId?: string;
   photos?: { mutationId: string; keepImageIds: string[]; newPhotoIds: string[] };
   adjustment?: { mutationId: string; quantity: number; reason: string };
 }
@@ -825,6 +826,11 @@ export interface InventoryMovementsResponse {
   summary: InventoryMovementSummary;
 }
 
+export interface InventoryExportResponse<T extends InventoryManagementItem | InventoryMovementItem> {
+  items: T[];
+  updatedAt: string;
+}
+
 export type InventoryMovementRefresh = boolean | 'outbound-status';
 
 export interface InventoryStocktakeBuildingProgress {
@@ -862,8 +868,6 @@ export interface InventoryManagementDashboard {
   categories: InventoryCategorySummary[];
   alerts: InventoryManagementItem[];
   movements: InventoryMovementCollection;
-  stocktake: InventoryStocktakeSummary;
-  stocktakeHistory?: InventoryStocktakeSummary[];
   sectionStatus: Record<InventorySourceKey, InventoryManagementSourceStatus>;
 }
 

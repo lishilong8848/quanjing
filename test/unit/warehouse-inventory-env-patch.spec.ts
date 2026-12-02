@@ -17,7 +17,6 @@ const WAREHOUSE_KEYS = [
   'FEISHU_WAREHOUSE_BORROW_TABLE_ID',
   'FEISHU_WAREHOUSE_CATALOG_TABLE_ID',
   'FEISHU_WAREHOUSE_PRICE_TABLE_ID',
-  'FEISHU_WAREHOUSE_STOCKTAKE_SUMMARY_TABLE_ID',
   'FEISHU_WAREHOUSE_MANAGER_TABLE_ID',
 ] as const;
 
@@ -129,6 +128,16 @@ describe('warehouse inventory deployment env patch', () => {
       expect(patch).toContain(`${key}=`);
     }
     expect(patch).not.toContain('FEISHU_APP_SECRET');
+  });
+
+  it('keeps Lighthouse stocktake bindings out of new Panorama packages and setup instructions', () => {
+    const defaults = readFileSync(resolve(__dirname, '../../.env.example'), 'utf8');
+    const setup = readFileSync(resolve(__dirname, '../../deploy/README_WAREHOUSE_INVENTORY.md'), 'utf8');
+    const patch = readFileSync(examplePatch, 'utf8');
+    const retired = ['FEISHU_WAREHOUSE_STOCKTAKE_SUMMARY_TABLE_ID', 'FEISHU_STOCKTAKE_RESULTS_BASE', 'FEISHU_STOCKTAKE_RESULTS_TABLE'];
+    for (const content of [defaults, setup, patch, packager]) {
+      expect(retired.filter(key => content.includes(key))).toEqual([]);
+    }
   });
 
   it('auto-merges and packages a private warehouse patch for server upgrades', () => {

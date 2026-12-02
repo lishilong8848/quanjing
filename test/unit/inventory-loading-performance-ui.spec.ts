@@ -281,7 +281,7 @@ describe('inventory loading performance UI', () => {
     );
   });
 
-  it('guards every dashboard loading path outside overview and stocktake', () => {
+  it('guards every dashboard loading path outside overview and inventory alerts', () => {
     const page = sliceSource(
       managementSource,
       'export default function InventoryManagementPage()',
@@ -303,7 +303,7 @@ describe('inventory loading performance UI', () => {
     const refreshAll = extractAssignedCall(page, 'refreshAll', 'useCallback');
 
     expect(page).toMatch(
-      /const needsDashboard\s*=\s*canReadInventory\s*&&\s*\(\s*activeSection\s*===\s*['"]overview['"]\s*\|\|\s*\(\s*activeSection\s*===\s*['"]stocktake['"]\s*&&\s*!executingStocktake\s*\)\s*\)\s*;/,
+      /const needsDashboard\s*=\s*canReadInventory\s*&&\s*\(\s*activeSection\s*===\s*['"]overview['"]\s*\|\|\s*activeSection\s*===\s*['"]alerts['"]\s*\)\s*;/,
     );
 
     expect(initialDashboardEffects).toHaveLength(1);

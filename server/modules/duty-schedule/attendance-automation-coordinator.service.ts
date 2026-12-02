@@ -24,6 +24,7 @@ import {
 } from './attendance-automation.expectations';
 import {
   classifyAttendanceExpectations,
+  type AttendanceAnomaly,
   type AttendanceClassification,
   type AttendanceExpectation,
   type DingTalkAttendanceResult,
@@ -55,6 +56,9 @@ import { DailyOperationsPatrolService } from './daily-operations-patrol.service'
 import { buildAttendanceMorningBrief } from './attendance-morning-brief.card';
 import { TrainingDashboardService } from '../bitable-sync/training-dashboard.service';
 import { MonthlyOperationsAssessmentService } from '../bitable-sync/monthly-operations-assessment.service';
+import { MonthlyOperationsMaintenanceService } from '../bitable-sync/monthly-operations-maintenance.service';
+import { readMonthlyPatrolSource } from '../bitable-sync/monthly-patrol-source';
+import { unavailableMonthlyPatrolProgress, type MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
 import { TodayOperationsAlarmService } from '../bitable-sync/today-operations-alarm.service';
 import {
   excludesApprovedLeave,
@@ -212,6 +216,7 @@ interface MorningAttendanceSummarySectionData {
   date: string;
   anomalies: AttendanceClassification['anomalies'];
   normal: AttendanceExpectation[];
+  pendingVerification?: AttendanceExpectation[];
 }
 
 const DINGTALK_ATTENDANCE_APP_LINK =
@@ -239,6 +244,7 @@ export class AttendanceAutomationCoordinatorService {
     @Optional()
     private readonly alarmService?: TodayOperationsAlarmService,
     private readonly monthlyAssessment?: MonthlyOperationsAssessmentService,
+    private readonly monthlyMaintenance?: MonthlyOperationsMaintenanceService,
   ) {}
 
   run(run: AttendanceAutomationRun): Promise<unknown> {
@@ -1236,7 +1242,7 @@ export class AttendanceAutomationCoordinatorService {
     }
     const summary = await withAttendanceFailureReason(
       '昨日考勤汇总读取失败',
-      () => this.feishuGateway.readArchivedAttendanceSummary(archiveDate),
+      () => this.feishuGateway.readArchivedAttendanceSummary(archiveDate, true),
     );
     const currentOvertime = new Map(
       buildApprovedOvertimeExpectations(overtimeRecords, archiveDate).map(
@@ -1248,11 +1254,12 @@ export class AttendanceAutomationCoordinatorService {
       (item.status !== 'overtime' ||
         currentOvertime.get(item.key) === item.expectedAt);
     // Re-evaluate approvals at send time instead of treating old missing-punch rows as current truth.
-    const sections = buildMorningSummarySectionData(run.date, live, {
+    const rechecked = await this.recheckMorningArchive(run, {
       ...summary,
       anomalies: summary.anomalies.filter(isCurrent),
       normal: (summary.normal || []).filter(isCurrent),
     });
+    const sections = buildMorningSummarySectionData(run.date, live, rechecked);
     if (!this.patrolService) {
       throw new Error('南通每日运维巡视群发服务未配置');
     }
@@ -1270,6 +1277,7 @@ export class AttendanceAutomationCoordinatorService {
       date: section.date,
       anomalies: section.anomalies,
       normalCount: section.normal.length,
+      pendingVerification: section.pendingVerification,
     }));
     const followUp =
       typeof (
@@ -1285,32 +1293,25 @@ export class AttendanceAutomationCoordinatorService {
             }),
           )
         : { recordIds: [], followUpCardId: undefined };
-    const [trainingParticipation, alarmDashboard, monthEndProgress] = await Promise.all([
-      Number(run.date.slice(8, 10)) >= 25
-        ? this.trainingDashboardService
-            ?.getMonthlyPatrolParticipation(run.date.slice(0, 7))
-            .catch((error) => {
-              this.logger.warn(
-                `月度培训数据读取失败，保留原巡视简报：${error instanceof Error ? error.message : '未知错误'}`,
-              );
-              return undefined;
-            })
-        : undefined,
+    const [alarmDashboard, monthlyProgress] = await Promise.all([
       this.readMorningAlarmDashboard(archiveDate),
-      this.readMonthEndProgress(run.date),
+      this.readMonthlyPatrolProgress(run.date),
     ]);
     const alarmDetailsUrl = new URL(buildAttendancePageUrl('/alarm-tag-anomalies'));
     alarmDetailsUrl.searchParams.set('date', archiveDate);
     const card = buildAttendanceMorningBrief({
       reportDate: run.date,
       fetchedAt:
-        summary.fetchedAt > live.fetchedAt ? summary.fetchedAt : live.fetchedAt,
+        rechecked.fetchedAt > live.fetchedAt ? rechecked.fetchedAt : live.fetchedAt,
       sections: cardSections,
       scheduleUrl,
       dashboardUrl: buildAttendancePageUrl('/today-operations-panorama'),
       patrol,
-      trainingParticipation,
-      monthEndProgress,
+      monthlyProgress,
+      monthlyProgressLinks: {
+        monthlyOperations: buildAttendancePageUrl('/monthly-operations'),
+        training: buildAttendancePageUrl('/campus-training-dashboard'),
+      },
       archiveRecordCount: summary.archiveRecordCount,
       followUpCardId: followUp.followUpCardId,
       alarmTagAnomalies: alarmDashboard?.sourceStatus === 'fresh' ? {
@@ -1335,15 +1336,82 @@ export class AttendanceAutomationCoordinatorService {
     return { reportDate: run.date, archiveDate, sent: 1 };
   }
 
-  private async readMonthEndProgress(reportDate: string) {
-    if (Number(reportDate.slice(8)) < 25) return undefined;
-    try {
-      if (!this.monthlyAssessment) throw new Error('月度考核数据源未配置');
-      return await this.monthlyAssessment.getMonthEndProgress(reportDate);
-    } catch {
-      this.logger.warn(`月末排查与演练进度读取失败：date=${reportDate}`);
-      return { risk: ['读取失败，待核对'], drill: ['读取失败，待核对'] };
+  private async recheckMorningArchive(
+    run: AttendanceAutomationRun & { task: 'morning-off-duty-check' },
+    summary: ArchivedAttendanceSummary,
+  ): Promise<ArchivedAttendanceSummary & { pendingVerification: AttendanceExpectation[] }> {
+    const candidates = new Map(summary.anomalies.filter(item =>
+      (item.reason === '未打卡' || item.reason === '未查询到有效打卡') &&
+      (!isNightShift(item.shiftLabel) || item.direction === 'OnDuty'),
+    ).map(item => [item.key, item]));
+    const targets = (summary.recheckTargets || []).filter(target =>
+      target.businessDate === summary.businessDate && candidates.has(target.expectation.key) && target.userId,
+    ).slice(0, 50);
+    const normal = [...summary.normal];
+    const anomalies = summary.anomalies.filter(item => !candidates.has(item.key));
+    let fetchedAt = summary.fetchedAt;
+    if (targets.length) {
+      try {
+        const query = buildLiveAttendanceWindow(run.task, run.date);
+        const directory = this.readSnapshot(run, query, 'details')?.users || await this.dingTalkClient.listAllUsers();
+        const usersByName = new Map<string, Set<string>>();
+        for (const user of directory) {
+          const name = normalizeName(user.name);
+          if (!name || !user.userId) continue;
+          const ids = usersByName.get(name) || new Set<string>();
+          ids.add(user.userId);
+          usersByName.set(name, ids);
+        }
+        const verifiedTargets = targets.filter(target => {
+          const ids = usersByName.get(normalizeName(target.expectation.name));
+          return ids?.size === 1 && ids.has(target.userId);
+        });
+        if (!verifiedTargets.length) return { ...summary, fetchedAt, anomalies, normal, pendingVerification: unverifiedPunches(candidates) };
+        const snapshot = await this.loadOrCaptureRepairSnapshot(run.date, summary.businessDate, verifiedTargets, {
+          notBefore: new Date(Math.max(run.scheduledAt.getTime(), Date.now() - 60_000)),
+          keepPunchesOnCorrectionFailure: true,
+        });
+        const checkedAt = formatShanghaiMinute(new Date(snapshot.capturedAt));
+        if (checkedAt > fetchedAt) fetchedAt = checkedAt;
+        for (const target of verifiedTargets) {
+          const original = candidates.get(target.expectation.key);
+          if (!original) continue;
+          const { reason: _reason, ...expectation } = original;
+          const result = matchMorningRecheckTarget(expectation, target.userId, snapshot.results, snapshot.corrections);
+          if (!result) continue;
+          const outcome = classifyAttendanceExpectations([expectation], [result]);
+          normal.push(...outcome.normal);
+          anomalies.push(...outcome.anomalies);
+          candidates.delete(original.key);
+        }
+      } catch {
+        this.logger.warn(`09:30 昨日疑似缺卡暂待核查：date=${summary.businessDate}, targets=${targets.length}`);
+      }
     }
+    return { ...summary, fetchedAt, anomalies, normal, pendingVerification: unverifiedPunches(candidates) };
+  }
+
+  private async readMonthlyPatrolProgress(reportDate: string): Promise<MonthlyPatrolProgress> {
+    const readGroup = async <T>(label: string, operation: () => Promise<T> | undefined, fallback: T) => {
+      try {
+        return await operation() ?? fallback;
+      } catch {
+        this.logger.warn(`${label}数据待核对：date=${reportDate}`);
+        return fallback;
+      }
+    };
+    const unavailable = unavailableMonthlyPatrolProgress();
+    const [maintenance, training, assessment] = await Promise.all([
+      readGroup('月度维护', () => this.monthlyMaintenance?.getMonthlyPatrolProgress(reportDate),
+        { maintenance: unavailable, unplanned: unavailable }),
+      readMonthlyPatrolSource(
+        () => this.trainingDashboardService?.getMonthlyPatrolProgress(reportDate.slice(0, 7)),
+        () => this.logger.warn(`月度培训数据待核对：date=${reportDate}`),
+      ),
+      readGroup('风险排查和演练', () => this.monthlyAssessment?.getMonthlyPatrolProgress(reportDate),
+        { risk: unavailable, drill: unavailable }),
+    ]);
+    return { ...maintenance, training, ...assessment };
   }
 
   private async readMorningAlarmDashboard(date: string) {
@@ -1368,6 +1436,7 @@ export class AttendanceAutomationCoordinatorService {
     runDate: string,
     businessDate: string,
     targets: readonly ArchivedAttendanceRecheckTarget[],
+    options?: { notBefore: Date; keepPunchesOnCorrectionFailure: boolean },
   ): Promise<AttendanceRepairSnapshot> {
     const targetKeys = targets
       .map((target) => target.expectation.key)
@@ -1379,8 +1448,9 @@ export class AttendanceAutomationCoordinatorService {
     const snapshotPath = this.repairSnapshotPath(
       runDate,
       businessDate,
-      targetKeys,
+      options ? ['morning-brief', ...targetKeys] : targetKeys,
     );
+    const users = [...new Map(targets.map(target => [target.userId, { userId: target.userId, name: target.expectation.name }])).values()];
     if (existsSync(snapshotPath)) {
       try {
         const parsed = JSON.parse(
@@ -1390,10 +1460,12 @@ export class AttendanceAutomationCoordinatorService {
           parsed.version === 1 &&
           parsed.runDate === runDate &&
           parsed.businessDate === businessDate &&
+          (!options || Date.parse(parsed.capturedAt || '') >= options.notBefore.getTime()) &&
           parsed.query?.start === query.start &&
           parsed.query?.end === query.end &&
           JSON.stringify(parsed.targetKeys) === JSON.stringify(targetKeys) &&
           Array.isArray(parsed.users) &&
+          users.length === parsed.users.length && users.every(user => parsed.users!.some(saved => saved.userId === user.userId && saved.name === user.name)) &&
           Array.isArray(parsed.results) &&
           Array.isArray(parsed.corrections)
         ) {
@@ -1404,22 +1476,21 @@ export class AttendanceAutomationCoordinatorService {
       }
     }
 
-    const users = [
-      ...new Map(
-        targets.map((target) => [
-          target.userId,
-          { userId: target.userId, name: target.expectation.name },
-        ]),
-      ).values(),
-    ];
-    const results = await this.dingTalkClient.listAttendanceResults({
+    const captured = await this.dingTalkClient.listAttendanceResults({
       ...query,
       userIds: users.map((user) => user.userId),
     });
-    const corrections =
-      await this.dingTalkClient.getCorrectionApprovalsByInstanceIds(
-        results.map((record) => record.procInstId || '').filter(Boolean),
-      );
+    const results = options ? captured.filter(record => targets.some(target => isExactMorningPunch(target.expectation, target.userId, record))) : captured;
+    const correctionIds = results.map(record => record.procInstId || '').filter(Boolean);
+    let corrections: DingTalkCorrectionApproval[] = [];
+    try {
+      if (correctionIds.length || !options)
+        corrections = await this.dingTalkClient.getCorrectionApprovalsByInstanceIds(correctionIds);
+    } catch (error) {
+      if (!options?.keepPunchesOnCorrectionFailure) throw error;
+      // Keep verified physical punches for the brief, and leave the approval records unverified.
+      return { version: 1, runDate, businessDate, capturedAt: new Date().toISOString(), query, targetKeys, users, results, corrections };
+    }
     const snapshot: AttendanceRepairSnapshot = {
       version: 1,
       runDate,
@@ -2386,6 +2457,10 @@ export class AttendanceAutomationCoordinatorService {
   }
 }
 
+function unverifiedPunches(candidates: ReadonlyMap<string, AttendanceAnomaly>): AttendanceExpectation[] {
+  return [...candidates.values()].map(({ reason: _reason, ...event }) => event);
+}
+
 const ATTENDANCE_MANUAL_RETRY_LEDGER_LIMIT = 100;
 
 function attendanceExecutionId(status: Pick<AttendanceAutomationRunStatus, 'task' | 'date' | 'scheduledAt' | 'lastAttemptAt' | 'executionId'>): string | undefined {
@@ -2505,7 +2580,7 @@ function tagAttendanceResults(
 function buildMorningSummarySectionData(
   reportDate: string,
   live: LiveAttendanceExecutionResult,
-  archived: ArchivedAttendanceSummary,
+  archived: ArchivedAttendanceSummary & { pendingVerification?: AttendanceExpectation[] },
 ): MorningAttendanceSummarySectionData[] {
   const archiveDate = shiftDate(reportDate, -1);
   const archivedNormal = archived.normal || [];
@@ -2527,6 +2602,7 @@ function buildMorningSummarySectionData(
         (item) => !isNightShift(item.shiftLabel),
       ),
       normal: archivedNormal.filter((item) => !isNightShift(item.shiftLabel)),
+      pendingVerification: archived.pendingVerification?.filter(item => !isNightShift(item.shiftLabel)),
     },
     {
       title: '昨日夜班',
@@ -2551,8 +2627,53 @@ function buildMorningSummarySectionData(
             isNightShift(item.shiftLabel) && item.direction === 'OffDuty',
         ),
       ]),
+      pendingVerification: archived.pendingVerification?.filter(item => isNightShift(item.shiftLabel) && item.direction === 'OnDuty'),
     },
   ];
+}
+
+function matchMorningRecheckTarget(
+  expectation: AttendanceExpectation,
+  userId: string,
+  results: readonly DingTalkAttendanceRawResult[],
+  corrections: readonly DingTalkCorrectionApproval[],
+): DingTalkAttendanceResult | undefined {
+  const plannedTime = parseShanghaiDateTime(expectation.expectedAt);
+  const date = expectation.expectedAt.slice(0, 10);
+  const exact = results.filter(record => isExactMorningPunch(expectation, userId, record));
+  const matched = exact.flatMap(record => {
+    if (record.procInstId || /APPROVE/iu.test(record.sourceType || '')) {
+      const correction = corrections.find(item => item.processInstanceId === record.procInstId && item.userId === userId &&
+        correctionBusinessDate(item) === date && inferCorrectionDirection(item.planText) === expectation.direction);
+      if (!correction?.correctionTime || !samePunchDay(correction.correctionTime, date) ||
+          Math.abs(correction.correctionTime - plannedTime) > 90 * 60_000) return [];
+      const evidence = resolveCorrectionEvidenceStatus(record, correction);
+      if (evidence === 'pending' || evidence === 'rejected') return [{ expectationKey: expectation.key, timeResult: 'Normal',
+        userCheckTime: expectation.expectedAt, sourceType: 'APPROVE', correctionEvidenceStatus: evidence }];
+      if (!isApprovedCorrection(correction)) return [];
+      return [{ expectationKey: expectation.key, timeResult: 'Normal', userCheckTime: formatShanghaiMinute(new Date(correction.correctionTime)), sourceType: 'APPROVE' }];
+    }
+    if (!record.timeResult || (record.userCheckTime && (record.timeResult === 'NotSigned' || !samePunchDay(record.userCheckTime, date))) ||
+      (!record.userCheckTime && !['NotSigned', 'Absenteeism'].includes(record.timeResult))) return [];
+    return matchDingTalkResultsToExpectations([expectation], [{ userId, name: expectation.name }], [record]);
+  });
+  const verifiedPunches = matched.filter(result => result.userCheckTime &&
+    result.correctionEvidenceStatus !== 'pending' && result.correctionEvidenceStatus !== 'rejected');
+  const usable = verifiedPunches.length ? verifiedPunches : matched;
+  if ((!verifiedPunches.length && matched.length !== exact.length) ||
+    new Set(usable.map(result => `${result.timeResult}:${result.correctionEvidenceStatus || ''}`)).size !== 1) return undefined;
+  return usable[0];
+}
+
+function isExactMorningPunch(expectation: AttendanceExpectation, userId: string, record: DingTalkAttendanceRawResult): boolean {
+  return record.userId === userId && record.checkType === expectation.direction &&
+    toEpochMillis(record.baseCheckTime) === parseShanghaiDateTime(expectation.expectedAt) &&
+    (!record.workDate || samePunchDay(record.workDate, expectation.expectedAt.slice(0, 10)));
+}
+
+function samePunchDay(value: string | number | null, date: string): boolean {
+  const time = toEpochMillis(value);
+  return Number.isFinite(time) && time > 0 && formatShanghaiMinute(new Date(time)).slice(0, 10) === date;
 }
 
 function isNightShift(shiftLabel: string): boolean {
@@ -2953,7 +3074,9 @@ function toEpochMillis(value: number | string | null): number {
   if (!value) return 0;
   const numeric = Number(value);
   if (Number.isFinite(numeric)) return numeric;
-  const parsed = Date.parse(value);
+  const parsed = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/u.test(value)
+    ? parseShanghaiDateTime(value)
+    : Date.parse(value);
   return Number.isFinite(parsed) ? parsed : 0;
 }
 

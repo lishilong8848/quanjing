@@ -51,6 +51,7 @@ import {
   INVENTORY_LEDGER_ZONE_FIELD,
   type InventoryMovementZoneFieldType,
   isInventoryLedgerPreparationPending,
+  readCommittedInventoryOriginalLocation,
   readInventoryMovementMaterialValue,
   readInventoryLedgerPreparationText,
   readInventoryLedgerSpecialty,
@@ -210,6 +211,7 @@ interface PersistedInboundItem {
   quantity: number;
   occurredAt: string;
   operator: string;
+  location: string;
 }
 
 @Injectable()
@@ -269,7 +271,9 @@ export class InventoryMovementCommandService {
     if (!isProfessionalBusinessPrincipal(principal)) return;
     if ('mode' in request && request.mode === 'new') { assertProfessionalRecordScope(principal, request.newItem.specialty, request.building); return; }
     const { appToken } = await this.resolveSource();
-    const record = await this.findExistingLedger(appToken, this.resolveInventoryTableId(), request, true);
+    const record = await this.findExistingLedger(appToken, this.resolveInventoryTableId(), request, {
+      allowHistoricId: true, preferSelectedId: true,
+    });
     assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.building);
     if ('destinationBuilding' in request && request.destinationBuilding) assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.destinationBuilding);
   }
@@ -448,7 +452,10 @@ export class InventoryMovementCommandService {
           );
           const catalogItem = parsePersistedCatalog(existing);
           assertNewCatalogMatchesRequest(catalogItem, normalizedRequest);
-          assertNewInventoryMatchesRequest(parsePersistedInventory(existing), catalogItem, normalizedRequest);
+          assertNewInventoryMatchesRequest(
+            parsePersistedInventory(existing), catalogItem, normalizedRequest,
+            readCommittedInventoryOriginalLocation(existing),
+          );
           return {
             catalogRecordId: catalogItem.recordId,
             sku: catalogItem.sku,
@@ -719,7 +726,11 @@ export class InventoryMovementCommandService {
     }
     assertNewCatalogMatchesRequest(catalogItem, request);
     const inventoryItem = parsePersistedInventory(inventoryRecord);
-    assertNewInventoryMatchesRequest(inventoryItem, catalogItem, request);
+    const originalLocation = preflight.inboundMarker
+      ? firstNonEmptyFieldText(preflight.inboundMarker.fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) ||
+        readCommittedInventoryOriginalLocation(inventoryRecord)
+      : '';
+    assertNewInventoryMatchesRequest(inventoryItem, catalogItem, request, originalLocation);
 
     const inboundRecord = await this.createOrReuseInboundRecord(
       config,
@@ -762,7 +773,7 @@ export class InventoryMovementCommandService {
     return buildPersistedInboundResult(
       catalogItem,
       inventoryItem,
-      inboundItem,
+      { ...inboundItem, location: inboundItem.location || originalLocation },
       Boolean(preflight.inboundMarker),
     );
   }
@@ -802,8 +813,11 @@ export class InventoryMovementCommandService {
       config.appToken,
       config.inventoryTableId,
       request,
-      Boolean(preflight.inboundMarker || (reopened &&
-        normalizeSku(reopened.sku) === normalizeSku(request.sku) && reopened.building === request.building)),
+      {
+        allowHistoricId: Boolean(preflight.inboundMarker || (reopened &&
+          normalizeSku(reopened.sku) === normalizeSku(request.sku) && reopened.building === request.building)),
+        preferSelectedId: Boolean(preflight.inboundMarker),
+      },
     );
     const catalogItem = parsePersistedCatalog(inventoryRecord);
     if (preflight.retainedFingerprint && getRecordId(preflight.inventoryMarker!) !== catalogItem.recordId) {
@@ -852,7 +866,7 @@ export class InventoryMovementCommandService {
     appToken: string,
     inventoryTableId: string,
     request: Pick<InventoryExistingInboundMovementCreateRequest, 'building' | 'sku' | 'catalogRecordId'>,
-    allowHistoricId: boolean,
+    options: { allowHistoricId: boolean; preferSelectedId: boolean },
   ): Promise<BitableRecordItem> {
     const sku = normalizeSku(request.sku);
     const records = await this.gateway.searchRecords({
@@ -861,14 +875,23 @@ export class InventoryMovementCommandService {
       tableName: TABLES.inventory.name,
       filter: buildExactTextSearchFilter('物品类别号', sku),
     });
-    const record = findUniqueRecord(records.filter(candidate =>
+    const candidates = records.filter(candidate =>
       normalizeSku(fieldText(candidate.fields, ['物品类别号'])) === sku &&
       fieldBuilding(candidate.fields, ['楼栋']) === request.building,
-    ), '目标楼栋库存台账记录');
-    if (!allowHistoricId && getRecordId(record) !== clean(request.catalogRecordId)) {
+    );
+    const selectedId = clean(request.catalogRecordId);
+    const selected = options.preferSelectedId
+      ? records.filter(candidate => getRecordId(candidate) === selectedId)
+      : [];
+    if (selected.some(candidate => !candidates.includes(candidate))) {
+      throw consistencyConflict('原库存台账与入库楼栋或物品类别号不一致');
+    }
+    // A completed receipt binds the selected record in its request fingerprint.
+    const record = findUniqueRecord(selected.length ? selected : candidates, '目标楼栋库存台账记录');
+    if (!options.allowHistoricId && getRecordId(record) !== selectedId) {
       throw new BadRequestException('库存选项已变化，请刷新后重新选择物品');
     }
-    if (isInventoryLedgerPreparationPending(record) && !allowHistoricId) {
+    if (isInventoryLedgerPreparationPending(record) && !options.allowHistoricId) {
       throw new BadRequestException('该库存台账尚在原采购入库准备中，请按原申请办理');
     }
     return record;
@@ -1795,6 +1818,7 @@ function parsePersistedInbound(
     quantity,
     occurredAt: occurredAt || '',
     operator: fieldText(record.fields, ['责任人', '入库责任人', '经办人']),
+    location: firstNonEmptyFieldText(record.fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]),
   };
   requirePersistedText(item.recordId, '入库填写 record_id');
   requirePersistedText(item.sourceKey, '入库来源');
@@ -1851,18 +1875,14 @@ function assertNewInventoryMatchesRequest(
   inventory: PersistedInventoryItem,
   catalog: PersistedCatalogItem,
   request: TrustedInventoryNewInboundRequest,
+  originalLocation = '',
 ): void {
   assertCatalogInventoryAssociation(catalog, inventory);
-  assertPersistedEqual(
-    inventory.location,
-    clean(request.newItem.location),
-    '库存台账存放位置',
-  );
-  assertPersistedEqual(
-    inventory.storageLocation,
-    clean(request.newItem.location),
-    '库存台账存放位置字段',
-  );
+  const expectedLocation = clean(request.newItem.location);
+  if (!originalLocation || originalLocation !== expectedLocation) {
+    assertPersistedEqual(inventory.location, expectedLocation, '库存台账存放位置');
+    assertPersistedEqual(inventory.storageLocation, expectedLocation, '库存台账存放位置字段');
+  }
   assertPersistedEqual(inventory.initialQuantity, 0, '库存台账初始化库存数量');
 }
 
@@ -1946,7 +1966,7 @@ function buildPersistedInboundResult(
     unit: catalog.unit,
     building: inbound.building,
     destinationBuilding: '',
-    location: inventory.location,
+    location: inbound.location || inventory.location,
     reason: '',
     operator: inbound.operator,
     applicant: '',

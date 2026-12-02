@@ -132,7 +132,7 @@ function borrowDestinationFields(row: BitableRecordItem, building: WarehouseBuil
   return fields;
 }
 
-function borrowMovementItemFields(row: BitableRecordItem, sku: string, zoneFieldType: 3 | 4) {
+function borrowMovementItemFields(row: BitableRecordItem, sku: string, zoneFieldType: 3 | 4): NonNullable<BorrowPlan['movementItemFields']> {
   return {
     [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: sku,
     ...buildInventoryMovementMaterialFields(row.fields, undefined, zoneFieldType),
@@ -241,7 +241,11 @@ export class InventoryBorrowService {
       if (plan && (plan.owner !== owner || plan.fingerprint !== fingerprint))
         throw new ConflictException('原借调申请内容或账号不一致');
       if (plan) this.authorize(principal, plan.request, plan.specialty);
-      if (plan?.completed) return response(plan.completed);
+      if (plan?.completed) {
+        if (await this.store.getCancellation(plan.completed.recordId))
+          throw new ConflictException('该借调已受理撤销，请核对撤销结果');
+        return response(plan.completed);
+      }
       if (plan?.failed) throw notWritten(plan.failed);
       if (!plan && (input.requiresReturn === undefined || input.clientMutationId === undefined)) {
         throw notWritten('当前借调页面版本较旧。请先核对借调列表，再重新打开页面并选择是否需要归还');
@@ -416,7 +420,7 @@ export class InventoryBorrowService {
 
   // The final write removes both stock bindings from the original loan in one Bitable row update.
   // Callers hold both warehouse/SKU locks until the formula results have been verified.
-  async verifyReturnStock(plan: BorrowPlan, phase: 'before' | 'after'): Promise<void> {
+  async verifyReturnStock(plan: BorrowPlan, phase: 'before' | 'after', checkSpecialty = false): Promise<void> {
     const source = await this.returnSource(plan);
     const recordId = plan.completed?.recordId;
     const ids = [plan.sourceInventoryId, plan.records.inventory];
@@ -432,6 +436,8 @@ export class InventoryBorrowService {
       const row = rows.find(item => getRecordId(item) === id);
       const building = index === 0 ? plan.request.building : plan.request.destinationBuilding;
       if (!row || text(row, '楼栋') !== building || text(row,'物品类别号').toUpperCase() !== plan.request.sku) throw reconciliation();
+      if (checkSpecialty && borrowLedgerSpecialty(row) !== plan.specialty)
+        throw new ConflictException('实际库存台账的专业已变化，请先核对借调归属');
       return this.balance(row, postings, outbounds, adjustmentEnabled);
     });
     const original = postings.filter(row => getRecordId(row) === recordId);
@@ -445,6 +451,9 @@ export class InventoryBorrowService {
     if (await this.store.hasUnverifiedDebit(plan.request.destinationBuilding, plan.request.sku, plan.key))
       throw new ConflictException('借入楼该物品有库存变动待核对，请稍后确认归还');
     if (balances[1] < plan.request.quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
+  }
+  async verifyUnboundBorrowFormula(source: Source) {
+    await this.verifySchema(source);
   }
   private async verifySchema(s: Source): Promise<BorrowAccountingSchema> {
     const [stock, borrow] = await Promise.all([
@@ -650,11 +659,13 @@ export class InventoryBorrowService {
   private assertPreparedOrigin(plan: BorrowPlan, origin: BitableRecordItem) {
     const { request } = plan;
     const zoneFieldType = Array.isArray(plan.movementItemFields?.[INVENTORY_LEDGER_ZONE_FIELD]) ? 4 : 3;
+    const { [INVENTORY_LEDGER_ZONE_FIELD]: _savedZone, ...submittedMaterial } = plan.movementItemFields || {};
+    const { [INVENTORY_LEDGER_ZONE_FIELD]: _currentZone, ...currentMaterial } = borrowMovementItemFields(origin, request.sku, zoneFieldType);
+    // The original request keeps its submitted location and zone. Relocation does not change the bound ledger row.
     if (!plan.ledgerFields || getRecordId(origin) !== plan.sourceInventoryId || text(origin, '楼栋') !== request.building ||
       text(origin, '物品类别号').toUpperCase() !== request.sku || borrowLedgerSpecialty(origin) !== plan.specialty ||
       digest(borrowDestinationFields(origin, request.destinationBuilding, request.sku)) !== digest(plan.ledgerFields) ||
-      (plan.sourceLocation && readInventoryMovementSourceLocation(origin.fields || {}) !== plan.sourceLocation) ||
-      (plan.movementItemFields && digest(borrowMovementItemFields(origin, request.sku, zoneFieldType)) !== digest(plan.movementItemFields)))
+      (plan.movementItemFields && digest(currentMaterial) !== digest(submittedMaterial)))
       throw new ConflictException('借出库存台账资料已变化，请重新选择物品');
   }
 

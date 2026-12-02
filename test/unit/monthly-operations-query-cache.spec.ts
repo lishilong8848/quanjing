@@ -43,6 +43,30 @@ describe('月览缓存先呈现与请求协调', () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-14T00:00:00Z')),
   );
   afterEach(() => jest.useRealTimers());
+  it.each([401, 403])('告警读取返回 %i 时清除全部周期、忽略在途旧结果，再次读取可恢复', async (status) => {
+    const storage = memoryStorage();
+    const old = deferred<Data>();
+    const prior = { start: '2026-08-01', end: '2026-08-31' };
+    const fetch = jest.fn().mockResolvedValueOnce(data()).mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce({ response: { status } }).mockResolvedValueOnce(data(prior));
+    const query = createMonthlyQuery<Data>({
+      name: 'alarms', storage: () => storage, fetch, validate,
+      discardOnAccessError: (error) => (error as { response: { status: number } }).response.status === status,
+    });
+    await query.load(range);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(storage.length).toBe(1);
+    const inflight = query.load(prior);
+    await query.load(range, true);
+    expect(query.read(range).data).toBeNull();
+    expect(storage.length).toBe(0);
+    old.resolve({ ...data(prior), records: [91] });
+    await inflight;
+    expect(query.read(prior).data).toBeNull();
+    await query.load(prior, true);
+    expect(fetch).toHaveBeenLastCalledWith(prior, false);
+    expect(query.read(prior).data?.records).toEqual([1, 2]);
+  });
   it('预取和点击共用请求；缓存同步可读，重复切换无额外请求', async () => {
     const first = deferred<Data>(),
       fetch = jest.fn(() => first.promise),

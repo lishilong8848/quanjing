@@ -25,21 +25,6 @@ const inventoryAdministratorA: AccessPrincipal = {
 };
 
 describe('inventory administrator building access policy', () => {
-  it('scopes every historical month and recomputes its totals', () => {
-    const dashboard = dashboardForBuildings();
-    const input = {
-      ...dashboard,
-      stocktakeHistory: [{ ...dashboard.stocktake, year: 2026, month: 9 }],
-    };
-    const result = scopeInventoryDashboard(inventoryAdministratorA, input);
-    const history = Reflect.get(
-      result,
-      'stocktakeHistory',
-    ) as InventoryManagementDashboard['stocktake'][];
-    expect(history[0].buildings.map((b) => b.building)).toEqual(['A楼']);
-    expect(history[0].total).toBe(history[0].buildings[0].total);
-    expect(input.stocktakeHistory[0].buildings).toHaveLength(2);
-  });
   it('overrides arbitrary list filters with the logged-in building', () => {
     expect(
       scopeInventoryItemsQuery(inventoryAdministratorA, {
@@ -98,9 +83,6 @@ describe('inventory administrator building access policy', () => {
     expect(result.categories).toEqual([]);
     expect(result.alerts.map((item) => item.building)).toEqual(['A楼']);
     expect(result.movements.inbound.map((item) => item.building)).toEqual([
-      'A楼',
-    ]);
-    expect(result.stocktake.buildings.map((item) => item.building)).toEqual([
       'A楼',
     ]);
     expect(pending.items.map((item) => item.building)).toEqual(['A楼']);
@@ -307,29 +289,6 @@ function dashboardForBuildings(): InventoryManagementDashboard {
       ] as InventoryManagementDashboard['movements']['inbound'],
       outbound: [],
       borrow: [],
-    },
-    stocktake: {
-      year: 2026,
-      month: 7,
-      total: 2,
-      completed: 1,
-      completionRate: 50,
-      buildings: [
-        {
-          building: 'A楼',
-          total: 1,
-          completed: 1,
-          completionRate: 100,
-          responsible: '',
-        },
-        {
-          building: 'B楼',
-          total: 1,
-          completed: 0,
-          completionRate: 0,
-          responsible: '',
-        },
-      ],
     },
     sectionStatus: {
       inventory: { configured: true, count: 2 },

@@ -6,6 +6,7 @@ export interface AssessmentRow {
   code: string;
   title: string;
   building: string;
+  participantBuildings?: string[];
   date: string | null;
   status: string;
   tags: string[];
@@ -28,6 +29,7 @@ export interface AssessmentResponse extends MonthlySourceState {
   range: { start: string; end: string; asOf: string };
   records: AssessmentRow[];
   invalid: number;
+  dataIncomplete?: true;
   openRisks?: OpenRiskItem[];
   openRiskStatus?: MonthlySourceState;
 }

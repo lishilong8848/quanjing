@@ -32,6 +32,26 @@ export interface InventoryBorrowReceipt {
 }
 
 export type BorrowStep = 'catalog' | 'inventory' | 'borrow';
+export interface BorrowCancellation {
+  recordId: string;
+  revision: string;
+  clientMutationId: string;
+  owner: string;
+  source: string;
+  planKey?: string;
+  returnRevision?: string;
+  building: WarehouseBuilding;
+  destinationBuilding: WarehouseBuilding;
+  specialty: string;
+  sku: string;
+  quantity: number;
+  stockWillReverse: boolean;
+  requestedAt: string;
+  attempts?: number;
+  acknowledged?: boolean;
+  firstPresentAt?: number;
+  completedAt?: string;
+}
 export interface BorrowReturnState extends BorrowReturnEvidenceHeader {
   expectedReturnAt: string;
   returnedAt: string | null;
@@ -132,7 +152,7 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
     super(file || inventoryBorrowLedgerPath());
   }
   private commands<T>(
-    change: (plans: Record<string, BorrowPlan>) => {
+    change: (plans: Record<string, BorrowPlan>, cancellations: Record<string, BorrowCancellation>) => {
       changed: boolean;
       result: T;
     },
@@ -143,11 +163,58 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
         string,
         BorrowPlan
       >;
-      return change(plans);
+      const cancellations = (ledger.extensions.borrowCancellations ??= {}) as Record<string, BorrowCancellation>;
+      return change(plans, cancellations);
     });
   }
   get(key: string): Promise<BorrowPlan | undefined> {
     return this.commands((plans) => ({ changed: false, result: plans[key] }));
+  }
+  getCancellation(recordId: string) {
+    return this.commands((_, cancellations) => ({ changed: false, result: cancellations[recordId] as BorrowCancellation | undefined }));
+  }
+  claimCancellation(entry: BorrowCancellation) {
+    return this.commands((plans, cancellations) => {
+      if (cancellations[entry.recordId] || Object.values(cancellations).some(c => c.clientMutationId === entry.clientMutationId))
+        throw new ConflictException('撤销编号或原借调已被受理，请核对原请求');
+      if (entry.planKey && (!plans[entry.planKey]?.completed || plans[entry.planKey].pendingReturn ||
+          plans[entry.planKey].returnHistory?.at(-1)?.next.revision !== entry.returnRevision))
+        throw new ConflictException('原借调有待核对的办理，请稍后重试');
+      cancellations[entry.recordId] = entry;
+      return { changed: true, result: undefined };
+    });
+  }
+  updateCancellation(entry: BorrowCancellation, event: 'dispatch' | 'acknowledged' | 'present') {
+    return this.commands((_, cancellations) => {
+      const current = cancellations[entry.recordId];
+      if (!current || current.completedAt || current.clientMutationId !== entry.clientMutationId || current.revision !== entry.revision ||
+          (event !== 'acknowledged' && current.attempts !== entry.attempts)) throw new ConflictException('借调撤销请求已变化，请核对原申请');
+      if (event === 'dispatch') {
+        if (current.acknowledged) throw new ConflictException('撤销已取得受理回执，等待库存读回');
+        current.attempts = (current.attempts ?? 1) + 1;
+        delete current.firstPresentAt;
+      } else if (event === 'acknowledged') {
+        current.acknowledged = true;
+      } else {
+        current.firstPresentAt ??= Date.now();
+      }
+      return { changed: true, result: current };
+    });
+  }
+  settleCancellation(entry: BorrowCancellation, outcome: 'completed' | 'rejected') {
+    return this.commands((_, cancellations) => {
+      const current = cancellations[entry.recordId];
+      if (!current || current.clientMutationId !== entry.clientMutationId || current.revision !== entry.revision ||
+          (outcome === 'rejected' && (current.acknowledged || current.attempts !== entry.attempts)))
+        throw new ConflictException('借调撤销凭证已变化');
+      if (current.completedAt) return { changed: false, result: undefined };
+      if (outcome === 'completed') current.completedAt = new Date().toISOString();
+      else delete cancellations[entry.recordId];
+      return { changed: true, result: undefined };
+    });
+  }
+  pendingCancellations() {
+    return this.commands((_, cancellations) => ({ changed: false, result: Object.values(cancellations).filter(c => !c.completedAt) }));
   }
   getByBorrowRecord(recordId: string) {
     return this.commands((plans) => {
@@ -160,11 +227,11 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
     });
   }
   claimReturn(key: string, command: BorrowReturnCommand) {
-    return this.commands((plans) => {
+    return this.commands((plans, cancellations) => {
       const plan = plans[key];
       if (
         !plan?.completed ||
-        plan.pendingReturn ||
+        plan.pendingReturn || cancellations[plan.completed.recordId] ||
         (plan.returnHistory?.at(-1)?.next.revision || 'initial') !==
           command.fromRevision ||
         plan.returnHistory?.some((old) => old.id === command.id)
@@ -208,11 +275,11 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
     }));
   }
   listAwaitingSource(): Promise<InventoryBorrowReturnNoticeItem[]> {
-    return this.commands((plans) => ({
+    return this.commands((plans, cancellations) => ({
       changed: false,
       result: Object.values(plans).flatMap((p) => {
         const item = returnNotice(p);
-        return !p.pendingReturn && item?.stage === 'awaiting-receipt'
+        return !p.pendingReturn && item?.stage === 'awaiting-receipt' && !cancellations[item.recordId]
           ? [item]
           : [];
       }),
@@ -306,9 +373,10 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
     sku: string,
     excludeBorrowKey?: string,
   ) {
-    return this.commands((plans) => ({
+    return this.commands((plans, cancellations) => ({
       changed: false,
-      result: Object.values(plans).some(
+      result: Object.values(cancellations).some(c => !c.completedAt && c.stockWillReverse && (!excludeBorrowKey || c.planKey !== excludeBorrowKey) &&
+        c.destinationBuilding === building && c.sku === sku.trim().toUpperCase()) || Object.values(plans).some(
         (plan) =>
           plan.key !== excludeBorrowKey &&
           plan.request.sku === sku.trim().toUpperCase() &&
@@ -330,10 +398,10 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
       }
     >
   > {
-    return this.commands((plans) => ({
+    return this.commands((plans, cancellations) => ({
       changed: false,
       result: Object.values(plans).flatMap((p) => {
-        if (!p.completed) return [];
+        if (!p.completed || cancellations[p.completed.recordId]) return [];
         const state = p.returnHistory?.at(-1)?.next;
         return [
           {

@@ -443,6 +443,27 @@ describe('purchase requester receipt card Base recovery', () => {
     }
   });
 
+  it('does not combine a delivered flag on one row with an unknown message ID on its sibling', async () => {
+    const group = { receiptCardBatchId: 'purchase-batch-markers', receiptCardDeliveryAttempts: 1 };
+    const rows = [
+      pendingReceiptRecord({ ...group, receiptCardDeliveryStatus: '已送达' }),
+      pendingReceiptRecord({ ...group, recordId: 'recSecondRow', receiptCardDeliveryStatus: '送达待核对',
+        receiptCardMessageId: 'om_from_other_row' }),
+    ];
+    const gateway = {
+      ensureManagerApprovalFieldsAsApp: jest.fn(),
+      listExecutionRecordsAsApp: jest.fn(async (filter: string) => filter.includes('下单完成（待签收）') ? rows : []),
+      updateExecutionRecordAsApp: jest.fn(),
+      sendInteractiveCard: jest.fn(),
+    };
+    const service = new PurchaseManagerApprovalService(gateway as unknown as PurchaseWorkflowGateway, store);
+    const result = await service.runPendingTasks(20, new Date());
+    expect(result.errors.join(' ')).toContain('送达证据不完整或相互冲突');
+    expect(await store.listNotifications({ kind: 'manager_batch_receipt_requested' })).toEqual([]);
+    expect(gateway.updateExecutionRecordAsApp).not.toHaveBeenCalled();
+    expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+  });
+
   it('reuses an existing receipt owner instead of creating a second recovery batch', async () => {
     const record = pendingReceiptRecord();
     await store.recoverManagerReceiptBatchAndEnqueue(

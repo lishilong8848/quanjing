@@ -26,6 +26,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react';
+import { useLocation } from 'react-router-dom';
 
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -51,6 +52,7 @@ import {
   formatTrainingMonth,
   isCampusTrainingDashboardResponse,
   isTrainingMonth,
+  parseTrainingProgressLink,
   type BuildingTrainingProgress,
   type CampusTrainingDashboardResponse,
   type NewHirePlan,
@@ -1123,13 +1125,15 @@ export default function CampusTrainingDashboard({
   embedded = false,
   onHeaderStateChange,
 }: CampusTrainingDashboardProps) {
+  const { search } = useLocation();
+  const link = useMemo(() => parseTrainingProgressLink(embedded ? '' : search), [embedded, search]);
   const access = useAccess();
   const canReadTraining = canUsePageAction(access, 'training', 'read', true);
   const canRefreshTraining = canUsePageAction(access, 'training', 'refresh', true);
   const { scale, compact } = useResponsiveStage(!embedded);
   const defaultMonthRef = useRef(currentTrainingMonth());
   const [month, setMonth] = useState<string | undefined>(
-    defaultMonthRef.current,
+    link.month || defaultMonthRef.current,
   );
   const [dashboard, setDashboard] =
     useState<CampusTrainingDashboardResponse | null>(null);
@@ -1144,6 +1148,7 @@ export default function CampusTrainingDashboard({
   const silentRequestIdRef = useRef(0);
   const silentReadPendingRef = useRef(false);
   const displayedMonthRef = useRef<string | undefined>(undefined);
+  const linkedDetailRef = useRef<{ month: string; building: string } | null>(null);
 
   const loadDashboard = useCallback(
     async (
@@ -1207,12 +1212,13 @@ export default function CampusTrainingDashboard({
   );
 
   useEffect(() => {
-    void loadDashboard(defaultMonthRef.current, false);
+    linkedDetailRef.current = link.month && link.building ? { month: link.month, building: link.building } : null;
+    void loadDashboard(link.month || defaultMonthRef.current, false);
     return () => {
       visibleRequestIdRef.current += 1;
       silentRequestIdRef.current += 1;
     };
-  }, [loadDashboard]);
+  }, [link, loadDashboard]);
 
   const dashboardMonth = dashboard?.month;
   const dashboardSourceStatus = dashboard?.sourceStatus;
@@ -1295,6 +1301,13 @@ export default function CampusTrainingDashboard({
     };
   }, [dashboard]);
 
+  useEffect(() => {
+    const target = linkedDetailRef.current;
+    if (!target || !dashboard || dashboard.month !== target.month || dashboard.sourceStatus === 'refreshing') return;
+    linkedDetailRef.current = null;
+    setDetail(detailCache.participationDetails.get(target.building) ?? buildParticipationDetail(target.building, dashboard));
+  }, [dashboard, detailCache.participationDetails]);
+
   const participationRows = useMemo(
     () => (dashboard ? buildParticipationRows(dashboard) : []),
     [dashboard],
@@ -1316,6 +1329,7 @@ export default function CampusTrainingDashboard({
 
   const handleMonthChange = (value: string) => {
     if (!isTrainingMonth(value)) return;
+    linkedDetailRef.current = null;
     setMonth(value);
     setShowAllNewHires(false);
     void loadDashboard(value, false);

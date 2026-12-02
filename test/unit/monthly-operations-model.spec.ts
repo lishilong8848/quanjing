@@ -17,12 +17,24 @@ import {
   buildMonthlyView,
   buildPeriodView,
   filterRecords,
+  parseMonthlyOperationsLink,
   previousMonth,
   percentage,
 } from '../../client/src/pages/MonthlyOperations/model';
 
 describe('智舱月览演示数据与筛选口径', () => {
   const data = createMonthlyDemo('2026-09');
+  it('validates the card date, building and subtopic before opening a monthly detail page', () => {
+    expect(parseMonthlyOperationsLink('?month=2026-09&topic=assessment&kind=drill&building=C%E6%A5%BC')).toMatchObject({
+      month: '2026-09', topic: 'assessment', assessmentKind: 'drill', building: 'C楼',
+    });
+    expect(parseMonthlyOperationsLink('?month=2026-09&topic=assurance&kind=unplanned&building=110%E7%AB%99')).toMatchObject({
+      month: '2026-09', topic: 'assurance', maintenanceKind: 'unplanned', building: '110站',
+    });
+    expect(parseMonthlyOperationsLink('?month=2099-12&topic=unknown&kind=drill&building=Z')).toMatchObject({
+      month: null, topic: null, assessmentKind: 'risk', building: undefined,
+    });
+  });
   it('容量和能源指标从同一数据集合计算，PUE 使用电量加权', () => {
     const view = buildMonthlyView(data, 'all');
     expect(view.racks).toBe(5322);

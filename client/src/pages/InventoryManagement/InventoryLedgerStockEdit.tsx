@@ -24,6 +24,7 @@ export function InventoryLedgerStockEdit({
 }) {
   const id = useId();
   const latest = adjustment.latest;
+  const change = Number((Number(quantity) - adjustment.quantity).toFixed(6));
   return (
     <section className="space-y-3 rounded-xl border border-blue-100 bg-white p-4" aria-labelledby={`${id}-title`}>
       <h3 className="text-sm font-semibold text-slate-900" id={`${id}-title`}>剩余库存调整</h3>
@@ -44,6 +45,11 @@ export function InventoryLedgerStockEdit({
             disabled={disabled}
             onChange={event => onQuantityChange(event.target.value)}
           />
+          {quantity.trim() && Number.isFinite(change) && change !== 0 && (
+            <p role="status" className="mt-1 text-xs text-slate-600">
+              {change > 0 ? '调增' : '调减'} {quantityFormat.format(Math.abs(change))} {adjustment.unit}
+            </p>
+          )}
         </div>
       </div>
       <div>
@@ -65,6 +71,7 @@ export function InventoryLedgerStockEdit({
           <dl className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
             <div><dt>调整前</dt><dd className="tabular-nums">{quantityFormat.format(latest.before)}</dd></div>
             <div><dt>调整后</dt><dd className="tabular-nums">{quantityFormat.format(latest.after)}</dd></div>
+            <div><dt>调整差额</dt><dd className="tabular-nums">{quantityFormat.format(Number((latest.after - latest.before).toFixed(6)))}</dd></div>
             <div><dt>调整人</dt><dd className="[overflow-wrap:anywhere]">{latest.operator}</dd></div>
             <div><dt>调整时间</dt><dd>{new Date(latest.at).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })}</dd></div>
             <div className="col-span-2"><dt>原因</dt><dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">{latest.reason}</dd></div>

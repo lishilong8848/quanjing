@@ -130,6 +130,11 @@ export const PAGE_ACCESS_CATALOG = [
     "group": "knowledge"
   },
   {
+    "path": "/immersive-sandbox",
+    "label": "实境沙盘",
+    "group": "knowledge"
+  },
+  {
     "path": "/meeting-management",
     "label": "议事航迹",
     "group": "knowledge"
@@ -163,7 +168,7 @@ export function validRolePageRules(value: unknown): value is RolePageRules {
 function normalizePagePath(path: string): string { return String(path || '/').split(/[?#]/, 1)[0].toLowerCase().replace(/\/+$/, '') || '/'; }
 const PURCHASE_INVENTORY_MANAGEMENT_PATH = '/purchase-inventory-management';
 function isPurchaseApplicationDirectPath(path: string): boolean { return path === '/purchase-inventory-management/apply/new'; }
-const PROFESSIONAL_PAGES = new Set(['/operations-kb', '/file-publication', '/meeting-management', '/system-monthly-report', '/ali-monthly-report', '/risk-inspection-dashboard', '/quality-assessment', '/monthly-alarm-overview', '/equipment-lifecycle-dashboard', '/equipment-ledger-management', '/threshold-management', '/equipment-patrol-dashboard', '/exhaust-valve-map', '/purchase-inventory-management', '/inventory-management', '/operations-tools-management', '/contract-management']);
+const PROFESSIONAL_PAGES = new Set(['/operations-kb', '/file-publication', '/immersive-sandbox', '/meeting-management', '/system-monthly-report', '/ali-monthly-report', '/risk-inspection-dashboard', '/quality-assessment', '/monthly-alarm-overview', '/equipment-lifecycle-dashboard', '/equipment-ledger-management', '/threshold-management', '/equipment-patrol-dashboard', '/exhaust-valve-map', '/purchase-inventory-management', '/inventory-management', '/operations-tools-management', '/contract-management']);
 const GUEST_PAGES = new Set([
   '/monthly-schedule',
   '/mbti-assessment',
@@ -298,7 +303,7 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/contract-management(?:\/|$)/, ['/contract-management'], false],
   [/^\/api\/purchase-inventory\/dashboard$/, ['/purchase-inventory-management'], true],
   [/^\/api\/purchase-inventory(?:\/|$)/, ['/purchase-inventory-management'], false],
-  [/^\/api\/inventory-management\/(?:dashboard|items|movements|storage-locations|stocktake\/(?:overview|sheet))$/, ['/inventory-management'], true],
+  [/^\/api\/inventory-management\/(?:dashboard|items|movements|storage-locations)$/, ['/inventory-management'], true],
   [/^\/api\/inventory-management(?:\/|$)/, ['/inventory-management'], false],
   [/^\/api\/operations-tools\/snapshot$/, ['/operations-tools-management'], true],
   [/^\/api\/operations-tools(?:\/|$)/, ['/operations-tools-management'], false],

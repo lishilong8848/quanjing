@@ -107,13 +107,19 @@ describe('AttendanceAutomationFeishuGateway personal recipients', () => {
         },
       },
     ]);
-    const summary = await new AttendanceAutomationFeishuGateway(
-      {} as never,
-    ).readArchivedAttendanceSummary('2026-09-03');
+    const gateway = new AttendanceAutomationFeishuGateway({} as never);
+    const summary = await gateway.readArchivedAttendanceSummary('2026-09-03');
     expect(summary.normal).toHaveLength(1);
     expect(summary.anomalies).toEqual([
       expect.objectContaining({ key: 'overtime', reason: '未打卡' }),
     ]);
+    expect(summary).not.toHaveProperty('recheckTargets');
+    await expect(gateway.readArchivedAttendanceSummary('2026-09-03', true)).resolves.toMatchObject({
+      recheckTargets: [{ businessDate: '2026-09-03', userId: 'u1', expectation: { key: 'overtime' } }],
+    });
+    expect(fetchBitableRecords).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({
+      fieldNames: expect.arrayContaining(['钉钉员工ID']),
+    }));
   });
   afterEach(() => {
     jest.mocked(fetchBitableRecords).mockReset();

@@ -94,6 +94,12 @@ describe('stockroom record edits', () => {
     expect(JSON.parse(String(saved[audit]))).toEqual([expect.objectContaining({ before: 6, after: 4.5,
       reason: '盘点复核\n实际在库 4.5 台', operator: '测试库管', actorId: 'mgr-a', id: mutationId })]);
     expect((await service.getForm(operator, 'ledger', id)).ledger?.adjustment?.latest).toMatchObject({ before: 6, after: 4.5 });
+    write({ 当前累积入库数量: 10 });
+    await expect(service.updateRecord(operator, 'ledger', id, request)).resolves.toEqual({ updated: false, balancePending: true });
+    expect(saved.剩余库存).toBe(8.5);
+    expect(JSON.parse(String(saved[audit]))).toHaveLength(1);
+    expect(photos.prepareLedgerEdit).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
   });
 
   it('appends ledger photos and preserves the record and count on an identical retry', async () => {
@@ -223,6 +229,25 @@ describe('stockroom record edits', () => {
     expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
 
+  it('enforces the same ledger role and building scope for form, write, and photo staging', async () => {
+    const { service, gateway, photos } = fixture({
+      楼栋: 'A楼', 物品类别号: 'A2301', 最小库存量: 2,
+    }, [{ fieldName: '最小库存量', type: 2 }]);
+    const supervisor = { role: 'building_admin', purchaseBuilding: 'A楼' } satisfies AccessPrincipal;
+    const outside = { ...supervisor, purchaseBuilding: 'B楼' } satisfies AccessPrincipal;
+    const global = { role: 'admin', purchaseBuilding: null } satisfies AccessPrincipal;
+    const { revision } = await service.getForm(supervisor, 'ledger', id);
+    for (const rejected of [global, outside]) {
+      await expect(service.getForm(rejected, 'ledger', id)).rejects.toBeInstanceOf(ForbiddenException);
+      await expect(service.updateRecord(rejected, 'ledger', id, { revision, values: { 最小库存量: 3 } }))
+        .rejects.toBeInstanceOf(ForbiddenException);
+      await expect(service.stageLedgerPhotos(rejected, id, 'photos-blocked', []))
+        .rejects.toBeInstanceOf(ForbiddenException);
+    }
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(photos.stageLedgerEdit).not.toHaveBeenCalled();
+  });
+
   it('allows a management note without changing a purchase-linked inbound or its quantities', async () => {
     const record = { 楼栋: 'A楼', 入库来源: '采购:fixture', 入库日期: 1796000400000, 入库数量: 8 };
     const { service, gateway, management } = fixture(record, [
@@ -313,6 +338,34 @@ describe('stockroom record edits', () => {
       .resolves.toEqual({ updated: true });
     expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
     expect(saved).toMatchObject({ 最小库存量: 2, 管理备注: '已核对' });
+  });
+
+  it('relocates a purchase-created ledger by exact directory ID and leaves its receipt untouched', async () => {
+    const key = '存放位置（程序）';
+    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', 入库创建标识: '采购:recExecution',
+      入库请求指纹: 'a'.repeat(64), [key]: 'A-旧库位', 库内外: ['库外'] };
+    const receipt = { record_id: 'recInbound', fields: { 入库来源: saved.入库创建标识,
+      入库请求指纹: saved.入库请求指纹, 楼栋: 'A楼', 物品类别号: 'A2301', 入库数量: 2,
+      '存放位置（提交时）': 'A-旧库位', 是否添加: '是',
+    } };
+    const { service, gateway, locations } = fixture(saved, [
+      { fieldName: key, type: 3, optionNames: ['A-旧库位'] },
+      { fieldName: '库内外', type: 4 },
+    ]);
+    const { revision, fields } = await service.getForm(adminA, 'ledger', id);
+    expect(fields).toContainEqual(expect.objectContaining({ key, directory: 'storage-location' }));
+    const edit = { revision, values: { [key]: 'A-新库位' }, locationRecordId: 'recLocation' };
+    await expect(service.updateRecord(adminA, 'ledger', id, edit)).rejects.toThrow('原入库尚未完成');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    gateway.searchRecords.mockResolvedValue([receipt]);
+    await expect(service.updateRecord(adminA, 'ledger', id, edit)).resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(adminA, 'ledger', id, edit)).resolves.toEqual({ updated: false });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', 'ledger', id, { [key]: 'A-新库位', 库内外: ['库内'] }, 'ledger');
+    expect(locations.list).not.toHaveBeenCalled();
+    expect(locations.resolveSelectedLocation).toHaveBeenCalledWith('A楼', 'recLocation', 'A-新库位');
+    expect(receipt.fields['存放位置（提交时）']).toBe('A-旧库位');
+    expect(saved.入库请求指纹).toBe('a'.repeat(64));
   });
 
   it('uses the linked native SKU ledger for the movement specialty scope', async () => {

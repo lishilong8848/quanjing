@@ -15,8 +15,8 @@ import { AssessmentList } from './AssessmentList';
 import { useMaintenance } from './maintenance-data';
 import { useSourceStamp } from './SourceStamp';
 import { FeishuSourceLinks } from './FeishuSourceLinks';
-export function MaintenancePanel({ view }: PanelProps) {
-  const [kind, setKind] = useState<MaintenanceType>('planned');
+export function MaintenancePanel({ view, initialKind = 'planned' }: PanelProps & { initialKind?: MaintenanceType }) {
+  const [kind, setKind] = useState<MaintenanceType>(initialKind);
   return (
     <div className="mo-topic-content mo-maintenance">
       <div className="mo-section-heading">

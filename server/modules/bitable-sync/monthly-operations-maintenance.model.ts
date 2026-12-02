@@ -1,4 +1,5 @@
 import type {
+  MaintenanceResponse,
   MaintenanceRow,
   MaintenanceType,
 } from '../../../shared/monthly-operations-maintenance.interface';
@@ -8,12 +9,18 @@ import {
   type BitableRecordItem,
 } from '../../common/feishu/bitable-direct-read';
 import { assessmentDate } from './monthly-operations-assessment.model';
+import {
+  MONTHLY_OPERATION_BUILDINGS,
+  unavailableMonthlyPatrolProgress,
+  type MonthlyPatrolProgressSection,
+} from '../../../shared/monthly-patrol-progress';
 const text = (v: unknown) => extractDisplayText(v).trim();
 const day = (v: string | null) =>
   v ? new Date(Date.parse(v) + 8 * 3600000).toISOString().slice(0, 10) : null;
 export function mapMaintenance(
   kind: MaintenanceType,
   input: BitableRecordItem[],
+  range?: { start: string; end: string },
 ) {
   const records: MaintenanceRow[] = [];
   let invalid = 0;
@@ -22,7 +29,11 @@ export function mapMaintenance(
     const f = item.fields ?? {},
       t = (n: string) => text(f[n]),
       id = getRecordId(item);
-    if (!id || seen.has(id)) continue;
+    if (!id) {
+      if (Object.values(f).some(value => text(value))) invalid++;
+      continue;
+    }
+    if (seen.has(id)) continue;
     seen.add(id);
     const plannedStart = assessmentDate(f['计划开始维护时间']),
       plannedEnd = assessmentDate(f['计划结束维护时间']),
@@ -46,7 +57,9 @@ export function mapMaintenance(
     const date = day(
       plannedStart ?? (kind === 'unplanned' ? actualStart : null),
     );
+    if (range && date && (date < range.start || date > range.end)) continue;
     if (!date || !execution) invalid++;
+    if (range && !date) continue;
     const done =
       !tags.includes('结束时间异常') &&
       (['正常结束', '延迟结束', '超时结束'].includes(execution) ||
@@ -87,4 +100,49 @@ export function mapMaintenance(
     });
   }
   return { records, invalid };
+}
+
+export function summarizeMonthlyMaintenance(
+  source: MaintenanceResponse,
+  businessDate: string,
+): MonthlyPatrolProgressSection {
+  if (source.status !== 'ready' && source.status !== 'empty')
+    return unavailableMonthlyPatrolProgress();
+  const asOf = Date.parse(`${businessDate}T09:30:00+08:00`);
+  const planned = source.kind === 'planned';
+  const metrics = (records: MaintenanceRow[]) => {
+    let done = 0, running = 0, overdue = 0, dueDateUnavailable = false;
+    for (const row of records) {
+      if (row.done) {
+        done++;
+        continue;
+      }
+      if (row.running) running++;
+      if (!planned) continue;
+      const end = row.detail.find(detail => detail.label === '计划结束')?.value;
+      if (row.tags.includes('延期未开始') || (end && Date.parse(end) < asOf)) overdue++;
+      else if (!end) dueDateUnavailable = true;
+    }
+    return {
+      complete: done === records.length,
+      dueDateUnavailable,
+      text: planned
+        ? `计划 ${records.length} 项，已完成 ${done} 项（${(100 * done / records.length).toFixed(1)}%），进行中 ${running} 项，逾期未完成 ${dueDateUnavailable ? '待核对' : `${overdue} 项`}`
+        : `共 ${records.length} 项，已完成 ${done} 项，进行中 ${running} 项`,
+    };
+  };
+  const rows = MONTHLY_OPERATION_BUILDINGS.flatMap(building => {
+    const records = source.records.filter(row => row.building === building);
+    if (!records.length) return [];
+    const m = metrics(records);
+    return m.complete ? [] : [{ building, text: m.text }];
+  });
+  const invalid = source.invalid > 0 ||
+    source.records.some(row => !MONTHLY_OPERATION_BUILDINGS.some(building => building === row.building));
+  return {
+    summary: invalid ? '数据待核对' : source.records.length
+      ? metrics(source.records).text
+      : planned ? '本月无维护计划' : '本月无非计划性维护',
+    rows,
+  };
 }

@@ -815,6 +815,63 @@ describe('InventoryMovementCommandService', () => {
     ]);
   });
 
+  it('recovers a completed procurement after a verified relocation using its original movement snapshot', async () => {
+    recordsByTable[TABLES.inventory] = [];
+    installStatefulGateway();
+    const trusted = new InventoryMovementCommandService(
+      { axiosRef: {} } as never,
+      gateway as never,
+    ) as unknown as TrustedInboundTestService;
+    const request = trustedNewRequest('purchase-moved-after-receipt');
+    const principal = { role: 'admin', purchaseBuilding: null } as const;
+    const sourceKey = '采购:exec-ledger-relocated';
+    const prepared = await trusted.prepareTrustedNewInboundCatalog(sourceKey, request, principal);
+    const options = { requirePreparedCatalog: true, expectedCatalogRecordId: prepared.catalogRecordId,
+      expectedSku: prepared.sku };
+    const first = await trusted.createTrustedInbound(sourceKey, request, principal, options);
+    const ledger = recordsByTable[TABLES.inventory][0];
+    ledger.fields[getWarehouseInventoryLocationFieldName()] = 'A-新库位';
+    const original = recordsByTable[TABLES.inbound].map(record => structuredClone(record));
+    gateway.updateRecord.mockClear();
+    await expect(trusted.prepareTrustedNewInboundCatalog(sourceKey, request, principal))
+      .resolves.toMatchObject({ alreadyPrepared: true, catalogRecordId: prepared.catalogRecordId });
+    await expect(trusted.createTrustedInbound(sourceKey, request, principal, { ...options, recoverOnly: true }))
+      .resolves.toMatchObject({ alreadyProcessed: true, inventoryRecordId: first.inventoryRecordId,
+        inboundRecordId: first.inboundRecordId, response: { movement: { location: request.newItem.location } } });
+    expect(recordsByTable[TABLES.inbound]).toEqual(original);
+    expect(ledger.fields[getWarehouseInventoryLocationFieldName()]).toBe('A-新库位');
+    expect(gateway.createRecord).toHaveBeenCalledTimes(2);
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+  it('recovers an existing-item purchase by the original native ledger ID even after a second bin is created', async () => {
+    installStatefulGateway();
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    const principal = { role: 'admin', purchaseBuilding: null } as const;
+    const request = {
+      type: 'inbound', mode: 'existing', clientMutationId: 'existing-purchase-original-bin',
+      catalogRecordId: INVENTORY.record_id, sku: 'A101', building: 'A楼', quantity: 2,
+      occurredAt: '2026-07-12T10:00:00.000Z',
+    } as const;
+    const origin = '采购:exec-existing-original-bin';
+    const first = await service.createTrustedInbound(origin, request, principal);
+    const originalLedger = recordsByTable[TABLES.inventory][0];
+    const locationField = getWarehouseInventoryLocationFieldName();
+    recordsByTable[TABLES.inventory].push({
+      record_id: 'inventory-second-bin', fields: { ...originalLedger.fields },
+    });
+    originalLedger.fields[locationField] = 'A-新库位';
+    const retry = await service.createTrustedInbound(
+      origin, { ...request, clientMutationId: 'existing-purchase-original-bin-retry' }, principal, { recoverOnly: true },
+    );
+    expect(retry).toMatchObject({
+      inventoryRecordId: originalLedger.record_id, inboundRecordId: first.inboundRecordId, alreadyProcessed: true,
+      response: { movement: { location: INVENTORY.fields['存放位置（程序）'] } },
+    });
+    await expect(service.createTrustedInbound('采购:exec-second-receipt', request, principal)).rejects.toThrow('不唯一');
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
+  });
+
   it('completes a prepared legacy purchase when only the location id and default minimum shape changed', async () => {
     recordsByTable[TABLES.inventory] = [];
     recordsByTable[TABLES.inbound] = [];

@@ -2,10 +2,7 @@ import { isStocktakeDraftDirty } from './inventory-stocktake.logic';
 import type { StocktakeLine } from '@shared/inventory-stocktake.interface';
 import type { AccessPrincipal } from '@shared/access-control.interface';
 import type { StocktakeLocalDraft } from './InventoryStocktakeRow';
-
-export function stocktakeDraftJournalIdentity(principal: AccessPrincipal & {principalFingerprint?: string | null}): string {
-  return JSON.stringify([principal.accountId || principal.principalFingerprint || '', principal.impersonation?.actorAccountId || '', principal.authorizationVersion ?? null, principal.role, principal.purchaseBuilding, principal.buildings || [], principal.specialties || [], principal.effectiveAuthorization || null, principal.personalRules || []]);
-}
+export { inventoryCommandIdentity as stocktakeDraftJournalIdentity } from './inventory-command-context';
 const PREFIX = 'inventory-stocktake-drafts:v1:';
 function hash(value: string): string {
   let result = 2166136261;

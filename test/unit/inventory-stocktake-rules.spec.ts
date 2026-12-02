@@ -136,6 +136,34 @@ describe('库存盘点抽样', () => {
       }),
     ).toThrow('无法唯一匹配');
   });
+  it('follows an exact ledger ID after relocation without merging same-SKU or cross-floor rows', () => {
+    const row = items(1)[0];
+    const input = {
+      month: '2026-10', building: 'A楼',
+      items: [{ ...row, location: '新库位' }, { ...row, recordId: 'recOther' },
+        { ...row, recordId: 'recOtherFloor', building: 'B楼' }],
+      history: [], seed: 'fixed',
+    };
+    const choose = (ledgerRecordId: string | null) => rules().selectStocktakeItems({
+      ...input, movements: [{ ...movement(), ledgerRecordId }],
+    });
+    expect(choose(row.recordId).selected.find((entry: any) => entry.reasons.includes('movement')).item)
+      .toMatchObject({ recordId: row.recordId, location: '新库位' });
+    expect(() => choose('recOtherFloor')).toThrow('A楼 · SKU0 · 物资0');
+    expect(() => choose('recMissing')).toThrow('无法唯一匹配');
+    expect(() => choose(null)).toThrow('无法唯一匹配');
+    expect(rules().selectStocktakeItems({
+      ...input, items: [{ ...row, location: '新库位' }], movements: [movement()],
+    }).selected[0].reasons).toEqual(['movement']);
+  });
+  it('does not attribute an old movement to whichever same-SKU row now occupies its submitted location', () => {
+    const moved = items(1)[0];
+    expect(() => rules().selectStocktakeItems({
+      month: '2026-10', building: 'A楼',
+      items: [{ ...moved, location: '移库后的库位' }, { ...moved, recordId: 'recOtherAtOldLocation' }],
+      movements: [movement()], history: [], seed: 'fixed',
+    })).toThrow('A楼 · SKU0 · 物资0');
+  });
   it('validates quantity including zero and requires a selected stable person', () => {
     expect(() =>
       rules().validateStocktakeDraft({

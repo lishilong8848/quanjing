@@ -4,18 +4,16 @@ import type {
 } from './attendance-automation.card';
 import type { DailyOperationsPatrolReport } from './daily-operations-patrol.types';
 import { patrolCorrectionLines } from './daily-operations-patrol.card';
-import type { TrainingParticipation } from '../../../shared/campus-training-dashboard.interface';
-import { formatTrainingPercent } from '../../../shared/training-participation-progress';
+import type { MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
 import { buildFollowUpEntryButton } from '../bitable-sync/today-operations-follow-up-card';
-import type { MonthEndProgress } from '../bitable-sync/month-end-progress.model';
 
 export interface AttendanceMorningBriefInput {
   reportDate: string;
   fetchedAt: string;
   sections: AttendanceSummarySection[];
   patrol: DailyOperationsPatrolReport | null;
-  trainingParticipation?: TrainingParticipation[];
-  monthEndProgress?: MonthEndProgress;
+  monthlyProgress?: MonthlyPatrolProgress;
+  monthlyProgressLinks?: { monthlyOperations: string; training: string };
   archiveRecordCount?: number;
   scheduleUrl: string;
   dashboardUrl: string;
@@ -32,6 +30,7 @@ export function buildAttendanceMorningBrief(
     (total, section) => total + section.anomalies.length,
     0,
   );
+  const pendingCount = input.sections.reduce((total, section) => total + (section.pendingVerification?.length || 0), 0);
   const capacityWarning =
     typeof input.archiveRecordCount === 'number' &&
     input.archiveRecordCount >= 40_000;
@@ -44,7 +43,7 @@ export function buildAttendanceMorningBrief(
     {
       tag: 'markdown',
       text_size: 'heading-3',
-      content: `**考勤${input.attendanceUnavailableReason ? '待核验' : `异常 ${anomalyCount} 项`}　｜　巡视${input.patrol ? `关注 ${input.patrol.totalIssues} 项` : '待核验'}**`,
+      content: `**考勤${input.attendanceUnavailableReason ? '待核验' : `异常 ${anomalyCount} 项${pendingCount ? ` · 待核查 ${pendingCount} 项` : ''}`}　｜　巡视${input.patrol ? `关注 ${input.patrol.totalIssues} 项` : '待核验'}**`,
     },
     {
       tag: 'markdown',
@@ -76,8 +75,10 @@ export function buildAttendanceMorningBrief(
   for (const section of input.attendanceUnavailableReason
     ? []
     : input.sections) {
+    const pending = section.pendingVerification || [];
+    const displayed = [...section.anomalies, ...pending.map(item => ({ ...item, reason: '打卡状态待核查' }))];
     const groups = new Map<string, Map<string, string[]>>();
-    for (const item of section.anomalies.slice(0, 60)) {
+    for (const item of displayed.slice(0, 60)) {
       if (!groups.has(item.building)) groups.set(item.building, new Map());
       const people = groups.get(item.building)!;
       if (!people.has(item.name)) people.set(item.name, []);
@@ -87,11 +88,12 @@ export function buildAttendanceMorningBrief(
           `${/加班/.test(item.shiftLabel) ? `加班 ${plain(item.expectedAt.slice(11, 16))} ` : ''}<text_tag color="${item.direction === 'OnDuty' ? 'blue' : 'neutral'}">${item.direction === 'OnDuty' ? '上班' : '下班'}</text_tag> ${plain(item.reason)}`,
         );
     }
-    const status = section.anomalies.length
-      ? `<font color="orange">异常 ${section.anomalies.length} 项</font>`
-      : section.normalCount
-        ? `<font color="green">无异常 · 正常 ${section.normalCount} 项</font>`
-        : '<font color="grey">暂无核验记录</font>';
+    const status = [
+      section.anomalies.length ? `<font color="orange">异常 ${section.anomalies.length} 项</font>` : '',
+      pending.length ? `<font color="orange">待核查 ${pending.length} 项</font>` : '',
+    ].filter(Boolean).join(' · ') || (section.normalCount
+      ? `<font color="green">无异常 · 正常 ${section.normalCount} 项</font>`
+      : '<font color="grey">暂无核验记录</font>');
     attendance.push({
       tag: 'markdown',
       content: [
@@ -102,8 +104,8 @@ export function buildAttendanceMorningBrief(
             ([building, people]) =>
               `**${plain(building)}**　${[...people].map(([name, items]) => `${plain(name)} ${[...new Set(items)].join(' / ')}`).join('；')}`,
           ),
-        ...(section.anomalies.length > 60
-          ? [`另 ${section.anomalies.length - 60} 项，请查看排班页面`]
+        ...(displayed.length > 60
+          ? [`另 ${displayed.length - 60} 项，请查看排班页面`]
           : []),
       ].join('\n'),
     });
@@ -171,31 +173,6 @@ export function buildAttendanceMorningBrief(
   } else if (input.alarmTagsUnavailable) {
     elements.push(block([{ tag: 'markdown', content: '<font color="orange">昨日告警打标数据暂不可用，请稍后核查</font>' }], true));
   }
-  if (Number(input.reportDate.slice(8, 10)) >= 25) {
-    const incomplete = (input.trainingParticipation || []).filter(
-      (item) =>
-        item.assessmentPassRate !== null && item.assessmentPassRate < 100,
-    );
-    if (incomplete.length) {
-      elements.push(
-        block(
-          [
-            {
-              tag: 'markdown',
-              content: [
-                `**月度培训进展 · ${plain(input.reportDate.slice(0, 7))}**`,
-                ...incomplete.map(
-                  (item) =>
-                    `**${plain(item.building)}**　培训 ${trainingRateMarkdown(item.trainingCompletionRate)}　考核 ${trainingRateMarkdown(item.assessmentPassRate)}`,
-                ),
-              ].join('\n'),
-            },
-          ],
-          true,
-        ),
-      );
-    }
-  }
   const actions: CardElements = [];
   if (input.followUpCardId) actions.push(buildFollowUpEntryButton(input.followUpCardId));
   for (const [label, url] of [
@@ -221,7 +198,7 @@ export function buildAttendanceMorningBrief(
     },
     header: {
       template:
-        anomalyCount ||
+        anomalyCount || pendingCount ||
         (alarmTags?.count || 0) ||
         capacityWarning ||
         unavailable ||
@@ -243,9 +220,7 @@ export function buildAttendanceMorningBrief(
   };
   if (Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024)
     throw new Error('每日简报超过消息大小限制，未发送截断数据');
-  if (Number(input.reportDate.slice(8, 10)) >= 25 && input.monthEndProgress) {
-    addMonthEndProgress(card, input.reportDate.slice(0, 7), input.monthEndProgress);
-  }
+  if (input.monthlyProgress) addMonthlyProgress(card, input, input.monthlyProgress);
   return card;
 }
 
@@ -255,25 +230,52 @@ type CardBlock = Extract<
 >;
 type CardElements = CardBlock['columns'][0]['elements'];
 
-function addMonthEndProgress(card: AttendanceAnomalyCard, month: string, progress: MonthEndProgress): void {
-  const lines: string[] = [];
-  if (progress.risk.length) lines.push('**风险排查**', ...progress.risk.map(plain));
-  if (progress.drill.length) lines.push('**演练**', ...progress.drill.map(plain));
-  if (!lines.length) return;
-  const section = { tag: 'markdown' as const, content: [`**风险排查与演练推进 · ${month}**`, ...lines].join('\n') };
-  card.body.elements.splice(-1, 0, block([section], true));
-  if (Buffer.byteLength(JSON.stringify(card), 'utf8') <= 30 * 1024) return;
-
-  // A busy attendance day can leave little room. Keep the original details and buttons.
-  card.body.elements = card.body.elements.flatMap(element =>
-    element.tag === 'column_set' ? element.columns[0].elements : [element],
-  );
-  for (const element of card.body.elements) {
-    if (element.tag === 'markdown') element.content = element.content.replace(/<text_tag color="(?:blue|neutral)">(上班|下班)<\/text_tag>/g, '$1');
-  }
-  if (Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024) {
-    section.content = '风险排查与演练进度超出简报容量，请在「智航考核」查看。';
-  }
+function addMonthlyProgress(
+  card: AttendanceAnomalyCard,
+  input: AttendanceMorningBriefInput,
+  progress: MonthlyPatrolProgress,
+): void {
+  const month = plain(input.reportDate.slice(0, 7));
+  const sections = [
+    ['计划性维护', progress.maintenance, 'assurance', 'planned'],
+    ['非计划性维护', progress.unplanned, 'assurance', 'unplanned'],
+    ['培训', progress.training],
+    ['风险排查', progress.risk, 'assessment', 'risk'],
+    ['演练（A–E 楼按实施楼栋计）', progress.drill, 'assessment', 'drill'],
+  ] as const;
+  const link = (label: string, topic?: string, kind?: string, building?: string) => {
+    const base = topic ? input.monthlyProgressLinks?.monthlyOperations : input.monthlyProgressLinks?.training;
+    if (!base || !URL.canParse(base)) return label;
+    const url = new URL(base);
+    if (url.protocol !== 'https:' || url.username || url.password) return label;
+    url.searchParams.set('month', month);
+    if (topic && kind) {
+      url.searchParams.set('topic', topic);
+      url.searchParams.set('kind', kind);
+    }
+    if (building) url.searchParams.set('building', building);
+    return `[${label}](${url.toString().replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+  };
+  const detail = (value: string) => plain(value.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+  const render = (expanded: boolean) => [
+    `**本月任务进展 · ${month}**`,
+    ...sections.flatMap(([label, section, topic, kind]) => [
+      `**${link(label, topic, kind)}**　${detail(section.summary)}`,
+      ...(expanded ? section.rows.map(row => row.building
+        ? `${link(plain(row.building), topic, kind, row.building)}　${detail(row.text)}`
+        : detail(row.text)) : []),
+    ]),
+  ].join('\n');
+  const section = { tag: 'markdown' as const, content: render(Number(input.reportDate.slice(8)) >= 25) };
+  const index = card.body.elements.length - 1;
+  card.body.elements.splice(index, 0, block([section], true));
+  const overBudget = () => Buffer.byteLength(JSON.stringify(card), 'utf8') > 30 * 1024;
+  if (!overBudget()) return;
+  section.content = render(false);
+  if (!overBudget()) return;
+  // An optional monthly summary must not crowd out the morning brief.
+  section.content = `本月任务进展 · ${month}　请在全景平台查看`;
+  if (overBudget()) card.body.elements.splice(index, 1);
 }
 
 function block(elements: CardElements, shaded = false): CardBlock {
@@ -300,8 +302,4 @@ function plain(value: string): string {
     .replace(/[<>*_`\[\]\\]/g, '')
     .replace(/[\r\n]+/g, ' ')
     .slice(0, 300);
-}
-
-function trainingRateMarkdown(value: number | null): string {
-  return formatTrainingPercent(value).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }

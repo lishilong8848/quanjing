@@ -13,7 +13,7 @@ export const BUSINESS_ACTION_LABELS = {
 export type BusinessAction = keyof typeof BUSINESS_ACTION_LABELS;
 const reading = ['read', 'export', 'refresh'] as const;
 const editing = ['read', 'create', 'update', 'delete', 'export', 'refresh'] as const;
-export const BUSINESS_PERMISSION_CATALOG = [
+const STORED_BUSINESS_MODULES = [
   { id: 'knowledge', label: '运维知识库', page: '/operations-kb', scoped: false, actions: editing },
   { id: 'file_publication', label: '文件发布', page: '/file-publication', scoped: false, actions: ['read', 'create', 'approve', 'export'] },
   { id: 'file_publication_table', label: '文件发布 · 多维表记录', page: '/file-publication', scoped: false, actions: ['read', 'create', 'update', 'delete'] },
@@ -62,7 +62,10 @@ export const BUSINESS_PERMISSION_CATALOG = [
   { id: 'personality', label: '性格测评', page: '/mbti-assessment', scoped: false, actions: ['read','create'] },
   { id: 'external_twin', label: '孪生图谱入口', page: 'https://www.sm.sjhl.online:8787/', scoped: false, actions: ['read'] },
 ] as const;
-export type BusinessModule = typeof BUSINESS_PERMISSION_CATALOG[number]['id'];
+export type BusinessModule = typeof STORED_BUSINESS_MODULES[number]['id'];
+// Keep historical grants readable after stocktake moved to Lighthouse.
+export const BUSINESS_PERMISSION_CATALOG: readonly (typeof STORED_BUSINESS_MODULES)[number][] =
+  STORED_BUSINESS_MODULES.filter(item => item.id !== 'stocktake');
 export interface BusinessPermissionContext { module: BusinessModule; action: BusinessAction; }
 export interface PersonalPermissionRule {
   id: string;
@@ -78,7 +81,7 @@ export interface BusinessPermissionTarget extends BusinessPermissionContext { bu
 export interface BusinessPermissionDecision { allowed: boolean; source: 'deny' | 'allow' | 'role' | 'none'; }
 
 export function businessModuleDefinition(module: BusinessModule) {
-  return BUSINESS_PERMISSION_CATALOG.find(item => item.id === module)!;
+  return STORED_BUSINESS_MODULES.find(item => item.id === module)!;
 }
 const configuredActions = new Map<BusinessModule, readonly BusinessAction[]>();
 export function configurableBusinessActions(module:BusinessModule): readonly BusinessAction[] {
@@ -113,7 +116,7 @@ export function validPersonalRules(value: unknown): value is PersonalPermissionR
       Object.keys(rule).sort().join(',') !== 'actions,buildings,effect,id,module,specialties' ||
       typeof rule.id !== 'string' || !/^[A-Za-z0-9_-]{1,80}$/.test(rule.id) || ids.has(rule.id) || !['allow', 'deny'].includes(rule.effect)) return false;
     ids.add(rule.id);
-    const definition = BUSINESS_PERMISSION_CATALOG.find(item => item.id === rule.module);
+    const definition = STORED_BUSINESS_MODULES.find(item => item.id === rule.module);
     return !!definition && Array.isArray(rule.actions) && rule.actions.length > 0 && rule.actions.length <= definition.actions.length &&
       rule.actions.every((action: unknown) => typeof action === 'string' && (definition.actions as readonly string[]).includes(action)) && new Set(rule.actions).size === rule.actions.length &&
       validSelection(rule.buildings, BUILDING_ADMIN_BUILDINGS) && validSelection(rule.specialties, PROFESSIONAL_SPECIALTIES) &&
@@ -214,7 +217,7 @@ export function createBusinessPermissionEvaluator(principal:PolicyPrincipal):(ta
   return target=>valid?evaluateBusinessPermission(snapshot,target,true):{allowed:false,source:'none'};
 }
 function evaluateBusinessPermission(principal:PolicyPrincipal, target:BusinessPermissionTarget, validated:boolean):BusinessPermissionDecision {
-  const definition = BUSINESS_PERMISSION_CATALOG.find(item => item.id === target.module);
+  const definition = STORED_BUSINESS_MODULES.find(item => item.id === target.module);
   if (!definition || !(definition.actions as readonly string[]).includes(target.action) ||
     (!validated && principal.personalRules !== undefined && !validPersonalRules(principal.personalRules))) return { allowed: false, source: 'none' };
   if (target.module === 'inventory' && target.action === 'borrow') {

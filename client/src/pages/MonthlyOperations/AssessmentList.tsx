@@ -168,7 +168,7 @@ export function AssessmentList({
                     </small>
                   </button>
                 </TableCell>
-                <TableCell className="mo-nowrap">{r.building}</TableCell>
+                <TableCell className="mo-nowrap">{r.participantBuildings?.length ? r.participantBuildings.join('、') : r.building}</TableCell>
                 <TableCell className="mo-nowrap">
                   {kind === 'risk'
                     ? `${r.planned ?? '—'} / ${r.checked ?? '—'} / ${r.approved ?? '—'}`

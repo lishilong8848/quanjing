@@ -17,6 +17,7 @@ import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } f
 import { InventoryBorrowService } from '../../server/modules/inventory-management/inventory-borrow.service';
 import { InventoryBorrowNoticeService } from '../../server/modules/inventory-management/inventory-borrow-notice.service';
 import { InventoryBorrowReturnService } from '../../server/modules/inventory-management/inventory-borrow-return.service';
+import { InventoryBorrowCancellationService } from '../../server/modules/inventory-management/inventory-borrow-cancellation.service';
 import { BORROW_RETURN_FIELDS, parseBorrowReturnEvidence } from '../../shared/inventory-borrow-return';
 import { feishuIdentityFingerprint } from '../../server/common/access/feishu-access-approved-grants';
 import {
@@ -166,6 +167,16 @@ describe('跨楼栋借调收支', () => {
     getRecord: jest.fn(async (_: string, table: string, rid: string) =>
       project(table, rows[table].find((r) => r.record_id === rid)!),
     ),
+    tryGetRecord: jest.fn(async (_: string, table: string, rid: string) => {
+      const row = rows[table].find(r => r.record_id === rid);
+      return row ? project(table, row) : undefined;
+    }),
+    deleteRecordAndConfirmAbsent: jest.fn(async (_: string, table: string, rid: string) => {
+      expect(table).toBe(tables.borrow);
+      const index = rows[table].findIndex(row => row.record_id === rid);
+      expect(index).toBeGreaterThanOrEqual(0);
+      rows[table].splice(index, 1);
+    }),
     searchRecords: jest.fn(
       async (q: {
         tableId: string;
@@ -304,6 +315,105 @@ describe('跨楼栋借调收支', () => {
     expect(quantities()).toEqual([adjusted ? 18 : 15, 0]);
     expect(rows[tables.inventory][0].fields['初始化库存数量']).toBe(15);
     expect(rows[tables.borrow]).toHaveLength(1);
+    const cancel = cancellationService();
+    const preview = await cancel.preview(recordId, principal);
+    expect(preview.stockWillReverse).toBe(false);
+    await expect(cancel.cancel(recordId, { revision: preview.revision, clientMutationId: 'cancel-returned' }, principal))
+      .resolves.toMatchObject({ stockReversed: false });
+    expect(quantities()).toEqual([adjusted ? 18 : 15, 0]);
+    expect(rows[tables.borrow]).toHaveLength(0);
+  });
+  function cancellationService() {
+    const store = new InventoryBorrowStore(join(path, 'ledger.json'));
+    const coordinator = new InventoryMovementOperationCoordinator();
+    const dashboard = { invalidateCache: jest.fn() };
+    const borrow = new InventoryBorrowService({} as never, gateway as never, store, coordinator, dashboard as never);
+    return new InventoryBorrowCancellationService(store, borrow, gateway as never, coordinator,
+      { currentPrincipal: () => principal } as never, dashboard as never);
+  }
+  const stocks = () => rows[tables.inventory].map(row => project(tables.inventory, row).fields['剩余库存']);
+  it('无需归还仍在账，双击撤销只删一笔借调，重启后保留回执及双方库存台账', async () => {
+    const { recordId } = await createService().create(request, principal);
+    const cancel = cancellationService();
+    const preview = await cancel.preview(recordId, principal);
+    expect(preview).toMatchObject({ status: 'ready', stockWillReverse: true, building: 'E楼', destinationBuilding: 'D楼' });
+    expect(stocks()).toEqual([7, 8]);
+    const input = { clientMutationId: 'cancel-active-01', revision: preview.revision };
+    const result = { recordId, status: 'cancelled', stockReversed: true };
+    const updatesBefore = gateway.updateRecord.mock.calls.length;
+    expect(await Promise.all([cancel.cancel(recordId, input, principal), cancel.cancel(recordId, input, principal)]))
+      .toEqual([result, result]);
+    await expect(cancellationService().cancel(recordId, input, principal)).resolves.toEqual(result);
+    await expect(createService().create(request, principal)).rejects.toThrow('已受理撤销');
+    expect(gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(updatesBefore);
+    expect(stocks()).toEqual([15, 0]);
+    expect(rows[tables.borrow]).toHaveLength(0);
+    expect(await new InventoryBorrowStore(join(path, 'ledger.json')).listCompleted()).toEqual([]);
+  });
+  it('确认后借入楼已出库、借调凭证只剩单边绑定或本地有归还待核对时拦截删除', async () => {
+    const { recordId } = await createService().create(request, principal);
+    const cancel = cancellationService();
+    const { revision } = await cancel.preview(recordId, principal);
+    const input = { clientMutationId: 'cancel-low-stock', revision };
+    rows[tables.inventory][1].fields['当前累积出库数量'] = 3;
+    await expect(cancel.cancel(recordId, input, principal)).rejects.toThrow('库存不足');
+    expect(stocks()).toEqual([7, 5]);
+    rows[tables.inventory][1].fields['当前累积出库数量'] = 0;
+    const row = rows[tables.borrow][0];
+    row.fields[F.destinationId] = '';
+    await expect(cancel.cancel(recordId, input, principal)).rejects.toThrow('不一致');
+    row.fields[F.destinationId] = rows[tables.inventory][1].record_id;
+    const store = new InventoryBorrowStore(join(path, 'ledger.json'));
+    const plan = (await store.getByBorrowRecord(recordId))!;
+    await store.save(plan.key, p => { p.pendingReturn = { id: 'in-flight' } as never; });
+    await expect(cancel.cancel(recordId, input, principal)).rejects.toThrow('不一致');
+    expect(gateway.deleteRecordAndConfirmAbsent).not.toHaveBeenCalled();
+  });
+  it('删除成功且读回中断保护待扣库存，重启只读核对后解除保护', async () => {
+    const { recordId } = await createService().create(request, principal);
+    const cancel = cancellationService(), store = new InventoryBorrowStore(join(path, 'ledger.json'));
+    const command = { clientMutationId: 'cancel-timeout-1', revision: (await cancel.preview(recordId, principal)).revision };
+    const remove = gateway.deleteRecordAndConfirmAbsent.getMockImplementation()!;
+    gateway.deleteRecordAndConfirmAbsent.mockImplementationOnce(async (...args) => {
+      await remove(...args);
+      gateway.tryGetRecord.mockRejectedValueOnce(new Error('read timeout'));
+      throw new Error('lost DELETE acknowledgement');
+    });
+    await expect(cancel.cancel(recordId, command, principal)).rejects.toThrow('待核对');
+    expect(await store.hasUnverifiedDebit('D楼', 'A2078')).toBe(true);
+    expect(await store.listCompleted()).toEqual([]);
+    await expect(cancellationService().cancel(recordId, command, principal)).resolves.toMatchObject({ stockReversed: true });
+    expect(await store.hasUnverifiedDebit('D楼', 'A2078')).toBe(false);
+    expect(gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
+    expect(stocks()).toEqual([15, 0]);
+  });
+  it('原 DELETE 未取得回执且原行稳定存在时，由原办理人显式恢复并重新核对借入余量', async () => {
+    const { recordId } = await createService().create(request, principal);
+    const cancel = cancellationService();
+    const command = { clientMutationId: 'cancel-manual-resume', revision: (await cancel.preview(recordId, principal)).revision };
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      gateway.deleteRecordAndConfirmAbsent.mockRejectedValueOnce(new Error('request timeout'));
+      await expect(cancel.cancel(recordId, command, principal)).rejects.toThrow('待核对');
+      await expect(cancel.cancel(recordId, { ...command, resume: true }, principal)).rejects.toThrow('待核对');
+      clock.mockReturnValue(now + 61_000);
+      await cancel.recoverPending();
+      await expect(cancellationService().preview(recordId, principal)).resolves.toMatchObject({
+        status: 'ready', resumeRequired: true, clientMutationId: command.clientMutationId, revision: command.revision,
+      });
+      await expect(cancel.cancel(recordId, command, principal)).rejects.toThrow('待核对');
+      rows[tables.inventory][1].fields['当前累积出库数量'] = 3;
+      await expect(cancel.cancel(recordId, { ...command, resume: true }, principal)).rejects.toThrow('库存不足');
+      expect(gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(1);
+      rows[tables.inventory][1].fields['当前累积出库数量'] = 0;
+      await expect(cancel.cancel(recordId, { ...command, resume: true }, principal)).resolves.toMatchObject({ stockReversed: true });
+      expect(gateway.deleteRecordAndConfirmAbsent).toHaveBeenCalledTimes(2);
+      expect(stocks()).toEqual([15, 0]);
+    } finally {
+      clock.mockRestore();
+    }
   });
   it('借调回执沿用当前项目配置的持久化库存目录，也支持独立配置', () => {
     delete process.env.INVENTORY_BORROW_LEDGER_PATH;
@@ -608,6 +718,22 @@ describe('跨楼栋借调收支', () => {
       response: { code: 'BORROW_NOT_WRITTEN', message: expect.stringContaining('资料已变化') },
     });
     expect(gateway.createRecord).not.toHaveBeenCalled();
+  });
+  it('派发前同一行库位调整仍只办理一次，并保留提交时库位', async () => {
+    const load = gateway.getRecord.getMockImplementation()!;
+    rows[tables.inventory][0].fields['存放位置（程序）'] = 'E-原库位';
+    const before = rows[tables.inventory][0].fields['库内外'];
+    gateway.getRecord.mockImplementationOnce(load).mockImplementationOnce(async (...args) => {
+      rows[tables.inventory][0].fields['存放位置（程序）'] = 'E-新库位';
+      rows[tables.inventory][0].fields['库内外'] = before === '库外' ? '库内' : '库外';
+      return load(...args);
+    });
+    const service = createService();
+    const first = await service.create(request, principal);
+    const repeated = await service.create(request, principal);
+    expect(repeated.recordId).toBe(first.recordId);
+    expect(rows[tables.borrow]).toHaveLength(1);
+    expect(rows[tables.borrow][0].fields['存放位置（提交时）']).toBe('E-原库位');
   });
   it('同一物品在另外两栋楼可同时办理，涉及待核对楼栋的申请仍会被拦住', async () => {
     rows[tables.inventory].push({

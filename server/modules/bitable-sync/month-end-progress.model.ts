@@ -4,90 +4,28 @@ import {
   getRecordId,
   type BitableRecordItem,
 } from '../../common/feishu/bitable-direct-read';
-import { assessmentDate } from './monthly-operations-assessment.model';
-
-export interface MonthEndProgress {
-  risk: string[];
-  drill: string[];
-}
+import {
+  assessmentBuildingCodes as locations,
+  assessmentBusinessMonth as dateMonth,
+  assessmentBusinessTimestamp as businessTimestamp,
+  assessmentHasValue as hasValue,
+  drillBusinessMonth as drillMonth,
+} from './monthly-operations-assessment.model';
+import type { MonthlyPatrolProgressSection } from '../../../shared/monthly-patrol-progress';
 
 const buildings = ['A', 'B', 'C', 'D', 'E'];
-const englishMonths = [
-  'january',
-  'february',
-  'march',
-  'april',
-  'may',
-  'june',
-  'july',
-  'august',
-  'september',
-  'october',
-  'november',
-  'december',
-];
-type Fields = Record<string, unknown>;
 const text = (v: unknown) => extractDisplayText(v).trim();
-const hasValue = (value: string) =>
-  value !== '' && !/^(-|null|undefined)$/i.test(value);
-
-// Numeric formulas use Excel's 1900 calendar in Beijing local time.
-function businessTimestamp(value: unknown): string | null {
-  const raw = text(value);
-  if (/^\d+(?:\.\d+)?$/.test(raw)) {
-    const serial = Number(raw);
-    if (serial >= 25569 && serial < 2958466)
-      return new Date(
-        Date.UTC(1899, 11, 30) + Math.round(serial * 86400000) - 8 * 3600000,
-      ).toISOString();
-    if (!/^(?:\d{10}|\d{13})$/.test(raw)) return null;
-  }
-  const local = assessmentDate(value);
-  if (local) return Date.parse(local) > 0 ? local : null;
-  if (
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
-      raw,
-    ) ||
-    !assessmentDate(raw.slice(0, 10))
-  )
-    return null;
-  const stamp = Date.parse(raw);
-  return Number.isFinite(stamp) && stamp > 0
-    ? new Date(stamp).toISOString()
-    : null;
-}
-
-function dateMonth(value: unknown): string | null {
-  const iso = businessTimestamp(value);
-  return iso
-    ? new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 7)
-    : null;
-}
-
-function locations(value: unknown): string[] {
-  return [
-    ...new Set(
-      Array.from(
-        text(value)
-          .normalize('NFKC')
-          .toUpperCase()
-          .matchAll(/(?:^|[^A-Z0-9])([A-H])(?=楼|栋|[^A-Z0-9]|$)/g),
-        (match) => match[1],
-      ),
-    ),
-  ];
-}
 
 function quantity(value: unknown): number | null {
   const n = extractNumberValue(value);
   return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
 }
 
-export function monthEndRiskProgress(
+export function summarizeMonthlyRisk(
   month: string,
   summaries: BitableRecordItem[],
   details: BitableRecordItem[],
-): string[] {
+): MonthlyPatrolProgressSection {
   const totals = new Map<
     string,
     { planned: number; checked: number; approved: number }
@@ -157,8 +95,12 @@ export function monthEndRiskProgress(
     rows.set(identity, Boolean(approved));
     inspected.set(place, rows);
   }
-  const lines: string[] = [];
+  const rows: MonthlyPatrolProgressSection['rows'] = [];
+  let uncheckedTotal = 0;
+  let pendingReviewTotal = 0;
+  let valid = !unassigned;
   for (const place of buildings) {
+    const building = `${place}楼`;
     const total = totals.get(place);
     const checked = inspected.get(place);
     const approvals = checked
@@ -170,41 +112,23 @@ export function monthEndRiskProgress(
       total.checked !== (checked?.size ?? 0) ||
       total.approved !== approvals
     ) {
-      lines.push(`${place}楼　排查数据待核对`);
-    } else if (total.planned > total.approved) {
-      lines.push(
-        `${place}楼　未排查 ${total.planned - total.checked} 项，待审核 ${total.checked - total.approved} 项`,
-      );
+      rows.push({ building, text: '排查数据待核对' });
+      valid = false;
+    } else {
+      const unchecked = total.planned - total.checked;
+      const pendingReview = total.checked - total.approved;
+      uncheckedTotal += unchecked;
+      pendingReviewTotal += pendingReview;
+      if (unchecked || pendingReview) {
+        rows.push({ building, text: `未排查 ${unchecked} 项，待审核 ${pendingReview} 项` });
+      }
     }
   }
-  if (unassigned) lines.push('排查记录楼栋待核对');
-  return lines;
-}
-
-function drillMonth(fields: Fields): string | null {
-  const year = text(fields['演练年份']).replace(/年$/, '');
-  const rawMonth = text(fields['演练月份']).toLowerCase().replace(/月$/, '');
-  const named =
-    englishMonths.findIndex(
-      (name) =>
-        rawMonth === name ||
-        name.slice(0, 3) === rawMonth ||
-        (rawMonth === 'sept' && name === 'september'),
-    ) + 1;
-  const number =
-    named || (/^(0?[1-9]|1[0-2])$/.test(rawMonth) ? Number(rawMonth) : 0);
-  if (
-    (hasValue(year) && !/^\d{4}$/.test(year)) ||
-    (hasValue(rawMonth) && !number)
-  )
-    return null;
-  if (hasValue(year) && number)
-    return `${year}-${String(number).padStart(2, '0')}`;
-  return (
-    dateMonth(fields['计划演练时间']) ??
-    dateMonth(fields['实际演练时间']) ??
-    dateMonth(fields['创建时间'])
-  );
+  if (unassigned) rows.push({ text: '排查记录楼栋待核对' });
+  return {
+    summary: valid ? `未排查 ${uncheckedTotal} 项，待审核 ${pendingReviewTotal} 项` : '排查数据待核对',
+    rows,
+  };
 }
 
 function updated(row: BitableRecordItem): number {
@@ -217,11 +141,8 @@ function updated(row: BitableRecordItem): number {
   );
 }
 
-export function monthEndDrillProgress(
-  month: string,
-  plans: BitableRecordItem[],
-): string[] {
-  const counts = new Map<string, { planned: number; done: number }>();
+export function selectMonthlyDrillPlans(month: string, plans: BitableRecordItem[]) {
+  const selected: { row: BitableRecordItem; areas: string[]; done: boolean }[] = [];
   let incomplete = false;
   let currentMonthSeen = false;
   const unique = new Map<
@@ -275,24 +196,51 @@ export function monthEndDrillProgress(
     currentMonthSeen = true;
     if (stopped) continue;
     const areas = locations(fields['实施区域']);
-    if (!areas.length && !text(fields['实施区域']).includes('110'))
+    if (!areas.length && !text(fields['实施区域']).includes('110')) {
       incomplete = true;
-    for (const place of areas.filter((area) => buildings.includes(area))) {
-      if (!status) incomplete = true;
+      continue;
+    }
+    if (!status && areas.some(area => buildings.includes(area))) incomplete = true;
+    selected.push({ row, areas, done: ['完成', '已完成'].includes(status) });
+  }
+  return { selected, incomplete: incomplete || !currentMonthSeen };
+}
+
+export function summarizeMonthlyDrills(
+  month: string,
+  plans: BitableRecordItem[],
+): MonthlyPatrolProgressSection {
+  const { selected, incomplete } = selectMonthlyDrillPlans(month, plans);
+  const counts = new Map<string, { planned: number; done: number }>();
+  for (const { areas, done } of selected) {
+    for (const place of areas.filter(area => buildings.includes(area))) {
       const count = counts.get(place) ?? { planned: 0, done: 0 };
       count.planned++;
-      if (['完成', '已完成'].includes(status)) count.done++;
+      if (done) count.done++;
       counts.set(place, count);
     }
   }
-  const lines: string[] = [];
+  const rows: MonthlyPatrolProgressSection['rows'] = [];
+  let planned = 0;
+  let done = 0;
   for (const place of buildings) {
     const count = counts.get(place);
-    if (count && count.done < count.planned)
-      lines.push(
-        `${place}楼　完成 ${count.done}/${count.planned} 项，剩余 ${count.planned - count.done} 项`,
-      );
+    if (!count) continue;
+    planned += count.planned;
+    done += count.done;
+    if (count.done < count.planned) {
+      rows.push({
+        building: `${place}楼`,
+        text: `完成 ${count.done}/${count.planned} 项，剩余 ${count.planned - count.done} 项`,
+      });
+    }
   }
-  if (!currentMonthSeen || incomplete) lines.push('演练计划数据待核对');
-  return lines;
+  if (incomplete) {
+    rows.push({ text: '演练计划数据待核对' });
+    return { summary: '演练计划数据待核对', rows };
+  }
+  return {
+    summary: planned ? `完成 ${done}/${planned} 项，剩余 ${planned - done} 项` : '本月无演练计划',
+    rows,
+  };
 }

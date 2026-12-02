@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import {
   Activity,
   GitCompareArrows,
@@ -24,6 +25,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import {
   BUILDINGS,
   buildPeriodView,
+  parseMonthlyOperationsLink,
   type BuildingFilter,
   type DetailSelection,
   type Topic,
@@ -35,7 +37,7 @@ import { AssessmentPanel } from './AssessmentPanel';
 import { Overview } from './Overview';
 import { CapacityPanel, EnergyPanel } from './ResourcePanels';
 import { AlarmPanel } from './AlarmPanel';
-import { prefetchAlarms } from './alarm-data';
+import { AlarmReadProvider, useAlarmQuery } from './alarm-data';
 import { EventPanel } from './EventPanel';
 import { ChangePanel } from './ChangePanel';
 import { prefetchEvents } from './event-data';
@@ -61,13 +63,29 @@ const TOPICS = [
 ] as const;
 
 export default function MonthlyOperationsPage() {
+  return <AlarmReadProvider><MonthlyOperationsContent /></AlarmReadProvider>;
+}
+
+function MonthlyOperationsContent() {
+  const alarmQuery = useAlarmQuery();
+  const { search } = useLocation();
+  const link = useMemo(() => parseMonthlyOperationsLink(search), [search]);
   const [period, setPeriod] = useState<PeriodSelection>({
     mode: 'month',
-    month: DEMO_AS_OF.slice(0, 7),
+    month: link.month || DEMO_AS_OF.slice(0, 7),
   });
-  const [building, setBuilding] = useState<BuildingFilter>('all');
-  const [topic, setTopic] = useState<Topic>('overview');
+  const [building, setBuilding] = useState<BuildingFilter>(link.building || 'all');
+  const [topic, setTopic] = useState<Topic>(link.topic || 'overview');
   const [selection, setSelection] = useState<DetailSelection | null>(null);
+  useEffect(() => {
+    if (!link.topic && !link.month && !link.building) return;
+    const month = link.month;
+    if (month) setPeriod(current => current.mode === 'month' && current.month === month
+      ? current : { mode: 'month', month });
+    setBuilding(link.building || 'all');
+    if (link.topic) setTopic(link.topic);
+    setSelection(null);
+  }, [link]);
   const detailTrigger = useRef<HTMLElement | null>(null);
   const requestedPeriod = resolvePeriod(period);
   const data = useMemo(() => createPeriodDemo(period), [period]);
@@ -88,7 +106,7 @@ export default function MonthlyOperationsPage() {
       prefetchProgress,
       prefetchAssessment,
       prefetchMaintenance,
-      prefetchAlarms,
+      ...(alarmQuery ? [alarmQuery.load] : []),
     ].flatMap((load, i) => ranges.map((target, j) =>
       window.setTimeout(
         () => {
@@ -98,7 +116,7 @@ export default function MonthlyOperationsPage() {
       ),
     ));
     return () => timers.forEach(window.clearTimeout);
-  }, [requestedPeriod.start, requestedPeriod.end]);
+  }, [requestedPeriod.start, requestedPeriod.end, alarmQuery]);
   const changePeriod = (next: PeriodSelection) => {
     setSelection(null);
     setPeriod(next);
@@ -136,13 +154,13 @@ export default function MonthlyOperationsPage() {
           />
         );
       case 'assurance':
-        return <MaintenancePanel {...panelProps} />;
+        return <MaintenancePanel key={link.maintenanceKind} initialKind={link.maintenanceKind} {...panelProps} />;
       case 'alarms':
         return <AlarmPanel {...panelProps} />;
       case 'assessment':
-        return <AssessmentPanel {...panelProps} />;
+        return <AssessmentPanel key={link.assessmentKind} initialKind={link.assessmentKind} {...panelProps} />;
     }
-  }, [topic, view, openDetail]);
+  }, [topic, view, openDetail, link.maintenanceKind, link.assessmentKind]);
   return (
     <SourceStampProvider key={requestedPeriod.key}>
       <ResourceProvider period={requestedPeriod}>

@@ -17,20 +17,19 @@ import {
   acceptThresholdCloud,
 } from './api';
 import { useThresholdSync } from './use-threshold-sync';
+import { isAlarmReadDenied } from '../alarm-read-access';
 
-const cache = new Map<string, ThresholdSnapshot>();
 export function useThresholds(identity: string) {
-  const [snapshot, setSnapshot] = useState<ThresholdSnapshot | null>(
-    () => cache.get(identity) || null,
-  );
-  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>(
+  const cache = useRef(new Map<string, ThresholdSnapshot>()).current;
+  const [snapshot, setSnapshot] = useState<ThresholdSnapshot | null>(null);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error' | 'denied'>(
     snapshot ? 'ready' : 'loading',
   );
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [sourceError, setSourceError] = useState('');
   const [overlay, setOverlay] = useState<ThresholdOverlay>({});
-  const sync = useThresholdSync(snapshot?.syncResults);
+  const sync = useThresholdSync(snapshot?.syncResults, status !== 'denied');
   const busy = useRef(new Set<string>());
   const epoch = useRef(0);
   const query = useRef<AbortController | null>(null);
@@ -58,8 +57,16 @@ export function useThresholds(identity: string) {
         setSourceError(next.sourceSync?.error || '');
       } catch (cause) {
         if (!controller.signal.aborted && mounted.current) {
-          setError(thresholdError(cause));
-          setStatus('error');
+          if (isAlarmReadDenied(cause)) {
+            cache.delete(identity);
+            setSnapshot(null);
+            setOverlay({});
+            setStatus('denied');
+            setError('读取授权未通过，请核对登录状态与阈值权限。');
+          } else {
+            setError(thresholdError(cause));
+            setStatus('error');
+          }
         }
       } finally {
         if (query.current === controller && mounted.current)

@@ -15,7 +15,7 @@ import { readSelfServiceSchedules } from './self-service-schedule-reader';
 import type { SelfServiceScheduleResponse } from '@shared/self-service-schedule.interface';
 import type { SelfServiceApplicant } from '@shared/self-service-applicant';
 import { createScheduleReadCache, readScheduleOnce } from './schedule-read-cache';
-import { hasAuthenticatedAccessIdentity } from '@/access/access-policy';
+import { canAccessPage, hasAuthenticatedAccessIdentity } from '@/access/access-policy';
 import { resolveLeaveRequestApplicant } from '@shared/leave-request-applicant';
 import { canSelectWorkforcePerson } from '@shared/workforce-request-applicant';
 import { Button } from '@/components/ui/button';
@@ -256,7 +256,6 @@ import { ChangeRequestDialog } from './ChangeRequestDialog';
 import { ChangeAdjustmentDialog } from './ChangeAdjustmentDialog';
 import { ChangeDrillReportDialog } from './ChangeDrillReportDialog';
 import { ChangeSummaryReportDialog } from './ChangeSummaryReportDialog';
-import { ThresholdAdjustmentDialog } from './ThresholdAdjustmentDialog';
 import { PersonnelTimeInsightsDialog } from '@/components/personnel-time-insights/PersonnelTimeInsightsDialog';
 import { LeaveRequestHoursSummary } from './LeaveRequestHoursSummary';
 import { LeaveRequestPersonProfileStatus, LeaveRequestScheduleTimeFields } from './LeaveRequestScheduleTimeFields';
@@ -3833,7 +3832,8 @@ function MonthlySchedulePageContent() {
   const canReadTimeInsights = canUsePageAction(access, 'personnel_time_insights', 'read', role === 'admin');
   const canReadPublicProfiles = canReadMonthlySchedule || canReadAssignments || canCreateMonthlySchedule || canManageMonthlySchedule || canCreateLeaveRequest || canCreateOvertimeRequest || canCreateChange || canUsePageAction(access, 'organization', 'read', true);
   const canRefreshPublicProfiles = canUsePageAction(access, 'organization', 'refresh', capabilities.canForceRefresh);
-  const canCreateThresholdAdjustment = canUsePageAction(access, 'thresholds', 'create', legacySelfService);
+  const canCreateThresholdAdjustment = canAccessPage(role, '/threshold-management', access.pagePaths)
+    && canUsePageAction(access, 'thresholds', 'create', legacySelfService);
   const canCreatePersonality = canUsePageAction(access, 'personality', 'create', legacySelfService);
   const canSubmitChangeDrillReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeDrillReportForRole(role));
   const canSubmitChangeSummaryReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeSummaryReportForRole(role)) && Boolean(principalFingerprint);
@@ -4020,8 +4020,6 @@ function MonthlySchedulePageContent() {
     getTodayDateKey(),
   );
   const [personnelMovementSubmitting, setPersonnelMovementSubmitting] =
-    useState(false);
-  const [thresholdAdjustmentDialogOpen, setThresholdAdjustmentDialogOpen] =
     useState(false);
   const [personnelTimeInsightsDialogOpen, setPersonnelTimeInsightsDialogOpen] =
     useState(false);
@@ -10898,7 +10896,7 @@ function MonthlySchedulePageContent() {
                     </DropdownMenuSub>
                     {canCreateThresholdAdjustment && (<DropdownMenuItem
                       onSelect={() => {
-                        setThresholdAdjustmentDialogOpen(true);
+                        navigate('/threshold-management');
                       }}
                       className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-sm text-blue-700 focus:bg-blue-50 focus:text-blue-700"
                     >
@@ -13802,10 +13800,6 @@ function MonthlySchedulePageContent() {
           onAbandonFailed={handleAbandonFailedChangeSummaryReport}
         />
       ) : null}
-      <ThresholdAdjustmentDialog
-        open={thresholdAdjustmentDialogOpen}
-        onOpenChange={setThresholdAdjustmentDialogOpen}
-      />
       <PersonnelTimeInsightsDialog
         open={canReadTimeInsights && personnelTimeInsightsDialogOpen}
         onOpenChange={setPersonnelTimeInsightsDialogOpen}

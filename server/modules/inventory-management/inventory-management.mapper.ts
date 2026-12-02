@@ -1,7 +1,7 @@
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { filterProfessionalRecords, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
+import { filterProfessionalRecords, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import { canManageProfessionalRecord, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import type {
   InventoryBuildingSummary,
@@ -19,7 +19,6 @@ import type {
   InventoryOutboundMovementItem,
   InventoryOutboundStatus,
   InventorySourceKey,
-  InventoryStocktakeSummary,
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
 import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
@@ -118,7 +117,6 @@ export interface BuildInventorySnapshotInput {
   outbound: BitableRecordItem[];
   borrow: BitableRecordItem[];
   prices: BitableRecordItem[];
-  stocktakeSummaries: BitableRecordItem[];
   managers: BitableRecordItem[];
   sectionStatus: Record<InventorySourceKey, InventoryManagementSourceStatus>;
   now?: Date;
@@ -252,11 +250,6 @@ export function buildInventoryManagementSnapshot(
   const visibleBuildings = scopedPrincipal ? WAREHOUSE_BUILDINGS.filter(building => PROFESSIONAL_SPECIALTIES.some(specialty => canManageProfessionalRecord(input.principal!, specialty, building))) : scope;
   const buildings = buildBuildingSummaries(items, managers).filter(item => !visibleBuildings || visibleBuildings.includes(item.building));
   const categories = buildCategorySummaries(items);
-  const stocktake = buildStocktakeSummaries(
-    scopeProfessionalBitableRecords(input.principal, input.stocktakeSummaries),
-    managers,
-    now,
-  );
   const movements = {
     inbound: projectInventoryMovementRows(input.inbound, 'inbound', input.inventory, input.catalog, input.principal, now),
     outbound: projectInventoryMovementRows(input.outbound, 'outbound', input.inventory, input.catalog, input.principal, now),
@@ -300,8 +293,6 @@ export function buildInventoryManagementSnapshot(
         outbound: movements.outbound.slice(0, 50),
         borrow: movements.borrow.slice(0, 50),
       } satisfies InventoryMovementCollection,
-      stocktake: stocktake.latest,
-      stocktakeHistory: stocktake.history,
       sectionStatus: (isProfessionalBusinessPrincipal(input.principal) || scope) ? Object.fromEntries(Object.entries(input.sectionStatus).map(([key, status]) => [key, { ...status, count: key === 'inventory' ? items.length : key === 'inbound' || key === 'outbound' || key === 'borrow' ? movements[key].length : 0 }])) as typeof input.sectionStatus : input.sectionStatus,
     },
   };
@@ -310,6 +301,7 @@ export function buildInventoryManagementSnapshot(
 export function queryInventoryItems(
   items: InventoryManagementItem[],
   query: InventoryItemsQuery,
+  range: 'page' | 'all' = 'page',
 ): InventoryItemsResponse {
   if (query.allowedBuildings) items = items.filter(item => query.allowedBuildings!.includes(item.building as never));
   const building = query.building || 'all';
@@ -330,8 +322,6 @@ export function queryInventoryItems(
   const category = String(query.category || 'all').trim();
   const risk = query.risk || 'all';
   const sort = query.sort || 'risk';
-  const pageSize = clampInteger(query.pageSize, 20, 1, 100);
-
   const filtered = buildingScopedItems.filter((item) => {
     if (category !== 'all' && item.primaryCategory !== category) return false;
     if (risk === 'low' && !item.lowStock) return false;
@@ -359,12 +349,13 @@ export function queryInventoryItems(
 
   filtered.sort(inventoryComparator(sort));
   const total = filtered.length;
+  const pageSize = range === 'all' ? Math.max(1, total) : clampInteger(query.pageSize, 20, 1, 100);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = clampInteger(query.page, 1, 1, totalPages);
   const start = (page - 1) * pageSize;
 
   return {
-    items: filtered.slice(start, start + pageSize),
+    items: range === 'all' ? filtered : filtered.slice(start, start + pageSize),
     categories,
     total,
     page,
@@ -376,13 +367,13 @@ export function queryInventoryItems(
 export function queryInventoryMovements(
   movements: Partial<InventoryMovementCollection>,
   query: InventoryMovementsQuery,
+  range: 'page' | 'all' = 'page',
 ): InventoryMovementsResponse {
   const search = String(query.search || '')
     .trim()
     .toLowerCase();
   const building = query.building || 'all';
   const status = String(query.status || 'all').trim() || 'all';
-  const pageSize = clampInteger(query.pageSize, 20, 1, 100);
 
   const filtered = (movements[query.type] || []).filter((item) => {
     const involves = (candidate: string) => item.building === candidate ||
@@ -418,12 +409,13 @@ export function queryInventoryMovements(
     (left, right) => dateScore(right.occurredAt) - dateScore(left.occurredAt),
   );
   const total = sorted.length;
+  const pageSize = range === 'all' ? Math.max(1, total) : clampInteger(query.pageSize, 20, 1, 100);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const page = clampInteger(query.page, 1, 1, totalPages);
   const start = (page - 1) * pageSize;
 
   return {
-    items: sorted.slice(start, start + pageSize),
+    items: range === 'all' ? sorted : sorted.slice(start, start + pageSize),
     total,
     page,
     pageSize,
@@ -933,95 +925,6 @@ function outboundStatePairIsConsistent(
   );
 }
 
-function buildStocktakeSummaries(
-  records: BitableRecordItem[],
-  managers: Map<WarehouseBuilding, string[]>,
-  now: Date,
-): { latest: InventoryStocktakeSummary; history: InventoryStocktakeSummary[] } {
-  const dated = records
-    .map((record) => {
-      const fields = fieldsOf(record);
-      const date = dateTime(fields, ['日期']);
-      const timestamp = date ? Date.parse(date) : Number.NaN;
-      return {
-        fields,
-        date,
-        timestamp,
-        year: Number.isNaN(timestamp)
-          ? null
-          : new Date(timestamp + 8 * 60 * 60 * 1000).getUTCFullYear(),
-        month:
-          number(fields, ['盘点月份']) ??
-          (Number.isNaN(timestamp)
-            ? null
-            : new Date(timestamp + 8 * 60 * 60 * 1000).getUTCMonth() + 1),
-      };
-    })
-    .filter(
-      (item) =>
-        item.year !== null &&
-        item.month !== null &&
-        item.month >= 1 &&
-        item.month <= 12 &&
-        item.timestamp <= now.getTime(),
-    )
-    .sort((a, b) => b.timestamp - a.timestamp);
-  const latest = dated.reduce<(typeof dated)[number] | null>(
-    (current, item) =>
-      !current || item.timestamp > current.timestamp ? item : current,
-    null,
-  );
-  const summarize = (
-    year: number | null,
-    month: number | null,
-  ): InventoryStocktakeSummary => {
-    const selected = dated.filter(
-      (item) => item.year === year && item.month === month,
-    );
-    const buildings = WAREHOUSE_BUILDINGS.map((buildingName) => {
-      const record = selected.find(
-        (item) => building(item.fields, ['楼栋']) === buildingName,
-      );
-      const total = record ? (number(record.fields, ['盘点总数']) ?? 0) : 0;
-      const completed = record
-        ? (number(record.fields, ['已盘点数量']) ?? 0)
-        : 0;
-      return {
-        building: buildingName,
-        total,
-        completed,
-        completionRate: percentage(completed, total),
-        responsible:
-          (record ? text(record.fields, ['责任人']) : '') ||
-          (managers.get(buildingName) || []).join('、'),
-      };
-    });
-    const total = sum(buildings, (item) => item.total);
-    const completed = sum(buildings, (item) => item.completed);
-
-    return {
-      year,
-      month,
-      total,
-      completed,
-      completionRate: percentage(completed, total),
-      buildings,
-    };
-  };
-  const periods = new Map<string, { year: number; month: number }>();
-  for (const item of dated)
-    periods.set(`${item.year}-${item.month}`, {
-      year: item.year!,
-      month: item.month!,
-    });
-  return {
-    latest: summarize(latest?.year ?? null, latest?.month ?? null),
-    history: [...periods.values()]
-      .sort((a, b) => b.year - a.year || b.month - a.month)
-      .map(({ year, month }) => summarize(year, month)),
-  };
-}
-
 function inventoryComparator(
   sort: InventoryItemsQuery['sort'],
 ): (left: InventoryManagementItem, right: InventoryManagementItem) => number {
@@ -1281,10 +1184,6 @@ function sum<T>(items: T[], selector: (item: T) => number): number {
 
 function count<T>(items: T[], predicate: (item: T) => boolean): number {
   return items.reduce((total, item) => total + (predicate(item) ? 1 : 0), 0);
-}
-
-function percentage(value: number, total: number): number {
-  return total > 0 ? Math.round((value / total) * 1000) / 10 : 0;
 }
 
 function roundMoney(value: number): number {

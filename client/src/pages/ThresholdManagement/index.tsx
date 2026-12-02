@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useDeferredValue,
+  useEffect,
   useMemo,
   useState,
 } from 'react';
@@ -11,6 +12,7 @@ import { toast } from 'sonner';
 import { canAccessPage } from '@/access/access-policy';
 import { useAccess } from '@/access/AccessProvider';
 import { canUsePageAction } from '../business-action-access';
+import { alarmReadScope } from '../alarm-read-access';
 import { decideBusinessPermission } from '@shared/business-permissions';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -33,7 +35,7 @@ import {
   thresholdDeviceIcon,
 } from './ThresholdDeviceRail';
 import { ThresholdMatrix } from './ThresholdMatrix';
-import { weakCurrentAlertType } from './matrix-model';
+import { weakCurrentAlertType, weakCurrentConvergenceRules } from './matrix-model';
 import { buildThresholdComparisonGroups } from './comparison-groups';
 import './styles.css';
 
@@ -50,17 +52,20 @@ const ThresholdDetail = lazy(() =>
 );
 
 export default function ThresholdManagement() {
-  const { role, pagePaths, principalFingerprint } = useAccess();
-  if (!canAccessPage(role, '/threshold-management', pagePaths))
+  const access = useAccess();
+  const { role, pagePaths } = access;
+  if (access.isLoading) return <p role="status">正在核对页面权限…</p>;
+  if (!canAccessPage(role, '/threshold-management', pagePaths) || !canUsePageAction(access, 'thresholds', 'read', true))
     return (
       <p role="alert" className="p-6">
         当前账号无阈值管理权限
       </p>
     );
+  const identity = alarmReadScope(access);
   return (
     <ThresholdPage
-      key={`${role}:${principalFingerprint}`}
-      identity={`${role}:${principalFingerprint}`}
+      key={identity}
+      identity={identity}
       canDelegate={role === 'admin'}
     />
   );
@@ -79,20 +84,36 @@ export function ThresholdPage({
   const canDirectEdit = access.role === 'admin' && canUpdate && !readOnlyPage;
   const canRefresh = canUsePageAction(access, 'thresholds', 'refresh', !readOnlyPage);
   const data = useThresholds(identity);
-  const adjustments = useThresholdAdjustments(identity, data.acceptAdjustment, canUsePageAction(access, 'thresholds', 'read', !readOnlyPage));
+  const canReadHistory = canUsePageAction(access, 'thresholds', 'read', !readOnlyPage);
+  const adjustments = useThresholdAdjustments(identity, data.acceptAdjustment, canReadHistory && Boolean(data.snapshot), canCreate);
   const [adjusting, setAdjusting] = useState<ThresholdRecord | null>(null);
   const [editing, setEditing] = useState<ThresholdRecord | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyScope, setHistoryScope] = useState<string | null>(null);
   const [profession, setProfession] = useState('电气');
   const [building, setBuilding] = useState('');
   const [device, setDevice] = useState('电气关键设备参数表');
   const [kind, setKind] = useState('');
+  const [convergence, setConvergence] = useState('');
   const [search, setSearch] = useState('');
   const query = useDeferredValue(search.trim().toLowerCase());
   const [onlyDifferences, setOnlyDifferences] = useState(false);
   const [comparisonKey, setComparisonKey] = useState('');
   const [detail, setDetail] = useState<string | null>(null);
   const [announcement, setAnnouncement] = useState('');
+  useEffect(() => {
+    if (data.status === 'denied') {
+      setEditing(null);
+      setAdjusting(null);
+      setDetail(null);
+      setHistoryScope(null);
+      setBuilding('');
+      setConvergence('');
+      setKind('');
+      setSearch('');
+      setComparisonKey('');
+      setOnlyDifferences(false);
+    }
+  }, [data.status]);
   const professions = useMemo(
     () => [
       ...new Set(['电气', '暖通', WEAK_CURRENT_PROFESSION, ...data.records.map((r) => r.profession)]),
@@ -128,25 +149,35 @@ export function ThresholdPage({
     comparisonGroups.find((group) => group.key === comparisonKey) ||
     comparisonGroups[0];
   const weakCurrent = profession === WEAK_CURRENT_PROFESSION;
-  const filterOptions = useMemo(
-    () => weakCurrent
-      ? [...new Set(activeComparison?.records.map((r) => weakCurrentAlertType(r.section)))]
-      : THRESHOLD_KINDS,
-    [activeComparison, weakCurrent],
+  const buildingOptions = useMemo(
+    () => [...new Set(activeComparison?.records.map((r) => r.building || '待核对'))],
+    [activeComparison],
   );
-  const base = useMemo(
-    () =>
-      (activeComparison?.records || []).filter(
-        (r) =>
-          !kind ||
-          (kind === 'review' ? needsThresholdReview(r) : weakCurrent ? `alert:${weakCurrentAlertType(r.section)}` === kind : r.kind === kind),
-      ),
-    [activeComparison, kind, weakCurrent],
+  const selectedBuilding = buildingOptions.includes(building) ? building : '';
+  const buildingRecords = useMemo(
+    () => (activeComparison?.records ?? []).filter((r) => !selectedBuilding || (r.building || '待核对') === selectedBuilding),
+    [activeComparison, selectedBuilding],
   );
+  const weakRules = useMemo(
+    () => weakCurrent ? weakCurrentConvergenceRules(buildingRecords, convergence) : null,
+    [buildingRecords, weakCurrent, convergence],
+  );
+  const selectedName = weakRules?.selectedName ?? '';
+  const filterOptions = weakRules?.alertTypes ?? THRESHOLD_KINDS;
+  const selectedKind = weakRules && kind !== 'review' && !weakRules.alertTypes.some((type) => `alert:${type}` === kind) ? '' : kind;
+  useEffect(() => {
+    if (building !== selectedBuilding) setBuilding(selectedBuilding);
+    if (convergence !== selectedName) setConvergence(selectedName);
+    if (kind !== selectedKind) setKind(selectedKind);
+  }, [building, selectedBuilding, convergence, selectedName, kind, selectedKind]);
   const scoped = useMemo(
     () =>
-      base.filter((r) => !building || (r.building || '待核对') === building),
-    [base, building],
+      (weakRules?.matches ?? buildingRecords).filter(
+        (r) =>
+          !selectedKind ||
+          (selectedKind === 'review' ? needsThresholdReview(r) : weakCurrent ? `alert:${weakCurrentAlertType(r.section)}` === selectedKind : r.kind === selectedKind),
+      ),
+    [weakRules, buildingRecords, selectedKind, weakCurrent],
   );
   const pending = useMemo(
     () =>
@@ -180,7 +211,7 @@ export function ThresholdPage({
             !['completed', 'rejected', 'conflict'].includes(a.state),
         )
       ) {
-        setHistoryOpen(true);
+        setHistoryScope(record.id);
         return;
       }
       setAdjusting(record);
@@ -192,6 +223,7 @@ export function ThresholdPage({
   }, []);
   const selectDevice = useCallback((value: string) => {
     setComparisonKey('');
+    setConvergence('');
     setDevice(value);
     setBuilding('');
     setSearch('');
@@ -199,6 +231,9 @@ export function ThresholdPage({
     setOnlyDifferences(false);
   }, []);
   const available = Boolean(data.snapshot);
+  if (data.status === 'denied') return <div role="alert" className="threshold-error">
+    {data.error}<Button disabled={data.refreshing} onClick={() => void data.refresh()}>重新读取</Button>
+  </div>;
   return (
     <div className="threshold-page">
       {(data.syncJobs.length > 0 || data.syncError || data.sourceError) && (
@@ -264,7 +299,7 @@ export function ThresholdPage({
         refreshDisabled={pending.size > 0}
         onRefresh={() => void data.refresh(canRefresh)}
       >
-        <Button className="threshold-add" onClick={() => setHistoryOpen(true)}>
+        {canReadHistory && <Button className="threshold-add" onClick={() => setHistoryScope('all')}>
           调整记录
           {adjustments.records.filter(
             (a) => !['completed', 'rejected', 'conflict'].includes(a.state),
@@ -278,7 +313,7 @@ export function ThresholdPage({
               }
             </span>
           )}
-        </Button>
+        </Button>}
       </ThresholdHeader>
       <main className="threshold-main">
         <div role="status" aria-live="polite" className="sr-only">
@@ -330,6 +365,7 @@ export function ThresholdPage({
                           onClick={() => {
                             setProfession(value);
                             setComparisonKey('');
+                            setConvergence('');
                             setDevice('');
                             setKind('');
                             setBuilding('');
@@ -374,6 +410,8 @@ export function ThresholdPage({
                           title={`${group.label} · ${group.buildings.join('、')} · ${group.records.length}个设定值`}
                           onClick={() => {
                             setComparisonKey(group.key);
+                            setConvergence('');
+                            setKind('');
                             setBuilding('');
                             setOnlyDifferences(false);
                           }}
@@ -384,7 +422,7 @@ export function ThresholdPage({
                       ))}
                     </nav>
                   )}
-                  <div className="threshold-filters">
+                  <div className={`threshold-filters${weakCurrent ? ' is-weak-current' : ''}`}>
                     <label className="threshold-search">
                       <Search size={16} />
                       <Input
@@ -398,27 +436,36 @@ export function ThresholdPage({
                     </label>
                     <NativeSelect
                       aria-label="楼栋筛选"
-                      value={building}
+                      value={selectedBuilding}
                       onChange={(event) => {
                         selectBuilding(event.target.value);
                       }}
                     >
                       <NativeSelectOption value="">全部楼栋</NativeSelectOption>
-                      {[
-                        ...new Set(
-                          (activeComparison?.records || []).map(
-                            (r) => r.building || '待核对',
-                          ),
-                        ),
-                      ].map((value) => (
+                      {buildingOptions.map((value) => (
                         <NativeSelectOption key={value}>
                           {value}
                         </NativeSelectOption>
                       ))}
                     </NativeSelect>
+                    {weakCurrent && (
+                      <NativeSelect
+                        aria-label="收敛名称筛选"
+                        value={selectedName}
+                        onChange={(event) => {
+                          setConvergence(event.target.value);
+                          setKind('');
+                        }}
+                      >
+                        <NativeSelectOption value="">全部收敛名称</NativeSelectOption>
+                        {weakRules?.names.map((name) => (
+                          <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>
+                        ))}
+                      </NativeSelect>
+                    )}
                     <NativeSelect
                       aria-label={weakCurrent ? '告警类型筛选' : '参数类型筛选'}
-                      value={kind}
+                      value={selectedKind}
                       onChange={(event) => {
                         setKind(event.target.value);
                       }}
@@ -472,11 +519,11 @@ export function ThresholdPage({
                       <ThresholdMatrix
                         key={`${activeDevice}:${activeComparison?.key}:${query}:${kind}:${building}:${onlyDifferences}`}
                         records={scoped}
-                        building={building}
+                        building={selectedBuilding}
                         query={query}
                         onlyDifferences={onlyDifferences}
                         pending={pending}
-                        onDetail={canDirectEdit || canCreate ? openEdit : openDetail}
+                        onDetail={weakCurrent ? openDetail : canDirectEdit || canCreate ? openEdit : openDetail}
                       />
                     )
                   ) : (
@@ -507,6 +554,7 @@ export function ThresholdPage({
             record={data.records.find((r) => r.id === detail)}
             onClose={() => setDetail(null)}
             onEdit={canDirectEdit || canCreate ? openEdit : undefined}
+            onHistory={canReadHistory ? (record) => { setDetail(null); setHistoryScope(record.id); } : undefined}
             syncing={pending.has(detail)}
             editLabel={canDirectEdit ? '编辑阈值' : undefined}
           />
@@ -544,11 +592,11 @@ export function ThresholdPage({
           }}
         />
       )}
-      {historyOpen && (
+      {historyScope && canReadHistory && (
         <ThresholdAdjustmentHistory
-          records={adjustments.records}
+          records={historyScope === 'all' ? adjustments.records : adjustments.records.filter((item) => item.before.id === historyScope)}
           error={adjustments.error}
-          onClose={() => setHistoryOpen(false)}
+          onClose={() => setHistoryScope(null)}
           onRetry={(id) => { if (canUpdate) void adjustments.retry(id); }}
           canRetry={(item) => canUpdate && (!access.effectiveAuthorization || decideBusinessPermission(access, { module: 'thresholds', action: 'update', building: item.before.building, specialty: item.before.profession }).allowed)}
         />

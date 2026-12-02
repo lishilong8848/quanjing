@@ -9,7 +9,9 @@ import {
   useState,
 } from 'react';
 import { canUseInventoryAction } from './inventory-action-access';
+import { InventoryRecordExportButton } from './InventoryRecordExportButton';
 import { canEditInventoryRecord, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
+import { canCancelInventoryBorrow } from '@shared/inventory-borrow-cancellation';
 import type { BusinessAction } from '@shared/business-permissions';
 import {
   AlertCircle,
@@ -101,6 +103,7 @@ import {
 } from './InventoryMovementCreateDialog';
 import { InventoryOutboundConfirmationDialog } from './InventoryOutboundConfirmationDialog';
 import { InventoryBorrowReturnDialog } from './InventoryBorrowReturnDialog';
+import { InventoryBorrowCancelDialog } from './InventoryBorrowCancelDialog';
 import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import {
   INVENTORY_OUTBOUND_APPROVAL_REFRESH_MS,
@@ -3225,15 +3228,24 @@ export function InventoryMovementPage({
   };
 
   const canDeleteMovement = useCallback(
-    (item: InventoryMovementItem): boolean =>
-      canDeleteMovements && canActOnRecord('delete', item) &&
-      (item.type === 'inbound' || item.type === 'outbound') &&
-      item.pendingSync !== true &&
-      !item.recordId.startsWith('pending:') &&
-      (movementDeletionBuilding === null ||
-        item.building === movementDeletionBuilding),
-    [canDeleteMovements, movementDeletionBuilding, canActOnRecord],
+    (item: InventoryMovementItem): boolean => {
+      if (item.pendingSync || item.recordId.startsWith('pending:')) return false;
+      if (item.type === 'borrow') {
+        return Boolean(readScope) && !accessLoading && isInventoryEditableRecordId(item.recordId) &&
+          canCancelInventoryBorrow(principal, item);
+      }
+      return canDeleteMovements && canActOnRecord('delete', item) &&
+        (movementDeletionBuilding === null || item.building === movementDeletionBuilding);
+    },
+    [readScope, accessLoading, principal, canDeleteMovements, movementDeletionBuilding, canActOnRecord],
   );
+
+  const refreshAfterBorrowCancel = useCallback(() => {
+    invalidateInventoryMovementReads();
+    if (mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint) {
+      void loadMovementsRef.current?.(true);
+    }
+  }, [principalFingerprint]);
 
   const openMovementDeletion = useCallback(
     (item: InventoryMovementItem) => {
@@ -3241,7 +3253,7 @@ export function InventoryMovementPage({
         if (item.pendingSync || item.recordId.startsWith('pending:')) {
           toast.info('后台尚未确认的记录不能删除');
         } else {
-          toast.error('当前账号无权删除该楼栋的出入库记录');
+          toast.error('当前账号无权删除该记录');
         }
         return;
       }
@@ -3253,7 +3265,7 @@ export function InventoryMovementPage({
   const confirmMovementDeletion = useCallback(() => {
     const item = selectedMovementForDeletion;
     const coordinator = movementDeletionCoordinatorRef.current;
-    if (!item || !coordinator || !canDeleteMovement(item)) return;
+    if (!item || item.type === 'borrow' || !coordinator || !canDeleteMovement(item)) return;
     const started = coordinator.start({
       clientMutationId: createClientMutationId('inventory-movement-delete'),
       movement: item,
@@ -3465,6 +3477,7 @@ export function InventoryMovementPage({
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <InventoryRecordExportButton query={{ type, search: searchQuery.trim(), building, status }} />
               {type === 'inbound' ? (
                 <>
                   <Button
@@ -3912,14 +3925,22 @@ export function InventoryMovementPage({
         onAbandonRetry={abandonOutboundConfirmationRetry}
         onConfirm={submitOutboundConfirmation}
       />
-      <MovementDeletionDialog
+      {selectedMovementForDeletion?.type === 'borrow' ? (
+        type === 'borrow' && principalFingerprint && readScope && canDeleteMovement(selectedMovementForDeletion) && <InventoryBorrowCancelDialog
+          key={JSON.stringify([readScope, selectedMovementForDeletion.recordId])}
+          item={selectedMovementForDeletion}
+          owner={principalFingerprint}
+          onClose={() => setSelectedMovementForDeletion(null)}
+          onCancelled={refreshAfterBorrowCancel}
+        />
+      ) : <MovementDeletionDialog
         item={selectedMovementForDeletion}
         open={Boolean(selectedMovementForDeletion)}
         onOpenChange={(next) => {
           if (!next) setSelectedMovementForDeletion(null);
         }}
         onConfirm={confirmMovementDeletion}
-      />
+      />}
     </section>
   );
 }
@@ -4273,7 +4294,7 @@ function MovementRecords({
   uncertainOutboundMutationIds: ReadonlySet<string>;
 }) {
   const principal = useAccess();
-  const showOperations = type !== 'borrow' || response.items.some(canEditMovement);
+  const showOperations = type !== 'borrow' || response.items.some(item => canEditMovement(item) || canDeleteMovement(item));
   return (
     <>
       <div className="hidden overflow-x-auto md:block">
@@ -4429,7 +4450,7 @@ function MovementRecords({
                             type="button"
                             size="sm"
                             variant="outline"
-                            aria-label={`删除${item.type === 'inbound' ? '入库' : '出库'}记录 ${item.name}`}
+                            aria-label={`删除${item.type === 'borrow' ? '借调' : item.type === 'inbound' ? '入库' : '出库'}记录 ${item.name}`}
                             onClick={(event) => {
                               event.stopPropagation();
                               onDeleteAction(item);
@@ -4561,7 +4582,7 @@ function MovementRecords({
                       type="button"
                       size="sm"
                       variant="outline"
-                      aria-label={`删除${item.type === 'inbound' ? '入库' : '出库'}记录 ${item.name}`}
+                      aria-label={`删除${item.type === 'borrow' ? '借调' : item.type === 'inbound' ? '入库' : '出库'}记录 ${item.name}`}
                       onClick={(event) => {
                         event.stopPropagation();
                         onDeleteAction(item);
@@ -4717,12 +4738,10 @@ function MovementStatus({
   onBorrowDetails?: (recordId: string) => void;
   pendingSyncUncertain?: boolean;
 }) {
-  const noReturn = item.type === 'borrow' && item.requiresReturn === false;
+  const noReturn = item.type === 'borrow' && item.status === '无需归还';
   const overdue = !noReturn && item.overdue;
   const statusLabel =
-    noReturn
-      ? '无需归还'
-      : item.type === 'outbound'
+    item.type === 'outbound'
       ? formatInventoryOutboundStatusLabel(item.status)
       : formatInventoryMovementStatusLabel(item.type, item.status);
   const approvalRejectionReason =

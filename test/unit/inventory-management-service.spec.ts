@@ -18,6 +18,7 @@ import {
   resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
 import { ForbiddenException } from '@nestjs/common';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
 import { InventoryManagementService } from '../../server/modules/inventory-management/inventory-management.service';
 import { describeInventoryLedgerImages } from '../../server/modules/inventory-management/inventory-inbound-photo.service';
 
@@ -49,6 +50,43 @@ describe('InventoryManagementService', () => {
   const originalEnv = Object.fromEntries(
     ENV_KEYS.map((key) => [key, process.env[key]]),
   );
+
+  it('exports every filtered ledger row from one read, in list order, without querying photos', async () => {
+    const rows = Array.from({ length: 143 }, (_, index) => ({
+      record_id: 'recWater' + index,
+      fields: { 楼栋: index < 140 ? 'H楼' : 'D楼', 物品类别号: 'C' + index, 名称: '桶装水',
+        一级分类: '饮用水', 剩余库存: index, 计数单位: '箱' },
+    }));
+    (fetchBitableRecords as jest.Mock).mockResolvedValue(rows);
+    const gateway = { searchRecords: jest.fn() };
+    const service = new InventoryManagementService({} as never, undefined, gateway as never);
+    const result = await service.exportItems({ category: '饮用水', building: 'H楼', search: '桶装水',
+      sort: 'quantityDesc', page: 3, pageSize: 20 }, { role: 'admin', purchaseBuilding: null });
+    expect(result.items).toHaveLength(140);
+    expect(result.items[0]).toMatchObject({ sku: 'C139', quantity: 139, unit: '箱' });
+    expect(result.items.at(-1)?.quantity).toBe(0);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(1);
+    expect(gateway.searchRecords).not.toHaveBeenCalled();
+  });
+
+  it('only exports records where read and export are granted for the same building', async () => {
+    const principal: AccessPrincipal = { role: 'guest', purchaseBuilding: null, effectiveAuthorization: {
+      mode: 'independent', baseline: { nativeRole: null, pages: [], rules: [
+        { id: 'read-a', module: 'inventory', actions: ['read'], effect: 'allow', buildings: ['A楼'], specialties: null },
+        { id: 'export-b', module: 'inventory', actions: ['export'], effect: 'allow', buildings: ['B楼'], specialties: null },
+      ] }, overrides: { rules: [], allowPages: [], denyPages: [] },
+    } };
+    (fetchBitableRecords as jest.Mock).mockResolvedValue([
+      { record_id: 'recBorrow', fields: { 借出楼栋: 'A楼', 去向楼栋: 'B楼', 借调数量: 1, 名称: '测试' } },
+    ]);
+    const service = new InventoryManagementService({} as never);
+    const query = { type: 'borrow', page: 9 } as const;
+    await expect(service.exportMovements(query, principal)).resolves.toMatchObject({ items: [] });
+    principal.effectiveAuthorization!.baseline.rules[1].buildings = ['A楼'];
+    await expect(service.exportMovements(query, principal)).resolves.toMatchObject({ items: [{ recordId: 'recBorrow' }] });
+    principal.effectiveAuthorization!.baseline.rules.pop();
+    await expect(service.exportMovements(query, principal)).rejects.toBeInstanceOf(ForbiddenException);
+  });
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -187,7 +225,7 @@ describe('InventoryManagementService', () => {
     });
   });
 
-  it('reads seven warehouse tables and uses the ledger for item metadata', async () => {
+  it('reads only the active warehouse tables even when the retired stocktake source is configured', async () => {
     const service = new InventoryManagementService({ axiosRef: {} } as never);
     const dashboard = await service.getDashboard(true);
 
@@ -195,12 +233,15 @@ describe('InventoryManagementService', () => {
       expect.anything(),
       expect.objectContaining({ appToken: 'QmxAbhXNJaA9YKsbfZyclzhGnSd' }),
     );
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(6);
     expect(
       (fetchBitableRecords as jest.Mock).mock.calls.map(
         (call) => call[1].tableId,
       ),
-    ).toEqual(expect.arrayContaining(Object.values(TABLES).filter((tableId) => tableId !== TABLES.catalog)));
+    ).toEqual(expect.arrayContaining([TABLES.inventory, TABLES.inbound, TABLES.outbound, TABLES.borrow, TABLES.prices, TABLES.managers]));
+    expect(dashboard.sectionStatus).not.toHaveProperty('stocktake');
+    expect(dashboard).not.toHaveProperty('stocktake');
+    expect(dashboard).not.toHaveProperty('stocktakeHistory');
     expect(dashboard.sectionStatus.catalog).toEqual(dashboard.sectionStatus.inventory);
     expect(fetchBitableRecords).toHaveBeenCalledWith(
       expect.anything(),
@@ -221,7 +262,7 @@ describe('InventoryManagementService', () => {
   it('keeps the dashboard available when one optional source fails', async () => {
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) => {
-        if (options.tableId === TABLES.stocktake) {
+        if (options.tableId === TABLES.prices) {
           return Promise.reject(new Error('token=do-not-log upstream failure'));
         }
         return Promise.resolve([]);
@@ -232,10 +273,10 @@ describe('InventoryManagementService', () => {
     const dashboard = await service.getDashboard();
 
     expect(dashboard.summary.inventoryLines).toBe(0);
-    expect(dashboard.sectionStatus.stocktake).toEqual({
+    expect(dashboard.sectionStatus.prices).toEqual({
       configured: true,
       count: 0,
-      message: '盘点记录表读取失败',
+      message: '库房物资价格读取失败',
     });
     expect(dashboard.sectionStatus.managers).toEqual({
       configured: true,
@@ -250,11 +291,11 @@ describe('InventoryManagementService', () => {
     const second = await service.getDashboard(false);
 
     expect(second).toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(6);
 
     const refreshed = await service.getDashboard(true);
     expect(refreshed).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(12);
   });
 
   it('clears the mapped dashboard when the cache is invalidated', async () => {
@@ -265,7 +306,7 @@ describe('InventoryManagementService', () => {
     const second = await service.getDashboard(false);
 
     expect(second).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(12);
   });
 
   it('reuses a scoped dashboard and isolates other buildings and authorization versions', async () => {
@@ -284,14 +325,14 @@ describe('InventoryManagementService', () => {
       service.getDashboard(false, { ...principal }),
     ]);
     expect(repeated).toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(6);
     expect(first.summary.totalQuantity).toBe(2);
 
     const otherBuilding = await service.getDashboard(false, { ...principal, purchaseBuilding: 'B楼' });
     expect(otherBuilding.summary.totalQuantity).toBe(5);
     const newVersion = await service.getDashboard(false, { ...principal, authorizationVersion: 2 });
     expect(newVersion).not.toBe(first);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(21);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(18);
   });
 
   it('reuses item projections for the same source arrays and remaps when the source changes', async () => {
@@ -372,12 +413,12 @@ describe('InventoryManagementService', () => {
     const freshReadResult = new Promise<[]>((resolve) => {
       releaseFreshRead = resolve;
     });
-    for (let index = 0; index < 7; index += 1) {
+    for (let index = 0; index < 6; index += 1) {
       (fetchBitableRecords as jest.Mock).mockImplementationOnce(
         () => olderReadResult,
       );
     }
-    for (let index = 0; index < 7; index += 1) {
+    for (let index = 0; index < 6; index += 1) {
       (fetchBitableRecords as jest.Mock).mockImplementationOnce(
         () => freshReadResult,
       );
@@ -392,7 +433,7 @@ describe('InventoryManagementService', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(12);
 
     releaseFreshRead([]);
     const freshDashboard = await freshRead;
@@ -402,7 +443,7 @@ describe('InventoryManagementService', () => {
 
     expect(cachedDashboard).toBe(freshDashboard);
     expect(cachedDashboard).not.toBe(olderDashboard);
-    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(12);
   });
 
   it('keeps the last successful dashboard when a forced section refresh is incomplete', async () => {
@@ -411,7 +452,7 @@ describe('InventoryManagementService', () => {
 
     (fetchBitableRecords as jest.Mock).mockImplementation(
       async (_httpService, options: { tableId: string }) => {
-        if (options.tableId === TABLES.stocktake) {
+        if (options.tableId === TABLES.prices) {
           throw new Error('temporary Feishu read failure');
         }
         return [];
@@ -438,7 +479,7 @@ describe('InventoryManagementService', () => {
       const firstWave = new Promise<[]>((resolve) => {
         releaseFirstWave = resolve;
       });
-      for (let index = 0; index < 7; index += 1) {
+      for (let index = 0; index < 6; index += 1) {
         (fetchBitableRecords as jest.Mock).mockImplementationOnce(
           () => firstWave,
         );
@@ -449,14 +490,14 @@ describe('InventoryManagementService', () => {
       await Promise.resolve();
       await Promise.resolve();
       const forcedRead = service.getDashboard(true);
-      expect(fetchBitableRecords).toHaveBeenCalledTimes(7);
+      expect(fetchBitableRecords).toHaveBeenCalledTimes(6);
 
       releaseFirstWave([]);
       const olderDashboard = await olderRead;
       const forcedDashboard = await forcedRead;
 
       expect(forcedDashboard).not.toBe(olderDashboard);
-      expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+      expect(fetchBitableRecords).toHaveBeenCalledTimes(12);
       expect(fetchBitableRecords).toHaveBeenLastCalledWith(
         expect.anything(),
         expect.objectContaining({ forceRefresh: true }),

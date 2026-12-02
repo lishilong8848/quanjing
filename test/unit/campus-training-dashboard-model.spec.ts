@@ -3,14 +3,22 @@ import { join } from 'node:path';
 
 import {
   chartMax,
+  currentTrainingMonth,
   formatTrainingMonth,
   isTrainingMonth,
+  parseTrainingProgressLink,
   safeRate,
   type CampusTrainingDashboardResponse,
   type NewHirePlan,
   type TrainingMetricKey,
 } from '../../client/src/pages/CampusTrainingDashboard/model';
 import * as trainingDashboardModel from '../../client/src/pages/CampusTrainingDashboard/model';
+
+it('opens monthly training detail links only for supported months and building scopes', () => {
+  const month = currentTrainingMonth();
+  expect(parseTrainingProgressLink(`?month=${month}&building=H%E6%A5%BC`)).toEqual({ month, building: 'H楼' });
+  expect(parseTrainingProgressLink('?month=2099-12&building=Z')).toEqual({ month: undefined, building: undefined });
+});
 
 const modelSource = readFileSync(
   join(process.cwd(), 'client/src/pages/CampusTrainingDashboard/model.ts'),

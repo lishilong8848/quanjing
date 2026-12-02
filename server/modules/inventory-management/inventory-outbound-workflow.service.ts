@@ -1963,7 +1963,8 @@ function inventoryOption(identity: Pick<OutboundIdentity, 'inventoryRecord' | 'c
   if (!option || normalizeSku(option.sku) !== normalizeSku(identity.sku)) {
     throw new BadRequestException('请选择有效库存台账');
   }
-  return { ...option, catalogRecordId: identity.catalogRecordId };
+  const unit = readInventoryMovementMaterialValue(identity.inventoryRecord.fields?.计数单位);
+  return { ...option, catalogRecordId: identity.catalogRecordId, unit: unit || option.unit };
 }
 
 function requireSchemaField(fields: InventoryWorkflowFieldSchema[], name: string, type: number | readonly number[]) {
@@ -1982,14 +1983,14 @@ function buildNativeOutboundMaterial(
   fields: BitableRecordItem['fields'],
 ) {
   requireSchemaField(schema, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1);
-  const zone = requireSchemaField(schema, INVENTORY_LEDGER_ZONE_FIELD, [3, 4]);
-  const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3);
   for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
-    const { optionNames } = name === INVENTORY_LEDGER_ZONE_FIELD ? zone : requireSchemaField(schema, name, 3);
-    const value = readInventoryMovementMaterialValue(material[name]);
-    if (value && optionNames && !optionNames.includes(value)) {
-      throw new BadRequestException(`出库字段「${name}」缺少台账选项「${value}」`);
-    }
+    if (name !== INVENTORY_LEDGER_ZONE_FIELD) requireSchemaField(schema, name, 3);
+  }
+  const zone = requireSchemaField(schema, INVENTORY_LEDGER_ZONE_FIELD, [3, 4]);
+  // 飞书新增记录接口会追加不存在的单选/多选值，只传已核对的库存台账值。
+  const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3);
+  if (!material.计数单位) {
+    throw new BadRequestException('库存台账的计数单位为空或不唯一，请核对后办理出库');
   }
   return material;
 }
@@ -2075,6 +2076,10 @@ function buildApprovalSnapshot(
   approvers: InventoryOutboundApprovalApprover[],
   managerRecipients: InventoryOutboundApprovalApprover[],
 ): InventoryOutboundApprovalSnapshot {
+  if (readOutboundBinding(record.fields).native &&
+      (!option.unit || readInventoryMovementMaterialValue(record.fields?.计数单位) !== option.unit)) {
+    throw consistencyConflict('出库申请的「计数单位」与库存台账不一致，请按原编号核对');
+  }
   return {
     recordId: getRecordId(record),
     outboundNumber: request.clientMutationId,
@@ -2208,7 +2213,7 @@ function mapOutboundMovement(
     name: option.name,
     specification: option.specification,
     quantity,
-    unit: option.unit,
+    unit: readInventoryMovementMaterialValue(fields.计数单位) || option.unit,
     building: fieldBuilding(fields, ['楼栋']) || option.building,
     destinationBuilding: '',
     location: fieldText(fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) || option.location,

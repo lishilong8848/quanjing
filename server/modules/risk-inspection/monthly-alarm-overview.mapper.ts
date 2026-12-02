@@ -78,6 +78,7 @@ export function mapMonthlyAlarmOverview(
         confirmation: display(fields['动环确认描述']),
         analysis: display(fields['告警分析']),
         closed: display(fields['是否闭环']),
+        recovery: display(fields['恢复状态（公式）']) || display(fields['恢复状态']),
         event: display(fields['事件描述']),
         problem: display(fields['问题']),
         date: displayDate(fields['日期']),

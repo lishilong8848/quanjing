@@ -1,7 +1,6 @@
 import { ProfessionalScoped } from '../../common/access/unified-access.decorators';
 import {
   Body,
-  Controller,
   ForbiddenException,
   Get,
   HttpCode,
@@ -46,7 +45,7 @@ function identity(req: StocktakeRequest) {
   };
 }
 
-@Controller('api/inventory-management/stocktake')
+// Kept as a source reference for the stocktake move to Lighthouse.
 export class InventoryStocktakeController {
   constructor(
     private readonly service: InventoryStocktakeService,

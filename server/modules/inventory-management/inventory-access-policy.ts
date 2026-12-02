@@ -16,7 +16,6 @@ import type {
   InventoryMovementItem,
   InventoryMovementOptionsQuery,
   InventoryMovementsQuery,
-  InventoryStocktakeBuildingProgress,
   PurchaseInboundCategoryPrepareRequest,
   PurchaseInboundConfirmRequest,
   PurchasePendingInboundItem,
@@ -42,8 +41,7 @@ export function scopeInventoryDashboard(
   if (!scope) return dashboard;
   if (scope.length > 1) {
     if (dashboard.buildings.some(item => !scope.includes(item.building))) denyAccess();
-    return { ...dashboard, stocktake: buildScopedStocktake(dashboard.stocktake, dashboard.stocktake.buildings.filter(item => scope.includes(item.building))),
-      stocktakeHistory: dashboard.stocktakeHistory?.map(item => buildScopedStocktake(item, item.buildings.filter(row => scope.includes(row.building)))) };
+    return dashboard;
   }
   const building = scope[0];
 
@@ -56,13 +54,6 @@ export function scopeInventoryDashboard(
     outbound: scopeMovements(dashboard.movements.outbound, building),
     borrow: scopeMovements(dashboard.movements.borrow, building),
   };
-  const stocktakeBuildings = dashboard.stocktake.buildings.filter(
-    (item) => item.building === building,
-  );
-  const stocktake = buildScopedStocktake(
-    dashboard.stocktake,
-    stocktakeBuildings,
-  );
 
   return {
     ...dashboard,
@@ -83,13 +74,6 @@ export function scopeInventoryDashboard(
     categories: [],
     alerts,
     movements,
-    stocktake,
-    stocktakeHistory: dashboard.stocktakeHistory?.map((summary) =>
-      buildScopedStocktake(
-        summary,
-        summary.buildings.filter((item) => item.building === building),
-      ),
-    ),
     sectionStatus: Object.fromEntries(
       Object.entries(dashboard.sectionStatus).map(([key, status]) => [
         key,
@@ -290,21 +274,6 @@ function scopeMovements<TMovement extends InventoryMovementItem>(
         item.destinationBuilding === building ||
         item.destinationBuilding === '未配置'),
   );
-}
-
-function buildScopedStocktake(
-  stocktake: InventoryManagementDashboard['stocktake'],
-  buildings: InventoryStocktakeBuildingProgress[],
-): InventoryManagementDashboard['stocktake'] {
-  const total = buildings.reduce((sum, item) => sum + item.total, 0);
-  const completed = buildings.reduce((sum, item) => sum + item.completed, 0);
-  return {
-    ...stocktake,
-    total,
-    completed,
-    completionRate: total ? Math.round((completed / total) * 1000) / 10 : 0,
-    buildings,
-  };
 }
 
 function denyAccess(): never {

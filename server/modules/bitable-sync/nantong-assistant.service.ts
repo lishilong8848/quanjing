@@ -15,7 +15,7 @@ import type {
   NantongAssistantMessage,
 } from '../../../shared/nantong-assistant.interface';
 import type { AccessRole } from '../../../shared/access-control.interface';
-import { readReviewConfig } from './today-operations-alarm-tag-ai';
+import { readChatModelConfig } from '../../common/config/chat-model.config';
 
 const MAX_MESSAGES = 12;
 const MAX_MESSAGE_LENGTH = 2000;
@@ -95,7 +95,7 @@ export class NantongAssistantService {
   ): Promise<NantongAssistantChatResponse> {
     const messages = normalizeMessages(body?.messages);
     const context = normalizeContext(body?.context);
-    const config = readReviewConfig();
+    const config = readChatModelConfig('assistant');
     if (!config) throw new ServiceUnavailableException('AI 尚未启用');
     const now = Date.now();
     if (this.requests.size > 1000) {
@@ -129,6 +129,7 @@ export class NantongAssistantService {
         {
           headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
           timeout: 90_000,
+          maxRedirects: 0,
         },
       );
       const answer = response.data?.choices?.[0]?.message?.content;

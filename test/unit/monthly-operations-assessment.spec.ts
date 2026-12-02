@@ -8,11 +8,22 @@ import {
   assessmentProgress,
   groupEventTimingAnomalies,
 } from '../../client/src/pages/MonthlyOperations/assessment-model';
+import { readFileSync } from 'node:fs';
 const input = (id: string, fields: Record<string, unknown>) => ({
   record_id: id,
   fields,
 });
 describe('智航考核口径', () => {
+  it('全楼汇总按唯一计划计，楼栋范围各自保留联合计划', () => {
+    const { records } = mapAssessment('drill', [
+      input('joint', { 计划ID: 'joint', 实施区域: 'A楼、B楼', 计划演练时间: '2026-09-20', 演练状态: '未开始' }),
+    ]);
+    expect(assessmentFilter(records, 'all', '', 'all')).toHaveLength(1);
+    expect(assessmentFilter(records, 'all', '', 'A楼')).toHaveLength(1);
+    expect(assessmentFilter(records, 'all', '', 'B楼')).toHaveLength(1);
+    const panel = readFileSync('client/src/pages/MonthlyOperations/AssessmentPanel.tsx', 'utf8');
+    expect(panel).toContain("kind === 'drill' && view.building === 'all' ? '全部楼栋 · 每个计划计一次'");
+  });
   it('上海时间、公式日期和无效日期；不把同步创建日期当业务日期', () => {
     expect(assessmentDate({ type: 5, value: [1790643600000] })).toBe(
       '2026-09-29T01:00:00.000Z',
@@ -63,9 +74,20 @@ describe('智航考核口径', () => {
       planned: 10,
       checked: 10,
       approved: 8,
+      uninspected: 0,
+      awaitingReview: 2,
       valid: 1,
     });
     expect(records[2].planned).toBeNull();
+  });
+  it('待审核只计已排查未审核，明细排除未排查楼栋与失真的汇总行', () => {
+    const { records } = mapAssessment('risk', [
+      input('checked', { 楼栋: 'A楼', 应完成条目: 10, 排查完成数量: 7, 审核完成数量: 5 }),
+      input('untouched', { 楼栋: 'B楼', 应完成条目: 10, 排查完成数量: 0, 审核完成数量: 0 }),
+      input('invalid', { 楼栋: 'C楼', 应完成条目: 10, 排查完成数量: 20, 审核完成数量: 0 }),
+    ]);
+    expect(assessmentProgress(records)).toMatchObject({ uninspected: 13, awaitingReview: 2, valid: 2 });
+    expect(assessmentFilter(records, 'risk-awaiting-review').map(row => row.id)).toEqual(['checked']);
   });
   it('演练按计划ID去重取新记录；已执行不等于已评估完成', () => {
     const common = {

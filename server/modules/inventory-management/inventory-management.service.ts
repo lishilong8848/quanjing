@@ -1,4 +1,4 @@
-import { businessPermissionScopeKey, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { businessPermissionScopeKey, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { accessBuildings } from '../../../shared/building-access';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { HttpService } from '@nestjs/axios';
@@ -57,6 +57,16 @@ const PHOTO_METADATA_FIRST_READ_WAIT_MS = 800;
 const BITABLE_READ_CONFLICT = '数据在读取期间已变更，请重新读取';
 const DISPLAY_READ_RETRY_DELAYS_MS = [250, 800];
 
+function inventoryExportPrincipal(principal: AccessPrincipal): AccessPrincipal {
+  const read = { module: 'inventory', action: 'read' } as const;
+  const download = { module: 'inventory', action: 'export' } as const;
+  if (principal.requiresPasswordChange || !hasBusinessPermissionSomewhere(principal, read) ||
+      !hasBusinessPermissionSomewhere(principal, download)) {
+    throw new ForbiddenException('当前账号没有库存读取和导出权限');
+  }
+  return { ...principal, permissionContext: read, permissionRequirements: [download] };
+}
+
 type WarehouseTableKey = Exclude<InventorySourceKey, 'catalog'>;
 const TABLES: Record<WarehouseTableKey, { name: string; env: string }> = {
   inventory: {
@@ -78,10 +88,6 @@ const TABLES: Record<WarehouseTableKey, { name: string; env: string }> = {
   prices: {
     name: '库房物资价格',
     env: 'FEISHU_WAREHOUSE_PRICE_TABLE_ID',
-  },
-  stocktake: {
-    name: '盘点记录表',
-    env: 'FEISHU_WAREHOUSE_STOCKTAKE_SUMMARY_TABLE_ID',
   },
   managers: {
     name: '配置楼栋负责人',
@@ -243,7 +249,6 @@ export class InventoryManagementService
       outbound: sections.outbound.records,
       borrow: sections.borrow.records,
       prices: sections.prices.records,
-      stocktakeSummaries: sections.stocktake.records,
       managers: sections.managers.records,
       sectionStatus,
     }).dashboard;
@@ -275,10 +280,20 @@ export class InventoryManagementService
     return records;
   }
 
-  async getItems(
+  getItems(query: InventoryItemsQuery, forceRefresh = false, principal?: AccessPrincipal) {
+    return this.readItems(query, forceRefresh, principal, 'page');
+  }
+
+  async exportItems(query: InventoryItemsQuery, principal: AccessPrincipal) {
+    const { items } = await this.readItems(query, false, inventoryExportPrincipal(principal), 'all');
+    return { items, updatedAt: new Date().toISOString() };
+  }
+
+  private async readItems(
     query: InventoryItemsQuery,
-    forceRefresh = false,
-    principal?: AccessPrincipal,
+    forceRefresh: boolean,
+    principal: AccessPrincipal | undefined,
+    range: 'page' | 'all',
   ): Promise<InventoryItemsResponse> {
     const { appToken } = await this.resolveSource().catch(mapLedgerSourceError);
     const inventoryTable = TABLES.inventory;
@@ -287,7 +302,7 @@ export class InventoryManagementService
       throw new Error('库存台账未配置');
     }
     const photoGeneration = getBitableRecordCacheGeneration(appToken, inventoryTableId);
-    const photosRead = this.readInventoryPhotoMetadata(appToken, inventoryTableId, forceRefresh);
+    const photosRead = range === 'page' ? this.readInventoryPhotoMetadata(appToken, inventoryTableId, forceRefresh) : undefined;
     const [records] = await this.readDisplaySources([
       {
         appToken,
@@ -297,7 +312,7 @@ export class InventoryManagementService
         forceRefresh,
       },
     ]).catch(mapLedgerSourceError);
-    const page = queryInventoryItems(projectInventoryItems(records, undefined, principal), query);
+    const page = queryInventoryItems(projectInventoryItems(records, undefined, principal), query, range);
     const photos = await photosRead;
     if (!photos || photoGeneration !== getBitableRecordCacheGeneration(appToken, inventoryTableId)) return page;
     return {
@@ -393,10 +408,20 @@ export class InventoryManagementService
       : this.photoService.download(fileToken, context);
   }
 
-  async getMovements(
+  getMovements(query: InventoryMovementsQuery, forceRefresh: InventoryMovementRefresh = false, principal?: AccessPrincipal) {
+    return this.readMovements(query, forceRefresh, principal, 'page');
+  }
+
+  async exportMovements(query: InventoryMovementsQuery, principal: AccessPrincipal) {
+    const { items } = await this.readMovements(query, false, inventoryExportPrincipal(principal), 'all');
+    return { items, updatedAt: new Date().toISOString() };
+  }
+
+  private async readMovements(
     query: InventoryMovementsQuery,
-    forceRefresh: InventoryMovementRefresh = false,
-    principal?: AccessPrincipal,
+    forceRefresh: InventoryMovementRefresh,
+    principal: AccessPrincipal | undefined,
+    range: 'page' | 'all',
   ): Promise<InventoryMovementsResponse> {
     const { appToken } = await this.resolveSource();
     const selectedTable = TABLES[query.type];
@@ -423,7 +448,7 @@ export class InventoryManagementService
     ], true);
 
     const rows = projectInventoryMovementRows(movementRecords, query.type, inventory, [], principal);
-    return queryInventoryMovements({ [query.type]: rows }, query);
+    return queryInventoryMovements({ [query.type]: rows }, query, range);
   }
 
   private async readDisplaySources(

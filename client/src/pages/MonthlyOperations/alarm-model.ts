@@ -21,13 +21,14 @@ export function repeatAlarms(records: MonthlyAlarm[]) {
       const sorted = rows
         .slice()
         .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+      const pendingRows = sorted.filter((r) => r.process === '未处理' || !r.confirmedAt);
       return {
         key,
         rows: sorted,
         latest: sorted[0],
         count: rows.length,
-        pending: rows.filter((r) => r.process === '未处理' || !r.confirmedAt)
-          .length,
+        pendingRows,
+        pending: pendingRows.length,
       };
     })
     .sort(
@@ -38,6 +39,11 @@ export function repeatAlarms(records: MonthlyAlarm[]) {
 }
 export function alarmDate(value: string | null) {
   return value ? alarmDateFormatter.format(new Date(value)) : '—';
+}
+export function alarmTrendRows(records: MonthlyAlarm[], period: string, series?: string) {
+  return records.filter((record) =>
+    record.date.startsWith(period) && (series !== 'unexpected' || record.expected === '预期外'),
+  );
 }
 export function alarmDetails(r: MonthlyAlarm) {
   return [

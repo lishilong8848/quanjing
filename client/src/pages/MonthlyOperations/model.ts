@@ -1,16 +1,26 @@
-import { resolvePeriod, type PeriodSelection } from './period';
+import { DEMO_MONTHS, resolvePeriod, type PeriodSelection } from './period';
+import { MONTHLY_OPERATION_BUILDINGS } from '@shared/monthly-patrol-progress';
 export { DEMO_MONTHS, DEMO_AS_OF } from './period';
-export const BUILDINGS = [
-  'A楼',
-  'B楼',
-  'C楼',
-  'D楼',
-  'E楼',
-  'H楼',
-  '110站',
-] as const;
+export const BUILDINGS = MONTHLY_OPERATION_BUILDINGS;
 export type Building = (typeof BUILDINGS)[number];
 export type BuildingFilter = Building | 'all';
+
+export function parseMonthlyOperationsLink(search: string) {
+  const query = new URLSearchParams(search);
+  const month = query.get('month');
+  const topic = query.get('topic');
+  const validTopic: Extract<Topic, 'assurance' | 'assessment'> | null =
+    topic === 'assurance' || topic === 'assessment' ? topic : null;
+  const kind = query.get('kind');
+  const building = BUILDINGS.find(name => name === query.get('building'));
+  return {
+    month: month && DEMO_MONTHS.includes(month) ? month : null,
+    topic: validTopic,
+    building,
+    maintenanceKind: topic === 'assurance' && kind === 'unplanned' ? 'unplanned' as const : 'planned' as const,
+    assessmentKind: topic === 'assessment' && kind === 'drill' ? 'drill' as const : 'risk' as const,
+  };
+}
 export type WorkKind =
   | 'event'
   | 'change'

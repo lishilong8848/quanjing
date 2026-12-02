@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import type { MonthlyAlarmOverviewRecord } from '@shared/monthly-alarm-overview.interface';
 import { AlarmImageDialog, AlarmImageThumbnail } from './AlarmImagePreview';
+import { alarmClosureLabel } from './model';
 
 const SECTIONS = [
   { key: '未恢复异常告警', number: '04', tone: 'amber' },
@@ -54,6 +55,7 @@ export function PriorityIssues({
                     <div className="mao-issue-content">
                       <span>问题</span>
                       <h3>{row.problem || '问题未填写'}</h3>
+                      <p><strong>问题闭环</strong>{alarmClosureLabel(row.closed)}</p>
                       {row.event && (
                         <p>
                           <strong>事件描述</strong>

@@ -100,6 +100,7 @@ const databaseFallbackProviders =
   exports: [
     BitableSyncService,
     MonthlyOperationsAssessmentService,
+    MonthlyOperationsMaintenanceService,
     CertificateDashboardService,
     CertificateDashboardNotificationService,
     TrainingDashboardService,

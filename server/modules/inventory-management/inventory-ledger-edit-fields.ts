@@ -17,7 +17,7 @@ export function inventoryLedgerEditFields(
     { key: '品牌', label: '品牌' },
     { key: '一级分类', label: '一级分类', required: true },
     { key: '二级分类', label: '二级分类', required: true },
-    { key: location, label: '存放位置', required: true },
+    { key: location, label: '存放位置', required: true, directory: 'storage-location' as const },
     { key: INVENTORY_LEDGER_ZONE_FIELD, label: '库内外' },
     { key: '最小库存量', label: '最小库存量' },
   ];
@@ -35,7 +35,7 @@ export function inventoryLedgerEditFields(
     } else if (schema.type === 3 || key === INVENTORY_LEDGER_ZONE_FIELD && (schema.type === 1 || schema.type === 4)) {
       let options = schema.type === 3 ? schema.optionNames || [] : ZONES;
       if (key === INVENTORY_LEDGER_ZONE_FIELD) options = options.filter((option) => ZONES.includes(option));
-      if (options.length) {
+      if (options.length || 'directory' in definition) {
         fields.push({
           ...definition,
           input: 'select',

@@ -5,7 +5,6 @@ import type {
   InventoryMovementsResponse,
   PurchasePendingInboundResponse,
 } from '@shared/inventory-management.interface';
-import type { StocktakeOverview } from '@shared/inventory-stocktake.interface';
 
 const RETAIN_MS = 5 * 60_000;
 const FRESH_MS = 15_000;
@@ -99,7 +98,6 @@ export const inventoryDashboardReads = createInventoryReadCache<InventoryManagem
 export const inventoryItemReads = createInventoryReadCache<InventoryItemsResponse>();
 export const inventoryMovementReads = createInventoryReadCache<InventoryMovementsResponse>();
 export const pendingPurchaseReads = createInventoryReadCache<PurchasePendingInboundResponse>(value => !value.refreshPending);
-export const inventoryProgressReads = createInventoryReadCache<StocktakeOverview>();
 
 export function invalidateInventoryMovementReads() {
   inventoryDashboardReads.invalidate();

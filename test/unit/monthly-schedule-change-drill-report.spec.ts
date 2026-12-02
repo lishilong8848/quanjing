@@ -144,7 +144,7 @@ describe('monthly schedule change drill report', () => {
     expect(handler).not.toContain('getYearlyChangeInfo');
 
     const hostStart = page.indexOf('<ChangeDrillReportDialog');
-    const hostEnd = page.indexOf('<ThresholdAdjustmentDialog', hostStart);
+    const hostEnd = page.indexOf('<ChangeSummaryReportDialog', hostStart);
     const host = page.slice(hostStart, hostEnd);
     expect(host).toContain('!changeDrillReportRetryBinding');
     expect(host).toContain('onDraftChange');

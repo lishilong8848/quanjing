@@ -29,7 +29,9 @@ describe('inventory secondary pages UI', () => {
     expect(page).toContain('<InventoryMovementPage');
     expect(page).toContain("activeSection === 'overview'");
     expect(page).toContain("activeSection === 'ledger'");
-    expect(page).toContain("activeSection === 'stocktake'");
+    expect(page).toContain("activeSection === 'alerts'");
+    expect(page).not.toContain('<InventoryStocktakePage');
+    expect(page).not.toContain('getStocktakeOverview');
 
     for (const label of [
       '总览',
@@ -37,7 +39,7 @@ describe('inventory secondary pages UI', () => {
       '入库管理',
       '出库管理',
       '借调管理',
-      '盘点与预警',
+      '库存预警',
     ]) {
       expect(navigation).toContain(label);
     }

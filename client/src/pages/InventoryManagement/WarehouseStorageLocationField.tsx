@@ -30,6 +30,7 @@ export interface WarehouseStorageLocationFieldProps {
   building: WarehouseBuilding;
   value: string;
   recordId?: string;
+  allowCreate?: boolean;
   disabled?: boolean;
   error?: string;
   onChange(item: WarehouseStorageLocation | null): void;
@@ -147,6 +148,7 @@ export function WarehouseStorageLocationField({
   building,
   value,
   recordId,
+  allowCreate = true,
   disabled = false,
   error,
   onChange,
@@ -391,7 +393,7 @@ export function WarehouseStorageLocationField({
         <Label className="text-xs font-semibold text-slate-600">
           存放位置<span className="ml-1 text-rose-500">*</span>
         </Label>
-        <Button
+        {allowCreate && <Button
           type="button"
           variant="outline"
           size="sm"
@@ -403,7 +405,7 @@ export function WarehouseStorageLocationField({
         >
           <MapPinPlus className="h-3.5 w-3.5" />
           新增位置
-        </Button>
+        </Button>}
       </div>
 
       <Popover open={open} onOpenChange={changeOpen}>
@@ -471,7 +473,7 @@ export function WarehouseStorageLocationField({
             ))}
             {!loading && !searchError && options.length === 0 && (
               <p className="px-3 py-5 text-center text-xs text-slate-400">
-                当前楼栋没有匹配位置，可点击“新增位置”补录
+                {allowCreate && canCreate ? '当前楼栋没有匹配位置，可点击“新增位置”补录' : '当前楼栋没有匹配位置'}
               </p>
             )}
           </div>

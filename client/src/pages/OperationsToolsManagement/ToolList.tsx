@@ -3,7 +3,6 @@ import { ChevronLeft, ChevronRight, Wrench } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import type { OperationsTool } from '@shared/operations-tools.interface';
-import { daysRemaining, dueLabel } from './model';
 
 function ToolIdentity({
   tool,
@@ -78,47 +77,12 @@ function ToolQuantity({ tool }: { tool: OperationsTool }) {
   );
 }
 
-function ToolDue({
-  date,
-  today,
-  empty,
-}: {
-  date: string | null;
-  today: string;
-  empty: string;
-}) {
-  const days = daysRemaining(date, today);
-  if (days === null)
-    return <span className="text-xs text-slate-500">{empty}</span>;
-  const tone =
-    days < 0
-      ? 'text-rose-700'
-      : days < 30
-        ? 'text-amber-700'
-        : 'text-slate-500';
-  return (
-    <>
-      <time
-        dateTime={date ?? undefined}
-        className="block whitespace-nowrap font-medium tabular-nums"
-      >
-        {date}
-      </time>
-      <span className={`mt-0.5 block text-xs ${tone}`}>
-        {dueLabel(date, today)}
-      </span>
-    </>
-  );
-}
-
 export const ToolList = memo(function ToolList({
   tools,
-  today,
   onSelect,
   pageSize = 20,
 }: {
   tools: OperationsTool[];
-  today: string;
   onSelect: (id: string) => void;
   pageSize?: number;
 }) {
@@ -133,27 +97,21 @@ export const ToolList = memo(function ToolList({
     <>
       <div className="hidden overflow-x-auto md:block">
         <table
-          className="w-full min-w-[44rem] table-fixed border-collapse text-left text-sm"
+          className="w-full min-w-[36rem] table-fixed border-collapse text-left text-sm"
           aria-label="工具台账明细"
         >
           <thead className="border-y border-[var(--tools-border)] bg-slate-50/80 text-xs whitespace-nowrap text-slate-600">
             <tr>
-              <th scope="col" className="w-[25%] px-4 py-3">
+              <th scope="col" className="w-[32%] px-4 py-3">
                 工具 / 型号
               </th>
-              <th scope="col" className="w-[17%] px-3 py-3">
+              <th scope="col" className="w-[25%] px-3 py-3">
                 楼栋 / 放置区域
               </th>
               <th scope="col" className="w-[10%] px-3 py-3 text-right">
                 在册数量
               </th>
-              <th scope="col" className="px-3 py-3">
-                维护到期
-              </th>
-              <th scope="col" className="px-3 py-3">
-                送检到期
-              </th>
-              <th scope="col" className="w-[13%] px-3 py-3">
+              <th scope="col" className="w-[18%] px-3 py-3">
                 检查结论
               </th>
               <th scope="col" className="w-16 px-2 py-3 text-center">
@@ -181,20 +139,6 @@ export const ToolList = memo(function ToolList({
                 </td>
                 <td className="px-3 py-2.5 text-right break-words">
                   <ToolQuantity tool={tool} />
-                </td>
-                <td className="px-3 py-2.5">
-                  <ToolDue
-                    date={tool.maintenanceDue}
-                    today={today}
-                    empty="待完善"
-                  />
-                </td>
-                <td className="px-3 py-2.5">
-                  <ToolDue
-                    date={tool.inspectionDue}
-                    today={today}
-                    empty="要求待核实"
-                  />
                 </td>
                 <td className="px-3 py-2.5">
                   <ToolStatus tool={tool} />
@@ -238,26 +182,6 @@ export const ToolList = memo(function ToolList({
                 <dt className="mb-0.5 text-slate-500">在册数量</dt>
                 <dd className="break-words">
                   <ToolQuantity tool={tool} />
-                </dd>
-              </div>
-              <div>
-                <dt className="mb-0.5 text-slate-500">维护到期</dt>
-                <dd>
-                  <ToolDue
-                    date={tool.maintenanceDue}
-                    today={today}
-                    empty="待完善"
-                  />
-                </dd>
-              </div>
-              <div>
-                <dt className="mb-0.5 text-slate-500">送检到期</dt>
-                <dd>
-                  <ToolDue
-                    date={tool.inspectionDue}
-                    today={today}
-                    empty="要求待核实"
-                  />
                 </dd>
               </div>
             </dl>

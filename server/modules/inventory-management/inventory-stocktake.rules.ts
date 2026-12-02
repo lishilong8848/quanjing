@@ -98,11 +98,13 @@ export function validateStocktakeDraft(
     throw new BadRequestException('请填写差异说明');
 }
 
+export type StocktakeMovement = InventoryMovementItem & { ledgerRecordId?: string | null };
+
 export function selectStocktakeItems(input: {
   month: string;
   building: WarehouseBuilding;
   items: InventoryManagementItem[];
-  movements: InventoryMovementItem[];
+  movements: StocktakeMovement[];
   history: StocktakeHistory[];
   seed: string;
 }) {
@@ -138,6 +140,14 @@ export function selectStocktakeItems(input: {
     }
   >();
   const previous = offsetStocktakeMonth(input.month, -1);
+  const byId = new Map(items.map(item => [item.recordId, item]));
+  const bySku = new Map<string, InventoryManagementItem[]>();
+  for (const item of items) {
+    const sku = item.sku.trim().toUpperCase();
+    const matching = bySku.get(sku);
+    if (matching) matching.push(item);
+    else bySku.set(sku, [item]);
+  }
   for (const m of input.movements) {
     if (
       m.building !== input.building ||
@@ -155,14 +165,19 @@ export function selectStocktakeItems(input: {
         `出入库记录 ${m.recordId} 缺少有效发生时间`,
       );
     if (stocktakeMonth(new Date(m.occurredAt)) !== previous) continue;
-    const candidates = items.filter(
-      (i) => i.sku === m.sku && (!m.location || i.location === m.location),
-    );
-    if (candidates.length !== 1)
+    const sku = m.sku.trim().toUpperCase();
+    let item: InventoryManagementItem | undefined;
+    if (m.ledgerRecordId !== undefined) {
+      const exact = m.ledgerRecordId ? byId.get(m.ledgerRecordId) : undefined;
+      if (exact?.sku.trim().toUpperCase() === sku) item = exact;
+    } else {
+      const candidates = bySku.get(sku) || [];
+      if (candidates.length === 1) item = candidates[0];
+    }
+    if (!item)
       throw new BadRequestException(
-        `出入库记录 ${m.recordId} 无法唯一匹配库存条目`,
+        `出入库记录 ${m.recordId} 无法唯一匹配库存条目（${m.building} · ${m.sku || '类别号缺失'} · ${m.name || '未命名物品'}）`,
       );
-    const item = candidates[0];
     const entry = selected.get(item.recordId) || {
       item,
       reasons: ['movement'] as StocktakeReason[],

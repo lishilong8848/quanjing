@@ -11,6 +11,7 @@ export interface MonthlyAlarmOverviewRecord {
   confirmation: string;
   analysis: string;
   closed: string;
+  recovery?: string;
   event: string;
   problem: string;
   date: string;

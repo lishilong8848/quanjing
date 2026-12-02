@@ -5,6 +5,9 @@ import { constructionFetch } from './construction-fetch';
 import { applyCurrentCsrfToken, getCurrentCsrfToken } from './csrf-token';
 import { retryPurchaseReceiptAcceptance } from './purchase-receipt-retry';
 import type { InventoryBorrowReturnDetail, InventoryBorrowReturnRequest } from '@shared/inventory-borrow-return';
+import type { InventoryBorrowCancelPreview, InventoryBorrowCancelReceipt, InventoryBorrowCancelRequest } from '@shared/inventory-borrow-cancellation';
+import { isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
+import { WAREHOUSE_BUILDINGS } from '@shared/inventory-management.interface';
 import type { DutyLocalSyncTaskResponse } from '@shared/duty-local-sync.interface';
 import type {
   NantongAssistantChatRequest,
@@ -1351,6 +1354,41 @@ export async function inventoryBorrowReturn(recordId: string, submission?: Inven
     throw new Error(submission ? '归还操作回执未确认，请核对原提交' : '借调详情不完整，请重新读取');
   }
   return detail;
+}
+
+export function inventoryBorrowCancel(recordId: string): Promise<InventoryBorrowCancelPreview>;
+export function inventoryBorrowCancel(recordId: string, submission: InventoryBorrowCancelRequest): Promise<InventoryBorrowCancelReceipt>;
+export async function inventoryBorrowCancel(recordId: string, submission?: InventoryBorrowCancelRequest) {
+  if (!isInventoryEditableRecordId(recordId)) throw new Error('借调记录编号无效，请从借调清单重新打开');
+  const response = await axiosForBackend({
+    url: `/api/inventory-management/borrows/${encodeURIComponent(recordId)}/cancel`,
+    method: submission ? 'POST' : 'GET',
+    ...(submission ? { data: submission } : {}),
+    timeout: submission ? 60_000 : 15_000,
+  });
+  assertSuccessfulBackendResponse(response);
+  if (submission) {
+    const receipt = response.data as InventoryBorrowCancelReceipt | undefined;
+    if (receipt?.recordId !== recordId || receipt.status !== 'cancelled' || typeof receipt.stockReversed !== 'boolean') {
+      throw new Error('撤销回执未确认，请核对结果');
+    }
+    return receipt;
+  }
+  const preview = response.data as InventoryBorrowCancelPreview | undefined;
+  if (preview?.recordId !== recordId || !['ready', 'cancelled'].includes(preview.status)) {
+    throw new Error('借调撤销信息不完整，请重新核对');
+  }
+  if (preview.status === 'cancelled') return preview;
+  const knownBuildings = WAREHOUSE_BUILDINGS.some(building => building === preview.building) &&
+    WAREHOUSE_BUILDINGS.some(building => building === preview.destinationBuilding);
+  const validRecovery = preview.resumeRequired === undefined && preview.clientMutationId === undefined ||
+    preview.resumeRequired === true && typeof preview.clientMutationId === 'string' && /^[A-Za-z0-9_-]{8,128}$/.test(preview.clientMutationId);
+  if (!knownBuildings || !validRecovery || preview.building === preview.destinationBuilding ||
+      typeof preview.revision !== 'string' || !preview.revision.trim() || !Number.isFinite(preview.quantity) ||
+      preview.quantity <= 0 || typeof preview.stockWillReverse !== 'boolean') {
+    throw new Error('借调撤销信息不完整，请重新核对');
+  }
+  return preview;
 }
 
 export async function createInventoryMovement(

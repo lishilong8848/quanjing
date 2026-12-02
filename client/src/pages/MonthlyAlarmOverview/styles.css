@@ -77,14 +77,16 @@
   flex-wrap: wrap;
   gap: 10px;
 }
-.mao-actions label {
+.mao-actions label,
+.mao-closure-filter {
   display: flex;
   align-items: center;
   gap: 8px;
   color: var(--mao-muted);
   font-size: 14px;
 }
-.mao-actions select {
+.mao-actions select,
+.mao-closure-filter select {
   min-width: 116px;
   height: 36px;
   padding: 6px 10px;
@@ -1062,6 +1064,9 @@
 .mao-section-heading strong {
   color: var(--mao-muted);
   font-size: 13px;
+}
+.mao-closure-filter {
+  margin-left: auto;
 }
 .mao-detail-list-wrap {
   overflow: hidden;

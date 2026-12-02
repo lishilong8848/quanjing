@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Loader2, Pencil } from 'lucide-react';
 import { toast } from 'sonner';
 import { getInventoryRecordEditForm, updateInventoryRecord, uploadInventoryLedgerEditPhotos } from '@/api';
@@ -9,6 +9,8 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea';
 import { InventoryPhotoPicker, type SelectedInventoryPhoto } from './InventoryInboundPhotos';
 import { InventoryLedgerStockEdit } from './InventoryLedgerStockEdit';
+import { WarehouseStorageLocationField } from './WarehouseStorageLocationField';
+import { WAREHOUSE_BUILDINGS, type WarehouseStorageLocation } from '@shared/inventory-management.interface';
 import { isInventoryInboundPhotoIds } from './inventory-inbound-photos';
 import { invalidateInventoryMovementReads } from './inventory-read-cache';
 import type {
@@ -129,6 +131,7 @@ export function InventoryRecordEditDialog({
   const adjustmentAttempt = useRef<AdjustmentAttempt | null>(null);
   const [form, setForm] = useState<InventoryRecordEditForm | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
+  const [selectedLocation, setSelectedLocation] = useState<WarehouseStorageLocation | null>(null);
   const [imagesToAdd, setImagesToAdd] = useState<SelectedInventoryPhoto[]>([]);
   const [imagesToRemove, setImagesToRemove] = useState<string[]>([]);
   const [stockQuantity, setStockQuantity] = useState('');
@@ -136,9 +139,13 @@ export function InventoryRecordEditDialog({
   const [readVersion, setReadVersion] = useState(0);
   const [readError, setReadError] = useState('');
   const [saveError, setSaveError] = useState('');
+  const [pendingRequest, setPendingRequest] = useState<InventoryRecordEditRequest | null>(null);
   const [saveStage, setSaveStage] = useState<'photos' | 'saving' | null>(null);
   const busy = saveStage !== null;
+  const fieldsLocked = busy || pendingRequest !== null;
   const ledger = kind === 'ledger' ? form?.ledger : undefined;
+  const warehouse = WAREHOUSE_BUILDINGS.find(option => option === building);
+  const locationField = form?.fields.find(field => field.directory === 'storage-location');
   const keptImages = ledger?.images?.filter(image => !imagesToRemove.includes(image.id));
   const removesImages = keptImages?.length !== ledger?.images?.length;
   const hasPhotoChanges = Boolean(keptImages && (removesImages || imagesToAdd.length > 0));
@@ -157,15 +164,19 @@ export function InventoryRecordEditDialog({
     };
   }, []);
 
-  useEffect(() => {
+  const resetDraft = useCallback(() => {
     setDraft({});
+    setSelectedLocation(null);
     setImagesToAdd([]);
     setImagesToRemove([]);
     setStockQuantity('');
     setStockReason('');
+    setPendingRequest(null);
     photoAttempt.current = null;
     adjustmentAttempt.current = null;
-  }, [kind, recordId]);
+  }, []);
+
+  useEffect(resetDraft, [kind, recordId, resetDraft]);
 
   useEffect(() => {
     let current = true;
@@ -204,28 +215,37 @@ export function InventoryRecordEditDialog({
     return { mutationId: attempt.mutationId, keepImageIds, newPhotoIds: attempt.photoIds ?? [] };
   }
 
+  function buildRequest(form: InventoryRecordEditForm): InventoryRecordEditRequest {
+    const request: InventoryRecordEditRequest = { revision: form.revision, values: changedValues(form.fields, draft) };
+    if (selectedLocation && locationField && (locationField.key in request.values || '库内外' in request.values)) {
+      request.values[locationField.key] = selectedLocation.name;
+      request.locationRecordId = selectedLocation.recordId;
+    }
+    if (hasPhotoChanges && !keptImages?.length && imagesToAdd.length === 0) {
+      throw new Error('请保留至少一张照片，或选择新照片替换');
+    }
+    if (hasStockChange) {
+      const quantity = Number(quantityText);
+      if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/u.test(quantityText) || quantity > 1e9) {
+        throw new Error('请输入 0 至 10 亿之间的数量，最多保留 6 位小数');
+      }
+      const reason = stockReason.trim();
+      if (!reason || reason.length > 300) throw new Error('请填写 1 至 300 字的库存调整原因');
+      const key = JSON.stringify([form.revision, quantity, reason]);
+      const previous = adjustmentAttempt.current;
+      const attempt = previous?.key === key ? previous : { key, mutationId: globalThis.crypto.randomUUID() };
+      adjustmentAttempt.current = attempt;
+      request.adjustment = { mutationId: attempt.mutationId, quantity, reason };
+    }
+    return request;
+  }
+
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!form || !hasChanges || saving.current) return;
+    if (!form || (!hasChanges && !pendingRequest) || saving.current) return;
     let request: InventoryRecordEditRequest;
     try {
-      request = { revision: form.revision, values: changedValues(form.fields, draft) };
-      if (hasPhotoChanges && !keptImages?.length && imagesToAdd.length === 0) {
-        throw new Error('请保留至少一张照片，或选择新照片替换');
-      }
-      if (hasStockChange) {
-        const quantity = Number(quantityText);
-        if (!/^(?:\d+(?:\.\d{0,6})?|\.\d{1,6})$/u.test(quantityText) || quantity > 1e9) {
-          throw new Error('请输入 0 至 10 亿之间的数量，最多保留 6 位小数');
-        }
-        const reason = stockReason.trim();
-        if (!reason || reason.length > 300) throw new Error('请填写 1 至 300 字的库存调整原因');
-        const key = JSON.stringify([form.revision, quantity, reason]);
-        const previous = adjustmentAttempt.current;
-        const attempt = previous?.key === key ? previous : { key, mutationId: globalThis.crypto.randomUUID() };
-        adjustmentAttempt.current = attempt;
-        request.adjustment = { mutationId: attempt.mutationId, quantity, reason };
-      }
+      request = pendingRequest ?? buildRequest(form);
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '请检查填写内容。');
       return;
@@ -235,12 +255,12 @@ export function InventoryRecordEditDialog({
     setSaveError('');
     let savingRecord = false;
     try {
-      if (hasPhotoChanges && keptImages) request.photos = await preparePhotos(keptImages.map(image => image.id));
+      if (!pendingRequest && hasPhotoChanges && keptImages) request.photos = await preparePhotos(keptImages.map(image => image.id));
       if (!mounted.current) return;
       setSaveStage('saving');
       savingRecord = true;
-      const result = await updateInventoryRecord(kind, recordId, request)
-        .finally(invalidateInventoryMovementReads);
+      const result = await updateInventoryRecord(kind, recordId, request).finally(invalidateInventoryMovementReads);
+      savingRecord = false;
       if (mounted.current) {
         if (result.balancePending) toast.info('调整记录已保存，剩余库存请以重新读取的台账为准');
         else toast.success(result.updated ? '记录已保存' : '记录已核对');
@@ -251,7 +271,13 @@ export function InventoryRecordEditDialog({
       const fallback = savingRecord
         ? kind === 'ledger' ? '保存结果暂未确认，可使用原内容重试核对。' : '保存结果暂未确认，请重新读取记录后核对。'
         : error instanceof Error && !('isAxiosError' in error) ? error.message : '照片上传失败，请重试。';
-      if (mounted.current) setSaveError(errorMessage(error, fallback));
+      if (mounted.current) {
+        const status = (error as { response?: { status?: number } } | null)?.response?.status;
+        // A timeout may follow an applied write. Retry that exact revision, photo batch and adjustment ID.
+        const unknownResult = !status || status >= 500 || status === 408 || status === 429;
+        setPendingRequest(kind === 'ledger' && savingRecord && unknownResult ? request : null);
+        setSaveError(errorMessage(error, fallback));
+      }
     } finally {
       saving.current = false;
       if (mounted.current) setSaveStage(null);
@@ -281,11 +307,36 @@ export function InventoryRecordEditDialog({
                 {form.fields.map((field, index) => {
                   const fieldId = `${id}-${index}`;
                   const value = draft[field.key] ?? inputValue(field);
+                  if (field.directory === 'storage-location') {
+                    return (
+                      <div key={field.key} className="min-w-0 space-y-1 sm:col-span-2">
+                        {warehouse && <WarehouseStorageLocationField
+                          building={warehouse}
+                          value={value}
+                          recordId={selectedLocation?.recordId}
+                          allowCreate={false}
+                          disabled={fieldsLocked}
+                          onChange={item => {
+                            if (!item || item.building !== warehouse) return;
+                            setSelectedLocation(item);
+                            setDraft(current => ({
+                              ...current,
+                              [field.key]: item.name,
+                              ...(form.fields.some(option => option.key === '库内外') ? { '库内外': item.category } : {}),
+                            }));
+                          }}
+                        />}
+                        {selectedLocation && value !== inputValue(field) && (
+                          <p role="status" className="break-words text-xs text-slate-600">库位调整　{inputValue(field) || '未填写'} → {value}</p>
+                        )}
+                      </div>
+                    );
+                  }
                   const control = {
                     id: fieldId,
                     value,
                     required: field.required && draft[field.key] !== undefined,
-                    disabled: busy,
+                    disabled: fieldsLocked || (field.key === '库内外' && Boolean(selectedLocation)),
                     onChange: (event: ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
                       const nextValue = event.target.value;
                       setDraft((current) => ({ ...current, [field.key]: nextValue }));
@@ -326,7 +377,7 @@ export function InventoryRecordEditDialog({
                 removeExisting={imageId => setImagesToRemove(ids => [...ids, imageId])}
                 restoreExisting={removesImages ? () => setImagesToRemove([]) : undefined}
                 countExistingAgainstLimit={false}
-                disabled={busy}
+                disabled={fieldsLocked}
                 uploading={saveStage === 'photos'}
               />
             )}
@@ -335,7 +386,7 @@ export function InventoryRecordEditDialog({
                 adjustment={ledger.adjustment}
                 quantity={stockQuantity}
                 reason={stockReason}
-                disabled={busy}
+                disabled={fieldsLocked}
                 onQuantityChange={setStockQuantity}
                 onReasonChange={setStockReason}
               />
@@ -348,15 +399,18 @@ export function InventoryRecordEditDialog({
             {saveError && <p role="alert" className="rounded-md bg-rose-50 p-3 text-sm text-rose-700">{saveError}</p>}
           </div>
           <DialogFooter className="shrink-0 flex-row flex-wrap justify-end gap-2 border-t border-slate-100 px-5 py-3">
-            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>取消</Button>
-            {(readError || saveError) && (
-              <Button type="button" variant="outline" disabled={busy} onClick={() => setReadVersion((value) => value + 1)}>
-                重新读取
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{pendingRequest ? '关闭' : '取消'}</Button>
+            {(readError || saveError) && !pendingRequest && (
+              <Button type="button" variant="outline" disabled={busy} onClick={() => {
+                if (kind === 'ledger' && saveError) resetDraft();
+                setReadVersion((value) => value + 1);
+              }}>
+                {kind === 'ledger' && saveError ? '重读并清空草稿' : '重新读取'}
               </Button>
             )}
-            <Button type="submit" disabled={busy || !hasChanges}>
+            <Button type="submit" disabled={busy || (!pendingRequest && !hasChanges)}>
               {busy && <Loader2 className="h-4 w-4 animate-spin" />}
-              {saveStage === 'photos' ? '正在上传照片' : busy ? '正在保存' : '保存'}
+              {saveStage === 'photos' ? '正在上传照片' : pendingRequest ? (busy ? '正在核对' : '核对原请求') : busy ? '正在保存' : '保存'}
             </Button>
           </DialogFooter>
         </form>

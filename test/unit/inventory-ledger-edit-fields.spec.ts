@@ -37,7 +37,7 @@ it('offers native ledger fields without exposing the inventory key, formula or f
   expect(fields).toEqual([
     { key: '名称', label: '物品名称', input: 'select', value: '工具', options: ['工具', '备件'], required: true },
     { key: '规格型号、设备序列号', label: '规格型号 / 设备序列号', input: 'text', value: 'AB/CD,A1', required: true },
-    { key: location, label: '存放位置', input: 'select', value: 'B-01', options: ['B-01', 'B-02'], required: true },
+    { key: location, label: '存放位置', input: 'select', directory: 'storage-location', value: 'B-01', options: ['B-01', 'B-02'], required: true },
     { key: '最小库存量', label: '最小库存量', input: 'number', value: 2 },
   ]);
 });

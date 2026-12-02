@@ -1,5 +1,7 @@
 import { useAccess } from '@/access/AccessProvider';
 import { canUsePageAction } from '../business-action-access';
+import { canAccessPage } from '@/access/access-policy';
+import { alarmReadScope, isAlarmReadDenied } from '../alarm-read-access';
 import { useEffect, useMemo, useState } from 'react';
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import {
@@ -18,6 +20,7 @@ import type {
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import {
+  alarmClosureLabel,
   monthlyAlarmTotals,
   monthlyAlarmUnrestoredRate,
   sortUnexpectedAlarms,
@@ -110,18 +113,16 @@ function DetailRow({
           {row.quantity === null ? '—' : `${countText(row.quantity)} 条`}
         </span>
         <span
-          className={`mao-detail-status${row.closed === '否' ? ' is-open' : ''}`}
+          className={`mao-detail-status${alarmClosureLabel(row.closed) === '未闭环' ? ' is-open' : ''}`}
         >
-          {row.closed === '是'
-            ? '已闭环'
-            : row.closed === '否'
-              ? '未闭环'
-              : '—'}
+          {alarmClosureLabel(row.closed)}
         </span>
         <ChevronDown className="mao-detail-chevron" aria-hidden="true" />
       </button>
       {expanded && (
         <div className="mao-detail-expanded">
+          <p><strong>设备恢复状态</strong>{row.recovery || '未登记'}</p>
+          <p><strong>台账「是否闭环」</strong>{row.closed || '未登记'}</p>
           {row.confirmation && (
             <p>
               <strong>动环确认</strong>
@@ -157,22 +158,34 @@ function DetailRow({
 }
 
 export default function MonthlyAlarmOverviewPage() {
-  const canRefresh = canUsePageAction(useAccess(), 'alarms', 'refresh', true);
+  const access = useAccess();
+  if (access.isLoading) return <p role="status">正在核对页面权限…</p>;
+  if (!canAccessPage(access.role, '/monthly-alarm-overview', access.pagePaths) ||
+      !canUsePageAction(access, 'alarms', 'read', true)) {
+    return <p role="alert">当前账号无月度告警总览读取权限</p>;
+  }
+  return <MonthlyAlarmOverview key={alarmReadScope(access)} canRefresh={canUsePageAction(access, 'alarms', 'refresh', true)} />;
+}
+
+function MonthlyAlarmOverview({ canRefresh }: { canRefresh: boolean }) {
   const [data, setData] = useState<MonthlyAlarmOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [month, setMonth] = useState('');
   const [building, setBuilding] = useState('all');
+  const [closure, setClosure] = useState('');
   const [page, setPage] = useState(1);
-  const [reload, setReload] = useState(0);
+  const [reload, setReload] = useState({ attempt: 0, force: false });
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setLoading(true);
     axiosForBackend<MonthlyAlarmOverviewResponse>({
       url: '/api/risk-inspection/monthly-alarm-overview',
       method: 'GET',
-      params: reload && canRefresh ? { refresh: '1' } : undefined,
+      params: reload.force && canRefresh ? { refresh: '1' } : undefined,
+      signal: controller.signal,
       timeout: 40000,
     })
       .then(({ data: next }) => {
@@ -183,14 +196,25 @@ export default function MonthlyAlarmOverviewPage() {
         );
         setError('');
       })
-      .catch(() => {
-        if (active) setError('月度告警数据读取失败，请重试。');
+      .catch((cause) => {
+        if (!active) return;
+        if (isAlarmReadDenied(cause)) {
+          setData(null);
+          setMonth('');
+          setBuilding('all');
+          setClosure('');
+          setPage(1);
+          setError('读取授权未通过，请核对登录状态与页面权限。');
+        } else {
+          setError('月度告警数据读取失败，请重试。');
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [reload, canRefresh]);
 
@@ -221,19 +245,25 @@ export default function MonthlyAlarmOverviewPage() {
       ),
     [monthRecords, building],
   );
-  const pageRows = detailRows.slice(
-    (page - 1) * DETAIL_PAGE_SIZE,
-    page * DETAIL_PAGE_SIZE,
+  const visibleRows = useMemo(
+    () => closure ? detailRows.filter((row) => alarmClosureLabel(row.closed) === closure) : detailRows,
+    [detailRows, closure],
   );
   const totalPages = Math.max(
     1,
-    Math.ceil(detailRows.length / DETAIL_PAGE_SIZE),
+    Math.ceil(visibleRows.length / DETAIL_PAGE_SIZE),
+  );
+  const currentPage = Math.min(page, totalPages);
+  const pageRows = visibleRows.slice(
+    (currentPage - 1) * DETAIL_PAGE_SIZE,
+    currentPage * DETAIL_PAGE_SIZE,
   );
   const refresh = () => {
-    if (!loading) setReload((value) => value + 1);
+    if (!loading) setReload((previous) => ({ attempt: previous.attempt + 1, force: Boolean(data) }));
   };
   const chooseBuilding = (value: string) => {
     setBuilding(value);
+    setClosure('');
     setPage(1);
   };
   const filteredRecords = useMemo(
@@ -261,6 +291,7 @@ export default function MonthlyAlarmOverviewPage() {
                 value={month}
                 onChange={(event) => {
                   setMonth(event.target.value);
+                  setClosure('');
                   setPage(1);
                 }}
                 disabled={!data?.months.length}
@@ -382,8 +413,9 @@ export default function MonthlyAlarmOverviewPage() {
                     </Card>
                   ))}
                 </section>
-                <PriorityIssues records={filteredRecords} />
+                <PriorityIssues key={`issues:${month}:${building}`} records={filteredRecords} />
                 <AlarmCharts
+                  key={`recovery:${month}:${building}`}
                   summary={summary}
                   records={filteredRecords}
                   buildingFilter={building}
@@ -406,7 +438,7 @@ export default function MonthlyAlarmOverviewPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {BUILDINGS.map((name) => (
+                        {(building === 'all' ? BUILDINGS : [building]).map((name) => (
                           <tr key={name}>
                             <th>
                               {name === '园区' ? '园区汇总' : `EA118-${name}`}
@@ -426,7 +458,21 @@ export default function MonthlyAlarmOverviewPage() {
                 <section className="mao-detail-section" aria-label="告警明细">
                   <div className="mao-section-heading">
                     <h2>预期外告警</h2>
-                    <strong>{detailRows.length} 条记录</strong>
+                    <label className="mao-closure-filter">
+                      闭环状态
+                      <select
+                        aria-label="闭环状态"
+                        value={closure}
+                        onChange={(event) => {
+                          setClosure(event.target.value);
+                          setPage(1);
+                        }}
+                      >
+                        <option value="">全部</option>
+                        {['未闭环', '已闭环', '待核实'].map((value) => <option key={value}>{value}</option>)}
+                      </select>
+                    </label>
+                    <strong>{visibleRows.length} 条记录</strong>
                   </div>
                   {pageRows.length ? (
                     <div className="mao-detail-list-wrap">
@@ -435,7 +481,7 @@ export default function MonthlyAlarmOverviewPage() {
                         <span>告警</span>
                         <span>动环确认 / 分析</span>
                         <span>涉及</span>
-                        <span>状态</span>
+                        <span>问题闭环</span>
                         <span />
                       </div>
                       <ul className="mao-detail-list">
@@ -444,7 +490,7 @@ export default function MonthlyAlarmOverviewPage() {
                             key={row.id}
                             row={row}
                             isTop={
-                              page === 1 &&
+                              currentPage === 1 &&
                               index === 0 &&
                               (row.quantity ?? 0) > 0
                             }
@@ -462,19 +508,19 @@ export default function MonthlyAlarmOverviewPage() {
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={page === 1}
-                        onClick={() => setPage(page - 1)}
+                        disabled={currentPage === 1}
+                        onClick={() => setPage(currentPage - 1)}
                       >
                         上一页
                       </Button>
                       <span>
-                        {page} / {totalPages}
+                        {currentPage} / {totalPages}
                       </span>
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={page === totalPages}
-                        onClick={() => setPage(page + 1)}
+                        disabled={currentPage === totalPages}
+                        onClick={() => setPage(currentPage + 1)}
                       >
                         下一页
                       </Button>

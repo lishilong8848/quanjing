@@ -1141,13 +1141,14 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(serialized).toContain('考勤异常 0 项');
   });
 
-  it('adds month-end progress to the original group delivery using its business date, including on retry after restart', async () => {
+  it('adds monthly progress to the original group delivery and deduplicates after restart', async () => {
     const gateway = { readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
       anomalies: [], normal: [], normalByBuilding: {}, checkedTasks: [], fetchedAt: '',
     }) };
     const patrol = { isEnabled: () => false, sendMorningBriefCard: jest.fn().mockResolvedValue('om_original_group') };
-    const assessment = { getMonthEndProgress: jest.fn().mockResolvedValue({
-      risk: ['A楼　未排查 2 项，待审核 1 项'], drill: ['演练数据待核对'],
+    const assessment = { getMonthlyPatrolProgress: jest.fn().mockResolvedValue({
+      risk: { summary: '未排查 2 项，待审核 1 项', rows: [{ building: 'A楼', text: '未排查 2 项，待审核 1 项' }] },
+      drill: { summary: '演练数据待核对', rows: [] },
     }) };
     const create = () => new AttendanceAutomationCoordinatorService(
       {} as never, {} as never, gateway as never, undefined, patrol as never, undefined, undefined, assessment as never,
@@ -1162,22 +1163,114 @@ describe('AttendanceAutomationCoordinatorService', () => {
     await send(service, '2026-12-25');
     const restarted = create();
     await expect(send(restarted, '2026-12-25')).resolves.toMatchObject({ sent: 0 });
-    assessment.getMonthEndProgress.mockRejectedValueOnce(new Error('unavailable'));
+    assessment.getMonthlyPatrolProgress.mockRejectedValueOnce(new Error('unavailable'));
     await send(restarted, '2026-12-31');
     await send(restarted, '2027-01-01');
 
-    expect(assessment.getMonthEndProgress.mock.calls).toEqual([['2026-12-25'], ['2026-12-31']]);
+    expect(assessment.getMonthlyPatrolProgress.mock.calls).toEqual(
+      ['2026-12-24', '2026-12-25', '2026-12-31', '2027-01-01'].map(date => [date]),
+    );
     expect(patrol.sendMorningBriefCard.mock.calls.map(([, date, identity]) => [date, identity])).toEqual(
       ['2026-12-24', '2026-12-25', '2026-12-31', '2027-01-01'].map(date => [date, 'unified-full-v4']),
     );
     const cards = patrol.sendMorningBriefCard.mock.calls.map(([card]) => JSON.stringify(card));
-    expect(cards[1]).toContain('未排查 2 项');
+    expect(cards[0]).toContain('未排查 2 项');
+    expect(cards[0]).not.toContain('building=');
+    expect(cards[1]).toContain('building=A%E6%A5%BC');
     expect(cards[1]).toContain('演练数据待核对');
-    expect(cards[2]).toContain('读取失败，待核对');
+    expect(cards[2]).toContain('数据待核对');
+    expect(cards[3]).toContain('本月任务进展 · 2027-01');
     for (const card of cards) expect(card).toContain('今日白班');
   });
 
-  it('adds training only from the 25th and keeps sending when training fails', async () => {
+  it.each([false, true])('checks only archived missing punches before the same 09:30 brief (source failure=%s)', async (fails) => {
+    const reportDate = '2026-12-01';
+    const businessDate = '2026-11-30';
+    const event = (key: string, name: string, shiftLabel = '长白', direction = 'OffDuty') => ({
+      key, name, building: 'H楼', shiftLabel, direction, expectedAt: `${businessDate} 18:00:00`,
+      status: 'on_duty', reason: '未打卡',
+    });
+    const late = event('late', '晚打卡甲');
+    const wrongDirection = event('opposite', '方向不同甲');
+    const wrongDay = event('different-day', '跨日甲', '夜班', 'OnDuty');
+    const duplicate = event('duplicate-name', '同名甲');
+    const correction = event('pending-correction', '待审批甲');
+    const notSigned = event('confirmed-miss', '确认缺卡甲');
+    const noResult = { ...event('missing-result', '未查到甲'), reason: '未查询到有效打卡' };
+    const target = (expectation: ReturnType<typeof event>) => ({ businessDate, userId: 'u-' + expectation.key, expectation });
+    const targets = [late, wrongDirection, wrongDay, duplicate, correction, notSigned, noResult].map(target);
+    const at = (time: string, date = businessDate) => Date.parse(`${date}T${time}+08:00`);
+    const raw = (expectation: ReturnType<typeof event>, overrides: Record<string, unknown> = {}) => ({
+      userId: target(expectation).userId, checkType: expectation.direction,
+      baseCheckTime: at('18:00:00'), userCheckTime: at('18:35:44'), workDate: at('00:00:00'),
+      timeResult: 'Normal', sourceType: 'ATM', procInstId: null, original: {}, ...overrides,
+    });
+    const rawResults = [raw(late), raw(wrongDirection, { checkType: 'OnDuty' }), raw(wrongDay, {
+      baseCheckTime: at('18:00:00', reportDate), userCheckTime: at('18:35:44', reportDate), workDate: at('00:00:00', reportDate),
+    }), raw(duplicate), raw(correction, { sourceType: 'APPROVE', procInstId: 'pending' }),
+    raw(notSigned, { timeResult: 'NotSigned', userCheckTime: null })];
+    const ding = {
+      listAllUsers: jest.fn().mockResolvedValue([...targets.map(item => ({ userId: item.userId, name: item.expectation.name })),
+        { userId: 'u-duplicate-other', name: duplicate.name }]),
+      listAttendanceResults: fails ? jest.fn().mockRejectedValue(new Error('fixture budget exhausted')) : jest.fn().mockResolvedValue(rawResults),
+      getCorrectionApprovalsByInstanceIds: jest.fn().mockResolvedValue([{
+        userId: target(correction).userId, processInstanceId: 'pending', status: 'RUNNING', result: '', workDate: at('00:00:00'),
+        correctionTime: at('18:00:00'), planText: '下班', photoUrls: [],
+      }]),
+    };
+    const liveToday = { ...event('today', '今晨未打卡甲', '白班', 'OnDuty'), expectedAt: `${reportDate} 09:00:00` };
+    const liveNight = { ...event('night-off', '夜班实际正常甲', '夜班', 'OffDuty'), expectedAt: `${reportDate} 09:00:00` };
+    const gateway = {
+      readArchivedAttendanceSummary: jest.fn().mockResolvedValue({ businessDate, fetchedAt: `${reportDate} 00:30`,
+        anomalies: targets.map(item => item.expectation), normal: [], recheckTargets: targets }),
+      archiveAttendance: jest.fn(),
+    };
+    const patrol = {
+      isEnabled: () => false,
+      prepareMorningFollowUps: jest.fn().mockResolvedValue({ recordIds: [] }),
+      sendMorningBriefCard: jest.fn().mockResolvedValue('om_fixture_only'),
+    };
+    const service = new AttendanceAutomationCoordinatorService(ding as never, {} as never, gateway as never, undefined, patrol as never);
+    const run = { date: reportDate, task: 'morning-off-duty-check', scheduledAt: new Date(`${reportDate}T09:30:00+08:00`) };
+    const live = { classification: { anomalies: [liveToday], normal: [liveNight], excluded: [] }, fetchedAt: `${reportDate} 09:30` };
+    await (service as any).sendMorningManagementSummary(run, live);
+    await (service as any).sendMorningManagementSummary(run, live);
+    expect(gateway.readArchivedAttendanceSummary).toHaveBeenCalledWith(businessDate, true);
+    expect(gateway.archiveAttendance).not.toHaveBeenCalled();
+    expect(ding.listAttendanceResults).toHaveBeenCalledTimes(1);
+    expect(ding.listAttendanceResults).toHaveBeenCalledWith({ start: `${businessDate} 00:00:00`, end: `${businessDate} 23:59:59`,
+      userIds: targets.filter(item => item.expectation.key !== duplicate.key).map(item => item.userId) });
+    expect(patrol.sendMorningBriefCard).toHaveBeenCalledTimes(1);
+    const [card, date, identity] = patrol.sendMorningBriefCard.mock.calls[0];
+    expect([date, identity]).toEqual([reportDate, 'unified-full-v4']);
+    const text = JSON.stringify(card);
+    expect(text).toContain(liveToday.name);
+    expect(text).toContain('打卡状态待核查');
+    expect(text).toContain(duplicate.name);
+    expect(text).toContain(wrongDay.name);
+    expect(text).toContain(wrongDirection.name);
+    const sections = patrol.prepareMorningFollowUps.mock.calls[0][0].sections;
+    expect(sections[0].anomalies).toEqual([liveToday]);
+    expect(sections[2].normalCount).toBe(1);
+    expect(sections[2].anomalies).toEqual([]);
+    expect(sections[2].pendingVerification.map((item: { key: string }) => item.key)).toEqual([wrongDay.key]);
+    if (fails) {
+      expect(text).toContain(late.name);
+      expect(sections[1].anomalies).toEqual([]);
+      expect(sections[1].normalCount).toBe(0);
+      expect(sections[1].pendingVerification).toHaveLength(6);
+    } else {
+      expect(text).not.toContain(late.name);
+      expect(text).toContain('补卡审批未通过');
+      expect(sections[1].normalCount).toBe(1);
+      expect(sections[1].anomalies.map((item: { key: string, reason: string }) => [item.key, item.reason])).toEqual([
+        [correction.key, '补卡审批未通过'], [notSigned.key, '未打卡'],
+      ]);
+      expect(sections[1].pendingVerification.map((item: { key: string }) => item.key)).toEqual([wrongDirection.key, duplicate.key, noResult.key]);
+    }
+  });
+
+  it('uses training and maintenance from the first day and keeps other sources when training fails', async () => {
     const gateway = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         fetchedAt: '2026-09-25 00:30',
@@ -1192,15 +1285,16 @@ describe('AttendanceAutomationCoordinatorService', () => {
       sendMorningBriefCard: jest.fn().mockResolvedValue('om_group'),
     };
     const training = {
-      getMonthlyPatrolParticipation: jest.fn().mockResolvedValue([
-        {
-          building: 'B楼',
-          people: 10,
-          target: 10,
-          trainingCompletionRate: 75,
-          assessmentPassRate: 0,
-        },
-      ]),
+      getMonthlyPatrolProgress: jest.fn().mockResolvedValue({
+        summary: '签到 75%，考核通过 0%',
+        rows: [{ building: 'B楼', text: '签到 75%，考核通过 0%' }],
+      }),
+    };
+    const maintenance = {
+      getMonthlyPatrolProgress: jest.fn().mockResolvedValue({
+        maintenance: { summary: '计划 3 项，已完成 1 项', rows: [] },
+        unplanned: { summary: '本月无非计划性维护', rows: [] },
+      }),
     };
     const service = new AttendanceAutomationCoordinatorService(
       {} as never,
@@ -1209,6 +1303,9 @@ describe('AttendanceAutomationCoordinatorService', () => {
       undefined,
       patrol as never,
       training as never,
+      undefined,
+      undefined,
+      maintenance as never,
     );
     const send = (date: string) =>
       (service as any).sendMorningManagementSummary(
@@ -1223,23 +1320,23 @@ describe('AttendanceAutomationCoordinatorService', () => {
         },
       );
 
-    await send('2026-09-24');
-    expect(training.getMonthlyPatrolParticipation).not.toHaveBeenCalled();
+    await send('2026-09-01');
+    expect(training.getMonthlyPatrolProgress).toHaveBeenCalledWith('2026-09');
+    expect(maintenance.getMonthlyPatrolProgress).toHaveBeenCalledWith('2026-09-01');
+    expect(JSON.stringify(patrol.sendMorningBriefCard.mock.calls[0][0])).toContain('签到 75%，考核通过 0%');
     await send('2026-09-25');
-    expect(training.getMonthlyPatrolParticipation).toHaveBeenCalledWith(
-      '2026-09',
-    );
     expect(
       JSON.stringify(patrol.sendMorningBriefCard.mock.calls[1][0]),
-    ).toContain('月度培训进展');
+    ).toContain('month=2026-09&building=B%E6%A5%BC');
 
-    training.getMonthlyPatrolParticipation.mockRejectedValueOnce(
+    training.getMonthlyPatrolProgress.mockRejectedValueOnce(
       new Error('培训表暂时不可用'),
     );
     await expect(send('2026-09-26')).resolves.toMatchObject({ sent: 1 });
-    expect(
-      JSON.stringify(patrol.sendMorningBriefCard.mock.calls[2][0]),
-    ).not.toContain('月度培训进展');
+    const card = JSON.stringify(patrol.sendMorningBriefCard.mock.calls[2][0]);
+    expect(card).toContain('本月任务进展');
+    expect(card).toContain('数据待核对');
+    expect(card).toContain('计划 3 项，已完成 1 项');
   });
 
   it('excludes newly approved leave and retries the single group brief idempotently', async () => {

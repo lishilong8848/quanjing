@@ -1,14 +1,12 @@
-import { StocktakeDraftJournal, stocktakeDraftJournalIdentity } from './stocktake-draft-journal';
 import { InventoryLedgerDeleteAction } from './InventoryLedgerDeleteAction';
+import { InventoryRecordExportButton } from './InventoryRecordExportButton';
 import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import { InventoryItemPhotoPreview, InventoryItemPhotoThumbnail, type InventoryItemPhotoGallery } from './InventoryItemPhotos';
-import { businessBuildingsForAction, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
+import { hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { accessBuildings } from '@shared/building-access';
-import { canEditInventoryRecord, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
+import { canEditInventoryLedger, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
 import { canUsePageAction } from '../business-action-access';
 import {
-  lazy,
-  Suspense,
   useCallback,
   useDeferredValue,
   useEffect,
@@ -25,8 +23,6 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleDollarSign,
-  ClipboardCheck,
-  Clock3,
   Loader2,
   MapPin,
   PackageCheck,
@@ -53,7 +49,6 @@ import {
   NativeSelect,
   NativeSelectOption,
 } from '@/components/ui/native-select';
-import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
 import type {
   InventoryItemsResponse,
@@ -66,25 +61,12 @@ import type {
 import { WAREHOUSE_BUILDINGS } from '@shared/inventory-management.interface';
 
 import { ManagementHeader } from '../PurchaseInventoryManagement/ManagementHeader';
-import { getStocktakeOverview } from './inventory-stocktake.api';
 import {
   inventoryDashboardReads,
   inventoryItemReads,
-  inventoryProgressReads,
   inventoryReadScope,
   isInventoryReadDenied,
 } from './inventory-read-cache';
-import { StocktakeMonthPicker } from './StocktakeMonthPicker';
-import type { StocktakeOverview } from '@shared/inventory-stocktake.interface';
-import type { StocktakeScope } from '@shared/inventory-stocktake.interface';
-import type { StocktakeLocalDraft } from './InventoryStocktakeRow';
-import type { StocktakeFilter } from './inventory-stocktake.logic';
-import { StocktakeOutcomeSummary } from './StocktakeOutcomeSummary';
-import {
-  monthlyStocktakeProgress,
-  resolveStocktakeMonth,
-} from './inventory-stocktake.logic';
-const InventoryStocktakePage = lazy(() => import('./InventoryStocktakePage'));
 import {
   InventoryDetailDialog,
   type InventoryDetailMetric,
@@ -95,6 +77,7 @@ import { resolveInventoryMovementDeletionAccess } from './inventory-movement-del
 import {
   INVENTORY_SECTIONS,
   InventorySectionNav,
+  inventoryAlertsSearch,
   type InventorySection,
 } from './InventorySectionNav';
 
@@ -110,17 +93,16 @@ const EMPTY_ITEMS: InventoryItemsResponse = {
   totalPages: 1,
 };
 
-const sourceLabels: Record<
+const sourceLabels: Partial<Record<
   keyof InventoryManagementDashboard['sectionStatus'],
   string
-> = {
+>> = {
   inventory: '库存台账',
   inbound: '入库填写',
   outbound: '出库填写',
   borrow: '借调填写',
   catalog: '台账物品资料',
   prices: '库房物资价格',
-  stocktake: '盘点记录表',
   managers: '楼栋负责人',
 };
 
@@ -146,61 +128,22 @@ export default function InventoryManagementPage() {
   const canEdit = canUsePageAction(principal, 'inventory', 'create', capabilities.canEdit);
   const canForceRefresh = canUsePageAction(principal, 'inventory', 'refresh', capabilities.canForceRefresh);
   const canReadInventory = canUsePageAction(principal, 'inventory', 'read', true);
-  const canReadStocktake = canUsePageAction(principal, 'stocktake', 'read', true);
-  const allowedSections = INVENTORY_SECTIONS.filter(section => section.key === 'stocktake' ? canReadStocktake : canReadInventory).map(section => section.key);
+  const allowedSections = canReadInventory ? INVENTORY_SECTIONS.map(section => section.key) : [];
   const movementDeletionAccess = resolveInventoryMovementDeletionAccess(
     role,
     purchaseBuilding, buildings,
   );
   const [searchParams, setSearchParams] = useSearchParams();
-  const requestedSection = searchParams.get('view');
+  const retiredView = searchParams.get('view') === 'stocktake';
+  const requestedSection = retiredView ? 'alerts' : searchParams.get('view');
   const activeSection: InventorySection = allowedSections.includes(requestedSection as InventorySection)
     ? (requestedSection as InventorySection)
     : allowedSections[0] || 'overview';
-  const executingStocktake =
-    activeSection === 'stocktake' && (searchParams.get('action') === 'execute' || !canReadInventory);
-  const stocktakeMonth = resolveStocktakeMonth(searchParams.get('month'));
-  const stocktakeScope: StocktakeScope = searchParams.get('scope') === 'review' ? 'review' : 'sample';
-  const draftIdentity = stocktakeDraftJournalIdentity(principal);
-  const stocktakeDrafts = useRef({ identity: '', values: new Map<string, StocktakeLocalDraft>() });
-  if (stocktakeDrafts.current.identity !== draftIdentity)
-    stocktakeDrafts.current = { identity: draftIdentity, values: new StocktakeDraftJournal(principal) };
   useEffect(() => {
-    const warn = (event: BeforeUnloadEvent) => {
-      if ([...stocktakeDrafts.current.values.values()].some(draft => draft.dirty)) {
-        event.preventDefault(); event.returnValue = '';
-      }
-    };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, []);
-  const openStocktake = (scope: StocktakeScope, building?: WarehouseBuilding, filter?: StocktakeFilter) => {
-    setSearchParams(current => {
-      const next = new URLSearchParams(current);
-      next.set('view', 'stocktake'); next.set('action', 'execute'); next.set('scope', scope);
-      if (building) next.set('building', building); else next.delete('building');
-      if (filter) next.set('filter', filter); else next.delete('filter');
-      return next;
-    });
-  };
-  const changeStocktakeMonth = (month: string) => {
-    if (resolveStocktakeMonth(month) !== month) return;
-    setSearchParams(
-      (current) => {
-        const next = new URLSearchParams(current);
-        next.set('month', month);
-        return next;
-      },
-      { replace: true },
-    );
-  };
-  const canExecuteStocktake = principal.effectiveAuthorization ? canReadStocktake :
-    (isProfessionalBusinessPrincipal(principal) ? hasBusinessPermissionSomewhere(principal, { module: 'stocktake', action: 'read' }) : role === 'admin') ||
-    ((role === 'inventory_admin' || role === 'building_admin') &&
-      WAREHOUSE_BUILDINGS.some((value) => value === purchaseBuilding));
-  const needsDashboard = canReadInventory && (
-    activeSection === 'overview' ||
-    (activeSection === 'stocktake' && !executingStocktake));
+    if (!retiredView) return;
+    setSearchParams(inventoryAlertsSearch, { replace: true });
+  }, [retiredView, setSearchParams]);
+  const needsDashboard = canReadInventory && (activeSection === 'overview' || activeSection === 'alerts');
   const showHeaderRefresh = needsDashboard || activeSection === 'ledger';
   const readScope = inventoryReadScope(principal);
   const dashboardKey = canReadInventory && !accessLoading ? readScope : null;
@@ -211,65 +154,6 @@ export default function InventoryManagementPage() {
   const dashboard = dashboardResult?.key === dashboardKey && !accessLoading && canReadInventory
     ? dashboardResult.value
     : inventoryDashboardReads.peek(dashboardKey) ?? null;
-  const [progressResult, setProgressResult] = useState<{
-    key: string;
-    value: StocktakeOverview;
-  } | null>(null);
-  const progressKey = JSON.stringify([readScope, stocktakeMonth]);
-  const progressCacheKey = readScope && !accessLoading && canReadStocktake ? progressKey : null;
-  const executionProgress =
-    progressResult?.key === progressKey && !accessLoading && canReadStocktake
-      ? progressResult.value
-      : inventoryProgressReads.peek(progressCacheKey) ?? null;
-  const [progressRevision, setProgressRevision] = useState(0);
-  const [executionProgressLoading, setExecutionProgressLoading] =
-    useState(false);
-  const [executionProgressError, setExecutionProgressError] = useState('');
-  const reloadStocktakeProgress = useCallback(() => {
-    if (progressCacheKey) inventoryProgressReads.invalidate(progressCacheKey);
-    setProgressRevision((value) => value + 1);
-  }, [progressCacheKey]);
-  useEffect(() => {
-    if (accessLoading || !canReadStocktake || activeSection !== 'stocktake') return;
-    if (executingStocktake) {
-      if (progressCacheKey) inventoryProgressReads.invalidate(progressCacheKey);
-      return;
-    }
-    if (!canExecuteStocktake) {
-      setExecutionProgressLoading(false);
-      setExecutionProgressError('');
-      return;
-    }
-    let cancelled = false;
-    setExecutionProgressError('');
-    setExecutionProgressLoading(!inventoryProgressReads.peek(progressCacheKey));
-    inventoryProgressReads.read(progressCacheKey, () => getStocktakeOverview(stocktakeMonth))
-      .then((result) => {
-        if (cancelled) return;
-        setProgressResult({ key: progressKey, value: result });
-      })
-      .catch((error: unknown) => {
-        if (cancelled) return;
-        if (isInventoryReadDenied(error)) setProgressResult(null);
-        setExecutionProgressError('该月盘点进度读取失败，请重试。');
-      })
-      .finally(() => {
-        if (!cancelled) setExecutionProgressLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    activeSection,
-    accessLoading,
-    executingStocktake,
-    canExecuteStocktake,
-    progressKey,
-    progressCacheKey,
-    stocktakeMonth,
-    canReadStocktake,
-    progressRevision,
-  ]);
   const [itemsResult, setItemsResult] = useState<{
     key: string;
     value: InventoryItemsResponse | null;
@@ -302,7 +186,7 @@ export default function InventoryManagementPage() {
   const [ledgerEdit, setLedgerEdit] = useState<{ key: string; item: InventoryManagementItem } | null>(null);
   const [detailRevision, setDetailRevision] = useState(0);
   const canEditLedgerRecord = (item: InventoryManagementItem) =>
-    !accessLoading && Boolean(dashboardKey) && isInventoryEditableRecordId(item.recordId) && canEditInventoryRecord(principal, item);
+    !accessLoading && Boolean(dashboardKey) && isInventoryEditableRecordId(item.recordId) && canEditInventoryLedger(principal, item);
   const editingLedgerItem = !ledgerEdit || ledgerEdit.key !== dashboardKey || !canEditLedgerRecord(ledgerEdit.item)
     ? null : ledgerEdit.item;
   const openLedgerEditor = (item: InventoryManagementItem) => {
@@ -410,19 +294,17 @@ export default function InventoryManagementPage() {
     }
     const timer = window.setInterval(() => {
       if (needsDashboard) {
-        if (activeSection === 'stocktake') reloadStocktakeProgress();
         void loadDashboard();
       }
     }, AUTO_REFRESH_MS);
     return () => window.clearInterval(timer);
-  }, [activeSection, loadDashboard, loadItems, needsDashboard, reloadStocktakeProgress]);
+  }, [activeSection, loadDashboard, loadItems, needsDashboard]);
 
   const refreshAll = useCallback(async () => {
     if (!canForceRefresh) return;
     setRefreshing(true);
     try {
       if (needsDashboard) {
-        if(activeSection === 'stocktake') reloadStocktakeProgress();
         await loadDashboard(true);
       } else if (activeSection === 'ledger') {
         await loadItems(true);
@@ -431,7 +313,6 @@ export default function InventoryManagementPage() {
       setRefreshing(false);
     }
   }, [
-    reloadStocktakeProgress,
     activeSection,
     canForceRefresh,
     loadDashboard,
@@ -464,7 +345,7 @@ export default function InventoryManagementPage() {
 
   const sourceIssues = dashboard
     ? Object.entries(dashboard.sectionStatus).filter(
-        ([, status]) => !status.configured || Boolean(status.message),
+        ([key, status]) => Object.prototype.hasOwnProperty.call(sourceLabels, key) && (!status.configured || Boolean(status.message)),
       )
     : [];
   const hasFilters =
@@ -474,24 +355,7 @@ export default function InventoryManagementPage() {
     risk !== 'all' ||
     sort !== 'risk';
 
-  if (executingStocktake) {
-    return canExecuteStocktake ? (
-      <Suspense fallback={<div className="p-6" role="status">加载盘点页面…</div>}>
-        <InventoryStocktakePage
-          month={stocktakeMonth}
-          onMonthChange={changeStocktakeMonth}
-          scope={stocktakeScope}
-          onScopeChange={scope => openStocktake(scope)}
-          initialBuilding={searchParams.get('building') as WarehouseBuilding | null}
-          initialFilter={searchParams.get('filter') as StocktakeFilter | null}
-          drafts={stocktakeDrafts.current.values}
-          key={draftIdentity}
-          allowedBuildings={principal.effectiveAuthorization || isProfessionalBusinessPrincipal(principal) ? WAREHOUSE_BUILDINGS.filter(value => businessBuildingsForAction(principal, { module: 'stocktake', action: 'read' }).includes(value as never)) : role === 'admin' ? WAREHOUSE_BUILDINGS : WAREHOUSE_BUILDINGS.filter(value => scope?.includes(value))}
-          onBack={() => setSearchParams(current => { const next = new URLSearchParams(current); next.delete('action'); next.delete('filter'); next.delete('building'); return next; })}
-        />
-      </Suspense>
-    ) : <div className="p-6" role="alert">当前账号无库存盘点权限</div>;
-  }
+  if (!accessLoading && !canReadInventory) return <div className="p-6" role="alert">当前账号无库存读取权限</div>;
 
   return (
     <div className="min-h-screen bg-gradient-to-b from-[#eef4ff] via-[#f8fbff] to-[#eef5ff] text-slate-900">
@@ -500,7 +364,7 @@ export default function InventoryManagementPage() {
         showSearch={false}
         searchValue={searchQuery}
         searchPlaceholder="搜索物品、SKU、楼栋、库位或负责人"
-        sourceLabel="南通运维全景驾驶舱-库房管理 · 8 张业务表"
+        sourceLabel="南通运维全景驾驶舱 · 库房管理"
         updatedAt={
           needsDashboard
             ? dashboard
@@ -550,13 +414,6 @@ export default function InventoryManagementPage() {
         )}
 
         <InventorySectionNav activeSection={activeSection} allowedSections={allowedSections} />
-        {activeSection === 'stocktake' && canExecuteStocktake && (
-          <div className="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" onClick={() => openStocktake('sample')}><ClipboardCheck className="h-4 w-4" />重点抽盘</Button>
-            <Button onClick={() => openStocktake('review')}><ClipboardCheck className="h-4 w-4" />库存核盘</Button>
-          </div>
-        )}
-
         {activeSection === 'overview' && loading && !dashboard ? (
           <InventorySkeleton />
         ) : activeSection === 'overview' && dashboard ? (
@@ -681,34 +538,10 @@ export default function InventoryManagementPage() {
           />
         )}
 
-        {activeSection === 'stocktake' && dashboard && (
-          <AlertAndStocktake
-            dashboard={{
-              ...dashboard,
-              stocktake: monthlyStocktakeProgress(
-                stocktakeMonth,
-                dashboard.stocktakeHistory ?? [dashboard.stocktake],
-                executionProgress,
-                dashboard.stocktake.buildings.map(item => item.building),
-              ),
-            }}
-            month={stocktakeMonth}
-            onMonthChange={changeStocktakeMonth}
-            loading={executionProgressLoading}
-            error={executionProgressError}
-            onRetry={reloadStocktakeProgress}
-            overview={executionProgress}
-            onOpen={canExecuteStocktake ? openStocktake : undefined}
-          />
-        )}
-        {activeSection === 'stocktake' && loading && !dashboard && (
-          <InventorySkeleton />
-        )}
-        {activeSection === 'stocktake' && !loading && !dashboard && (
-          <EmptyState
-            title="盘点与预警暂不可用"
-            detail="请重新加载仪表盘数据，恢复库存风险和盘点进度。"
-          />
+        {activeSection === 'alerts' && dashboard && <InventoryAlerts dashboard={dashboard} />}
+        {activeSection === 'alerts' && loading && !dashboard && <InventorySkeleton />}
+        {activeSection === 'alerts' && !loading && !dashboard && (
+          <EmptyState title="库存预警暂不可用" detail="请重新读取库存数据。" />
         )}
       </main>
       {dashboard && (
@@ -983,6 +816,8 @@ function InventoryLedger(props: InventoryLedgerProps) {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <InventoryRecordExportButton query={{ type: 'ledger', search: props.searchValue.trim(), building: props.building,
+              category: props.category, risk: props.risk, sort: props.sort }} />
             <div className="relative w-full sm:w-72 xl:w-80">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <Input
@@ -1307,177 +1142,68 @@ function InventoryRiskBadges({ item }: { item: InventoryManagementItem }) {
   );
 }
 
-function AlertAndStocktake({
-  dashboard,
-  month,
-  onMonthChange,
-  loading,
-  error,
-  onRetry,
-  overview,
-  onOpen,
-}: {
-  dashboard: InventoryManagementDashboard;
-  month: string;
-  onMonthChange: (month: string) => void;
-  loading: boolean;
-  error: string;
-  onRetry: () => void;
-  overview: StocktakeOverview | null;
-  onOpen?: (scope: StocktakeScope, building?: WarehouseBuilding, filter?: StocktakeFilter) => void;
-}) {
+function InventoryAlerts({ dashboard }: { dashboard: InventoryManagementDashboard }) {
   return (
-    <section aria-labelledby="alert-stocktake-title">
-      <SectionHeading
-        id="alert-stocktake-title"
-        icon={AlertTriangle}
-        title="库存预警与盘点"
-        detail="库存风险和月度盘点进度"
-      />
-      <div className="mt-3 grid gap-5 xl:grid-cols-2">
-        <Panel
-          title="库存预警"
-          icon={AlertTriangle}
-          action={
-            <Badge className="border-rose-100 bg-rose-50 text-rose-700">
-              {dashboard.alerts.length} 项
-            </Badge>
-          }
-        >
-          {dashboard.alerts.length ? (
-            <div className="max-h-[460px] divide-y divide-slate-100 overflow-y-auto pr-1">
-              {dashboard.alerts.slice(0, 30).map((item) => (
-                <div
-                  key={item.recordId}
-                  className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3"
-                >
-                  <span
-                    className={cn(
-                      'inline-flex h-9 w-9 items-center justify-center rounded-lg border',
-                      item.negativeStock
-                        ? 'border-rose-200 bg-rose-50 text-rose-700'
-                        : 'border-amber-200 bg-amber-50 text-amber-700',
-                    )}
-                  >
-                    <AlertTriangle className="h-4 w-4" />
-                  </span>
-                  <span className="min-w-0">
-                    <strong className="block truncate text-sm text-slate-900">
-                      {item.name}
-                    </strong>
-                    <span className="mt-1 flex items-center gap-1 truncate text-xs text-slate-400">
-                      <MapPin className="h-3 w-3 shrink-0" />
-                      {item.building} · {item.location || '库位待配置'} ·{' '}
-                      {item.sku || '类别号待配置'}
-                    </span>
-                  </span>
-                  <span className="text-right text-xs">
-                    <strong
-                      className={
-                        item.negativeStock ? 'text-rose-700' : 'text-amber-700'
-                      }
-                    >
-                      {formatNumber(item.quantity)} /{' '}
-                      {formatNumber(item.minimumQuantity)}
-                    </strong>
-                    <span className="mt-1 block text-slate-400">
-                      {item.unit || '单位待补充'}
-                    </span>
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <EmptyState
-              title="当前无库存预警"
-              detail="所有库存均达到最小库存量。"
-              success
-            />
-          )}
-        </Panel>
-
-        <Panel
-          title="月度盘点进度"
-          icon={ClipboardCheck}
-          action={
-            <StocktakeMonthPicker
-              label="进度月份"
-              month={month}
-              onChange={onMonthChange}
-            />
-          }
-        >
-          {loading ? (
+    <Panel
+      title="库存预警"
+      icon={AlertTriangle}
+      action={
+        <Badge className="border-rose-100 bg-rose-50 text-rose-700">
+          {dashboard.alerts.length} 项
+        </Badge>
+      }
+    >
+      {dashboard.alerts.length ? (
+        <div className="max-h-[460px] divide-y divide-slate-100 overflow-y-auto pr-1">
+          {dashboard.alerts.slice(0, 30).map((item) => (
             <div
-              className="flex min-h-44 items-center justify-center gap-2 text-sm text-slate-500"
-              role="status"
+              key={item.recordId}
+              className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-3 py-3"
             >
-              <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-              加载中
+              <span
+                className={cn(
+                  'inline-flex h-9 w-9 items-center justify-center rounded-lg border',
+                  item.negativeStock
+                    ? 'border-rose-200 bg-rose-50 text-rose-700'
+                    : 'border-amber-200 bg-amber-50 text-amber-700',
+                )}
+              >
+                <AlertTriangle className="h-4 w-4" />
+              </span>
+              <span className="min-w-0">
+                <strong className="block truncate text-sm text-slate-900">
+                  {item.name}
+                </strong>
+                <span className="mt-1 flex items-center gap-1 truncate text-xs text-slate-400">
+                  <MapPin className="h-3 w-3 shrink-0" />
+                  {item.building} · {item.location || '库位待配置'} ·{' '}
+                  {item.sku || '类别号待配置'}
+                </span>
+              </span>
+              <span className="text-right text-xs">
+                <strong
+                  className={
+                    item.negativeStock ? 'text-rose-700' : 'text-amber-700'
+                  }
+                >
+                  {formatNumber(item.quantity)} /{' '}
+                  {formatNumber(item.minimumQuantity)}
+                </strong>
+                <span className="mt-1 block text-slate-400">
+                  {item.unit || '单位待补充'}
+                </span>
+              </span>
             </div>
-          ) : error ? (
-            <FeedbackBanner
-              tone="error"
-              message={error}
-              action="重试"
-              onAction={onRetry}
-            />
-          ) : dashboard.stocktake.total === 0 ? (
-            <div className="flex min-h-44 items-center justify-center text-sm text-slate-500">
-              该月暂无盘点记录
-            </div>
-          ) : (
-            <>
-              <div className="rounded-xl border border-blue-100 bg-blue-50/45 p-4">
-                <div className="flex items-end justify-between gap-4">
-                  <div>
-                    <p className="text-xs font-semibold text-slate-500">
-                      总体完成率
-                    </p>
-                    <strong className="mt-1 block text-3xl font-bold tabular-nums text-blue-700">
-                      {dashboard.stocktake.completionRate}%
-                    </strong>
-                  </div>
-                  <p className="text-right text-xs text-slate-500">
-                    已盘点 {formatNumber(dashboard.stocktake.completed)} /{' '}
-                    {formatNumber(dashboard.stocktake.total)}
-                  </p>
-                </div>
-                <Progress
-                  value={dashboard.stocktake.completionRate}
-                  className="mt-3 bg-blue-100"
-                />
-              </div>
-              <StocktakeOutcomeSummary overview={overview} onOpen={onOpen} />
-              <div className="mt-3 grid gap-2 sm:grid-cols-2">
-                {dashboard.stocktake.buildings.map((item) => (
-                  <div
-                    key={item.building}
-                    className="rounded-lg border border-slate-100 px-3 py-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <strong className="text-slate-800">
-                        {item.building}
-                      </strong>
-                      <span className="font-semibold tabular-nums text-blue-700">
-                        {item.completionRate}%
-                      </span>
-                    </div>
-                    <Progress
-                      value={item.completionRate}
-                      className="mt-2 h-1.5 bg-slate-100"
-                    />
-                    <p className="mt-2 truncate text-[11px] text-slate-400">
-                      {item.responsible || '责任人待配置'}
-                    </p>
-                  </div>
-                ))}
-              </div>
-            </>
-          )}
-        </Panel>
-      </div>
-    </section>
+          ))}
+        </div>
+      ) : (
+        <EmptyState
+          title="当前无库存预警"
+          detail="所有库存均达到最小库存量。"
+          success
+        />
+      )}
+    </Panel>
   );
 }
 

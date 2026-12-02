@@ -2,6 +2,7 @@ import { mapMonthlyAlarms } from '../../server/modules/bitable-sync/monthly-oper
 import {
   repeatAlarms,
   alarmGroups,
+  alarmTrendRows,
 } from '../../client/src/pages/MonthlyOperations/alarm-model';
 const record = (id: string, fields: Record<string, unknown> = {}) => ({
   record_id: id,
@@ -16,6 +17,21 @@ const record = (id: string, fields: Record<string, unknown> = {}) => ({
   },
 });
 describe('月览告警口径', () => {
+  it('趋势下钻按所选日期或月份、楼栋和曲线取对应记录，复发区分楼栋', () => {
+    const all = mapMonthlyAlarms([
+      record('a1', { '预期外/预期内': '预期外' }),
+      record('a2', { 产生时间: '2026-09-11 08:00', '预期外/预期内': '预期内', 处理状态: '已处理', 确认时间: '2026-09-11 08:30' }),
+      record('b1', { 楼栋: 'B楼', '预期外/预期内': '预期外' }),
+      record('prior', { 产生时间: '2026-08-31 18:00', '预期外/预期内': '预期外' }),
+    ]).records;
+    const building = all.filter((row) => row.building === 'A楼');
+    const month = alarmTrendRows(building, '2026-09');
+    expect(month.map((r) => r.id)).toEqual(['a1', 'a2']);
+    expect(alarmTrendRows(building, '2026-09', 'unexpected').map((r) => r.id)).toEqual(['a1']);
+    expect(alarmTrendRows(building, '2026-09-11', 'unexpected')).toEqual([]);
+    expect(repeatAlarms(month)[0].rows.map((r) => r.id)).toEqual(['a2', 'a1']);
+    expect(repeatAlarms(month)[0].pendingRows.map((r) => r.id)).toEqual(['a1']);
+  });
   it('有效等级非空，未确认独立于受理状态，描述标签异常独立于预期分类', () => {
     const { records } = mapMonthlyAlarms([
       record('blank', { 等级: ' ' }),

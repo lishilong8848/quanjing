@@ -94,6 +94,7 @@ export interface ArchivedAttendanceSummary {
   normal: AttendanceExpectation[];
   normalByBuilding: Record<string, number>;
   checkedTasks: Array<Exclude<AttendanceAutomationTask, 'archive-yesterday'>>;
+  recheckTargets?: ArchivedAttendanceRecheckTarget[];
 }
 
 export interface ArchivedAttendancePeriodSummary {
@@ -572,6 +573,7 @@ export class AttendanceAutomationFeishuGateway {
 
   async readArchivedAttendanceSummary(
     businessDate: string,
+    includeRecheckTargets = false,
   ): Promise<ArchivedAttendanceSummary> {
     assertDateKey(businessDate);
     const appToken =
@@ -587,6 +589,7 @@ export class AttendanceAutomationFeishuGateway {
       automaticFields: true,
       fieldNames: [
         '记录类型',
+        ...(includeRecheckTargets ? ['钉钉员工ID'] : []),
         '姓名',
         '工作日期',
         '打卡类型',
@@ -602,7 +605,7 @@ export class AttendanceAutomationFeishuGateway {
       strict: true,
     });
     return {
-      ...buildArchivedAttendanceSummary(businessDate, records),
+      ...buildArchivedAttendanceSummary(businessDate, records, includeRecheckTargets),
       archiveRecordCount: records.length,
     };
   }
@@ -1704,9 +1707,11 @@ function attendanceShiftKeyFromExpectationKey(value: string): string {
 function buildArchivedAttendanceSummary(
   businessDate: string,
   records: readonly BitableRecordItem[],
+  includeRecheckTargets: boolean,
 ): ArchivedAttendanceSummary {
   const anomalies: AttendanceAnomaly[] = [];
   const normal: AttendanceExpectation[] = [];
+  const recheckTargets: ArchivedAttendanceRecheckTarget[] = [];
   const normalByBuilding: Record<string, number> = {};
   let latestSyncTime = 0;
   let hasArchivedResult = false;
@@ -1722,6 +1727,9 @@ function buildArchivedAttendanceSummary(
       if (item.task) checkedTasks.add(item.task);
       if (item.reason) {
         anomalies.push({ ...item.expectation, reason: item.reason });
+        if (includeRecheckTargets && item.userId && (item.reason === '未打卡' || item.reason === '未查询到有效打卡')) {
+          recheckTargets.push({ businessDate, userId: item.userId, expectation: item.expectation });
+        }
         return;
       }
       normal.push(item.expectation);
@@ -1737,6 +1745,7 @@ function buildArchivedAttendanceSummary(
     normal,
     normalByBuilding,
     checkedTasks: [...checkedTasks],
+    ...(includeRecheckTargets ? { recheckTargets } : {}),
   };
 }
 

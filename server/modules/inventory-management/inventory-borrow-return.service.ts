@@ -99,7 +99,7 @@ function checkRequest(input: InventoryBorrowReturnRequest): InventoryBorrowRetur
   };
 }
 
-function validRow(row: BitableRecordItem, plan: BorrowPlan, state = lastState(plan)): boolean {
+export function validBorrowReturnRow(row: BitableRecordItem, plan: BorrowPlan, state = lastState(plan)): boolean {
   const completed = state?.stage === 'completed';
   const proof = parseBorrowReturnEvidence(row.fields?.[F.evidence]);
   const itemIds = extractLinkedRecordIds(row.fields?.['物品类别号']);
@@ -141,7 +141,7 @@ function validRow(row: BitableRecordItem, plan: BorrowPlan, state = lastState(pl
   );
 }
 
-function operationKeys(plan: BorrowPlan) {
+export function borrowReturnOperationKeys(plan: BorrowPlan) {
   const { building, destinationBuilding, sku } = plan.request;
   return [
     'borrow-return:' + plan.key,
@@ -279,8 +279,9 @@ export class InventoryBorrowReturnService {
   async getDetail(recordId: string, principal: AccessPrincipal): Promise<InventoryBorrowReturnDetail> {
     const original = await this.lookup(recordId, principal);
     if (!original) return this.readHistorical(recordId, principal);
-    return this.coordinator.run(operationKeys(original), async () => {
+    return this.coordinator.run(borrowReturnOperationKeys(original), async () => {
       const plan = (await this.store.get(original.key))!;
+      if (await this.store.getCancellation(recordId)) throw new ConflictException('该借调已受理撤销');
       const source = await this.borrows.returnSource(plan);
       const row = await this.gateway.getRecord(source.appToken, source.borrow, recordId, tableName);
       if (plan.pendingReturn) {
@@ -364,7 +365,7 @@ export class InventoryBorrowReturnService {
     };
   }
   private async verifiedDetail(plan: BorrowPlan, row: BitableRecordItem, principal: AccessPrincipal) {
-    const ok = validRow(row, plan);
+    const ok = validBorrowReturnRow(row, plan);
     const canAct = ok && plan.completed?.requiresReturn && lastState(plan)?.stage !== 'completed';
     return this.detail(
       plan,
@@ -378,7 +379,7 @@ export class InventoryBorrowReturnService {
     // The next handler's GET independently verifies their own role and available actions.
     return this.detail(
       plan,
-      validRow(row, plan),
+      validBorrowReturnRow(row, plan),
       sideFor(lastState(plan)) === verifiedSide ? actor : undefined,
     );
   }
@@ -391,8 +392,9 @@ export class InventoryBorrowReturnService {
     const input = checkRequest(raw),
       original = await this.lookup(recordId, principal);
     if (!original) throw new NotFoundException('没有可核对的原借调入账凭证');
-    return this.coordinator.run(operationKeys(original), async () => {
+    return this.coordinator.run(borrowReturnOperationKeys(original), async () => {
       const plan = (await this.store.get(original.key))!;
+      if (await this.store.getCancellation(recordId)) throw new ConflictException('该借调已受理撤销');
       const state = lastState(plan),
         fingerprint = digest(input);
       const prior = plan.returnHistory?.find((c) => c.id === input.clientMutationId);
@@ -412,7 +414,7 @@ export class InventoryBorrowReturnService {
         if (same) return this.acknowledgedDetail(plan, row, side, actor);
         throw notWritten('另一笔归还办理已完成，请刷新记录');
       }
-      if (!validRow(row, plan)) throw notWritten('借调记录与原入账凭证不一致，请先核对原单');
+      if (!validBorrowReturnRow(row, plan)) throw notWritten('借调记录与原入账凭证不一致，请先核对原单');
       if (input.revision !== (state?.revision || 'initial'))
         throw notWritten('借调状态已变化，请刷新后再办理');
       const allowed = this.detail(plan, true, actor).actions;
@@ -444,7 +446,7 @@ export class InventoryBorrowReturnService {
       const fresh = await this.actor(plan, principal, side);
       if (fresh?.openId !== actor.openId) throw new ForbiddenException('办理人的库房职责已变化');
       row = await this.gateway.getRecord(source.appToken, source.borrow, recordId, tableName);
-      if (!validRow(row, plan)) throw notWritten('借调记录已变化，请刷新后再办理');
+      if (!validBorrowReturnRow(row, plan)) throw notWritten('借调记录已变化，请刷新后再办理');
       await this.store.claimReturn(plan.key, command);
       plan.pendingReturn = command;
       const next = command.next;
@@ -472,7 +474,7 @@ export class InventoryBorrowReturnService {
         throw unverified();
       }
       if (!(await this.reconcile(source, plan, row))) {
-        if (rejection && validRow(row, plan)) {
+        if (rejection && validBorrowReturnRow(row, plan)) {
           await this.store.save(plan.key, (p) => {
             if (p.pendingReturn?.next.revision === next.revision) delete p.pendingReturn;
           });
@@ -556,7 +558,7 @@ export class InventoryBorrowReturnService {
 
   private async reconcile(source: Source, plan: BorrowPlan, row: BitableRecordItem) {
     const cmd = plan.pendingReturn;
-    if (!cmd || !validRow(row, plan, cmd.next)) return false;
+    if (!cmd || !validBorrowReturnRow(row, plan, cmd.next)) return false;
     if (cmd.action === 'confirm-receipt') {
       try {
         await this.borrows.verifyReturnStock(plan, 'after');
@@ -585,7 +587,7 @@ export class InventoryBorrowReturnService {
     this.recoveryCursor = (offset + batch.length) % plans.length;
     for (const entry of batch) {
       try {
-        await this.coordinator.run(operationKeys(entry), async () => {
+        await this.coordinator.run(borrowReturnOperationKeys(entry), async () => {
           const plan = await this.store.get(entry.key);
           if (!plan?.pendingReturn || !plan.completed) return;
           const source = await this.borrows.returnSource(plan);

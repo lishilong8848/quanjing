@@ -313,12 +313,11 @@ export class DingTalkAttendanceClient {
           limit: 50,
           isI18n: false,
         });
-        const items = Array.isArray(response.recordresult)
-          ? response.recordresult
-          : Array.isArray(asObject(response.result).recordresult)
-            ? (asObject(response.result).recordresult as unknown[])
-            : [];
-        const hasMore = Boolean(response.hasMore ?? response.has_more);
+        const nested = asObject(response.result);
+        const items = response.recordresult ?? nested.recordresult;
+        if (!Array.isArray(items)) throw new Error('钉钉考勤结果缺少记录列表，不能确认数据完整');
+        const hasMore = [response.hasMore, response.has_more, nested.hasMore, nested.has_more]
+          .some(value => value === true || value === 1 || value === 'true' || value === '1');
         if (hasMore && items.length === 0) {
           throw new Error('钉钉考勤结果分页异常：hasMore=true 但返回空页');
         }

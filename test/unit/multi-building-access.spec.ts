@@ -158,7 +158,7 @@ describe('多楼栋真实业务边界', () => {
   it('库存并集在原始数据层重算，跨楼同SKU只计一次', () => {
     const records = ['A楼', 'B楼', 'C楼'].map((building, i) => ({ record_id: String(i), fields: { 楼栋: building, 物品类别号: 'SAME', 名称: '测试物料', 剩余库存: 1 } }));
     const snapshot = buildInventoryManagementSnapshot({ principal: scoped('inventory_admin'), inventory: records,
-      catalog: [], inbound: [], outbound: [], borrow: [], prices: [], stocktakeSummaries: [], managers: [], sectionStatus: {}, generatedAt: 'test', sourceUrl: 'test' } as never);
+      catalog: [], inbound: [], outbound: [], borrow: [], prices: [], managers: [], sectionStatus: {}, generatedAt: 'test', sourceUrl: 'test' } as never);
     expect(snapshot.items.map(item => item.building)).toEqual(['A楼', 'B楼']);
     expect(snapshot.dashboard.summary.inventoryLines).toBe(2);
     expect(snapshot.dashboard.summary.distinctSkus).toBe(1);

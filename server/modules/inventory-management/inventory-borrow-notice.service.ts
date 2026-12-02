@@ -13,6 +13,8 @@ import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/
 import { inventoryBorrowLedgerPath, InventoryBorrowStore, type InventoryBorrowReceipt, type InventoryBorrowReturnNoticeItem } from './inventory-borrow.store';
 import { InventoryBorrowService } from './inventory-borrow.service';
 import { InventoryBorrowReturnService } from './inventory-borrow-return.service';
+import { InventoryBorrowCancellationService } from './inventory-borrow-cancellation.service';
+import { InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
 import { InventoryBorrowNoticeStore } from './inventory-borrow-notice.store';
 import { parseDeterministicDateTime, readBorrowRecordTerms } from './inventory-management.mapper';
 import { InventoryWorkflowGateway } from './inventory-workflow.gateway';
@@ -133,6 +135,8 @@ export class InventoryBorrowNoticeService implements OnModuleInit, OnModuleDestr
     private readonly http: HttpService,
     @Optional() @Inject(BORROW_NOTICE_RUNTIME) private readonly options: Runtime = runtime,
     @Optional() private readonly returns?: InventoryBorrowReturnService,
+    @Optional() private readonly cancellations?: InventoryBorrowCancellationService,
+    private readonly coordinator: InventoryMovementOperationCoordinator = new InventoryMovementOperationCoordinator(),
   ) { this.receipts = new InventoryBorrowNoticeStore(options.directory, options.legacyDirectory); }
 
   onModuleInit() {
@@ -180,7 +184,7 @@ export class InventoryBorrowNoticeService implements OnModuleInit, OnModuleDestr
 
   private tick() {
     if (!this.options.enabled()) return;
-    this.recovery ??= Promise.all([this.commands.recoverPending(), this.returns?.recoverPending()]).catch(() => this.logger.warn('借调待处理记录恢复失败，稍后重试'))
+    this.recovery ??= Promise.all([this.commands.recoverPending(), this.returns?.recoverPending(), this.cancellations?.recoverPending()]).catch(() => this.logger.warn('借调待处理记录恢复失败，稍后重试'))
       .finally(() => { this.recovery = undefined; });
     void this.runPending().catch(() => this.logger.warn('借调通知读取失败，稍后重试'));
   }
@@ -216,10 +220,10 @@ export class InventoryBorrowNoticeService implements OnModuleInit, OnModuleDestr
     }
     const roles = new Map<string, Promise<string[]>>();
     for (const row of this.pendingCreated.values()) {
-      if (await this.notify(row, 'created', '', roles)) this.pendingCreated.delete(row.recordId);
+      if (await this.whileActive(row, () => this.notify(row, 'created', '', roles))) this.pendingCreated.delete(row.recordId);
     }
     for (const row of this.pendingSource.values()) {
-      if (await this.notifySource(row, roles) && this.pendingSource.get(row.recordId)?.revision === row.revision) {
+      if (await this.whileActive(row, () => this.notifySource(row, roles)) && this.pendingSource.get(row.recordId)?.revision === row.revision) {
         this.pendingSource.delete(row.recordId);
       }
     }
@@ -278,13 +282,18 @@ export class InventoryBorrowNoticeService implements OnModuleInit, OnModuleDestr
     for (const record of records) {
       const item = dueBorrow(record, byRecord.get(getRecordId(record)), day);
       if (item === 'unverified') { unverified++; continue; }
-      if (item && !(await this.notify(item, 'due', day, roles, () => this.returnEpoch === epoch))) this.nextDueScan = 0;
+      if (item && !(await this.whileActive(item, () => this.notify(item, 'due', day, roles, () => this.returnEpoch === epoch)))) this.nextDueScan = 0;
     }
     if (unverified) this.logger.warn(`${day} 有 ${unverified} 条到期借调资料待核对`);
   }
 
   private eventKey(item: CardItem, kind: NoticeKind, day: string) {
     return `borrow:${kind}:${item.recordId}${day ? ':' + day : ''}${item.revision ? ':' + item.revision : ''}`;
+  }
+
+  private whileActive(item: CardItem, send: () => Promise<boolean>) {
+    return this.coordinator.run(['movement:borrow:' + item.recordId], async () =>
+      await this.borrows.getCancellation(item.recordId) ? true : send());
   }
 
   private async notify(item: CardItem, kind: NoticeKind, day: string, roles: Map<string, Promise<string[]>>, current: () => boolean = () => true) {

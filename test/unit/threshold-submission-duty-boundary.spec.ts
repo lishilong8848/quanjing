@@ -144,22 +144,22 @@ describe('threshold submission permission does not delegate the real engineer du
 
   it.each(['guest', 'professional_engineer'] as const)(
     '%s with create authorization cannot submit for another engineer',
-    (role) => {
+    async (role) => {
       const { service, input, ledger } = fixture();
-      expect(() =>
+      await expect(
         service.submit(
           { ...input, engineerOpenId: colleague.openId },
           actor(role),
         ),
-      ).toThrow('代提交仅限管理员');
+      ).rejects.toThrow('代提交仅限管理员');
       expect(ledger.reserve).not.toHaveBeenCalled();
     },
   );
   it.each([undefined, applicant.openId])(
     'permits self-submission with engineerOpenId=%s and preserves independent approvers',
-    (engineerOpenId) => {
+    async (engineerOpenId) => {
       const { service, input, ledger } = fixture();
-      const result = service.submit({ ...input, engineerOpenId }, actor());
+      const result = await service.submit({ ...input, engineerOpenId }, actor());
       expect(result.engineer.openId).toBe(applicant.openId);
       expect(result.applicant.openId).toBe(applicant.openId);
       expect(result.stages.map((stage) => stage.approver.openId)).toEqual([
@@ -169,39 +169,39 @@ describe('threshold submission permission does not delegate the real engineer du
       expect(ledger.reserve).toHaveBeenCalledTimes(1);
     },
   );
-  it('retains fixed administrator delegation to a real engineer in the record scope', () => {
+  it('retains fixed administrator delegation to a real engineer in the record scope', async () => {
     const { service, input } = fixture();
     const administrator = actor('admin');
     delete administrator.effectiveAuthorization;
-    const result = service.submit(
+    const result = await service.submit(
       { ...input, engineerOpenId: colleague.openId },
       administrator,
     );
     expect(result.engineer.openId).toBe(colleague.openId);
     expect(result.applicant.openId).toBe(applicant.openId);
   });
-  it('rejects a logged-in non-engineer even when the profile allows create', () => {
+  it('rejects a logged-in non-engineer even when the profile allows create', async () => {
     const { service, input, ledger } = fixture(),
       principal = actor();
     principal.accountId = `feishu-${feishuIdentityFingerprint('synthetic-duty-app', 'ou_synthetic_manager')}`;
-    expect(() => service.submit(input, principal)).toThrow('代提交仅限管理员');
+    await expect(service.submit(input, principal)).rejects.toThrow('代提交仅限管理员');
     expect(ledger.reserve).not.toHaveBeenCalled();
   });
-  it('keeps the action permission gate in front of the engineer duty and performs no reservation on denial', () => {
+  it('keeps the action permission gate in front of the engineer duty and performs no reservation on denial', async () => {
     const { service, input, ledger } = fixture();
-    expect(() => service.submit(input, actor('guest', false))).toThrow(
+    await expect(service.submit(input, actor('guest', false))).rejects.toThrow(
       '当前操作超出授权',
     );
     expect(ledger.reserve).not.toHaveBeenCalled();
   });
 
-  it('rejects an unbound identity instead of adopting the submitted engineer', () => {
+  it('rejects an unbound identity instead of adopting the submitted engineer', async () => {
     const { service, input, ledger } = fixture(),
       principal = actor();
     principal.accountId = 'synthetic-unbound-account';
-    expect(() =>
+    await expect(
       service.submit({ ...input, engineerOpenId: applicant.openId }, principal),
-    ).toThrow('申请人身份未确认');
+    ).rejects.toThrow('申请人身份未确认');
     expect(ledger.reserve).not.toHaveBeenCalled();
   });
 });

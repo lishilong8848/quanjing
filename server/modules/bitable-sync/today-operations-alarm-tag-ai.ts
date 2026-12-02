@@ -7,6 +7,7 @@ import type {
   TodayOperationsAlarmTagIssue,
   TodayOperationsAlarmTagReviewStatus,
 } from '../../../shared/today-operations-alarm.interface';
+import { readChatModelConfig, type ChatModelConfig } from '../../common/config/chat-model.config';
 import { readEnv } from '../../common/config/external-services.config';
 import {
   OFFICIAL_ALARM_TAGS,
@@ -35,11 +36,7 @@ export interface AlarmTagSemanticInput {
   confirmationDescription: string;
 }
 
-export interface ReviewConfig {
-  apiKey: string;
-  endpoint: string;
-  model: string;
-}
+export type ReviewConfig = ChatModelConfig;
 
 interface ReviewEntry {
   key: string;
@@ -77,21 +74,7 @@ function reviewSides(input: AlarmTagSemanticInput): ReviewEntry['sides'] {
 }
 
 export function readReviewConfig(): ReviewConfig | null {
-  const apiKey = readEnv('TODAY_OPERATIONS_ALARM_AI_API_KEY');
-  const baseUrl = readEnv('TODAY_OPERATIONS_ALARM_AI_BASE_URL') ||
-    'https://wan.vnet.com/v1/chat/completions';
-  const model = readEnv('TODAY_OPERATIONS_ALARM_AI_MODEL') || 'WanWu/Deepseek-Auto';
-  if (!apiKey) return null;
-  try {
-    const normalized = baseUrl.replace(/\/+$/u, '');
-    const endpoint = /\/chat\/completions$/u.test(normalized)
-      ? normalized
-      : `${normalized}/chat/completions`;
-    if (new URL(endpoint).protocol !== 'https:') return null;
-    return { apiKey, endpoint, model };
-  } catch {
-    return null;
-  }
+  return readChatModelConfig('alarm-review');
 }
 
 function parseResponse(content: unknown): unknown {

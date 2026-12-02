@@ -157,7 +157,8 @@ describe('purchase and inventory page split', () => {
     expect(inventorySource).toContain('风险库存');
     expect(inventorySource).toContain('七楼栋库存态势');
     expect(inventorySource).toContain('库存台账');
-    expect(inventorySource).toContain('库存预警与盘点');
+    expect(inventorySource).toContain('库存预警');
+    expect(inventorySource).not.toContain('月度盘点进度');
     expect(inventorySource).toContain('<InventoryMovementPage');
     expect(inventoryNavigation).toContain('入库管理');
     expect(inventoryNavigation).toContain('出库管理');

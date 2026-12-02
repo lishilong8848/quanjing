@@ -1,5 +1,10 @@
-import { mapMaintenance } from '../../server/modules/bitable-sync/monthly-operations-maintenance.model';
+import {
+  mapMaintenance, summarizeMonthlyMaintenance,
+} from '../../server/modules/bitable-sync/monthly-operations-maintenance.model';
 import { assessmentDate } from '../../server/modules/bitable-sync/monthly-operations-assessment.model';
+import { MonthlyOperationsMaintenanceService } from '../../server/modules/bitable-sync/monthly-operations-maintenance.service';
+import type { MaintenanceResponse } from '../../shared/monthly-operations-maintenance.interface';
+import * as bitable from '../../server/common/feishu/bitable-direct-read';
 const record = (id: string, fields: Record<string, unknown> = {}) => ({
   record_id: id,
   fields: {
@@ -62,5 +67,97 @@ describe('维护推进数据适配', () => {
   it('超范围日期不抛出，非法日期不修正成有效日期', () => {
     expect(assessmentDate(1e30)).toBeNull();
     expect(assessmentDate('2026-02-30')).toBeNull();
+  });
+  it('按维护计划归属月份，区分完成、进行中和截止已过；已完成楼栋不展开', () => {
+    const range = { start: '2026-12-01', end: '2026-12-31', asOf: '2026-12-25' };
+    const day = { 计划开始维护时间: '2026-12-11' };
+    const data: MaintenanceResponse = {
+      kind: 'planned', status: 'ready', range, syncedAt: '2026-12-25',
+      ...mapMaintenance('planned', [
+        record('done', { ...day, 楼栋: 'H楼', 维护实施状态: '正常结束' }),
+        record('running', { ...day, 楼栋: '110站', 维护实施状态: '进行中', 计划结束维护时间: '2026-12-25 08:30' }),
+        record('future', { 计划开始维护时间: '2026-12-31', 计划结束维护时间: '2026-12-31 10:00' }),
+        record('old', { 计划开始维护时间: '2026-11-30', 维护实施状态: '' }),
+        record('next', { 计划开始维护时间: '2027-01-01', 维护实施状态: '正常结束' }),
+      ], range),
+    };
+    expect(summarizeMonthlyMaintenance(data, '2026-12-25')).toEqual({
+      summary: '计划 3 项，已完成 1 项（33.3%），进行中 1 项，逾期未完成 1 项',
+      rows: [
+        { building: 'A楼', text: '计划 1 项，已完成 0 项（0.0%），进行中 0 项，逾期未完成 0 项' },
+        { building: '110站', text: '计划 1 项，已完成 0 项（0.0%），进行中 1 项，逾期未完成 1 项' },
+      ],
+    });
+  });
+  it('无计划、旧快照和无日期记录互不等同，非计划性维护独立统计', () => {
+    const range = { start: '2026-09-01', end: '2026-09-30', asOf: '2026-09-10' };
+    const empty: MaintenanceResponse = { status: 'empty', range, syncedAt: null, records: [], invalid: 0, kind: 'planned' };
+    expect(summarizeMonthlyMaintenance(empty, range.asOf).summary).toBe('本月无维护计划');
+    expect(summarizeMonthlyMaintenance({ ...empty, status: 'stale' }, range.asOf)).toEqual({ summary: '数据待核对', rows: [] });
+    const invalid = mapMaintenance('planned', [record('unknown', { 计划开始维护时间: null })], range);
+    expect(summarizeMonthlyMaintenance({ ...empty, ...invalid }, range.asOf).summary).toBe('数据待核对');
+    const unplanned = mapMaintenance('unplanned', [record('single', {
+      计划开始维护时间: null, 实际开始时间: '2026-09-06', 维护状态: '进行中',
+    })], range);
+    expect(summarizeMonthlyMaintenance({ ...empty, kind: 'unplanned', ...unplanned }, range.asOf).summary)
+      .toBe('共 1 项，已完成 0 项，进行中 1 项');
+  });
+  it.each(['planned', 'unplanned'] as const)('维护 %s 来源永久挂起时保留另一项，并清理限时计时器', async stalled => {
+    jest.useFakeTimers();
+    try {
+      const service = new MonthlyOperationsMaintenanceService({} as never);
+      const get = jest.spyOn(service, 'get').mockImplementation(async (kind) => {
+        if (kind === stalled) return new Promise<MaintenanceResponse>(() => {});
+        await new Promise<void>(resolve => setTimeout(resolve, 34_999));
+        return {
+          kind, status: 'empty', records: [], invalid: 0, syncedAt: null,
+          range: { start: '2026-12-01', end: '2026-12-31', asOf: '2026-12-25' },
+        };
+      });
+      const progress = service.getMonthlyPatrolProgress('2026-12-25');
+      await jest.advanceTimersByTimeAsync(35_000);
+      await expect(progress).resolves.toEqual({
+        maintenance: { summary: stalled === 'planned' ? '数据待核对' : '本月无维护计划', rows: [] },
+        unplanned: { summary: stalled === 'unplanned' ? '数据待核对' : '本月无非计划性维护', rows: [] },
+      });
+      expect(get.mock.calls).toEqual([
+        ['planned', '2026-12-01', '2026-12-31', true],
+        ['unplanned', '2026-12-01', '2026-12-31', true],
+      ]);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+  it('25 日简报与页面的整月计划均保留月底未开始项，按今日截止的较短区间只看当日之前', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-25T01:30:00Z'));
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, source) => {
+      if (source.tableName === '非计划性维护推进') return [];
+      return [
+        record('early', { 计划开始维护时间: '2026-12-04', 维护实施状态: '正常结束' }),
+        record('future', { 计划开始维护时间: '2026-12-31', 计划结束维护时间: '2026-12-31 12:00' }),
+        record('next-month', { 计划开始维护时间: '2027-01-01', 计划结束维护时间: '2027-01-01 12:00' }),
+      ];
+    });
+    const snapshot = jest.spyOn(bitable, 'readLatestPersistedBitableRecordSnapshot').mockResolvedValue(null);
+    try {
+      const service = new MonthlyOperationsMaintenanceService({} as never);
+      const page = await service.get('planned', '2026-12-01', '2026-12-31');
+      expect(page.range.asOf).toBe('2026-12-25');
+      expect(page.records.map(item => item.id)).toEqual(['early', 'future']);
+      expect(page.records.filter(item => !item.done).map(item => item.id)).toEqual(['future']);
+      const card = await service.getMonthlyPatrolProgress('2026-12-25');
+      expect(card.maintenance).toMatchObject({
+        summary: expect.stringContaining('计划 2 项，已完成 1 项'),
+        rows: [{ building: 'A楼', text: '计划 2 项，已完成 1 项（50.0%），进行中 0 项，逾期未完成 0 项' }],
+      });
+      const current = await service.get('planned', '2026-12-01', '2026-12-25');
+      expect(current.records.map(item => item.id)).toEqual(['early']);
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      fetch.mockRestore();
+      snapshot.mockRestore();
+      jest.useRealTimers();
+    }
   });
 });

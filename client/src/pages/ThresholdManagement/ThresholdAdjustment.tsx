@@ -14,7 +14,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { ThresholdDialogContent as DialogContent } from './ThresholdDialogContent';
-import type { ThresholdRecord } from '@shared/threshold-management.interface';
+import { WEAK_CURRENT_PROFESSION, type ThresholdRecord } from '@shared/threshold-management.interface';
 import type {
   ThresholdAdjustment,
   ThresholdAdjustmentContext,
@@ -23,6 +23,7 @@ import type {
 import { THRESHOLD_ADJUSTMENT_LABELS } from '@shared/threshold-adjustment.interface';
 import { thresholdContentFingerprint } from '@shared/threshold-bitable';
 import { isUncertainThresholdError, thresholdError } from './api';
+import { weakCurrentAlertType } from './matrix-model';
 
 export function ThresholdAdjustmentForm({
   record,
@@ -310,6 +311,7 @@ export function ThresholdAdjustmentHistory({
                   <strong>
                     {a.before.building} · {a.before.device} ·{' '}
                     {a.before.parameter}
+                    {a.before.profession === WEAK_CURRENT_PROFESSION && ` · ${weakCurrentAlertType(a.before.section)}`}
                   </strong>
                   <span>{THRESHOLD_ADJUSTMENT_LABELS[a.state]}</span>
                 </div>

@@ -41,8 +41,8 @@ export const ASSESSMENT_TITLES: Record<AssessmentKind, string> = {
   event: '智航事件',
   inspection: '现场巡检',
 };
-export function AssessmentPanel({ view }: PanelProps) {
-  const [kind, setKind] = useState<AssessmentKind>('risk');
+export function AssessmentPanel({ view, initialKind = 'risk' }: PanelProps & { initialKind?: AssessmentKind }) {
+  const [kind, setKind] = useState<AssessmentKind>(initialKind);
   return (
     <div className="mo-topic-content mo-assessment">
       <div className="mo-section-heading">
@@ -115,7 +115,7 @@ function AssessmentSource({
   const ready = !!data,
     done = records.filter((r) => r.done).length;
   const value = (n: number) =>
-    ready && (kind !== 'risk' || assessmentProgress(records).valid > 0)
+    data && !data.dataIncomplete && (kind !== 'risk' || assessmentProgress(records).valid > 0)
       ? String(n)
       : '—';
   const tags =
@@ -129,15 +129,14 @@ function AssessmentSource({
   const isTimingTag = (tag: string) =>
     kind === 'event' && ['处理异常', '响应超时', '确认超时'].includes(tag);
   const tagCount = (tag: string, building = 'all') =>
-    (isTimingTag(tag) ? timingGroups : records).filter(
-      (row) =>
-        row.tags.includes(tag) &&
-        (building === 'all' || row.building === building),
-    ).length;
-  const buildings = [...new Set(records.map((r) => r.building))].sort();
+    assessmentScope(isTimingTag(tag) ? timingGroups : records, building)
+      .filter(row => row.tags.includes(tag)).length;
+  const buildings = view.building === 'all'
+    ? [...new Set(records.flatMap(row => row.participantBuildings?.length ? row.participantBuildings : [row.building]))].sort()
+    : records.length ? [view.building] : [];
   const progress = assessmentProgress(records);
   const rows = buildings.map((name) => {
-    const subset = records.filter((r) => r.building === name),
+    const subset = assessmentScope(records, name),
       p = assessmentProgress(subset);
     return kind === 'risk'
       ? { name, planned: p.planned, checked: p.checked, approved: p.approved }
@@ -185,6 +184,7 @@ function AssessmentSource({
       <>
         <div className="mo-assessment-tools">
           {warning && <span role="alert">{warning}</span>}
+          {data?.dataIncomplete && <span role="alert">本月演练计划数据待核对</span>}
           {!!data?.invalid && (
             <span role="alert">源表有 {data.invalid} 条日期或数量待核对</span>
           )}
@@ -202,6 +202,7 @@ function AssessmentSource({
                 title="应完成条目"
                 value={value(progress.planned)}
                 unit="项"
+                note={progress.valid ? `未排查 ${progress.uninspected} 项` : undefined}
                 icon={SearchCheck}
                 onClick={() => open()}
               />
@@ -222,11 +223,11 @@ function AssessmentSource({
               />
               <MetricCard
                 title="待审核"
-                value={value(Math.max(0, progress.planned - progress.approved))}
+                value={value(progress.awaitingReview)}
                 unit="项"
                 icon={ShieldAlert}
                 tone="amber"
-                onClick={() => open('pending', 'all', '待完成审核楼栋')}
+                onClick={() => open('risk-awaiting-review', 'all', '待审核楼栋')}
               />
             </>
           ) : (
@@ -241,6 +242,7 @@ function AssessmentSource({
                 }
                 value={value(records.length)}
                 unit="项"
+                note={kind === 'drill' && view.building === 'all' ? '全部楼栋 · 每个计划计一次' : undefined}
                 icon={Activity}
                 onClick={() => open()}
               />

@@ -7,16 +7,6 @@ import { PurchaseInventoryModule } from '../purchase-inventory/purchase-inventor
 import { InventoryManagementController } from './inventory-management.controller';
 import { InventoryRecordEditController } from './inventory-record-edit.controller';
 import { InventoryRecordEditService } from './inventory-record-edit.service';
-import { InventoryStocktakeController } from './inventory-stocktake.controller';
-import { InventoryStocktakeService } from './inventory-stocktake.service';
-import { InventoryStocktakePhotoService } from './inventory-stocktake-photo.service';
-import { InventoryStocktakeSource } from './inventory-stocktake.source';
-import { InventoryStocktakeStore } from './inventory-stocktake.store';
-import { InventoryStocktakeGenerationService } from './inventory-stocktake-generation.service';
-import { InventoryStocktakeReminderService } from './inventory-stocktake-reminder.service';
-import { InventoryStocktakeResultsGateway } from './inventory-stocktake-results.gateway';
-import { InventoryStocktakeResultsSync } from './inventory-stocktake-results.sync';
-import { InventoryStocktakeBulkService } from './inventory-stocktake-bulk.service';
 import { InventoryManagementService } from './inventory-management.service';
 import { InventoryInboundTaskLedgerStore } from './inventory-inbound-task-ledger.store';
 import { InventoryInboundTaskService } from './inventory-inbound-task.service';
@@ -24,6 +14,7 @@ import { InventoryInboundPhotoService } from './inventory-inbound-photo.service'
 import { InventoryMovementCommandService } from './inventory-movement-command.service';
 import { InventoryBorrowService } from './inventory-borrow.service';
 import { InventoryBorrowReturnService } from './inventory-borrow-return.service';
+import { InventoryBorrowCancellationService } from './inventory-borrow-cancellation.service';
 import { InventoryBorrowStore } from './inventory-borrow.store';
 import { InventoryBorrowNoticeService } from './inventory-borrow-notice.service';
 import { InventoryMovementDeletionService } from './inventory-movement-deletion.service';
@@ -50,17 +41,9 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     PurchaseInventoryModule,
     InventoryOutboundApprovalModule,
   ],
-  controllers: [InventoryManagementController, InventoryStocktakeController, InventoryLedgerDeletionController, InventoryRecordEditController],
+  // Stocktake generation, result sync and reminders belong to Lighthouse.
+  controllers: [InventoryManagementController, InventoryLedgerDeletionController, InventoryRecordEditController],
   providers: [
-    InventoryStocktakeService,
-    InventoryStocktakePhotoService,
-    InventoryStocktakeSource,
-    InventoryStocktakeStore,
-    InventoryStocktakeGenerationService,
-    InventoryStocktakeReminderService,
-    InventoryStocktakeResultsGateway,
-    InventoryStocktakeResultsSync,
-    InventoryStocktakeBulkService,
     InventoryManagementService,
     InventoryRecordEditService,
     InventoryLedgerDeletionService,
@@ -75,6 +58,7 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     InventoryBorrowStore,
     InventoryBorrowService,
     InventoryBorrowReturnService,
+    InventoryBorrowCancellationService,
     InventoryBorrowNoticeService,
     InventoryMovementDeletionTaskLedgerStore,
     InventoryMovementOperationCoordinator,

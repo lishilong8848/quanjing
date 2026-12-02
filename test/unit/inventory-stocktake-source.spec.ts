@@ -177,6 +177,32 @@ describe('stocktake source field adaptation', () => {
     const data = await snapshot('optasobP2g');
     expect(data.movements[0].location).toBe('');
   });
+  it('retains submitted locations and binds the exact ledger row from native movement evidence', async () => {
+    const source = new InventoryStocktakeSource({} as any, {} as any);
+    jest.spyOn(source as any, 'config').mockResolvedValue({ appToken: 'test', url: '' });
+    const date = Date.parse('2026-11-12T00:00:00+08:00');
+    jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, { tableName }) => {
+      if (tableName === '库存台账') return [
+        { record_id: 'recMoved', fields: { 楼栋: 'B楼', 物品类别号: 'A2200', 剩余库存: 3,
+          名称: '工具', '存放位置（程序）': '新库位', 入库创建标识: '采购:recExec' } },
+        { record_id: 'recOther', fields: { 楼栋: 'B楼', 物品类别号: 'A2200', 剩余库存: 1,
+          名称: '工具', '存放位置（程序）': '旧库位' } },
+      ];
+      if (tableName === '入库填写') return [{ record_id: 'recIn', fields: { 楼栋: 'B楼',
+        物品类别号: 'A2200', 入库来源: '采购:recExec', 入库日期: date, '存放位置（提交时）': '旧库位' } }];
+      return [{ record_id: 'recOut', fields: { 楼栋: 'B楼', '物品类别号（程序）': 'A2200',
+        出库库存记录ID: 'recMoved', 出库时间: date, '存放位置（提交时）': '旧库位',
+        程序出库状态: '已出库', 出库工作流状态: '已通过' } }];
+    });
+    const data = await source.snapshot('B楼', '2026-12');
+    expect(data.movements).toMatchObject([
+      { recordId: 'recIn', ledgerRecordId: 'recMoved', location: '旧库位' },
+      { recordId: 'recOut', ledgerRecordId: 'recMoved', location: '旧库位' },
+    ]);
+    const moved = selectStocktakeItems({ ...data, month: '2026-12', building: 'B楼', history: [], seed: 'fixed' })
+      .selected.filter(item => item.reasons.includes('movement'));
+    expect(moved).toMatchObject([{ item: { recordId: 'recMoved', location: '新库位' }, movementIds: ['recIn', 'recOut'] }]);
+  });
   it('reads all bulk quantities once and uses the same strict field adaptation as single confirmation', async () => {
     const item = {
       recordId: 'stock1',

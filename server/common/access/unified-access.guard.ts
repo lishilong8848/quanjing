@@ -109,27 +109,12 @@ const GUEST_SUBMISSION_MAX_IN_FLIGHT_PER_SOURCE = 1;
 const GUEST_SUBMISSION_MAX_GLOBAL_IN_FLIGHT = 2;
 const GUEST_SUBMISSION_MAX_TRACKED_SOURCES = 2048;
 const INVENTORY_ADMIN_EXACT_REQUESTS = new Set([
-  'GET /api/inventory-management/stocktake/people',
-  'GET /api/inventory-management/stocktake/overview',
-  'GET /api/inventory-management/stocktake/sheet',
-  'GET /api/inventory-management/stocktake/photo',
-  'POST /api/inventory-management/stocktake/photo',
-  'GET /api/inventory-management/stocktake/export',
-  'GET /api/inventory-management/stocktake/sync-status',
-  'GET /api/inventory-management/stocktake/bulk-status',
-  'POST /api/inventory-management/stocktake/start',
-  'POST /api/inventory-management/stocktake/generate',
-  'POST /api/inventory-management/stocktake/draft',
-  'POST /api/inventory-management/stocktake/confirm',
-  'POST /api/inventory-management/stocktake/bulk-confirm',
-  'POST /api/inventory-management/stocktake/bulk-undo',
-  'POST /api/inventory-management/stocktake/retry-sync',
-  'POST /api/inventory-management/stocktake/refresh-line',
-  'POST /api/inventory-management/stocktake/complete',
   'GET /api/inventory-management/dashboard',
   'GET /api/operations-tools/snapshot',
   'GET /api/inventory-management/items',
+  'GET /api/inventory-management/items/export',
   'GET /api/inventory-management/movements',
+  'GET /api/inventory-management/movements/export',
   'GET /api/inventory-management/movement-options',
   'GET /api/inventory-management/storage-locations',
   'GET /api/purchase-inventory/applicant-search',
@@ -875,7 +860,7 @@ function canInventoryAdministratorAccess(
     ((normalizedMethod === 'GET' || normalizedMethod === 'PATCH') &&
       /^\/api\/inventory-management\/records\/(ledger|inbound|outbound|borrow)\/rec[A-Za-z0-9_-]{1,125}\/edit$/.test(path)) ||
     ((normalizedMethod === 'GET' || normalizedMethod === 'POST') &&
-      /^\/api\/inventory-management\/borrows\/rec[A-Za-z0-9_-]{1,125}\/return$/.test(path)) ||
+      /^\/api\/inventory-management\/borrows\/rec[A-Za-z0-9_-]{1,125}\/(?:return|cancel)$/.test(path)) ||
     (normalizedMethod === 'POST' &&
       INVENTORY_ADMIN_OUTBOUND_CONFIRM_PATH.test(path)) ||
     (normalizedMethod === 'GET' &&

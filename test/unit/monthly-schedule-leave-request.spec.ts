@@ -344,7 +344,7 @@ describe('Monthly schedule leave request tool', () => {
     expect(commonTools).toContain(
       'changeRequestDialogRef.current?.setOpen(true)',
     );
-    expect(commonTools).toContain('setThresholdAdjustmentDialogOpen(true)');
+    expect(commonTools).toContain("navigate('/threshold-management')");
     expect(commonTools).not.toContain('（待开放）');
   });
 

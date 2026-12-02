@@ -270,7 +270,7 @@ describe('campus training dashboard UI', () => {
 
     expect(pageSource).toContain('currentTrainingMonth');
     expect(pageSource).toMatch(
-      /loadDashboard\(\s*(?:default|current)\w*Month(?:Ref\.current)?\s*,\s*false\s*\)/,
+      /loadDashboard\(\s*link\.month\s*\|\|\s*defaultMonthRef\.current\s*,\s*false\s*\)/,
     );
     expect(pageSource).not.toContain('员工培训平台');
     expect(pageSource).not.toContain('training-course-details');

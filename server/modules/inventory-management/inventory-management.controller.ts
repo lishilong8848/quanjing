@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  Header,
   HttpCode,
   HttpException,
   HttpStatus,
@@ -40,6 +41,8 @@ import { InventoryManagementService } from './inventory-management.service';
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { InventoryBorrowService } from './inventory-borrow.service';
 import { InventoryBorrowReturnService } from './inventory-borrow-return.service';
+import { InventoryBorrowCancellationService } from './inventory-borrow-cancellation.service';
+import type { InventoryBorrowCancelRequest } from '../../../shared/inventory-borrow-cancellation';
 import type { InventoryBorrowReturnRequest } from '../../../shared/inventory-borrow-return';
 import { InventoryInboundTaskService } from './inventory-inbound-task.service';
 import type { ManualInventoryInboundTaskRequest } from './inventory-inbound-task-ledger.store';
@@ -59,6 +62,8 @@ import {
   isRefreshRequested,
   parseInventoryItemsQuery,
   parseInventoryMovementsQuery,
+  type InventoryItemsQueryParams,
+  type InventoryMovementsQueryParams,
 } from './inventory-management.query';
 import {
   assertInventoryMovementScope,
@@ -114,6 +119,7 @@ export class InventoryManagementController {
     private readonly inventoryInboundPhotoService?: InventoryInboundPhotoService,
     private readonly borrowService?: InventoryBorrowService,
     private readonly borrowReturnService?: InventoryBorrowReturnService,
+    private readonly borrowCancellationService?: InventoryBorrowCancellationService,
   ) {}
 
   @ProfessionalScoped()
@@ -159,6 +165,15 @@ export class InventoryManagementController {
       parsed.forceRefresh,
       principal,
     );
+  }
+
+  @ProfessionalScoped()
+  @Get('items/export')
+  @Header('Cache-Control', 'private, no-store')
+  exportInventoryItems(@Req() request: AccessRequest, @Query() params: InventoryItemsQueryParams) {
+    const principal = requirePrincipal(request);
+    const { query } = parseInventoryItemsQuery(params);
+    return this.service.exportItems(scopeInventoryItemsQuery(principal, query), principal);
   }
 
   @ProfessionalScoped()
@@ -233,6 +248,16 @@ export class InventoryManagementController {
         refreshScope === 'outbound-status' ? 'outbound-status' : parsed.forceRefresh,
       principal,
     );
+  }
+
+  @ProfessionalScoped()
+  @Get('movements/export')
+  @Header('Cache-Control', 'private, no-store')
+  exportInventoryMovements(@Req() request: AccessRequest, @Query() params: InventoryMovementsQueryParams) {
+    const principal = requirePrincipal(request);
+    if (!['inbound', 'outbound', 'borrow'].includes(params.type || '')) throw new BadRequestException('请选择要导出的流水类型');
+    const { query } = parseInventoryMovementsQuery(params);
+    return this.service.exportMovements(scopeInventoryMovementsQuery(principal, query), principal);
   }
 
   @ProfessionalScoped()
@@ -346,6 +371,21 @@ export class InventoryManagementController {
   submitBorrowReturn(@Req() request: AccessRequest, @Param('recordId') recordId: string, @Body() action: InventoryBorrowReturnRequest) {
     if (!this.borrowReturnService) throw new ServiceUnavailableException('归还办理服务尚未就绪');
     return this.borrowReturnService.apply(recordId, action, movementPrincipal(requirePrincipal(request), 'borrow'));
+  }
+
+  @ProfessionalScoped()
+  @Get('borrows/:recordId/cancel')
+  previewBorrowCancellation(@Req() request: AccessRequest, @Param('recordId') recordId: string) {
+    if (!this.borrowCancellationService) throw new ServiceUnavailableException('借调撤销服务尚未就绪');
+    return this.borrowCancellationService.preview(recordId, requirePrincipal(request));
+  }
+
+  @ProfessionalScoped()
+  @Post('borrows/:recordId/cancel')
+  @HttpCode(HttpStatus.OK)
+  cancelBorrow(@Req() request: AccessRequest, @Param('recordId') recordId: string, @Body() action: InventoryBorrowCancelRequest) {
+    if (!this.borrowCancellationService) throw new ServiceUnavailableException('借调撤销服务尚未就绪');
+    return this.borrowCancellationService.cancel(recordId, action, requirePrincipal(request));
   }
 
   @ProfessionalScoped()

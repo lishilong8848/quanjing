@@ -1,5 +1,6 @@
 import {
   BookOpen,
+  Box,
   Building2,
   Calendar,
   ClipboardCheck,
@@ -293,6 +294,14 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     icon: FileUp,
     domainKey: 'knowledge',
     description: '批量发布文件、审批与下载',
+  },
+  {
+    key: 'immersive-sandbox',
+    label: '实境沙盘',
+    path: '/immersive-sandbox',
+    icon: Box,
+    domainKey: 'knowledge',
+    description: '虚拟培训场景',
   },
   {
     key: 'meeting-management',

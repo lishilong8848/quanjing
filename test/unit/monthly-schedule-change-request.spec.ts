@@ -370,13 +370,6 @@ describe('monthly schedule change request dialogs', () => {
     ),
     'utf8',
   );
-  const thresholdSource = readFileSync(
-    join(
-      process.cwd(),
-      'client/src/pages/MonthlySchedule/ThresholdAdjustmentDialog.tsx',
-    ),
-    'utf8',
-  );
   const attachmentFieldSource = readFileSync(
     join(
       process.cwd(),
@@ -503,14 +496,6 @@ describe('monthly schedule change request dialogs', () => {
     );
   });
 
-  it('keeps threshold adjustment information-only with no request path', () => {
-    expect(thresholdSource).toContain('阈值数据源和字段协议尚未配置');
-    expect(thresholdSource).toContain('仅供说明');
-    expect(thresholdSource).not.toMatch(/\/api\//);
-    expect(thresholdSource).not.toMatch(/\bfetch\s*\(/);
-    expect(thresholdSource).not.toMatch(/\baxios\b/);
-    expect(thresholdSource).not.toContain('onSubmit');
-  });
 });
 
 describe('monthly schedule change request API', () => {
@@ -550,7 +535,7 @@ describe('monthly schedule change request page integration', () => {
     'utf8',
   );
 
-  it('exposes leave, change request and threshold adjustment to guests only', () => {
+  it('exposes authorized self-service tools and routes threshold applicants to the permission-checked page', () => {
     const commonToolsLabelIndex = source.indexOf('常用工具');
     const commonToolsStart = source.lastIndexOf(
       '{canUseSelfServiceTools && (',
@@ -562,7 +547,7 @@ describe('monthly schedule change request page integration', () => {
     );
     const commonTools = source.slice(commonToolsStart, commonToolsEnd);
 
-    expect(source).toContain("canManageMonthlySchedule || role === 'guest'");
+    expect(source).toContain("const legacySelfService = capabilities.canEdit || role === 'guest' || role === 'site_member'");
     expect(commonToolsStart).toBeGreaterThan(-1);
     expect(commonTools).toContain('<DropdownMenu modal={false}>');
     expect(commonTools).toContain('请休假');
@@ -573,7 +558,10 @@ describe('monthly schedule change request page integration', () => {
     );
     expect(commonTools).toContain('disabled={changeRequestSubmitting}');
     expect(commonTools).toContain('阈值调整');
-    expect(commonTools).toContain('setThresholdAdjustmentDialogOpen(true)');
+    expect(commonTools).toContain('{canCreateThresholdAdjustment && (<DropdownMenuItem');
+    expect(commonTools).toContain("navigate('/threshold-management')");
+    expect(source).toContain("canAccessPage(role, '/threshold-management', access.pagePaths)");
+    expect(source).toContain("canUsePageAction(access, 'thresholds', 'create', legacySelfService)");
     expect(commonTools).toContain('{canManageMonthlySchedule && (');
     expect(commonTools).not.toContain('（待开放）');
   });
@@ -672,13 +660,13 @@ describe('monthly schedule change request page integration', () => {
     expect(loader).not.toContain('changes: validChanges');
   });
 
-  it('mounts both dialogs and keeps threshold adjustment network-free', () => {
+  it('mounts the change request dialog and keeps the obsolete threshold dialog out of the schedule', () => {
     expect(source).toContain('<ChangeRequestDialogHost');
     expect(source).toContain('key={dialogProps.resetKey}');
     expect(source).toContain('onSubmit={handleSubmitChangeRequest}');
     expect(source).toContain('retryAction={changeRequestRetryAction}');
     expect(source).toContain('提交结果待确认');
     expect(source).toContain("changeRequestRetryAction === 'manual-reconcile'");
-    expect(source).toContain('<ThresholdAdjustmentDialog');
+    expect(source).not.toContain('ThresholdAdjustmentDialog');
   });
 });

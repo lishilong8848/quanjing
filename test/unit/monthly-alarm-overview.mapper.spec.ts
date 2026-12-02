@@ -9,7 +9,7 @@ describe('月度告警总览映射', () => {
       } },
       { record_id: 'detail', fields: {
         序号: 'ALARM-202609-detail-2', 月度: '9月', 标题: '月度预期外告警描述',
-        楼栋: ['A'], 数量: '2', 告警分析: '设备告警已确认', 是否闭环: ['否'],
+        楼栋: ['A'], 数量: '2', 告警分析: '设备告警已确认', 是否闭环: ['否'], 恢复状态: ['已恢复'],
       } },
       { record_id: 'blank', fields: { 序号: 'ALARM-202609-empty', 月度: '9月' } },
       { record_id: 'evidence', fields: {
@@ -21,7 +21,8 @@ describe('月度告警总览映射', () => {
 
     expect(records).toHaveLength(3);
     expect(records[0]).toMatchObject({ month: '2026-09', building: 'A', metric: '告警总数', quantity: 948 });
-    expect(records[1]).toMatchObject({ month: '2026-09', section: '月度预期外告警描述', quantity: 2, closed: '否' });
+    expect(records[1]).toMatchObject({ month: '2026-09', section: '月度预期外告警描述', quantity: 2, recovery: '已恢复', closed: '否' });
+    expect(records[2].recovery).toBe('');
     expect(records[2]).toMatchObject({ date: '2026-09-15 16:09:55', problem: '打标错误', images: [{
       name: '标记.png', mimeType: 'image/png', url: '/api/risk-inspection/monthly-alarm-overview/evidence/evidence/0',
     }] });

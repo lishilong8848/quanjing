@@ -3,7 +3,7 @@ import { toast } from 'sonner';
 import type { ThresholdMutationResult } from '@shared/threshold-management.interface';
 import { getThresholdSync, retryThresholdSync, thresholdError } from './api';
 
-export function useThresholdSync(initial?: ThresholdMutationResult[]) {
+export function useThresholdSync(initial?: ThresholdMutationResult[], enabled = true) {
   const [jobs, setJobs] = useState<Record<string, ThresholdMutationResult>>({});
   const [error, setError] = useState('');
   const announced = useRef(new Set<string>());
@@ -15,6 +15,12 @@ export function useThresholdSync(initial?: ThresholdMutationResult[]) {
     setJobs((current) => ({ ...current, [result.clientMutationId]: result }));
   }, []);
   useEffect(() => {
+    if (!enabled) {
+      generation.current++;
+      setJobs({});
+      setError('');
+      return;
+    }
     if (initial?.length)
       setJobs((current) => {
         const next = { ...current };
@@ -26,7 +32,7 @@ export function useThresholdSync(initial?: ThresholdMutationResult[]) {
             next[job.clientMutationId] = job;
         return next;
       });
-  }, [initial]);
+  }, [initial, enabled]);
   const ids = Object.values(jobs)
     .filter((job) => job.sync && ['pending', 'error'].includes(job.sync.state))
     .sort(
@@ -39,7 +45,7 @@ export function useThresholdSync(initial?: ThresholdMutationResult[]) {
     .sort()
     .join(',');
   useEffect(() => {
-    if (!ids) return;
+    if (!enabled || !ids) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let failures = 0;
@@ -110,7 +116,7 @@ export function useThresholdSync(initial?: ThresholdMutationResult[]) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [ids]);
+  }, [ids, enabled]);
   const retry = useCallback(
     async (id: string) => {
       if (retries.current.has(id)) return;

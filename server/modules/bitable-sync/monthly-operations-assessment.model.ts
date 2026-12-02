@@ -35,6 +35,98 @@ export function assessmentDate(v: unknown): string | null {
   );
   return Number.isFinite(stamp) ? new Date(stamp).toISOString() : null;
 }
+
+const englishMonths = [
+  'january',
+  'february',
+  'march',
+  'april',
+  'may',
+  'june',
+  'july',
+  'august',
+  'september',
+  'october',
+  'november',
+  'december',
+];
+type Fields = Record<string, unknown>;
+export const assessmentHasValue = (value: string) =>
+  value !== '' && !/^(-|null|undefined)$/i.test(value);
+
+// Numeric formulas use Excel's 1900 calendar in Beijing local time.
+export function assessmentBusinessTimestamp(value: unknown): string | null {
+  const raw = text(value);
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const serial = Number(raw);
+    if (serial >= 25569 && serial < 2958466)
+      return new Date(
+        Date.UTC(1899, 11, 30) + Math.round(serial * 86400000) - 8 * 3600000,
+      ).toISOString();
+    if (!/^(?:\d{10}|\d{13})$/.test(raw)) return null;
+  }
+  const local = assessmentDate(value);
+  if (local) return Date.parse(local) > 0 ? local : null;
+  if (
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(
+      raw,
+    ) ||
+    !assessmentDate(raw.slice(0, 10))
+  )
+    return null;
+  const stamp = Date.parse(raw);
+  return Number.isFinite(stamp) && stamp > 0
+    ? new Date(stamp).toISOString()
+    : null;
+}
+
+export function assessmentBusinessMonth(value: unknown): string | null {
+  const iso = assessmentBusinessTimestamp(value);
+  return iso
+    ? new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 7)
+    : null;
+}
+
+export function assessmentBuildingCodes(value: unknown): string[] {
+  return [
+    ...new Set(
+      Array.from(
+        text(value)
+          .normalize('NFKC')
+          .toUpperCase()
+          .matchAll(/(?:^|[^A-Z0-9])([A-H])(?=楼|栋|[^A-Z0-9]|$)/g),
+        (match) => match[1],
+      ),
+    ),
+  ];
+}
+
+export function drillBusinessMonth(fields: Fields): string | null {
+  const year = text(fields['演练年份']).replace(/年$/, '');
+  const rawMonth = text(fields['演练月份']).toLowerCase().replace(/月$/, '');
+  const named =
+    englishMonths.findIndex(
+      (name) =>
+        rawMonth === name ||
+        name.slice(0, 3) === rawMonth ||
+        (rawMonth === 'sept' && name === 'september'),
+    ) + 1;
+  const number =
+    named || (/^(0?[1-9]|1[0-2])$/.test(rawMonth) ? Number(rawMonth) : 0);
+  if (
+    (assessmentHasValue(year) && !/^\d{4}$/.test(year)) ||
+    (assessmentHasValue(rawMonth) && !number)
+  )
+    return null;
+  if (assessmentHasValue(year) && number)
+    return `${year}-${String(number).padStart(2, '0')}`;
+  return (
+    assessmentBusinessMonth(fields['计划演练时间']) ??
+    assessmentBusinessMonth(fields['实际演练时间']) ??
+    assessmentBusinessMonth(fields['创建时间'])
+  );
+}
+
 const day = (iso: string | null) =>
   iso
     ? new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 10)
@@ -95,6 +187,8 @@ export function mapAssessment(
   const unique = new Map<string, BitableRecordItem>();
   for (const item of input) {
     const f = item.fields ?? {};
+    const drillMonth = kind === 'drill' ? drillBusinessMonth(f) : null;
+    const drillNumber = text(f['计划编号']);
     const key =
       text(
         f[
@@ -106,7 +200,7 @@ export function mapAssessment(
                 ? '风险排查编码'
                 : '自动编码'
         ],
-      ) || getRecordId(item);
+      ) || (drillMonth && drillNumber ? `${drillMonth}/${drillNumber}` : getRecordId(item));
     if (!key) continue;
     const prev = unique.get(key),
       updated = (r: BitableRecordItem) =>
@@ -142,9 +236,11 @@ export function mapAssessment(
       r.building = building(t('楼栋'));
       r.title = r.building + '风险排查';
       r.date = day(
-        assessmentDate(f['审核截止时间']) ??
-          assessmentDate(f['审核截止时间-文本']),
+        assessmentBusinessTimestamp(f['审核截止时间-文本']) ??
+          assessmentBusinessTimestamp(f['审核截止时间']),
       );
+      const cutoffMonth = assessmentBusinessMonth(f['审核截止时间']);
+      const formattedMonth = assessmentBusinessMonth(f['审核截止时间-文本']);
       r.planned = number(f['应完成条目']);
       r.checked = number(f['排查完成数量']);
       r.approved = number(f['审核完成数量']);
@@ -153,13 +249,14 @@ export function mapAssessment(
         r.checked === null ||
         r.approved === null ||
         (r.checked ?? 0) > (r.planned ?? 0) ||
-        (r.approved ?? 0) > (r.checked ?? 0)
+        (r.approved ?? 0) > (r.checked ?? 0) ||
+        (cutoffMonth && formattedMonth && cutoffMonth !== formattedMonth)
       ) {
         invalid++;
         r.tags.push('数据待核对');
       }
-      r.done = r.planned !== null && r.planned > 0 && r.approved === r.planned;
-      r.status = r.done
+      r.done = !r.tags.includes('数据待核对') && r.planned !== null && r.planned > 0 && r.approved === r.planned;
+      r.status = r.tags.includes('数据待核对') ? '数据待核对' : r.done
         ? '审核完成'
         : r.checked === r.planned
           ? '待审核'
@@ -176,7 +273,8 @@ export function mapAssessment(
       r.code = t('编码') || t('计划编号');
       r.title = t('演练场景') || '未填写演练场景';
       r.building = building(t('实施区域'));
-      r.date = day(assessmentDate(f['计划演练时间']));
+      r.participantBuildings = assessmentBuildingCodes(f['实施区域']).map(place => `${place}楼`);
+      r.date = day(assessmentBusinessTimestamp(f['计划演练时间']));
       r.status = t('演练状态') || t('执行状态') || '未标注';
       r.done = ['完成', '已完成'].includes(t('演练状态'));
       if (t('是否逾期') === '是') r.tags.push('逾期');
@@ -186,6 +284,8 @@ export function mapAssessment(
         '实施区域',
         '演练类别',
         '演练类型',
+        '演练年份',
+        '演练月份',
         '计划演练时间',
         '计划结束时间',
         '实际演练时间',

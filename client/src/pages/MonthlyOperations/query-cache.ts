@@ -8,6 +8,7 @@ export type QueryState<T> = {
 type Entry<T> = { at: number; state: QueryState<T> };
 const FRESH_MS = 5 * 60 * 1000;
 const RETAIN_MS = 6 * 60 * 60 * 1000;
+const READ_DENIED = '读取授权未通过，请核对当前权限';
 
 // Only the public, projected monthly read models are retained in this tab.
 export function createMonthlyQuery<T>(options: {
@@ -15,11 +16,13 @@ export function createMonthlyQuery<T>(options: {
   fetch: (range: QueryRange, refresh: boolean) => Promise<T>;
   validate: (data: T, range: QueryRange) => boolean;
   updating?: (data: T) => boolean;
+  discardOnAccessError?: (error: unknown) => boolean;
   storage?: () => Storage | undefined;
 }) {
   const entries = new Map<string, Entry<T>>();
   const pending = new Map<string, Promise<void>>();
   const listeners = new Map<string, Set<() => void>>();
+  let accessEpoch = 0;
   const prefix = `monthly-read:v1:${options.name}:`;
   const keyFor = (r: QueryRange) => `${r.start}:${r.end}`;
   const storage = () => {
@@ -102,6 +105,7 @@ export function createMonthlyQuery<T>(options: {
   ): Promise<void> {
     const key = keyFor(range),
       old = entry(range);
+    const started = accessEpoch;
     const running = pending.get(key);
     if (running) return running;
     if (
@@ -115,12 +119,14 @@ export function createMonthlyQuery<T>(options: {
     const task = (async () => {
       try {
         const accept = (data: T, loading: boolean) => {
+          if (started !== accessEpoch) return;
           if (!options.validate(data, range)) throw Error('读取结果无效');
           const at = Date.now();
           publish(key, { key, data, loading, error: '' }, at);
           persist(key, data, at);
         };
-        const data = await options.fetch(range, force && canForceRefresh);
+        const data = await options.fetch(range, force && canForceRefresh && old.state.error !== READ_DENIED);
+        if (started !== accessEpoch) return;
         const updating =
           !force && canForceRefresh && !!options.updating?.(data);
         // A valid snapshot is immediately usable. Joining the server refresh must
@@ -130,7 +136,9 @@ export function createMonthlyQuery<T>(options: {
         if (updating) {
           try {
             accept(await options.fetch(range, true), false);
-          } catch {
+          } catch (error) {
+            if (started !== accessEpoch) return;
+            if (options.discardOnAccessError?.(error)) throw error;
             const current = entry(range);
             publish(
               key,
@@ -139,7 +147,23 @@ export function createMonthlyQuery<T>(options: {
             );
           }
         }
-      } catch {
+      } catch (error) {
+        if (started !== accessEpoch) return;
+        if (options.discardOnAccessError?.(error)) {
+          accessEpoch++;
+          pending.clear();
+          try {
+            const target = storage();
+            if (target) {
+              const keys = Array.from({ length: target.length }, (_, i) => target.key(i));
+              keys.filter((k) => k?.startsWith(prefix)).forEach((k) => target.removeItem(k!));
+            }
+          } catch { /* In-memory results are still invalidated when tab storage is unavailable. */ }
+          for (const entryKey of entries.keys()) {
+            publish(entryKey, { key: entryKey, data: null, loading: false, error: READ_DENIED }, 0);
+          }
+          return;
+        }
         const current = entry(range);
         publish(
           key,
@@ -154,7 +178,7 @@ export function createMonthlyQuery<T>(options: {
           current.at,
         );
       } finally {
-        pending.delete(key);
+        if (started === accessEpoch) pending.delete(key);
       }
     })();
     pending.set(key, task);

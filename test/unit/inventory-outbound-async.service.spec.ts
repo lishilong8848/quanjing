@@ -271,12 +271,17 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       );
       const original = await approvalStore.find('outbound-record-1', 1);
       expect(original?.snapshot.availableStock).toBe(5);
+      expect(original?.snapshot.unit).toBe('箱');
       persistedFields = {
         ...persistedFields,
         名称: '测试滤芯',
-        计数单位: '个',
         入库存放位置: 'A-1F-001',
       };
+      delete persistedFields.计数单位; // 历史原单的单位缺失时仍使用已持久化的审批快照。
+      const originalRead = gateway.getRecord.getMockImplementation()!;
+      gateway.getRecord.mockImplementation((app, table, id) => table === 'tblInventory'
+        ? inventoryRecord('件')
+        : originalRead(app, table, id));
       gateway.listRecords.mockImplementation(
         async (options: { tableId: string }) =>
           options.tableId === 'tblOutbound'
@@ -304,7 +309,7 @@ describe('InventoryOutboundWorkflowService async submission', () => {
         task: {
           status: 'completed',
           result: {
-            movement: { operator: 'A楼责任人', name: '测试滤芯', unit: '个' },
+            movement: { operator: 'A楼责任人', name: '测试滤芯', unit: '箱' },
           },
         },
       });
@@ -3265,11 +3270,12 @@ function catalogRecord() {
   };
 }
 
-function inventoryRecord() {
+function inventoryRecord(unit = '箱') {
   return {
     record_id: REQUEST.catalogRecordId,
     fields: {
       ...catalogRecord().fields,
+      计数单位: { type: 3, value: [unit] },
       入库存放位置: 'A-1F-001',
       [BORROW_FIELDS.ledgerKey]: REQUEST.catalogRecordId,
       剩余库存: 5,
@@ -3299,7 +3305,10 @@ const nativeStockFieldSchemas: Record<string, ReturnType<typeof schema>[]> = {
     schema(NATIVE_OUTBOUND_STOCK_FIELDS.quantity, nativeStockFormulaIds.outboundQuantity, 2),
     schema(NATIVE_OUTBOUND_STOCK_FIELDS.status, nativeStockFormulaIds.outboundProgramStatus, 1),
     schema(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldOutboundSku', 1),
-    ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((name, index) => schema(name, `fldMaterial${index}`, 3)),
+    ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((name, index) => ({
+      ...schema(name, `fldMaterial${index}`, 3),
+      ...(name === '计数单位' ? { optionNames: ['个'] } : {}),
+    })),
   ],
   tblInventory: [
     schema(BORROW_FIELDS.ledgerKey, nativeStockFormulaIds.ledgerKey, 1),

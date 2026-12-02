@@ -1,5 +1,5 @@
 import { BUILDING_ADMIN_BUILDINGS, type BuildingAdminBuilding } from './access-control.interface';
-import { BUSINESS_PERMISSION_CATALOG, configurableBusinessActions, type BusinessAction, type BusinessModule } from './business-permissions';
+import { BUSINESS_PERMISSION_CATALOG, businessModuleDefinition, configurableBusinessActions, type BusinessAction, type BusinessModule } from './business-permissions';
 import { createPermissionCatalog } from './permission-catalog';
 import { RETIRED_EXHAUST_VALVE_PAGE } from './page-access';
 import { PROFESSIONAL_SPECIALTIES, type ProfessionalSpecialty } from './professional-access';
@@ -76,9 +76,10 @@ export function validRequestedPermissions(value: unknown, allowRetired = false):
     if (item.kind === 'page') return Object.keys(item).sort().join(',') === 'kind,path' &&
       (requestablePages.has(item.path) || (allowRetired && item.path === RETIRED_EXHAUST_VALVE_PAGE));
     if (item.kind !== 'action' || Object.keys(item).sort().join(',') !== 'action,buildings,kind,module,specialties') return false;
-    const definition = BUSINESS_PERMISSION_CATALOG.find(module => module.id === item.module);
+    const historicalStocktake = allowRetired && item.module === 'stocktake';
+    const definition = historicalStocktake ? businessModuleDefinition('stocktake') : BUSINESS_PERMISSION_CATALOG.find(module => module.id === item.module);
     return !!definition && (localPages.has(definition.page) || (allowRetired && definition.page === RETIRED_EXHAUST_VALVE_PAGE)) &&
-      configurableBusinessActions(definition.id).includes(item.action) &&
+      (historicalStocktake ? ['read', 'export', 'create', 'update', 'confirm', 'delete'].includes(item.action) : configurableBusinessActions(definition.id).includes(item.action)) &&
       selection(item.buildings, BUILDING_ADMIN_BUILDINGS) && selection(item.specialties, PROFESSIONAL_SPECIALTIES) &&
       (definition.scoped || (item.buildings === null && item.specialties === null));
   });

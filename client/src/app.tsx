@@ -65,6 +65,7 @@ const MeetingManagementPage = React.lazy(
   () => import('./pages/MeetingManagement'),
 );
 const FilePublicationPage = React.lazy(() => import('./pages/FilePublication'));
+const ImmersiveSandboxPage = React.lazy(() => import('./pages/ImmersiveSandbox'));
 const PurchaseInventoryManagementPage = React.lazy(
   () => import('./pages/PurchaseInventoryManagement'),
 );
@@ -329,6 +330,7 @@ const RoutesComponent = () => {
                   element={<OperationsKnowledgeBasePage />}
                 />
                 <Route path="/file-publication" element={<FilePublicationPage />} />
+                <Route path="/immersive-sandbox" element={<ImmersiveSandboxPage />} />
                 {/* 组织架构页面 */}
                 <Route path="/organization" element={<OrganizationPage />} />
                 {/* 值班人员修正页面 */}

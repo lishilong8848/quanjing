@@ -115,6 +115,7 @@ export function TrendChart({
   area = true,
   dateAxis = true,
   onSelect,
+  onSelectSeries,
 }: {
   rows: ChartRow[];
   series: { key: string; name: string; color?: string }[];
@@ -123,6 +124,7 @@ export function TrendChart({
   area?: boolean;
   dateAxis?: boolean;
   onSelect?: (name: string) => void;
+  onSelectSeries?: (name: string, key: string, trigger?: HTMLElement | null) => void;
 }) {
   const id = useId().replace(/:/g, '');
   const detail = useChartDetails(
@@ -130,9 +132,22 @@ export function TrendChart({
     series,
     unit,
     series.map((s) => s.name).join('、'),
+    onSelectSeries,
   );
   const select = (name: string) =>
     onSelect ? onSelect(name) : detail.open(name);
+  const seriesDot = (key: string, index: number) =>
+    ({ cx, cy, payload }: { cx?: number; cy?: number; payload?: ChartRow }) => (
+      <circle
+        cx={cx} cy={cy} r={6}
+        fill={series[index].color ?? CHART_COLORS[index]}
+        stroke="white" strokeWidth={2} cursor="pointer"
+        onClick={(event) => {
+          event.stopPropagation();
+          if (payload) onSelectSeries?.(String(payload.name), key);
+        }}
+      />
+    );
   if (!rows.length)
     return (
       <EmptyState
@@ -223,6 +238,7 @@ export function TrendChart({
           <AreaChart
             data={rows}
             onClick={(state) => {
+              if (state?.activeTooltipIndex == null) return;
               const row = rows[Number(state.activeTooltipIndex)];
               if (row) select(String(row.name));
             }}
@@ -262,7 +278,7 @@ export function TrendChart({
                 fill={`url(#${id}-${index})`}
                 strokeWidth={2.5}
                 isAnimationActive={false}
-                activeDot={{ r: 5, strokeWidth: 3 }}
+                activeDot={onSelectSeries ? seriesDot(item.key, index) : { r: 5, strokeWidth: 3 }}
               />
             ))}
           </AreaChart>
@@ -270,6 +286,7 @@ export function TrendChart({
           <LineChart
             data={rows}
             onClick={(state) => {
+              if (state?.activeTooltipIndex == null) return;
               const row = rows[Number(state.activeTooltipIndex)];
               if (row) select(String(row.name));
             }}
@@ -285,6 +302,7 @@ export function TrendChart({
                 stroke={item.color ?? CHART_COLORS[index]}
                 strokeWidth={2.5}
                 dot={false}
+                activeDot={onSelectSeries ? seriesDot(item.key, index) : true}
                 isAnimationActive={false}
               />
             ))}

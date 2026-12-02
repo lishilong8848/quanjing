@@ -16,8 +16,10 @@ jest.mock('@/components/ui/button', () => ({ Button: 'button' }), { virtual: tru
 jest.mock('@/components/ui/dialog', () => Object.fromEntries(['Dialog', 'DialogContent', 'DialogHeader', 'DialogTitle', 'DialogDescription', 'DialogFooter'].map(name => [name, name])), { virtual: true });
 jest.mock('lucide-react', () => ({ Trash2: 'span', Loader2: 'span' }));
 jest.mock('@lark-apaas/client-toolkit/utils/getAxiosForBackend', () => ({ axiosForBackend: jest.fn() }));
-jest.mock('../../client/src/pages/InventoryManagement/stocktake-draft-journal', () => ({ stocktakeDraftJournalIdentity: (principal: { accountId: string }) => principal.accountId }));
-jest.mock('../../client/src/pages/InventoryManagement/inventory-stocktake.logic', () => ({ stocktakeError: (error: Error) => error.message }));
+jest.mock('../../client/src/pages/InventoryManagement/inventory-command-context', () => ({
+  inventoryCommandIdentity: (principal: { accountId: string }) => principal.accountId,
+  inventoryCommandError: (error: Error) => error.message,
+}));
 
 const request: InventoryLedgerDeletionRequest = {
   clientMutationId: 'delete-original-0001', recordId: 'rec_inventory', building: 'H楼',

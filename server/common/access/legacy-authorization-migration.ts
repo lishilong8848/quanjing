@@ -2,7 +2,7 @@ import { ConflictException } from '@nestjs/common';
 import type { ManagedAccount } from '../../../shared/access-configuration.interface';
 import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal, type AccessRole } from '../../../shared/access-control.interface';
 import type { AuthorizationOverrides, AuthorizationPolicy } from '../../../shared/authorization-profile';
-import { BUSINESS_PERMISSION_CATALOG, createBusinessPermissionEvaluator, normalizedBusinessBuildings, validPersonalRules,
+import { businessModuleDefinition as definition, createBusinessPermissionEvaluator, normalizedBusinessBuildings, validPersonalRules,
   type BusinessAction, type BusinessModule, type BusinessPermissionContext, type BusinessPermissionTarget, type PersonalPermissionRule } from '../../../shared/business-permissions';
 import { effectiveAccountPagePaths, effectivePagePaths, pageApiBinding, type RolePageRules } from '../../../shared/page-access';
 import { PERMISSION_ROUTE_CLASSIFICATIONS } from '../../../shared/permission-route-classification';
@@ -11,9 +11,8 @@ import { normalizeProfessionalScope, PROFESSIONAL_SPECIALTIES } from '../../../s
 // The V1 scoped evaluator had a global unknown-dimension guard. Keep that historical
 // migration boundary explicit; do not use the evolving native-role defaults as an oracle.
 const legacyScopedModules: readonly BusinessModule[] = ['risk', 'quality', 'alarms', 'equipment_ledger', 'equipment_lifecycle',
-  'thresholds', 'patrol', 'exhaust_valves', 'purchase', 'inventory', 'stocktake', 'tools', 'contracts'];
+  'thresholds', 'patrol', 'exhaust_valves', 'purchase', 'inventory', 'tools', 'contracts'];
 const legacyModules: readonly BusinessModule[] = ['knowledge', 'meetings', 'system_reports', 'monthly_reports', ...legacyScopedModules];
-const definition = (module: BusinessModule) => BUSINESS_PERMISSION_CATALOG.find(item => item.id === module)!;
 const principalFor = (account: ManagedAccount): AccessPrincipal => ({ role: account.role, purchaseBuilding: account.building,
   buildings: account.buildings, specialties: account.specialties, personalRules: account.personalRules });
 const specialtiesFor = (value: unknown) => {

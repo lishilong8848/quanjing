@@ -13,7 +13,7 @@ import {
   parseFeishuBitableLink,
   readEnv,
 } from '../../common/config/external-services.config';
-import { getWarehouseInventoryLocationReadFieldNames } from '../../common/config/warehouse-inventory-location.config';
+import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import {
   extractDisplayText,
   extractNumberValue,
@@ -30,6 +30,7 @@ import {
   offsetStocktakeMonth,
   stocktakeMonth,
   validateStocktakeMonth,
+  type StocktakeMovement,
 } from './inventory-stocktake.rules';
 import { InventoryWorkflowGateway } from './inventory-workflow.gateway';
 
@@ -165,7 +166,6 @@ export class InventoryStocktakeSource {
       catalog: [],
       borrow: [],
       prices: [],
-      stocktakeSummaries: [],
       managers: [],
       sourceUrl: config.url,
       generatedAt: new Date().toISOString(),
@@ -200,7 +200,13 @@ export class InventoryStocktakeSource {
           `库存条目 ${item.recordId} 缺少有效台账数量`,
         );
     }
-    const movements = [
+    const ledgerIdsByInboundSource = new Map<string, string | null>();
+    for (const [recordId, record] of inventoryById) {
+      const marker = extractDisplayText(record.fields?.['入库创建标识']).trim();
+      if (recordId && /^(?:采购|手工):/.test(marker))
+        ledgerIdsByInboundSource.set(marker, ledgerIdsByInboundSource.has(marker) ? null : recordId);
+    }
+    const movements: StocktakeMovement[] = [
       ...snapshot.movements.inbound,
       ...snapshot.movements.outbound,
     ].flatMap((movement) => {
@@ -209,7 +215,7 @@ export class InventoryStocktakeSource {
       // The dashboard may infer a location from SKU. Sampling requires an explicit
       // location or an unambiguous SKU so distinct stock ledger rows cannot merge.
       const location =
-        getWarehouseInventoryLocationReadFieldNames()
+        [INVENTORY_MOVEMENT_LOCATION_FIELD, ...getWarehouseInventoryLocationReadFieldNames()]
           .map((name) =>
             extractDisplayText(
               pickField(raw?.fields || {}, [name]),
@@ -223,6 +229,10 @@ export class InventoryStocktakeSource {
                 .split(/[、\s]+/)
                 .every((token) => /^opt[A-Za-z0-9_-]+$/.test(token)),
           ) || '';
+      const inboundSource = extractDisplayText(raw?.fields?.['入库来源']).trim();
+      const ledgerRecordId = movement.type === 'outbound'
+        ? extractDisplayText(raw?.fields?.['出库库存记录ID']).trim() || undefined
+        : ledgerIdsByInboundSource.get(inboundSource);
       const rawSku = [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号（单选）', '物品类别号']
         .map((name) =>
           extractDisplayText(pickField(raw?.fields || {}, [name]), ',').trim(),
@@ -241,8 +251,8 @@ export class InventoryStocktakeSource {
       return (skus.length ? skus : ['']).map((sku) => ({
         ...movement,
         sku,
-        location: location || (movement.type === 'outbound' &&
-          extractDisplayText(raw?.fields?.['出库库存记录ID']).trim() ? movement.location : ''),
+        location,
+        ...(ledgerRecordId !== undefined ? { ledgerRecordId } : {}),
       }));
     });
     return { items: snapshot.items, movements };

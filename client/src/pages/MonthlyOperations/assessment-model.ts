@@ -99,7 +99,7 @@ export function groupEventTimingAnomalies(rows: AssessmentRow[]) {
     );
 }
 export function assessmentScope(rows: AssessmentRow[], building: string) {
-  return rows.filter((r) => building === 'all' || r.building === building);
+  return rows.filter((r) => building === 'all' || r.building === building || r.participantBuildings?.includes(building));
 }
 export function assessmentFilter(
   rows: AssessmentRow[],
@@ -113,6 +113,7 @@ export function assessmentFilter(
         (tag === 'all' ||
           (tag === 'done' && r.done) ||
           (tag === 'pending' && !r.done) ||
+          (tag === 'risk-awaiting-review' && hasRiskCounts(r) && r.checked > r.approved) ||
           r.tags.includes(tag)) &&
         (!search ||
           [
@@ -134,18 +135,21 @@ export function assessmentFilter(
         (b.date ?? '').localeCompare(a.date ?? ''),
     );
 }
+function hasRiskCounts(row: AssessmentRow): row is AssessmentRow & { planned: number; checked: number; approved: number } {
+  return row.planned !== null && row.checked !== null && row.approved !== null &&
+    !row.tags.includes('数据待核对');
+}
 export function assessmentProgress(rows: AssessmentRow[]) {
-  const valid = rows.filter(
-    (r) =>
-      r.planned !== null &&
-      r.checked !== null &&
-      r.approved !== null &&
-      !r.tags.includes('数据待核对'),
-  );
+  const valid = rows.filter(hasRiskCounts);
+  const planned = valid.reduce((sum, row) => sum + row.planned, 0);
+  const checked = valid.reduce((sum, row) => sum + row.checked, 0);
+  const approved = valid.reduce((sum, row) => sum + row.approved, 0);
   return {
-    planned: valid.reduce((n, r) => n + r.planned!, 0),
-    checked: valid.reduce((n, r) => n + r.checked!, 0),
-    approved: valid.reduce((n, r) => n + r.approved!, 0),
+    planned,
+    checked,
+    approved,
+    uninspected: planned - checked,
+    awaitingReview: checked - approved,
     valid: valid.length,
   };
 }

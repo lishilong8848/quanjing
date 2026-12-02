@@ -1,4 +1,7 @@
 import { HttpService } from '@nestjs/axios';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { NantongAssistantService } from './nantong-assistant.service';
 
 const request = {
@@ -16,11 +19,18 @@ const request = {
 };
 
 describe('NantongAssistantService', () => {
+  const originalDirectory = process.cwd();
+  let fixtureDirectory: string;
   const previousKey = process.env.TODAY_OPERATIONS_ALARM_AI_API_KEY;
   const previousUrl = process.env.TODAY_OPERATIONS_ALARM_AI_BASE_URL;
   const previousModel = process.env.TODAY_OPERATIONS_ALARM_AI_MODEL;
   const post = jest.fn();
   const service = new NantongAssistantService({ axiosRef: { post } } as unknown as HttpService);
+
+  beforeAll(() => {
+    fixtureDirectory = mkdtempSync(join(tmpdir(), 'nantong-assistant-suite-'));
+    process.chdir(fixtureDirectory);
+  });
 
   beforeEach(() => {
     process.env.TODAY_OPERATIONS_ALARM_AI_API_KEY = 'test-only-placeholder';
@@ -31,6 +41,8 @@ describe('NantongAssistantService', () => {
   });
 
   afterAll(() => {
+    process.chdir(originalDirectory);
+    rmSync(fixtureDirectory, { recursive: true, force: true });
     if (previousKey === undefined) delete process.env.TODAY_OPERATIONS_ALARM_AI_API_KEY;
     else process.env.TODAY_OPERATIONS_ALARM_AI_API_KEY = previousKey;
     if (previousUrl === undefined) delete process.env.TODAY_OPERATIONS_ALARM_AI_BASE_URL;
@@ -63,11 +75,51 @@ describe('NantongAssistantService', () => {
     expect(messages.some((message) => message.content.includes('当前身份是游客'))).toBe(false);
   });
 
+  it('uses the assistant profile as a unit and never borrows a credential for a partial profile', async () => {
+    const original = process.env;
+    process.env = { ...original, NANTONG_ASSISTANT_AI_BASE_URL: 'https://assistant.example/v1',
+      NANTONG_ASSISTANT_AI_MODEL: 'assistant-fixture', NANTONG_ASSISTANT_AI_API_KEY: 'assistant-test-only' };
+    try {
+      await service.chat(request, 'assistant-profile', 'guest');
+      expect(post).toHaveBeenCalledWith('https://assistant.example/v1/chat/completions',
+        expect.objectContaining({ model: 'assistant-fixture' }),
+        expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer assistant-test-only' }), maxRedirects: 0 }));
+      post.mockClear();
+      delete process.env.NANTONG_ASSISTANT_AI_API_KEY;
+      await expect(service.chat(request, 'partial-profile', 'guest')).rejects.toThrow('AI 尚未启用');
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      process.env = original;
+    }
+  });
+
   it('rejects invalid client data before calling the provider', async () => {
     await expect(service.chat({ messages: [{ role: 'assistant', content: 'hello' }] }, 'user-two', 'guest')).rejects.toThrow('请先输入问题');
     await expect(service.chat({ ...request, context: { ...request.context, total: -1 } }, 'user-two', 'guest')).rejects.toThrow('页面数据无效');
     await expect(service.chat({ ...request, context: { ...request.context, scope: 'private' as 'today' } }, 'user-two', 'guest')).rejects.toThrow('页面数据无效');
     expect(post).not.toHaveBeenCalled();
+  });
+
+  it('loads the deployed private profile and fails closed when the profile is malformed', async () => {
+    const root = process.cwd();
+    const isolated = mkdtempSync(join(tmpdir(), 'nantong-assistant-'));
+    try {
+      process.chdir(isolated);
+      mkdirSync('.runtime');
+      const profile = '.runtime/nantong-assistant-model.json';
+      writeFileSync(profile, JSON.stringify({ apiKey: 'fixture-only', model: 'private-fixture',
+        baseUrl: 'https://private.example/v1/chat/completions' }));
+      await service.chat(request, 'private-profile', 'guest');
+      expect(post).toHaveBeenCalledWith('https://private.example/v1/chat/completions',
+        expect.objectContaining({ model: 'private-fixture' }), expect.any(Object));
+      post.mockClear();
+      writeFileSync(profile, '{');
+      await expect(service.chat(request, 'invalid-profile', 'guest')).rejects.toThrow('AI 尚未启用');
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      process.chdir(root);
+      rmSync(isolated, { recursive: true, force: true });
+    }
   });
 
   it('returns an actionable error when the provider fails', async () => {

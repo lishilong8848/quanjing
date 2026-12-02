@@ -290,6 +290,12 @@
 }
 .threshold-filters > [data-slot='native-select-wrapper'] {
   width: 100%;
+  min-width: 0;
+}
+@media (width >= 768px) {
+  .threshold-filters.is-weak-current {
+    grid-template-columns: minmax(6rem, 1fr) 6rem minmax(6rem, 1fr) minmax(6rem, 0.7fr) auto;
+  }
 }
 .threshold-filters input:not([type='checkbox']),
 .threshold-filters select {
@@ -1000,6 +1006,9 @@
   .threshold-filters {
     padding: 0.5rem 0.75rem;
     grid-template-columns: minmax(0, 1fr) 6.75rem;
+  }
+  .threshold-filters.is-weak-current .threshold-search {
+    grid-column: 1 / -1;
   }
   .threshold-difference-switch {
     grid-column: 1 / -1;

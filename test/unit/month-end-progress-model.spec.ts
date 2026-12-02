@@ -1,7 +1,13 @@
 import {
-  monthEndDrillProgress,
-  monthEndRiskProgress,
+  summarizeMonthlyDrills,
+  summarizeMonthlyRisk,
 } from '../../server/modules/bitable-sync/month-end-progress.model';
+
+const lines = ({ rows }: ReturnType<typeof summarizeMonthlyRisk>) => rows.map(
+  ({ building, text }) => building ? `${building}　${text}` : text,
+);
+const monthEndRiskProgress = (...args: Parameters<typeof summarizeMonthlyRisk>) => lines(summarizeMonthlyRisk(...args));
+const monthEndDrillProgress = (...args: Parameters<typeof summarizeMonthlyDrills>) => lines(summarizeMonthlyDrills(...args));
 
 const month = '2026-11';
 const row = (id: string, fields: Record<string, unknown>) => ({
@@ -67,6 +73,7 @@ describe('月底巡视进度的智航数据', () => {
       'C楼　未排查 75 项，待审核 0 项',
       'E楼　未排查 158 项，待审核 0 项',
     ]);
+    expect(summarizeMonthlyRisk(month, summaries, details).summary).toBe('未排查 448 项，待审核 0 项');
     expect(
       monthEndRiskProgress(
         month,
@@ -162,6 +169,14 @@ describe('月底巡视进度的智航数据', () => {
         drill('old', { 演练月份: 'Oct', 计划演练时间: '2026-11-26' }),
       ]),
     ).toEqual(['A楼　完成 1/2 项，剩余 1 项', 'B楼　完成 0/1 项，剩余 1 项']);
+    expect(summarizeMonthlyDrills(month, [
+      drill('joint', { 实施区域: 'A楼、B楼、A楼', 演练状态: '完成' }),
+      drill('stopped', { 演练状态: '终止' }),
+      drill('pending', { 实施区域: 'C楼' }),
+    ])).toEqual({
+      summary: '完成 2/3 项，剩余 1 项',
+      rows: [{ building: 'C楼', text: '完成 0/1 项，剩余 1 项' }],
+    });
   });
 
   it('显式年月缺失可回落至北京时间计划日期；只保留同一计划最后一次更新', () => {

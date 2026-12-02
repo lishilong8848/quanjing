@@ -17,7 +17,7 @@ export type InventorySection =
   | 'inbound'
   | 'outbound'
   | 'borrow'
-  | 'stocktake';
+  | 'alerts';
 
 export const INVENTORY_SECTIONS: Array<{
   key: InventorySection;
@@ -30,8 +30,15 @@ export const INVENTORY_SECTIONS: Array<{
   { key: 'inbound', label: '入库管理', description: '入库记录', icon: ArrowDownToLine },
   { key: 'outbound', label: '出库管理', description: '出库记录', icon: ArrowUpFromLine },
   { key: 'borrow', label: '借调管理', description: '借调归还', icon: History },
-  { key: 'stocktake', label: '盘点与预警', description: '风险进度', icon: AlertTriangle },
+  { key: 'alerts', label: '库存预警', description: '库存风险', icon: AlertTriangle },
 ];
+
+export function inventoryAlertsSearch(current: URLSearchParams) {
+  const next = new URLSearchParams(current);
+  next.set('view', 'alerts');
+  for (const key of ['action', 'scope', 'month', 'building', 'filter']) next.delete(key);
+  return next;
+}
 
 export function InventorySectionNav({
   activeSection,
