@@ -928,6 +928,51 @@ describe('LeaveWorkflowService', () => {
     },
   );
 
+  it('leaves final approval available when verified multi-day substitute selections no longer match the live roster', async () => {
+    const recordId = 'rec_leave_outdated_substitute';
+    const application = {
+      recordId,
+      status: 'supervisor_pending',
+      currentStage: { key: 'supervisor', version: 1 },
+      approvalPlan: { stages: [{ key: 'supervisor' }] },
+      snapshot: {
+        applicantName: '申请人',
+        substituteRequired: true,
+        startAt: '2026-11-30T09:00:00+08:00',
+        endAt: '2026-12-01T18:00:00+08:00',
+        shiftGroups: [{ scheduleRecordIds: ['rec_old'] }],
+      },
+    };
+    const store = {
+      getApplication: jest.fn().mockResolvedValue(application),
+      claimStageAction: jest.fn(),
+    };
+    const roster = {
+      getCachedLeaveRequestImpactSchedules: jest.fn().mockResolvedValue([{
+        recordId: 'rec_new', scheduleDate: '2026-11-30', shiftText: '白班',
+        buildingText: 'B楼', teamText: 'B班', dutyStaffActual: ['申请人'],
+      }]),
+    };
+    const service = new LeaveWorkflowService(store as never, {} as never, roster as never);
+    const selection = service as unknown as {
+      refreshCandidateSets(): Promise<unknown[]>;
+      resolveSubmittedShiftAssignments(): unknown[];
+    };
+    jest.spyOn(selection, 'refreshCandidateSets').mockResolvedValue([]);
+    jest.spyOn(selection, 'resolveSubmittedShiftAssignments').mockReturnValue([
+      { scheduleRecordIds: ['rec_old'] },
+    ]);
+
+    await expect(service.acceptApprovalAction({
+      eventId: 'evt_outdated_substitute', recordId, stageKey: 'supervisor', stageVersion: 1,
+      actorOpenId: 'ou_supervisor', action: 'approve', messageId: 'om_outdated_substitute',
+    })).rejects.toThrow('请休假排班已变化');
+    expect(roster.getCachedLeaveRequestImpactSchedules).toHaveBeenCalledWith(
+      '2026-11-29', '2026-12-01', expect.objectContaining({ freshRoster: true }),
+    );
+    expect(store.claimStageAction).not.toHaveBeenCalled();
+  });
+
   it.each([
     { approvalDayCount: 1, hasRoster: true, error: '经理', scenario: 'keeps three actual roster days unapproved without manager routing' },
     { approvalDayCount: 1, hasRoster: false, error: '原请休假班次', scenario: 'keeps leave unapproved when previously known shifts are missing from the range read' },

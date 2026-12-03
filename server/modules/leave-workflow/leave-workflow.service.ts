@@ -80,6 +80,8 @@ import type {
 } from './leave-workflow.types';
 
 export const LEAVE_WORKFLOW_TASK_BATCH_SIZE = 25;
+const APPROVAL_ROSTER_CHANGED = '请休假排班已变化，请按最新排班重新确认逐班替班安排';
+const APPROVAL_MANAGER_REQUIRED = '最新排班涉及三天及以上，需经理审批，请按最新排班重新发起请休假';
 const POLICY_VERSION = '2026-08-18-v2';
 const MANAGER_POSITIONS = new Set(['设施运维经理', '设施运维副经理']);
 
@@ -398,6 +400,13 @@ export class LeaveWorkflowService {
             input.actorName || '',
             false,
           );
+          if (current.approvalPlan?.stages.at(-1)?.key === stage.key && shiftAssignments.length > 0) {
+            // Check the live roster before recording an approval that the worker cannot finalize.
+            await this.resolveMultiDayApprovalScope({
+              ...current,
+              snapshot: { ...current.snapshot, substituteRequired, shiftAssignments },
+            }, stage.key);
+          }
         } else if (!substituteRequired) {
           shiftAssignments = [];
         }
@@ -963,7 +972,11 @@ export class LeaveWorkflowService {
         failure = '审批权限或阶段已变化，请查看最新审批卡片。';
       } catch (error) {
         const status = error instanceof HttpException ? error.getStatus() : 0;
-        if (status === 503 && error instanceof Error && error.message === '当前排班已变化，请刷新请假申请后重新审批') failure = `${error.message}。`;
+        if (status === 503 && error instanceof Error && [
+          '当前排班已变化，请刷新请假申请后重新审批',
+          APPROVAL_ROSTER_CHANGED,
+          APPROVAL_MANAGER_REQUIRED,
+        ].includes(error.message)) failure = `${error.message}。`;
         else if ([400, 403, 404, 409].includes(status)) failure = '替班安排未通过核验，请重新选择后提交。';
         else if (task.attempts >= 3) failure = '暂时无法完成替班核验，请稍后重新提交。';
         else throw error;
@@ -1111,7 +1124,10 @@ export class LeaveWorkflowService {
       const approvalPlan = this.buildCurrentApprovalPlan({
         applicant,
         organizationRecords: routingRecords,
-        approvalDayCount: snapshot.approvalDayCount,
+        approvalDayCount: Math.max(
+          snapshot.approvalDayCount,
+          new Set((snapshot.shiftGroups || []).map(group => group.scheduleDate)).size,
+        ),
         managerEscalationApprovers: readManagerEscalationApprovers(directory),
       });
       const firstStage = approvalPlan.stages[0];
@@ -1875,12 +1891,12 @@ export class LeaveWorkflowService {
     }
     const affectedDays = new Set(impact.affectedSchedules.map((row) => row.date));
     if (finalStage !== 'manager' && affectedDays.size >= LEAVE_MANAGER_APPROVAL_MIN_DAYS) {
-      throw new ServiceUnavailableException('最新排班涉及三天及以上，需经理审批，请按最新排班重新发起请休假');
+      throw new ServiceUnavailableException(APPROVAL_MANAGER_REQUIRED);
     }
     const substituted = new Set((snapshot.shiftAssignments || []).flatMap((assignment) => assignment.scheduleRecordIds));
     if ([...substituted].some((id) => !affected.has(id)) ||
         (snapshot.substituteRequired && [...affected].some((id) => !substituted.has(id)))) {
-      throw new ServiceUnavailableException('请休假排班已变化，请按最新排班重新确认逐班替班安排');
+      throw new ServiceUnavailableException(APPROVAL_ROSTER_CHANGED);
     }
     return [...affected].sort();
   }
