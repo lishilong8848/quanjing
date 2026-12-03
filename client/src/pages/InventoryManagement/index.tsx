@@ -61,11 +61,14 @@ import type {
 import { WAREHOUSE_BUILDINGS } from '@shared/inventory-management.interface';
 
 import { ManagementHeader } from '../PurchaseInventoryManagement/ManagementHeader';
+import { canUseInventoryAction } from './inventory-action-access';
 import {
+  invalidateInventoryMovementReads,
   inventoryDashboardReads,
   inventoryItemReads,
   inventoryReadScope,
   isInventoryReadDenied,
+  removeDeletedInventoryItem,
 } from './inventory-read-cache';
 import {
   InventoryDetailDialog,
@@ -125,7 +128,7 @@ export default function InventoryManagementPage() {
     capabilities,
   } = principal;
   const accessLoading = isLoading || isChangingIdentity || isConfirmingIdentity;
-  const canEdit = canUsePageAction(principal, 'inventory', 'create', capabilities.canEdit);
+  const canEdit = canUseInventoryAction(principal, 'create');
   const canForceRefresh = canUsePageAction(principal, 'inventory', 'refresh', capabilities.canForceRefresh);
   const canReadInventory = canUsePageAction(principal, 'inventory', 'read', true);
   const allowedSections = canReadInventory ? INVENTORY_SECTIONS.map(section => section.key) : [];
@@ -149,13 +152,15 @@ export default function InventoryManagementPage() {
   const dashboardKey = canReadInventory && !accessLoading ? readScope : null;
   const [dashboardResult, setDashboardResult] = useState<{
     key: string | null;
+    revision: number;
     value: InventoryManagementDashboard | null;
   } | null>(null);
-  const dashboard = dashboardResult?.key === dashboardKey && !accessLoading && canReadInventory
+  const dashboard = dashboardResult?.key === dashboardKey && dashboardResult.revision === inventoryDashboardReads.revision && !accessLoading && canReadInventory
     ? dashboardResult.value
     : inventoryDashboardReads.peek(dashboardKey) ?? null;
   const [itemsResult, setItemsResult] = useState<{
     key: string;
+    revision: number;
     value: InventoryItemsResponse | null;
   } | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
@@ -170,7 +175,7 @@ export default function InventoryManagementPage() {
     [page, search, building, category, risk, sort]);
   const itemsViewKey = JSON.stringify([readScope, itemsQuery]);
   const itemsCacheKey = dashboardKey ? itemsViewKey : null;
-  const cachedItems = itemsResult?.key === itemsViewKey
+  const cachedItems = itemsResult?.key === itemsViewKey && itemsResult.revision === inventoryItemReads.revision
     ? itemsResult.value
     : inventoryItemReads.peek(itemsCacheKey);
   const items = !accessLoading && canReadInventory ? cachedItems ?? EMPTY_ITEMS : EMPTY_ITEMS;
@@ -206,6 +211,7 @@ export default function InventoryManagementPage() {
   const loadDashboard = useCallback(async (forceRefresh = false, bypassCache = forceRefresh) => {
     if (accessLoading || !canReadInventory) return;
     const requestId = ++dashboardRequestRef.current;
+    const revision = inventoryDashboardReads.revision;
     const isCurrent = () => dashboardRequestRef.current === requestId &&
       !currentRead.current.accessLoading && currentRead.current.canReadInventory &&
       currentRead.current.dashboardKey === dashboardKey;
@@ -215,16 +221,16 @@ export default function InventoryManagementPage() {
         if (currentRead.current.accessLoading || currentRead.current.dashboardKey !== dashboardKey) {
           throw new Error('Inventory read scope changed');
         }
-        const result = await getInventoryManagementDashboard(forceRefresh);
+        const result = await getInventoryManagementDashboard(forceRefresh, 'overview');
         if (!result?.sectionStatus) throw new Error('Invalid inventory dashboard response');
         return result;
       }, bypassCache, forceRefresh);
       if (!isCurrent()) return;
-      setDashboardResult({ key: dashboardKey, value: response });
+      setDashboardResult({ key: dashboardKey, revision, value: response });
       setDashboardError('');
     } catch (error) {
       if (!isCurrent()) return;
-      if (isInventoryReadDenied(error)) setDashboardResult({ key: dashboardKey, value: null });
+      if (isInventoryReadDenied(error)) setDashboardResult({ key: dashboardKey, revision, value: null });
       setDashboardError('库存驾驶舱读取失败，请检查网络或飞书数据源后重试。');
     } finally {
       if (isCurrent()) setLoading(false);
@@ -235,6 +241,7 @@ export default function InventoryManagementPage() {
     async (forceRefresh = false, bypassCache = forceRefresh) => {
       if (accessLoading || !canReadInventory) return;
       const requestId = ++itemsRequestRef.current;
+      const revision = inventoryItemReads.revision;
       const isCurrent = () => itemsRequestRef.current === requestId &&
         !currentRead.current.accessLoading && currentRead.current.canReadInventory &&
         currentRead.current.itemsViewKey === itemsViewKey;
@@ -253,14 +260,14 @@ export default function InventoryManagementPage() {
           return result;
         }, bypassCache, forceRefresh);
         if (!isCurrent()) return;
-        setItemsResult({ key: itemsViewKey, value: response });
+        setItemsResult({ key: itemsViewKey, revision, value: response });
         setItemsError(null);
       } catch (error) {
         if (!isCurrent()) return;
         const denied = isInventoryReadDenied(error);
         const upstreamDenied = (error as { response?: { data?: { code?: string } } } | null)
           ?.response?.data?.code === 'INVENTORY_LEDGER_SOURCE_DENIED';
-        if (denied) setItemsResult({ key: itemsViewKey, value: null });
+        if (denied) setItemsResult({ key: itemsViewKey, revision, value: null });
         setItemsError({
           key: itemsViewKey,
           message: denied ? '当前无法访问库存台账，请确认登录状态和查看权限。'
@@ -487,18 +494,16 @@ export default function InventoryManagementPage() {
             onEditRecord={openLedgerEditor}
             onDeleted={(id) => {
               itemsRequestRef.current++;
-              inventoryItemReads.invalidate();
-              inventoryDashboardReads.invalidate();
-              setItemsLoading(false); setItemsRefreshing(false);
+              invalidateInventoryMovementReads();
               setItemsResult(previous => {
-                const value = previous.value;
-                if (!value?.items.some(item => item.recordId === id)) return previous;
-                const total = Math.max(0, value.total - 1);
-                return { ...previous, value: { ...value, total,
-                  items: value.items.filter(item => item.recordId !== id),
-                  totalPages: Math.max(1, Math.ceil(total / (value.pageSize || 50))),
-                } };
+                const displayed = previous?.key === itemsViewKey ? previous.value : cachedItems;
+                return displayed ? { key: itemsViewKey, revision: inventoryItemReads.revision, value: removeDeletedInventoryItem(displayed, id) } : previous;
               });
+              if (items.items.length === 1 && items.items[0].recordId === id && items.page > 1) {
+                setPage(items.page - 1);
+              } else {
+                void loadItems(false, true);
+              }
             }}
           />
         )}

@@ -39,6 +39,10 @@ describe('purchase inventory api', () => {
       params: { refresh: '1' },
       timeout: 120_000,
     });
+    await getPurchaseInventoryDashboard('active', 'orders');
+    expect(axiosForBackend).toHaveBeenLastCalledWith(expect.objectContaining({
+      params: { refresh: 'active', view: 'orders' },
+    }));
   });
 
   it('submits one unified-admin-protected batch-delete request without a second password', async () => {

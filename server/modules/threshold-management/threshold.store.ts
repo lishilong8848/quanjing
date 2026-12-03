@@ -69,8 +69,11 @@ export class ThresholdStore {
   ) {
     this.path = resolve(path);
   }
-  list(): ThresholdSnapshot {
+  list(snapshotOnly = false): ThresholdSnapshot {
     let ledger = this.read();
+    if (snapshotOnly && this.hasPendingSeeds(ledger)) {
+      throw new ServiceUnavailableException('阈值台账正在等待初始化，请稍后查询');
+    }
     if (this.hasPendingSeeds(ledger))
       ledger = this.withLock(() => {
         const current = this.read();
@@ -82,7 +85,7 @@ export class ThresholdStore {
       records: records.map(normalizeThresholdEquipment),
       revision,
       updatedAt,
-      ...(this.syncEnabled
+      ...(this.syncEnabled && !snapshotOnly
         ? {
             syncResults: Object.values(ledger.mutations)
               .map((m) => m.result)

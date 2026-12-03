@@ -248,8 +248,10 @@ export function confirmMutation<TDraft>(
   clientMutationId: string,
   canonicalMovement: InventoryMovementItem,
   movementQueryWatermark = state.latestMovementRequestId,
+  recovered?: InventoryInboundMutationContext<TDraft>,
 ): InventoryInboundOptimisticState<TDraft> {
-  const pendingMutation = state.pendingMutations.get(clientMutationId);
+  const pendingMutation = state.pendingMutations.get(clientMutationId) ??
+    (recovered?.clientMutationId === clientMutationId && !state.settledMutationIds.has(clientMutationId) ? recovered : undefined);
   if (!pendingMutation) {
     return state;
   }

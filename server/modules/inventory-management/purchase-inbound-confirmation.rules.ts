@@ -7,6 +7,7 @@ import type {
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { readInventoryUnit } from './inventory-inbound-catalog.rules';
 
 export interface PurchaseInboundSourceRecord {
   id?: string;
@@ -448,7 +449,7 @@ function parsePreparedCategory(
     (item.brand !== undefined &&
       fieldText(fields, ['品牌']) !== clean(item.brand)) ||
     (item.unit !== undefined &&
-      fieldText(fields, ['计数单位']) !== clean(item.unit)) ||
+      readInventoryUnit(fields['计数单位']) !== clean(item.unit)) ||
     (minimumQuantity !== undefined && persistedMinimum !== expectedMinimum)
   ) {
     throw new BadRequestException('采购预备物品类别与准备参数不一致');

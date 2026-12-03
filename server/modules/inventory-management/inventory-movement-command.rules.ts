@@ -8,7 +8,7 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
-import { INVENTORY_LEDGER_SPECIALTY_FIELD } from './inventory-inbound-catalog.rules';
+import { INVENTORY_LEDGER_SPECIALTY_FIELD, readInventoryUnit } from './inventory-inbound-catalog.rules';
 
 interface MovementSourceRecord {
   id?: string;
@@ -100,7 +100,7 @@ export function buildMovementOptions(input: {
         secondaryCategory: fieldText(fields, ['二级分类']),
         building,
         location: inventory?.location || '',
-        unit: fieldText(fields, ['计数单位']),
+        unit: readInventoryUnit(fields.计数单位),
         availableQuantity: inventory?.quantity || 0,
         ...(inventory?.stockConsistencyError
           ? { stockConsistencyError: inventory.stockConsistencyError }

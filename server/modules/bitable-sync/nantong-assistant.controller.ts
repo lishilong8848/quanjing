@@ -1,6 +1,7 @@
 import { Body, Controller, Inject, Post, Req } from '@nestjs/common';
 import type { Request } from 'express';
-import type { AccessRole } from '../../../shared/access-control.interface';
+import type { AccessPrincipal, AccessRole } from '../../../shared/access-control.interface';
+import { UnifiedAccessService } from '../../common/access/unified-access.service';
 import { GuestSubmittable } from '../../common/access/unified-access.decorators';
 import type {
   NantongAssistantChatRequest,
@@ -8,11 +9,14 @@ import type {
 } from '../../../shared/nantong-assistant.interface';
 import { NantongAssistantService } from './nantong-assistant.service';
 
-type AssistantRequest = Request & { accessPrincipalFingerprint?: string; accessRole?: AccessRole };
+type AssistantRequest = Request & { accessPrincipal?: AccessPrincipal; accessPrincipalFingerprint?: string; accessRole?: AccessRole };
 
 @Controller('api/bitable/nantong-assistant')
 export class NantongAssistantController {
-  constructor(@Inject(NantongAssistantService) private readonly service: NantongAssistantService) {}
+  constructor(
+    @Inject(NantongAssistantService) private readonly service: NantongAssistantService,
+    @Inject(UnifiedAccessService) private readonly access: UnifiedAccessService,
+  ) {}
 
   @Post('chat')
   @GuestSubmittable()
@@ -22,6 +26,6 @@ export class NantongAssistantController {
   ): Promise<NantongAssistantChatResponse> {
     const role = request.accessRole || 'guest';
     const principal = request.accessPrincipalFingerprint || `guest:${request.ip || 'unknown'}`;
-    return this.service.chat(body, principal, role);
+    return this.service.chat(body, principal, role, request, this.access);
   }
 }

@@ -100,8 +100,7 @@ describe('monthly schedule unified access UI', () => {
 
   it('keeps schedule snapshot updates separate from forced Feishu refreshes', () => {
     expect(pageSource).not.toContain('dataRefreshToken');
-    expect(
-      pageSource.match(/localSnapshotRefreshToken=\{localSnapshotRefreshToken\}/g),
-    ).toHaveLength(3);
+    expect(pageSource).toMatch(/<TodayEngineersOnDuty\s[^>]*localSnapshotRefreshToken=\{localSnapshotRefreshToken\}/);
+    expect(pageSource).toContain('readSchedulePersonnelMovements(schedules, date)');
   });
 });

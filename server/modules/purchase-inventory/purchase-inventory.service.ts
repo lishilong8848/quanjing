@@ -2,6 +2,7 @@ import { HttpService } from '@nestjs/axios';
 import {
   Injectable,
   Logger,
+  ServiceUnavailableException,
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
@@ -17,6 +18,7 @@ import {
 import {
   createBitableBackgroundRefresh,
   fetchBitableRecords,
+  fetchBitableRecordsByIds,
   getBitableRecordCacheGeneration,
   getRecordId,
   resolveBitableAppToken,
@@ -102,9 +104,8 @@ interface PurchaseInventoryBuildResult {
   sourceSnapshot: PurchaseInventorySourceSnapshot;
 }
 
-@Injectable()
-export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(PurchaseInventoryService.name);
+class PurchaseDashboardReader {
+  private readonly logger = new Logger('PurchaseInventoryService');
   private dashboardCache?: {
     expiresAt: number;
     value: PurchaseInventoryResponse;
@@ -117,25 +118,7 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
   };
   private sourceSnapshot?: PurchaseInventorySourceSnapshot;
   private dashboardGeneration = 0;
-  private readonly backgroundRefresh = createBitableBackgroundRefresh({
-    name: PurchaseInventoryService.name,
-    warm: async () => {
-      await this.getDashboard(false);
-    },
-    refresh: async () => {
-      await this.getDashboard(true);
-    },
-  });
-
-  constructor(private readonly httpService: HttpService) {}
-
-  onModuleInit(): void {
-    this.backgroundRefresh.start();
-  }
-
-  onModuleDestroy(): void {
-    this.backgroundRefresh.stop();
-  }
+  constructor(private readonly httpService: HttpService, private readonly ordersOnly = false) {}
 
   invalidateCache(): void {
     this.dashboardGeneration += 1;
@@ -153,16 +136,19 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
       return this.getDashboard(refresh);
     }
     const now = Date.now();
-    if (refresh === false && cached.expiresAt > now) {
-      return Promise.resolve(cached.value);
-    }
     const source = this.sourceSnapshot;
     const tableId = readEnv(TABLES.executions.env);
     const generation = source && tableId
       ? getBitableRecordCacheGeneration(source.appToken, tableId)
       : undefined;
     const activeRead = this.activeDashboardRead;
+    const executionRead = source?.sourceSections.executions.executionRead;
+    const executionChanged = !!executionRead && (
+      executionRead.tableId !== tableId || executionRead.appToken !== source?.appToken ||
+      executionRead.generation !== generation
+    );
     if (cached.expiresAt > now) {
+      if (refresh === false && !executionChanged) return Promise.resolve(cached.value);
       if (activeRead && !this.dashboardRequest && activeRead.expiresAt > now &&
           activeRead.tableId === tableId && activeRead.appToken === source?.appToken &&
           activeRead.generation === generation) {
@@ -170,7 +156,6 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
       }
       return this.readActiveForDisplay(cached.value);
     }
-    const executionRead = source?.sourceSections.executions.executionRead;
     if (!source || (tableId && (
       executionRead?.tableId !== tableId || executionRead.appToken !== source.appToken ||
       executionRead.generation !== generation
@@ -411,6 +396,9 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
           >
         ).map(async ([key, table]) => {
           const tableId = readEnv(table.env);
+          if (this.ordersOnly && (key === 'inventory' || key === 'inbound' || key === 'outbound')) {
+            return [key, { records: [], status: { configured: Boolean(tableId), count: 0, omitted: true } }] as const;
+          }
           if (!tableId) {
             return [
               key,
@@ -521,7 +509,7 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
     let executionRecords: BitableRecordItem[];
     let executionRead = previous.executionRead;
     if (!executionRead || executionRead.tableId !== tableId ||
-        executionRead.appToken !== options.appToken || previous.status.message) {
+        executionRead.appToken !== options.appToken || executionRead.generation !== generation || previous.status.message) {
       executionRecords = await readCompleteExecution();
       executionRead = { appToken: options.appToken, tableId, generation };
     } else {
@@ -533,16 +521,16 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
       const activeIds = new Set(activeRecords.map(getRecordId));
       // A row that just completed is excluded by the active query. Verify
       // whether it completed or was removed before publishing new totals.
-      if (previous.records.some(record => !isCompletedExecutionRecord(record) &&
-          !activeIds.has(getRecordId(record)))) {
-        executionRecords = await readCompleteExecution();
-        executionRead = { appToken: options.appToken, tableId, generation };
-      } else {
-        executionRecords = mergeBitableRecords(
-          activeRecords,
-          previous.records.filter(isCompletedExecutionRecord),
-        );
-      }
+      const missing = previous.records
+        .filter(record => !isCompletedExecutionRecord(record) && !activeIds.has(getRecordId(record)))
+        .map(getRecordId);
+      const changedRows = missing.length
+        ? await fetchBitableRecordsByIds(this.httpService, options, missing)
+        : [];
+      executionRecords = mergeBitableRecords(
+        [...activeRecords, ...changedRows],
+        previous.records.filter(isCompletedExecutionRecord),
+      );
     }
     if (generation !== getBitableRecordCacheGeneration(options.appToken, tableId)) {
       throw new Error(BITABLE_READ_CONFLICT);
@@ -652,6 +640,39 @@ export class PurchaseInventoryService implements OnModuleInit, OnModuleDestroy {
       this.logger.warn(message);
       return { records: fallback, message };
     }
+  }
+}
+
+@Injectable()
+export class PurchaseInventoryService extends PurchaseDashboardReader implements OnModuleInit, OnModuleDestroy {
+  private readonly orders: PurchaseDashboardReader;
+  private readonly backgroundRefresh = createBitableBackgroundRefresh({
+    name: PurchaseInventoryService.name,
+    warm: async () => { await this.orders.getDashboard(false); },
+    refresh: async () => { await this.orders.getDashboard(true); },
+  });
+
+  constructor(httpService: HttpService) {
+    super(httpService);
+    this.orders = new PurchaseDashboardReader(httpService, true);
+  }
+
+  onModuleInit(): void { this.backgroundRefresh.start(); }
+  onModuleDestroy(): void { this.backgroundRefresh.stop(); }
+
+  override invalidateCache(): void {
+    super.invalidateCache();
+    this.orders.invalidateCache();
+  }
+
+  getOrdersDisplayDashboard(refresh: boolean | 'active'): Promise<PurchaseInventoryResponse> {
+    return this.orders.getDisplayDashboard(refresh);
+  }
+
+  async getFreshOrderDashboard(): Promise<PurchaseInventoryResponse> {
+    const result = await this.orders.getDashboard(true);
+    if (result.refreshState !== 'fresh') throw new ServiceUnavailableException('采购权限依据刷新未完成，请稍后重试');
+    return result;
   }
 }
 

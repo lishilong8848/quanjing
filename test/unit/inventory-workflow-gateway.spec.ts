@@ -1339,6 +1339,17 @@ describe('InventoryWorkflowGateway', () => {
     expect(post).toHaveBeenCalledTimes(3);
   });
 
+  it('preserves padded select labels and rejects two different unit columns with the same normalized name', async () => {
+    const unit = { field_id: 'fldUnit', field_name: '计数单位', type: 3, property: { options: [{ name: '箱 ' }, { name: '个' }] } };
+    get.mockResolvedValueOnce({ data: { code: 0, data: { items: [unit], has_more: false } } });
+    await expect(gateway.getFieldSchemas('app-token', 'tbl-out', '出库填写')).resolves.toMatchObject([
+      { type: 3, writable: true, optionNames: ['箱 ', '个'] },
+    ]);
+    get.mockResolvedValueOnce({ data: { code: 0, data: { items: [unit, { ...unit, field_id: 'fldOther', field_name: '计数单位 ' }], has_more: false } } });
+    await expect(gateway.getFieldSchemas('app-token', 'tbl-out', '出库填写')).rejects.toThrow('多个计数单位字段');
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it('returns normalized Base field schemas and writability', async () => {
     get.mockResolvedValueOnce({
       data: {

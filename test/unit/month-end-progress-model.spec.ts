@@ -107,6 +107,7 @@ describe('月底巡视进度的智航数据', () => {
       detail('A', 'older', '', ''),
       detail('A', 'oct', '2026-10-30', '2026-11-01'),
       detail('A', 'only-review', '', '2026-11-26'),
+      detail('历史未标注', 'archived', '2025-10-30', '2025-10-31'),
     ];
     expect(monthEndRiskProgress(month, totals, details)).toEqual([
       'A楼　未排查 2 项，待审核 1 项',
@@ -118,6 +119,45 @@ describe('月底巡视进度的智航数据', () => {
         completeDetails,
       ),
     ).toEqual([]);
+  });
+
+  it('12 月五栋 1170 项按当期任务和长周期核对，11 月已查且已审核的 400 项仍有效', () => {
+    const cycles: [string, number, number][] = [
+      ['月度', 78, 0], ['季度', 94, 50], ['半年度', 39, 17], ['年度', 23, 13],
+    ];
+    const summaries = places.map(place => row(place, {
+      楼栋: place + '楼', 审核截止时间: '2026-12-30', 应完成条目: 234, 排查完成数量: 80, 审核完成数量: 80,
+    }));
+    const details = places.flatMap(place => cycles.flatMap(([cycle, count, complete]) =>
+      Array.from({ length: count }, (_, i) => row(place + cycle + i, {
+        楼栋: place + '楼', 风险编号: cycle + i, 排查周期: [{ type: 'text', text: cycle }],
+        排查时间: i < complete ? '2026-11-19' : '', 审核时间: i < complete ? '2026-11-20' : '',
+      }))));
+    expect(summarizeMonthlyRisk('2026-12', summaries, details)).toEqual({
+      summary: '未排查 770 项，待审核 0 项',
+      rows: places.map(place => ({ building: place + '楼', text: '未排查 154 项，待审核 0 项' })),
+    });
+    // Counts of completed dates alone cannot prove that the current list was read in full.
+    const incomplete = summarizeMonthlyRisk('2026-12', summaries, details.slice(1));
+    expect(incomplete.rows[0]).toEqual({ building: 'A楼', text: '排查数据待核对' });
+    expect(incomplete.rows[1]).toEqual({ building: 'B楼', text: '未排查 154 项，待审核 0 项' });
+  });
+
+  it.each([
+    ['月度', '2026-11-30'], ['', '2026-11-30'], ['季度', '2026-09-30'],
+    ['半年度', '2026-06-30'], ['年度', '2025-12-31'], ['年度', '2027-01-01'],
+  ])('不把周期 %s 的 %s 历史或未来排查当作 12 月完成', (cycle, checked) => {
+    const summary = row('A', { ...rollup('A').fields, 审核截止时间: '2026-12-30' });
+    const old = row('risk', { ...detail('A', 'risk', checked, checked).fields, 排查周期: cycle });
+    expect(monthEndRiskProgress('2026-12', [summary], [old])).toContain('A楼　排查数据待核对');
+  });
+
+  it('跨月排查有审核才算完成，跨周期记录额外混入时不得报完成', () => {
+    const summary = row('A', { ...rollup('A', 1, 1, 0).fields, 审核截止时间: '2026-12-30' });
+    const checked = row('risk', { ...detail('A', 'risk', '2026-11-01', '').fields, 排查周期: '季度' });
+    expect(monthEndRiskProgress('2026-12', [summary], [checked])).toContain('A楼　未排查 0 项，待审核 1 项');
+    expect(monthEndRiskProgress('2026-12', [summary], [checked, detail('A', 'old', '2025-11-01', '')]))
+      .toContain('A楼　排查数据待核对');
   });
 
   it('汇总缺失、两张表计数不一致、无效时间和重复明细都保留待核对楼栋', () => {
@@ -216,10 +256,17 @@ describe('月底巡视进度的智航数据', () => {
     ).toEqual(['A楼　完成 0/2 项，剩余 2 项']);
   });
 
-  it('空来源、无本月计划、缺失实施区域、缺失状态均不能报全部完成', () => {
+  it('已读计划可归月但无本月记录时显示暂未登记；当月全终止不计入', () => {
+    expect(summarizeMonthlyDrills('2026-12', [drill('nov'), drill('jan', { 演练年份: '2027', 演练月份: '01' })]))
+      .toEqual({ summary: '本月暂未登记演练计划', rows: [] });
+    expect(summarizeMonthlyDrills(month, [drill('stop', { 演练状态: '已终止' })]))
+      .toEqual({ summary: '本月无演练计划', rows: [] });
+  });
+
+  it('空来源、归月不明、缺失实施区域、缺失状态均不能报全部完成', () => {
     for (const plans of [
       [],
-      [drill('old', { 演练月份: 'October' })],
+      [drill('old', { 演练月份: 'October' }), drill('unscoped', { 演练月份: '未知' })],
       [drill('unknown', { 实施区域: '' })],
       [drill('unknown', { 演练状态: '', 执行状态: '已完成' })],
     ]) {

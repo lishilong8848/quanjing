@@ -27,16 +27,18 @@ const ACTIVE_STATS_FIELDS = [
   '楼栋',
   '本月需考核课程数量',
   '本月培训课程数量',
-  '已完成考核的课程数量',
-  '考试人数（2026）',
-  '已完成培训课程数量',
+  '已完成考核数量',
   '培训人数',
-  '培训人数（2026）',
   '🧑在岗员工培训人数',
   '培训完成率',
   '考核达标率',
   '累计-已完成培训数量',
 ] as const;
+
+export const LEGACY_ACTIVE_STATS_FIELDS = [
+  ...ACTIVE_STATS_FIELDS.filter(field => field !== '已完成考核数量'),
+  '已完成考核的课程数量', '已完成培训课程数量', '培训人数（2026）',
+];
 
 export const TRAINING_ACTIVE_EMPLOYEE_TEXT_FIELD = '员工 （文本）';
 

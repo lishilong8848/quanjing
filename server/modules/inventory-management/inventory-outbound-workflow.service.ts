@@ -70,7 +70,9 @@ import {
   isInventoryLedgerPreparationPending,
   readInventoryLedgerSpecialty,
   readInventoryMovementMaterialValue,
+  readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
+import { ledgerTextOrSelectFields } from './inventory-unit-write';
 import {
   assertInventoryOutboundCanonicalRequest,
   buildInventoryOutboundRequestFingerprint as buildOutboundFingerprint,
@@ -751,14 +753,14 @@ export class InventoryOutboundWorkflowService
           );
           const initialBuilding = requireBuilding(initialRecord.fields);
           authorizeBuildingScope(principal, initialBuilding);
-          const initialIdentity = await this.resolveRecordIdentity(
-            config,
-            initialRecord,
-          );
-          const stockKey = buildStockKey(
-            initialIdentity.building,
-            initialIdentity.sku,
-          );
+          const binding = readOutboundBinding(initialRecord.fields);
+          const boundSku = binding.native ? readNativeOutboundSku(initialRecord.fields) : '';
+          // Current rows already carry both lock keys. Resolve older rows before choosing a lock.
+          const lockTarget = boundSku ? { sku: boundSku, stockId: binding.recordId } :
+            await this.resolveRecordIdentity(config, initialRecord).then(identity => ({
+              sku: identity.sku, stockId: getRecordId(identity.inventoryRecord),
+            }));
+          const stockKey = buildStockKey(initialBuilding, lockTarget.sku);
 
           const commit = () => this.runSerial(this.serialByStockKey, stockKey, async () => {
             const authoritativeRecord = await this.getOutboundRecordOrThrow(
@@ -769,29 +771,28 @@ export class InventoryOutboundWorkflowService
               authoritativeRecord.fields,
             );
             authorizeBuildingScope(principal, authoritativeBuilding);
-            const identity = await this.resolveRecordIdentity(
-              config,
-              authoritativeRecord,
-            );
+            const [identity, outboundSchema] = await Promise.all([
+              this.resolveRecordIdentity(config, authoritativeRecord),
+              this.getOutboundSchema(config),
+            ]);
             assertProfessionalInventory(principal, identity.inventoryRecord, identity.building);
-            if (!sameIdentity(initialIdentity, identity)) {
+            if (initialBuilding !== identity.building || lockTarget.sku !== identity.sku ||
+                binding.native !== identity.native || binding.recordId !== identity.catalogRecordId ||
+                lockTarget.stockId !== getRecordId(identity.inventoryRecord)) {
               throw consistencyConflict('出库记录的楼栋或物品已变化');
             }
-            const outboundSchema = await this.getOutboundSchema(config);
             this.requireOutboundWorkflowFields(outboundSchema);
-            if (identity.native && fieldText(authoritativeRecord.fields, ['程序出库状态']) !== CONFIRMED_STATUS) {
-              await this.assertNativeStockAccounting(config, outboundSchema);
-            }
             return this.confirmLocked(
               config,
               authoritativeRecord,
               identity,
               confirmationId,
+              outboundSchema,
               approvedDecision,
             );
           });
           return this.operationCoordinator
-            ? this.operationCoordinator.run([inventoryStockResource(initialIdentity.building, initialIdentity.sku)], commit)
+            ? this.operationCoordinator.run([inventoryStockResource(initialBuilding, lockTarget.sku)], commit)
             : commit();
         },
       );
@@ -894,10 +895,12 @@ export class InventoryOutboundWorkflowService
 
     try {
       this.requireOutboundWorkflowFields(outboundSchema);
-      await this.assertNativeStockAccounting(config, outboundSchema);
       const inventoryRecord = await this.getInventoryRecord(config, request.catalogRecordId, request, principal);
       assertProfessionalInventory(principal, inventoryRecord, request.building);
-      await this.assertSelectedLedgerUnique(config, request, request.catalogRecordId);
+      await Promise.all([
+        this.assertNativeStockAccounting(config, outboundSchema),
+        this.assertSelectedLedgerUnique(config, request, request.catalogRecordId),
+      ]);
       const option = inventoryOption({ ...request, inventoryRecord });
       validateMovementCreateRequest(request, option);
       const material = buildNativeOutboundMaterial(outboundSchema, inventoryRecord.fields);
@@ -951,8 +954,9 @@ export class InventoryOutboundWorkflowService
       ...INVENTORY_MOVEMENT_ITEM_FIELDS,
     ]) {
       const expected = prepared.fields[name];
+      const readValue = name === '计数单位' ? readInventoryUnit : readInventoryMovementMaterialValue;
       if (expected !== undefined &&
-          readInventoryMovementMaterialValue(persisted.fields?.[name]) !== readInventoryMovementMaterialValue(expected)) {
+          readValue(persisted.fields?.[name]) !== readValue(expected)) {
         throw consistencyConflict(`出库申请的「${name}」写入结果待核对`);
       }
     }
@@ -1527,6 +1531,7 @@ export class InventoryOutboundWorkflowService
     record: BitableRecordItem,
     identity: OutboundIdentity,
     confirmationId: string,
+    outboundSchema: InventoryWorkflowFieldSchema[],
     approvedDecision?: ApprovedDecisionContext,
   ): Promise<InventoryOutboundConfirmResponse> {
     const fields = record.fields || {};
@@ -1608,6 +1613,7 @@ export class InventoryOutboundWorkflowService
     let expectedQuantity: number | null = null;
     let expectedTime: number | null = null;
     if (legacyPending) {
+      if (identity.native) await this.assertNativeStockAccounting(config, outboundSchema);
       option = inventoryOption(identity);
       updateFields = {
         程序出库状态: CONFIRMED_STATUS,
@@ -1619,8 +1625,19 @@ export class InventoryOutboundWorkflowService
       if (await this.borrows?.hasUnverifiedDebit(identity.building, identity.sku)) {
         throw new ConflictException('此物品的借出数量正在核对，请稍后确认出库');
       }
-      if (identity.native) await this.assertSelectedLedgerUnique(config, identity, identity.catalogRecordId);
+      if (identity.native) {
+        await Promise.all([
+          this.assertNativeStockAccounting(config, outboundSchema),
+          this.assertSelectedLedgerUnique(config, identity, identity.catalogRecordId),
+        ]);
+      }
       const availableOption = inventoryOption(identity);
+      if (identity.native) {
+        assertNativeUnitMatches(record, availableOption.unit);
+        if (approvedDecision && readInventoryUnit(approvedDecision.snapshot.unit) !== availableOption.unit) {
+          throw consistencyConflict('审批时的计数单位与当前库存台账不一致，请核对后出库');
+        }
+      }
       if (availableOption.stockConsistencyError) {
         throw new ConflictException(availableOption.stockConsistencyError);
       }
@@ -1952,7 +1969,7 @@ function assertNoLegacyOutboundFields(
   }
 }
 
-function inventoryOption(identity: Pick<OutboundIdentity, 'inventoryRecord' | 'catalogRecordId' | 'building' | 'sku'>): InventoryMovementOptionItem {
+function inventoryOption(identity: Pick<OutboundIdentity, 'inventoryRecord' | 'catalogRecordId' | 'building' | 'sku'> & { native?: boolean }): InventoryMovementOptionItem {
   const records = [identity.inventoryRecord];
   const [option] = buildMovementOptions({
     catalog: records,
@@ -1963,8 +1980,8 @@ function inventoryOption(identity: Pick<OutboundIdentity, 'inventoryRecord' | 'c
   if (!option || normalizeSku(option.sku) !== normalizeSku(identity.sku)) {
     throw new BadRequestException('请选择有效库存台账');
   }
-  const unit = readInventoryMovementMaterialValue(identity.inventoryRecord.fields?.计数单位);
-  return { ...option, catalogRecordId: identity.catalogRecordId, unit: unit || option.unit };
+  const unit = readInventoryUnit(identity.inventoryRecord.fields?.计数单位);
+  return { ...option, catalogRecordId: identity.catalogRecordId, unit: identity.native === false ? unit || option.unit : unit };
 }
 
 function requireSchemaField(fields: InventoryWorkflowFieldSchema[], name: string, type: number | readonly number[]) {
@@ -1983,13 +2000,20 @@ function buildNativeOutboundMaterial(
   fields: BitableRecordItem['fields'],
 ) {
   requireSchemaField(schema, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1);
+  const unit = requireSchemaField(schema, '计数单位', [1, 3]);
   for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
-    if (name !== INVENTORY_LEDGER_ZONE_FIELD) requireSchemaField(schema, name, 3);
+    if (name !== INVENTORY_LEDGER_ZONE_FIELD && name !== '计数单位') {
+      requireSchemaField(schema, name, ledgerTextOrSelectFields.has(name) ? [1, 3] : 3);
+    }
   }
   const zone = requireSchemaField(schema, INVENTORY_LEDGER_ZONE_FIELD, [3, 4]);
   // 飞书新增记录接口会追加不存在的单选/多选值，只传已核对的库存台账值。
-  const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3);
+  const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3,
+    unit.type === 3 ? unit.optionNames : undefined);
   if (!material.计数单位) {
+    if (readInventoryUnit(fields?.计数单位)) {
+      throw new BadRequestException('出库表有多个仅空白不同的计数单位选项，请核对对应选项后办理出库');
+    }
     throw new BadRequestException('库存台账的计数单位为空或不唯一，请核对后办理出库');
   }
   return material;
@@ -2069,6 +2093,13 @@ function buildPendingRequest(
   });
 }
 
+function assertNativeUnitMatches(record: BitableRecordItem, ledgerUnit: string): void {
+  const unit = readInventoryUnit(ledgerUnit);
+  if (!unit || readInventoryUnit(record.fields?.计数单位) !== unit) {
+    throw consistencyConflict('出库申请的「计数单位」与库存台账不一致，请按原编号核对');
+  }
+}
+
 function buildApprovalSnapshot(
   record: BitableRecordItem,
   request: InventoryOutboundMovementCreateRequest,
@@ -2076,10 +2107,7 @@ function buildApprovalSnapshot(
   approvers: InventoryOutboundApprovalApprover[],
   managerRecipients: InventoryOutboundApprovalApprover[],
 ): InventoryOutboundApprovalSnapshot {
-  if (readOutboundBinding(record.fields).native &&
-      (!option.unit || readInventoryMovementMaterialValue(record.fields?.计数单位) !== option.unit)) {
-    throw consistencyConflict('出库申请的「计数单位」与库存台账不一致，请按原编号核对');
-  }
+  if (readOutboundBinding(record.fields).native) assertNativeUnitMatches(record, option.unit);
   return {
     recordId: getRecordId(record),
     outboundNumber: request.clientMutationId,
@@ -2143,7 +2171,7 @@ function buildReconciliationOption(
       fields,
       getWarehouseInventoryLocationReadFieldNames(),
     ),
-    unit: fieldText(fields, ['计数单位', '单位']),
+    unit: readInventoryUnit(fields.计数单位 ?? fields.单位),
     availableQuantity: 0,
   };
 }
@@ -2213,7 +2241,7 @@ function mapOutboundMovement(
     name: option.name,
     specification: option.specification,
     quantity,
-    unit: readInventoryMovementMaterialValue(fields.计数单位) || option.unit,
+    unit: readInventoryUnit(fields.计数单位) || readInventoryUnit(option.unit),
     building: fieldBuilding(fields, ['楼栋']) || option.building,
     destinationBuilding: '',
     location: fieldText(fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) || option.location,
@@ -2602,19 +2630,6 @@ function authorizeConfirmRole(principal: AccessPrincipal | undefined): void {
   ) {
     throw new ForbiddenException('无权确认出库记录');
   }
-}
-
-function sameIdentity(
-  initial: OutboundIdentity,
-  authoritative: OutboundIdentity,
-): boolean {
-  return (
-    initial.building === authoritative.building &&
-    initial.sku === authoritative.sku &&
-    initial.catalogRecordId === authoritative.catalogRecordId &&
-    initial.native === authoritative.native &&
-    getRecordId(initial.inventoryRecord) === getRecordId(authoritative.inventoryRecord)
-  );
 }
 
 function buildStockKey(building: WarehouseBuilding, sku: string): string {

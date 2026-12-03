@@ -15,9 +15,22 @@ import {
   generateInventorySku,
   isInventoryLedgerPreparationPending,
   readInventoryLedgerSpecialty,
+  readInventoryUnit,
+  resolveInventoryUnitForWrite,
 } from '../../server/modules/inventory-management/inventory-inbound-catalog.rules';
 
 describe('inventory inbound catalog rules', () => {
+  it('reads text runs as one unit and maps historical select labels without changing their spelling', () => {
+    expect(readInventoryUnit([{ type: 'text', text: ' 公' }, { type: 'text', text: '斤　' }])).toBe('公斤');
+    expect(readInventoryUnit({ value: ['箱', '箱　'] })).toBe('箱');
+    expect(readInventoryUnit({ value: ['箱', '瓶'] })).toBe('');
+    expect(resolveInventoryUnitForWrite('箱 ', ['个', '箱　'])).toBe('箱　');
+    expect(resolveInventoryUnitForWrite('箱 ', ['箱　', '箱'])).toBe('箱');
+    expect(resolveInventoryUnitForWrite('箱 ', ['箱　', '箱 '])).toBe('箱 ');
+    expect(resolveInventoryUnitForWrite('箱', ['箱　', '箱 '])).toBe('');
+    expect(resolveInventoryUnitForWrite(' 箱 ', ['个'])).toBe('箱');
+  });
+
   it('copies only an unambiguous native label while preserving punctuation and exact option text', () => {
     const fields = {
       名称: { name: '部件A, B' },

@@ -18,6 +18,7 @@ import type {
   InventoryOutboundCreationTerminalReceipt,
 } from './inventory-outbound-creation-task';
 import { runWithInventoryOutboundBrowserLock } from './inventory-outbound-browser-lock';
+import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
 
 const MAX_ACCEPT_RECONNECT_ATTEMPTS = 6;
 const ACCEPT_RECONNECT_DELAYS_MS = [
@@ -152,6 +153,7 @@ export function createInventoryOutboundCreationCoordinator(
   let inFlight: 'lock' | 'post' | 'get' | null = null;
   let timerHandle: unknown = null;
   let pollAttempt = 0;
+  let earlyChecksStartedAt: number | null = null;
   let acceptReconnectFailures = 0;
   let storageBlocked = false;
   let routeAfterFlight = false;
@@ -238,6 +240,7 @@ export function createInventoryOutboundCreationCoordinator(
     active = cloneJournal(journal);
     generation += 1;
     pollAttempt = 0;
+    earlyChecksStartedAt = journal.status === 'accepted' ? journal.createdAt : null;
     acceptReconnectFailures = 0;
     storageBlocked = false;
     dependencies.onEvent({ type: 'optimistic', journal: cloneJournal(active) });
@@ -405,7 +408,8 @@ export function createInventoryOutboundCreationCoordinator(
     });
     pollAttempt =
       journal.status === 'uncertain' ? POLL_DELAYS_MS.length - 1 : 0;
-    schedule(token, getInventoryOutboundCreationPollDelay(pollAttempt), () => {
+    earlyChecksStartedAt = journal.status === 'accepted' ? now() : null;
+    schedule(token, inventoryTaskPollDelay(earlyChecksStartedAt, 0, getInventoryOutboundCreationPollDelay(pollAttempt), now()), () => {
       void runNetworkStep(token);
     });
   }
@@ -556,7 +560,7 @@ export function createInventoryOutboundCreationCoordinator(
       journal: cloneJournal(journal),
       message: task.message || '出库任务正在同步。',
     });
-    const delay = getInventoryOutboundCreationPollDelay(pollAttempt);
+    const delay = inventoryTaskPollDelay(earlyChecksStartedAt, pollAttempt + 1, getInventoryOutboundCreationPollDelay(pollAttempt), now());
     pollAttempt += 1;
     schedule(token, delay, () => {
       void runNetworkStep(token);
@@ -568,6 +572,7 @@ export function createInventoryOutboundCreationCoordinator(
     token: number,
     taskId: string,
   ): Promise<void> {
+    earlyChecksStartedAt = null;
     const message = errorMessage(
       error,
       '暂时无法查询出库任务，系统会保留原编号继续核对。',

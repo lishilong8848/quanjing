@@ -38,7 +38,9 @@ import type { PurchaseApplicationBatchRequest } from '../../shared/purchase-appl
 import { GlobalExceptionFilter } from '../../server/common/filters/exception.filter';
 import {
   fetchBitableRecords,
+  getTenantAccessToken,
   invalidateBitableRecordCache,
+  invalidateFeishuTenantAccessTokenCache,
   resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
 import { PurchaseApplicationTaskLedgerStore } from '../../server/modules/purchase-inventory/purchase-application-task-ledger.store';
@@ -75,6 +77,7 @@ describe('PurchaseApplicationService catalog reads', () => {
   };
 
   beforeEach(() => {
+    invalidateFeishuTenantAccessTokenCache();
     jest.clearAllMocks();
     process.env.FEISHU_PURCHASE_INVENTORY_SOURCE_URL =
       'https://vnet.feishu.cn/wiki/SiW9wuy9DiIsykkTkNUcM0HfnSb';
@@ -2318,6 +2321,49 @@ describe('PurchaseApplicationService catalog reads', () => {
       restoreEnv('FEISHU_PURCHASE_EXECUTION_TABLE_ID', previousExecutionTable);
     }
   });
+  it.each([false, true])('fills free upload slots, preserves order, and drains on failure (fail=%s)', async fail => {
+    const http = {axiosRef: {post: jest.fn().mockResolvedValue({data:{code:0, tenant_access_token:'qa-token', expire:7200}})}};
+    const service = testPurchaseApplicationService(http as never, undefined, {allocate:jest.fn().mockResolvedValue('QA-ORDER')} as never);
+    await getTenantAccessToken(http as never);
+    const files = [0,1,2,3,4].map(index => uploadFile(`quote-${index}.png`, 'image/png', Buffer.from([index])));
+    const upload = service as unknown as {
+      prepareSubmission: (request: PurchaseApplicationBatchRequest, attachments: typeof files, date: string) => Promise<{ attachmentTokens:string[] }>;
+      uploadAttachment: (token: string, file: (typeof files)[number], accessToken: string) => Promise<string>;
+      ensureOnlineLinkFields: () => Promise<void>;
+    };
+    jest.spyOn(upload, 'ensureOnlineLinkFields').mockResolvedValue(undefined);
+    const controls: Array<{ok:(token:string)=>void; fail:(error:Error)=>void}> = [];
+    const calls: string[] = [];
+    jest.spyOn(upload, 'uploadAttachment').mockImplementation((_token, file) => {
+      calls.push(file.originalname);
+      return new Promise((ok, reject) => controls.push({ok,fail:reject}));
+    });
+    const prepared = upload.prepareSubmission(comparisonRequest(), files, '2026-07-21');
+    let completed = false;
+    void prepared.then(() => { completed = true; }, () => { completed = true; });
+    const advance = () => new Promise<void>(resolve => setImmediate(resolve));
+    await advance();
+    expect(http.axiosRef.post).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual(['quote-0.png','quote-1.png']);
+    controls[1].ok('token-1');
+    await advance();
+    expect(calls).toEqual(['quote-0.png','quote-1.png','quote-2.png']);
+    if (fail) {
+      controls[2].fail(new Error('synthetic upload failed'));
+      await advance();
+      expect(completed).toBe(false);
+      controls[0].ok('token-0');
+      await expect(prepared).rejects.toThrow(/上传比价附件（3\/5）失败/);
+      expect(calls).toHaveLength(3);
+    } else {
+      for (const index of [2,3,4,0]) {
+        controls[index].ok(`token-${index}`);
+        await advance();
+      }
+      await expect(prepared).resolves.toMatchObject({attachmentTokens:['token-0','token-1','token-2','token-3','token-4']});
+    }
+  });
+
   it('keeps the third purchase code slot source-compatible when manager approval is absent', async () => {
     const allocate = jest.fn().mockResolvedValue('CG260721-601');
     let createIndex = 0;

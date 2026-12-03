@@ -35,6 +35,7 @@ import {
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
 import { extractLinkedRecordIds } from '../contract-management/contract-management.mapper';
 import { borrowLedgerSpecialty, InventoryBorrowService } from './inventory-borrow.service';
+import { readInventoryUnit } from './inventory-inbound-catalog.rules';
 import {
   InventoryBorrowStore,
   type BorrowPlan,
@@ -358,7 +359,7 @@ export class InventoryBorrowReturnService {
       itemName: text(row, '名称') || (stock && text(stock, '名称')) || '名称待核对',
       sku: text(row, '物品类别号（单选）') || (stock && text(stock, '物品类别号')) || '',
       quantity,
-      unit: text(row, '计数单位') || (stock && text(stock, '计数单位')) || '',
+      unit: readInventoryUnit(text(row, '计数单位') ? row.fields?.计数单位 : stock?.fields?.计数单位),
       expectedReturnAt: terms.expectedReturnAt,
       returnedAt: parseDeterministicDateTime(row.fields?.[F.returnedAt]),
       confirmedAt: null,
@@ -436,7 +437,7 @@ export class InventoryBorrowReturnService {
         throw notWritten('借调填写表的物品状态选项缺失：' + targetStatus);
       if (input.action === 'confirm-receipt') {
         try {
-          await this.borrows.verifyReturnStock(plan, 'before');
+          await this.borrows.verifyReturnStock(plan, 'before', false, schemas);
         } catch (error) {
           if (error instanceof ConflictException) throw notWritten(error.message);
           throw error;

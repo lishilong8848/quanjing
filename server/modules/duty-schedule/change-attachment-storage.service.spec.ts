@@ -1084,6 +1084,7 @@ describe('ChangeAttachmentStorageService', () => {
   it('provides purpose-limited trusted-server lookup and deletion without exposing a token', async () => {
     const service = createService();
     const uploaded = await stage(service, 'mutation-trusted-maintenance');
+    await expect(service.findByFileTokenForTrustedServer('token-trusted-maintenance')).resolves.toBeNull();
     await service.bindToRecord(
       uploaded.id,
       'record-trusted-maintenance',
@@ -1100,6 +1101,7 @@ describe('ChangeAttachmentStorageService', () => {
         fileToken: 'token-trusted-maintenance',
       }),
     );
+    await expect(service.findByFileTokenForTrustedServer('unknown-token')).resolves.toBeNull();
     await expect(service.deleteForTrustedServer(uploaded.id)).resolves.toBe(
       true,
     );

@@ -525,7 +525,7 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
       /getScheduleWindowMonths\(\s*selectedDate,\s*businessDateKey,\s*options\.additionalDateKeys,?\s*\)/,
     );
     expect(loaderSource).toContain(
-      'if (!options.preserveExistingOnError || hasCompleteScheduleWindow)',
+      '(!options.preserveExistingOnError || hasCompleteScheduleWindow)',
     );
     expect(loaderSource).not.toMatch(
       /additionalDateKeys[\s\S]{0,800}getMonthlySchedulesWithInFlightDeduplication\([^)]*true/,
@@ -539,7 +539,7 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     );
     expect(pageSource).toContain('preserveExistingOnError?: boolean;');
     expect(pageSource).toContain(
-      'if (!options.preserveExistingOnError || hasCompleteScheduleWindow)',
+      '(!options.preserveExistingOnError || hasCompleteScheduleWindow)',
     );
     expect(pageSource).toContain(
       "if (!options.silent) toast.error('加载排班数据失败，请稍后重试');",

@@ -111,6 +111,7 @@ export class PurchaseInventoryController {
   async getDashboard(
     @Req() req: AccessRequest,
     @Query('refresh') refresh?: string,
+    @Query('view') view?: string,
   ) {
     const principal = requirePrincipal(req);
     const shouldRefresh =
@@ -118,7 +119,9 @@ export class PurchaseInventoryController {
         ? 'active'
         : principal.role !== 'purchase_applicant' &&
           (refresh === '1' || refresh === 'true');
-    const dashboard = await this.service.getDisplayDashboard(shouldRefresh);
+    const dashboard = view === 'orders'
+      ? await this.service.getOrdersDisplayDashboard(shouldRefresh)
+      : await this.service.getDisplayDashboard(shouldRefresh);
     return this.accessPolicy.scopeDashboard(principal, dashboard, req.accessPageRead === true);
   }
 
@@ -358,15 +361,6 @@ export class PurchaseInventoryController {
         applicantPosition: applicant.position, applicantBuilding: applicant.building,
       } };
     }
-    const accepted = this.applicationService.findAcceptedApplication(
-      fingerprintRequest,
-      files,
-      building,
-      normalizedIdempotencyKey,
-      normalizedSubmissionFingerprint,
-      principalFingerprint,
-    );
-    if (accepted) return accepted;
     return this.applicationService.acceptApplications(
       request,
       files,

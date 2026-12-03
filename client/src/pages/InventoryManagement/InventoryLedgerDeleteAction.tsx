@@ -8,6 +8,7 @@ import type { InventoryManagementItem, WarehouseBuilding } from '@shared/invento
 import type { InventoryLedgerDeletionRequest, InventoryLedgerDeletionTask } from '@shared/inventory-ledger-deletion.interface';
 import { canPerformBusinessAction } from '@shared/business-permissions';
 import { inventoryCommandIdentity, inventoryCommandError } from './inventory-command-context';
+import { invalidateInventoryMovementReads } from './inventory-read-cache';
 import { createLedgerDeletePolling, ledgerDeleteRequestMode, ledgerDeleteTaskMessage, validLedgerDeleteTask, type LedgerDeleteJournal } from './inventory-ledger-delete-polling';
 
 const endpoint = '/api/inventory-management/ledger-deletions';
@@ -100,7 +101,12 @@ export function InventoryLedgerDeleteAction({ item, onDeleted }: { item: Invento
     const controller = new AbortController(); submitting.current = controller;
     const current = () => generation.current === selected && selection.current === key && handlers.current.key === key && !controller.signal.aborted;
     try {
-      const response = await axiosForBackend({ url: endpoint, method: 'POST', data: request, timeout: 15000, signal: controller.signal });
+      let response;
+      try {
+        response = await axiosForBackend({ url: endpoint, method: 'POST', data: request, timeout: 15000, signal: controller.signal });
+      } finally {
+        invalidateInventoryMovementReads();
+      }
       if (!current()) return;
       const task = response.data as InventoryLedgerDeletionTask;
       if (!validLedgerDeleteTask(task, request)) throw new Error('删除申请结果待核对');

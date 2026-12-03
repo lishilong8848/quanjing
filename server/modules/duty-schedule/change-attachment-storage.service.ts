@@ -464,6 +464,8 @@ export class ChangeAttachmentStorageService
   private readonly mutationMaxBytes: number;
   private readonly uploadGate: BoundedUploadGate;
   private entries: Record<string, ChangeAttachmentIndexEntry> = {};
+  // Loading or committing attachments replaces the entries object atomically.
+  private readonly boundByFileToken = new WeakMap<Record<string, ChangeAttachmentIndexEntry>, Map<string, ChangeAttachmentIndexEntry>>();
   private journal: Record<string, ChangeAttachmentJournalEntry> = {};
   private indexLoaded: Promise<void> | null = null;
   private mutationChain: Promise<void> = Promise.resolve();
@@ -895,10 +897,17 @@ export class ChangeAttachmentStorageService
     if (!isBoundedTrimmedString(normalized, MAX_FILE_TOKEN_LENGTH)) {
       throw new BadRequestException('变更附件文件令牌无效');
     }
-    const entry = Object.values(this.entries).find(
-      (candidate) =>
-        candidate.state === 'bound' && candidate.fileToken === normalized,
-    );
+    let byToken = this.boundByFileToken.get(this.entries);
+    if (!byToken) {
+      byToken = new Map();
+      for (const candidate of Object.values(this.entries)) {
+        if (candidate.state === 'bound' && candidate.fileToken && !byToken.has(candidate.fileToken)) {
+          byToken.set(candidate.fileToken, candidate);
+        }
+      }
+      this.boundByFileToken.set(this.entries, byToken);
+    }
+    const entry = byToken.get(normalized);
     if (!entry?.recordId || !entry.fileToken) return null;
     return {
       ...publicMetadata(entry),

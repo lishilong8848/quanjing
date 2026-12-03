@@ -25,7 +25,7 @@ import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../sha
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
-import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
+import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
 import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { describeInventoryLedgerImages, INVENTORY_PHOTO_FIELD } from './inventory-inbound-photo.service';
 import {
@@ -136,6 +136,35 @@ const noCatalogRecords: BitableRecordItem[] = [];
 // attached to those arrays, and apply each caller's current scope afterwards.
 const inventoryLocations = new WeakMap<BitableRecordItem[], { field: string; value: InventoryLocationIndex }>();
 const mappedInventory = new WeakMap<BitableRecordItem[], WeakMap<CatalogIndex, { field: string; value: InventoryManagementItem[] }>>();
+const mappedMovements = new WeakMap<BitableRecordItem[], {
+  type: InventoryMovementType; metadata: CatalogIndex; locations: InventoryLocationIndex;
+  from: number; until: number; rows: InventoryMovementItem[];
+}>();
+
+function scopeInventoryRows<T extends { building: string; specialty?: string; destinationBuilding?: string }>(
+  rows: T[], principal: AccessPrincipal | undefined, borrow = false,
+): T[] {
+  if (!principal) return rows;
+  const professional = isProfessionalBusinessPrincipal(principal);
+  if (!professional && !accessBuildings(principal)) return rows;
+  // Decide once per distinct authorization target within this request. In particular,
+  // an export must still satisfy both read and export on the same building.
+  const decisions = new Map<string, boolean>();
+  function allowed(building: string, specialty?: string) {
+    const key = JSON.stringify([building, specialty]);
+    let result = decisions.get(key);
+    if (result === undefined) {
+      result = professional ? canManageProfessionalRecord(principal!, specialty, building) : canAccessBuilding(principal!, building);
+      decisions.set(key, result);
+    }
+    return result;
+  }
+  return rows.filter(item => {
+    if (borrow) return [item.building, item.destinationBuilding].some(building =>
+      building && building !== '未配置' && allowed(building, item.specialty));
+    return allowed(item.building, item.specialty);
+  });
+}
 
 function catalogIndex(records: BitableRecordItem[]): CatalogIndex {
   const cached = catalogIndexes.get(records);
@@ -184,10 +213,7 @@ export function projectInventoryItems(
       isInventoryLedgerPreparationPending(record) ? [] : [mapInventoryItem(record, index, catalog, locationFields)]) };
     byCatalog.set(catalog, cached);
   }
-  const scoped = filterProfessionalRecords(principal, cached.value, (item) => item.specialty);
-  return principal && !isProfessionalBusinessPrincipal(principal) && accessBuildings(principal)
-    ? scoped.filter((item) => canAccessBuilding(principal, item.building))
-    : scoped;
+  return scopeInventoryRows(cached.value, principal);
 }
 
 export function projectInventoryMovementRows(
@@ -218,25 +244,22 @@ export function projectInventoryMovementRows(
   const nativeLedger = catalog.length === 0;
   const index = nativeLedger ? ledgerMetadataIndex(inventory) : catalogIndex(catalog);
   const locations = locationIndex(inventory);
-  const rows = buildMovements(records, type, now, index, locations, nativeLedger);
-  if (type === 'borrow' && principal) {
-    const professional = isProfessionalBusinessPrincipal(principal);
-    if (professional || accessBuildings(principal)) {
-      return rows.filter(item => [item.building, item.destinationBuilding].some(b =>
-        b && b !== '未配置' && (professional
-          ? canManageProfessionalRecord(principal, item.specialty, b)
-          : canAccessBuilding(principal, b))));
+  const time = now.getTime();
+  let cached = mappedMovements.get(records);
+  if (!cached || cached.type !== type || cached.metadata !== index || cached.locations !== locations ||
+      time < cached.from || time >= cached.until) {
+    const rows = buildMovements(records, type, now, index, locations, nativeLedger);
+    let until = Infinity;
+    if (type === 'borrow') {
+      for (const item of rows) {
+        const due = item.expectedReturnAt && Date.parse(item.expectedReturnAt);
+        if (typeof due === 'number' && due >= time) until = Math.min(until, due + 1);
+      }
     }
+    cached = { type, metadata: index, locations, from: time, until, rows };
+    mappedMovements.set(records, cached);
   }
-  const scoped = filterProfessionalRecords(principal, rows, (item) => item.specialty, (item) =>
-    item.destinationBuilding && item.destinationBuilding !== '未配置'
-      ? [item.building, item.destinationBuilding]
-      : item.building,
-  );
-  return principal && !isProfessionalBusinessPrincipal(principal) && accessBuildings(principal)
-    ? scoped.filter((item) => canAccessBuilding(principal, item.building) &&
-      (!item.destinationBuilding || item.destinationBuilding === '未配置' || canAccessBuilding(principal, item.destinationBuilding)))
-    : scoped;
+  return scopeInventoryRows(cached.rows, principal, type === 'borrow');
 }
 
 export function buildInventoryManagementSnapshot(
@@ -480,7 +503,7 @@ function mapInventoryItem(
     quantity,
     minimumQuantity,
     difference,
-    unit: resolvedText(fields, ['计数单位'], catalogFields),
+    unit: resolvedUnit(fields, catalogFields),
     annualUsage,
     value: roundMoney(reportedValue ?? (unitPrice ?? 0) * quantity),
     owners: extractDisplayValues(pickField(fields, ['负责人'])),
@@ -749,7 +772,7 @@ function buildMovements(
           catalogFields,
         ),
         quantity,
-        unit: resolvedText(fields, ['计数单位'], catalogFields),
+        unit: resolvedUnit(fields, catalogFields),
         building: movementBuilding,
         destinationBuilding: borrow?.destinationBuilding ?? '',
         ...(borrow ? { requiresReturn: borrow.requiresReturn } : {}),
@@ -967,6 +990,11 @@ function fieldsOf(record: BitableRecordItem): RecordFields {
 
 function text(fields: RecordFields, names: string[]): string {
   return extractDisplayText(pickField(fields, names));
+}
+
+function resolvedUnit(fields: RecordFields, catalog: RecordFields): string {
+  const value = text(fields, ['计数单位']);
+  return readInventoryUnit(value && !isOptionReference(value) ? fields.计数单位 : catalog.计数单位);
 }
 
 function resolvedText(

@@ -18,6 +18,7 @@ import {
 } from '../../common/feishu/bitable-direct-read';
 import {
   DEFAULT_TRAINING_WIKI_TOKEN,
+  LEGACY_ACTIVE_STATS_FIELDS,
   TRAINING_DASHBOARD_TABLE_CONFIGS,
   getTrainingTableId,
   type TrainingSourceKey,
@@ -48,7 +49,7 @@ const SOURCE_NAME = '园区培训进展看板';
 const STALE_ERROR_MESSAGE = '源数据同步失败，已展示上次成功结果';
 const BACKGROUND_SYNC_MESSAGE = '培训数据正在后台同步，完成后将自动更新';
 const DEFAULT_TRAINING_PASS_SCORE = 80;
-const PARTICIPATION_SOURCE_KEYS = ['activeStats', 'activeScores', 'activePlans'];
+const PARTICIPATION_SOURCE_KEYS = ['activeScores', 'activePlans'];
 
 interface CachedDashboardSnapshot {
   snapshot: CampusTrainingDashboardResponse;
@@ -332,16 +333,23 @@ export class TrainingDashboardService {
     return Promise.all(
       configs.map(async (config) => {
         try {
-          const records = await fetchBitableRecords(this.httpService, {
+          const read = (fieldNames: readonly string[]) => fetchBitableRecords(this.httpService, {
             appToken,
             tableId: getTrainingTableId(config),
             tableName: config.tableName,
-            fieldNames: [...config.fieldNames],
+            fieldNames,
             cacheTtlMs: BITABLE_RECORD_CACHE_TTL_MS,
             forceRefresh,
             strict: true,
             validateRecords: (items) =>
               assertTrainingTableQuality(config, items),
+          });
+          const records = await read(config.fieldNames).catch((error: unknown) => {
+            const failure = error as { feishuCode?: number; response?: { data?: { code?: number } } } | null;
+            if (config.key === 'activeStats' && Number(failure?.feishuCode ?? failure?.response?.data?.code) === 1254045) {
+              return read(LEGACY_ACTIVE_STATS_FIELDS);
+            }
+            throw error;
           });
           return [config.key, records] as const;
         } catch (error: unknown) {

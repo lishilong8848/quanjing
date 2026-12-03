@@ -2,8 +2,8 @@ import { businessAuthorizationSnapshot, isProfessionalBusinessPrincipal } from '
 import { assertBusinessOperation } from '../../common/access/assert-business-operation';
 import type { DutyLocalSyncResult, DutyLocalSyncTaskResponse } from '../../../shared/duty-local-sync.interface';
 import { describeDutyLocalSyncFailure, DutyLocalSyncTasks, validDutyLocalSyncId } from './duty-local-sync.task';
-import { DutyLocalMonthSnapshots, dutyThreeMonthRange } from './duty-local-sync.snapshot';
-import { synchronizeRollingSchedule } from './rolling-schedule-sync';
+import { dutyThreeMonthRange } from './duty-local-sync.snapshot';
+import { rollingScheduleReader, synchronizeRollingSchedule } from './rolling-schedule-sync';
 import { resolveDutyDailyReportStateFilePath } from './duty-daily-report-state-path';
 import {
   BadGatewayException,
@@ -1565,7 +1565,6 @@ export class DutyScheduleService {
       configuredDirectory: process.env.DUTY_DAILY_REPORT_STATE_DIR,
     }),
   );
-  private readonly localMonthSnapshots = new DutyLocalMonthSnapshots();
   private readonly preparedMonthlySchedules = new WeakMap<
     PersistedBitableRecordSnapshot,
     {
@@ -1671,6 +1670,10 @@ export class DutyScheduleService {
   private readonly scheduleTableId = readEnv('FEISHU_SCHEDULE_TABLE_ID', [
     'FEISHU_DUTY_TABLE_ID',
   ]);
+  private readonly localMonthSnapshots = rollingScheduleReader({
+    appToken: this.scheduleAppToken,
+    tableId: this.scheduleTableId,
+  });
   private readonly sealingConfig = readBitableSourceConfig({
     tableName: '封网信息',
     sourceUrlEnv: 'FEISHU_SEALING_SOURCE_URL',

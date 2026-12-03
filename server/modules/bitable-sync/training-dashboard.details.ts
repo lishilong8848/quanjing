@@ -200,6 +200,7 @@ function progressCompletionReconciliationNote(
     const month = normalizeMonth(fields['月份'], year);
     const building = normalizeBuilding(fields['楼栋']);
     const completed =
+      asNumber(fields['已完成考核数量']) ??
       asNumber(fields['已完成考核的课程数量']) ??
       asNumber(fields['已完成培训课程数量']);
     if (

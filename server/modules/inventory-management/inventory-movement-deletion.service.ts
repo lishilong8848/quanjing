@@ -838,7 +838,10 @@ export class InventoryMovementDeletionService
     }
     if (!tableId || !sku || !building) assertProfessionalRecordScope(principal, undefined);
     const ledger = await this.gateway.listRecords({ appToken, tableId, tableName: '库存台账',
-      searchFilter: { conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'is', value: [sku] }] } });
+      searchFilter: { conjunction: 'and', conditions: [
+        { field_name: '物品类别号', operator: 'is', value: [sku] },
+        { field_name: '楼栋', operator: 'is', value: [building] },
+      ] } });
     const matching = ledger.filter(record => !isInventoryLedgerPreparationPending(record) &&
       normalizeSku(fieldText(record, ['物品类别号'])) === sku && fieldText(record, ['楼栋']).trim() === building);
     if (!matching.length) assertProfessionalRecordScope(principal, undefined);

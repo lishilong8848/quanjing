@@ -175,6 +175,19 @@
 
 .nantong-assistant-message { display: flex; max-width: 90%; flex-direction: column; gap: 0.25rem; align-self: flex-start; }
 .nantong-assistant-message.is-user { align-self: flex-end; }
+.nantong-assistant-sources {
+  min-width: 0;
+  color: hsl(216 20% 34%);
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.nantong-assistant-sources summary { cursor: pointer; padding: 0.3rem 0; font-weight: 600; }
+.nantong-assistant-sources ul { margin: 0; padding: 0 0 0 0.75rem; list-style: none; border-left: 2px solid hsl(215 36% 86%); }
+.nantong-assistant-sources li + li { margin-top: 0.45rem; }
+.nantong-assistant-source-heading { display: flex; flex-wrap: wrap; gap: 0.2rem 0.5rem; align-items: baseline; }
+.nantong-assistant-source-heading a { color: hsl(216 76% 38%); text-decoration: underline; text-underline-offset: 2px; }
+.nantong-assistant-source-heading [data-status]:not([data-status="ok"]) { color: hsl(26 80% 34%); }
+.nantong-assistant-sources time, .nantong-assistant-sources li p { display: block; margin: 0.15rem 0 0; }
 .nantong-assistant-speaker { color: hsl(220 9% 46%); font-size: 0.6875rem; }
 .nantong-assistant-message.is-user .nantong-assistant-speaker { text-align: right; }
 .nantong-assistant-message > div {

@@ -123,7 +123,7 @@ export class InventoryManagementService
   private readonly backgroundRefresh = createBitableBackgroundRefresh({
     name: InventoryManagementService.name,
     warm: async () => {
-      await this.getDashboard(false);
+      await this.getDashboard(false, undefined, true);
     },
     refresh: async () => {
       await this.getDashboard(true);
@@ -163,11 +163,13 @@ export class InventoryManagementService
   async getDashboard(
     forceRefresh = false,
     principal?: AccessPrincipal,
+    overviewOnly = false,
   ): Promise<InventoryManagementDashboard> {
     const scoped = principal && (isProfessionalBusinessPrincipal(principal) || accessBuildings(principal) !== null)
       ? principal
       : undefined;
-    const key = scoped ? businessPermissionScopeKey(scoped) : '';
+    const scopeKey = scoped ? businessPermissionScopeKey(scoped) : '';
+    const key = (overviewOnly ? 'overview/' : '') + scopeKey;
     let entry = this.dashboards.get(key);
     if (!forceRefresh && entry?.value && entry.expiresAt > Date.now()) return entry.value;
     if (entry?.request) {
@@ -177,18 +179,18 @@ export class InventoryManagementService
       } catch {
         // A forced refresh still needs a fresh attempt after an older read fails.
       }
-      return this.getDashboard(true, principal);
+      return this.getDashboard(true, principal, overviewOnly);
     }
     if (!entry) {
       entry = { expiresAt: 0 };
       if (scoped && this.dashboards.size >= SCOPED_DASHBOARD_CACHE_LIMIT) {
-        const removable = [...this.dashboards].find(([scope, state]) => scope && !state.request);
+        const removable = [...this.dashboards].find(([scope, state]) => scope && scope !== 'overview/' && !state.request);
         if (removable) this.dashboards.delete(removable[0]);
       }
       if (!scoped || this.dashboards.size < SCOPED_DASHBOARD_CACHE_LIMIT) this.dashboards.set(key, entry);
     }
     const state = entry;
-    const request = this.buildDashboard(forceRefresh, scoped).then((dashboard) => {
+    const request = this.buildDashboard(forceRefresh, scoped, overviewOnly).then((dashboard) => {
       if (hasConfiguredSectionFailure(dashboard)) {
         if (state.value && !scoped) {
           this.logger.warn('库存数据刷新不完整，继续使用最近一次成功看板并等待下次刷新');
@@ -198,6 +200,10 @@ export class InventoryManagementService
       }
       state.value = dashboard;
       state.expiresAt = Date.now() + (scoped ? SCOPED_DASHBOARD_TTL_MS : CACHE_TTL_MS);
+      if (forceRefresh) {
+        const otherView = (overviewOnly ? '' : 'overview/') + scopeKey;
+        if (!this.dashboards.get(otherView)?.request) this.dashboards.delete(otherView);
+      }
       return dashboard;
     }).catch((error) => {
       if (!state.value || scoped) throw error;
@@ -214,7 +220,8 @@ export class InventoryManagementService
 
   private async buildDashboard(
     forceRefresh: boolean,
-    principal?: AccessPrincipal,
+    principal: AccessPrincipal | undefined,
+    overviewOnly: boolean,
   ): Promise<InventoryManagementDashboard> {
     const { appToken, sourceUrl } = await this.resolveSource();
     const entries = await Promise.all(
@@ -222,15 +229,13 @@ export class InventoryManagementService
         Object.entries(TABLES) as Array<
           [WarehouseTableKey, (typeof TABLES)[WarehouseTableKey]]
         >
-      ).map(
+      ).filter(([key]) => !overviewOnly || key === 'inventory' || key === 'managers').map(
         async ([key, table]) =>
           [key, await this.readSection(appToken, table, forceRefresh)] as const,
       ),
     );
-    const sections = Object.fromEntries(entries) as Record<
-      WarehouseTableKey,
-      SectionReadResult
-    >;
+    const sections = Object.fromEntries(entries) as Partial<Record<WarehouseTableKey, SectionReadResult>> &
+      Record<'inventory' | 'managers', SectionReadResult>;
     const sectionStatus = Object.fromEntries(
       (
         Object.entries({ ...sections, catalog: sections.inventory }) as Array<
@@ -245,10 +250,10 @@ export class InventoryManagementService
       sourceUrl,
       inventory: sections.inventory.records,
       catalog: [],
-      inbound: sections.inbound.records,
-      outbound: sections.outbound.records,
-      borrow: sections.borrow.records,
-      prices: sections.prices.records,
+      inbound: sections.inbound?.records ?? [],
+      outbound: sections.outbound?.records ?? [],
+      borrow: sections.borrow?.records ?? [],
+      prices: sections.prices?.records ?? [],
       managers: sections.managers.records,
       sectionStatus,
     }).dashboard;

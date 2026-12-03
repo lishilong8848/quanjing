@@ -259,8 +259,9 @@ describe('purchase application dashboard entry', () => {
     expect(attachment).not.toContain('draft.shared.purchaseChannel');
     expect(attachment).toContain('必传 ${MIN_COMPARISON_IMAGE_COUNT} 张比价图片');
     expect(attachment).toContain('另可选 ${MAX_COMPARISON_ATTACHMENT_COUNT - MIN_COMPARISON_IMAGE_COUNT} 项');
-    expect(attachment).toContain('已选 {comparisonImageCount} 张图片');
-    expect(attachment).toContain('附件 {files.length}/{MAX_COMPARISON_ATTACHMENT_COUNT}');
+    expect(attachment).toContain('已选 ${comparisonImageCount} 张图片');
+    expect(attachment).toContain('正在读取附件');
+    expect(attachment).toContain('附件 ${files.length}/${MAX_COMPARISON_ATTACHMENT_COUNT}');
     expect(attachment).toContain('恢复原申请，请按原顺序选择全部原附件');
     expect(attachment).toMatch(
       /<input\s+id=\{comparisonAttachmentFieldId\}\s+data-purchase-field\s+type="file"/,
@@ -302,10 +303,10 @@ describe('purchase application dashboard entry', () => {
     const handleFiles = dialog.slice(handleFilesStart, handleFilesEnd);
 
     expect(dialog).toMatch(
-      /const recoveryAttachmentSelectionEnabled = Boolean\(\s*recoveryJournal &&\s*!recoveryJournal\.taskId &&\s*recoveryJournal\.attachments\.length > 0 &&\s*!submitting,?\s*\)/,
+      /const recoveryAttachmentSelectionEnabled = Boolean\(\s*recoveryJournal &&\s*!recoveryJournal\.taskId &&\s*recoveryJournal\.attachments\.length > 0 &&\s*!submitting && !backgroundPending && !resolvingUncertain,?\s*\)/,
     );
     expect(dialog).toMatch(
-      /const attachmentControlsLocked =\s*formLocked && !recoveryAttachmentSelectionEnabled/,
+      /const attachmentControlsLocked =\s*readingAttachments \|\| \(formLocked && !recoveryAttachmentSelectionEnabled\)/,
     );
     expect(desktopItem).toContain('disabled={formLocked}');
     expect(desktopItem).not.toContain('attachmentControlsLocked');
@@ -318,7 +319,7 @@ describe('purchase application dashboard entry', () => {
       /<button[\s\S]*?title="移除附件"[\s\S]*?disabled=\{attachmentControlsLocked\}/,
     );
     expect(handleFiles).toMatch(
-      /const next = recoveryAttachmentSelectionEnabled\s*\? Array\.from\(selected\)\s*:\s*\[\.\.\.files, \.\.\.Array\.from\(selected\)\]/,
+      /setFiles\(recoveryAttachmentSelectionEnabled \? snapshots : \[\.\.\.files, \.\.\.snapshots\]\)/,
     );
     expect(dialog).toContain('disabled={formLocked}');
   });

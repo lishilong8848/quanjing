@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { ChartNoAxesCombined } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { AttendanceHistoryDialog } from './AttendanceHistoryDialog';
@@ -15,11 +15,6 @@ export function AttendanceHistoryDialogButton({
   const warm = useCallback(() => {
     void prefetchAttendanceHistory(defaultRange).catch(() => undefined);
   }, [defaultRange]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(warm, 600);
-    return () => window.clearTimeout(timer);
-  }, [warm]);
 
   return (
     <>

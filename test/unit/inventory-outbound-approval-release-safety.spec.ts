@@ -5,6 +5,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -67,8 +68,9 @@ describe('inventory outbound approval release safety', () => {
     expect(script).toContain("'start.ps1' = 'deploy/start.ps1'");
     expect(script).toContain("'start.cmd' = 'deploy/start.cmd'");
     expect(script).toContain(
-      '$sourcePath = Join-Path $projectRoot $baseFileSources[$relativePath]',
+      '$sourcePath = Join-Path $cleanBuildSnapshotRoot $baseFileSources[$relativePath]',
     );
+    expect(script).toContain('sha256 = (Get-FileHash -LiteralPath (Join-Path $baselineRootPath $relativePath) -Algorithm SHA256).Hash.ToLowerInvariant()');
     expect(script).not.toContain(
       "$baseFiles = @('package.json', 'package-lock.json', 'start.ps1', 'start.cmd')",
     );
@@ -88,46 +90,63 @@ describe('inventory outbound approval release safety', () => {
     const appRoot = join(directory, 'app');
     const stagedRoot = join(directory, 'staged');
     const backupRoot = join(directory, 'backup');
-    const failedRoot = join(directory, 'failed');
+    const packageRoot = join(directory, 'package');
     mkdirSync(join(appRoot, 'scripts'), { recursive: true });
     mkdirSync(join(stagedRoot, 'scripts'), { recursive: true });
+    mkdirSync(join(packageRoot, 'release-root', 'scripts'), { recursive: true });
     writeFileSync(join(appRoot, 'start.ps1'), 'old-start', 'utf8');
-    writeFileSync(join(stagedRoot, 'start.ps1'), 'new-start', 'utf8');
-    writeFileSync(
-      join(
-        stagedRoot,
-        'scripts',
-        'ensure-inventory-outbound-approval-fields.mjs',
-      ),
-      'new-migration',
-      'utf8',
-    );
+    const migration = 'scripts/ensure-inventory-outbound-approval-fields.mjs';
+    const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+    const releaseFiles = [
+      ['start.ps1', 'new-start'], [migration, 'new-migration'], ['scripts/omitted.mjs', 'third-file'],
+    ].map(([targetPath, body], i) => {
+      const path = `release-root/${targetPath}`;
+      writeFileSync(join(packageRoot, path), body);
+      // A missing staging entry fails the switch after a replacement and a new file have both been installed.
+      if (i < 2) writeFileSync(join(stagedRoot, targetPath), body);
+      return { path, targetPath, size: Buffer.byteLength(body), sha256: hash(body) };
+    });
+    writeFileSync(join(directory,'manifest.json'),JSON.stringify({releaseFiles}));
+    writeFileSync(join(directory,'transaction.json'),JSON.stringify({
+      transactionId: '79801828-be3c-4cd2-af08-dad8492de162',
+      releaseFiles: releaseFiles.map(entry => ({
+        targetPath: entry.targetPath, candidateSha256: entry.sha256,
+        baselineExisted: entry.targetPath === 'start.ps1',
+        baselineSha256: entry.targetPath === 'start.ps1' ? hash('old-start') : '',
+      })),
+    }));
     writeFileSync(installerPath, installerMatch![1], 'utf8');
 
     const harness = [
       "$ErrorActionPreference = 'Stop'",
+      "$env:PSModulePath = Join-Path $PSHome 'Modules'",
       `$sourcePath = ${powerShellLiteral(installerPath)}`,
       '$tokens = $null',
       '$parseErrors = $null',
       '$ast = [System.Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$tokens, [ref]$parseErrors)',
       "if ($parseErrors.Count -gt 0) { throw 'installer parse failed' }",
-      "$names = @('Assert-CanonicalRelativePath', 'Resolve-AppRootTargetPath', 'Move-ItemWithRetry', 'Switch-ReleaseFiles', 'Restore-ReleaseFiles')",
-      '$definitions = $ast.FindAll({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $names -contains $node.Name }, $true)',
-      "if ($definitions.Count -ne $names.Count) { throw 'installer function missing' }",
+      '$definitions = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] }',
       'foreach ($definition in $definitions) { Invoke-Expression $definition.Extent.Text }',
       `$root = ${powerShellLiteral(appRoot)}`,
       `$staged = ${powerShellLiteral(stagedRoot)}`,
       `$backup = ${powerShellLiteral(backupRoot)}`,
-      `$failed = ${powerShellLiteral(failedRoot)}`,
-      "$manifest = [pscustomobject]@{ releaseFiles = @([pscustomobject]@{ targetPath = 'start.ps1' }, [pscustomobject]@{ targetPath = 'scripts/ensure-inventory-outbound-approval-fields.mjs' }) }",
+      `$manifest = Get-Content -Raw -LiteralPath ${powerShellLiteral(join(directory,'manifest.json'))} | ConvertFrom-Json`,
+      `$transaction = Get-Content -Raw -LiteralPath ${powerShellLiteral(join(directory,'transaction.json'))} | ConvertFrom-Json`,
+      `$handles = @(Open-VerifiedIntegrityHandles -Root ${powerShellLiteral(packageRoot)} -Entries $manifest.releaseFiles)`,
       "$state = New-Object 'System.Collections.Generic.List[object]'",
-      'Switch-ReleaseFiles -Root $root -StagedRoot $staged -BackupRoot $backup -Manifest $manifest -State $state',
+      'try {',
+      '  Switch-ReleaseFiles -Root $root -StagedRoot $staged -BackupRoot $backup -Manifest $manifest -Transaction $transaction -State $state -IntegrityHandles $handles',
+      "  throw 'expected the omitted stage file to fail'",
+      "} catch { if ($_.Exception.Message -cne 'Staged release file is missing: scripts/omitted.mjs') { throw } } finally { Close-IntegrityHandles -Handles $handles }",
       "if ((Get-Content -LiteralPath (Join-Path $root 'start.ps1') -Raw) -ne 'new-start') { throw 'replacement was not installed' }",
       "if (!(Test-Path -LiteralPath (Join-Path $root 'scripts/ensure-inventory-outbound-approval-fields.mjs'))) { throw 'new migration was not installed' }",
-      'Restore-ReleaseFiles -Root $root -State $state -FailedRoot $failed',
+      'Restore-ReleaseFilesFromTransaction -Root $root -Transaction $transaction -BackupRoot $backup',
       "if ((Get-Content -LiteralPath (Join-Path $root 'start.ps1') -Raw) -ne 'old-start') { throw 'old launcher was not restored' }",
       "if (Test-Path -LiteralPath (Join-Path $root 'scripts/ensure-inventory-outbound-approval-fields.mjs')) { throw 'new-only migration remained after rollback' }",
-      "if (!(Test-Path -LiteralPath (Join-Path $failed 'scripts/ensure-inventory-outbound-approval-fields.mjs'))) { throw 'failed migration was not quarantined' }",
+      "$failed = Join-Path (Join-Path $root '.hotfix-recovery-artifacts') $transaction.transactionId",
+      `$failedMigration = Join-Path $failed ('release-new-' + (Get-TextSha256 -Text '${migration}'))`,
+      `if (!(Test-FileHashEquals -Path $failedMigration -ExpectedHash '${hash('new-migration')}')) { throw 'failed migration was not quarantined intact' }`,
+      `if (!(Test-FileHashEquals -Path (Join-Path $root 'start.ps1') -ExpectedHash '${hash('old-start')}')) { throw 'original launcher hash changed' }`,
       "Write-Output 'RESULT_OK'",
     ].join('\r\n');
 

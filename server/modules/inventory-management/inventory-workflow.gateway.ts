@@ -1,6 +1,6 @@
 import { observedCardPost } from '../../common/feishu-card-copy/transport';
 import { HttpService } from '@nestjs/axios';
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { getFeishuAuthPayload } from '@server/common/config/external-services.config';
 import {
   invalidateBitableRecordCache,
@@ -768,6 +768,10 @@ export class InventoryWorkflowGateway {
     const schemas = new Map<string, InventoryWorkflowFieldSchema>();
     fields.forEach((field) => {
       const fieldName = clean(field.field_name);
+      if (fieldName === '计数单位' && schemas.has(fieldName) &&
+          schemas.get(fieldName)?.fieldId !== clean(field.field_id)) {
+        throw new BadRequestException(`${tableName}存在多个计数单位字段，请核对后重试`);
+      }
       if (!fieldName || schemas.has(fieldName)) return;
       const parsedType = Number(field.type);
       const type = Number.isInteger(parsedType) ? parsedType : null;
@@ -780,7 +784,9 @@ export class InventoryWorkflowGateway {
         uiType: clean(field.ui_type),
         ...(formula ? { formulaExpression: formula } : {}),
         ...(type === 3 && Array.isArray(field.property?.options)
-          ? {optionNames:field.property.options.map(option=>clean(option?.name)).filter(Boolean)} : {}),
+          ? { optionNames: field.property.options.map(option =>
+              fieldName === '计数单位' && typeof option?.name === 'string' ? option.name : clean(option?.name),
+            ).filter(label => label.trim()) } : {}),
         writable: type !== null && WRITABLE_RECORD_FIELD_TYPES.has(type),
       });
     });

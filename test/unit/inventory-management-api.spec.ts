@@ -1,3 +1,5 @@
+import { inventoryTaskPollDelay } from '../../client/src/api/inventory-task-poll';
+
 jest.mock(
   '@lark-apaas/client-toolkit/logger',
   () => ({ logger: { error: jest.fn(), warn: jest.fn() } }),
@@ -151,6 +153,24 @@ describe('inventory management api', () => {
       params: { refresh: '1' },
       timeout: 120_000,
     });
+  });
+
+  it('schedules only the initial three status reads relative to acceptance, preserves spacing and backs off after that', () => {
+    expect(inventoryTaskPollDelay(1000, 0, 800, 1000)).toBe(350);
+    expect(inventoryTaskPollDelay(1000, 1, 1000, 1490)).toBe(360);
+    expect(inventoryTaskPollDelay(1000, 2, 1000, 1970)).toBe(550);
+    expect(inventoryTaskPollDelay(1000, 2, 1000, 2460)).toBe(200);
+    expect(inventoryTaskPollDelay(1000, 0, 5000, 2060)).toBe(460);
+    expect(inventoryTaskPollDelay(1000, 3, 1500, 2650)).toBe(1500);
+    expect(inventoryTaskPollDelay(1000, 1, 5000, 3100)).toBe(5000);
+    expect(inventoryTaskPollDelay(null, 1, 5000, 1490)).toBe(5000);
+  });
+
+  it.each([false, true])('uses the overview projection for warehouse summary pages, refresh=%s', async force => {
+    await getInventoryManagementDashboard(force, 'overview');
+    expect(axiosForBackend).toHaveBeenCalledWith(expect.objectContaining({
+      params: force ? { view: 'overview', refresh: '1' } : { view: 'overview' },
+    }));
   });
 
   it('passes inventory filters and refresh to the paged item route', async () => {
@@ -367,6 +387,39 @@ describe('inventory management api', () => {
       )(accepted);
       await jest.advanceTimersByTimeAsync(800);
       await expect(completion).resolves.toEqual(result);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each(['manual', 'purchase'] as const)('hands an in-flight %s status read to the reopened page and isolates changed permissions', async (kind) => {
+    const api: typeof import('../../client/src/api') = require('../../client/src/api');
+    const wait = kind === 'manual' ? api.waitForManualInventoryInboundTask : api.waitForPurchaseInventoryInboundTask;
+    const query = kind === 'manual' ? api.queryManualInventoryInboundTask : api.queryPurchaseInventoryInboundTask;
+    const accepted = { accepted: true as const, taskId: 'scope-handoff-' + kind, kind, status: 'pending' as const, message: '已受理' };
+    const result = kind === 'manual'
+      ? { success: true, type: 'inbound', recordId: 'receipt', message: '已完成' }
+      : { success: true, executionRecordId: 'exec', catalogRecordId: 'item', inboundRecordId: 'receipt', alreadyProcessed: false, notificationWarnings: [], message: '已完成' };
+    const receipt = { data: { success: true, task: { id: accepted.taskId, kind, status: 'completed', result } } };
+    const read = axiosForBackend as jest.Mock;
+    let deliver!: (value: typeof receipt) => void;
+    let active = true;
+    read.mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+    jest.useFakeTimers();
+    try {
+      const originalPage = wait(accepted, { readScope: 'warehouse-v1', isActive: () => active });
+      await jest.advanceTimersByTimeAsync(400);
+      expect(read).toHaveBeenCalledTimes(1);
+      active = false;
+      const reopened = query(accepted.taskId, 'warehouse-v1');
+      expect(read).toHaveBeenCalledTimes(1);
+      read.mockRejectedValueOnce(Object.assign(new Error('权限已变更'), { response: { status: 403 } }));
+      await expect(query(accepted.taskId, 'warehouse-v2')).rejects.toThrow();
+      deliver(receipt);
+      await expect(originalPage).resolves.toMatchObject({ deferred: true, taskId: accepted.taskId });
+      await expect(reopened).resolves.toEqual(result);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(read.mock.calls.every(([request]) => request.method === 'GET')).toBe(true);
     } finally {
       jest.useRealTimers();
     }

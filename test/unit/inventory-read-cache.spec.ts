@@ -1,11 +1,52 @@
 import type { AccessSessionResponse } from '../../shared/access-control.interface';
+import type { InventoryItemsResponse } from '../../shared/inventory-management.interface';
 import {
   createInventoryReadCache,
+  inventoryMovementOptionKey,
+  inventoryMovementOptionReads,
+  invalidateInventoryMovementReads,
   inventoryReadScope,
+  removeDeletedInventoryItem,
 } from '../../client/src/pages/InventoryManagement/inventory-read-cache';
 
 describe('warehouse page read cache', () => {
   afterEach(() => jest.useRealTimers());
+
+  it.each(['inbound', 'outbound', 'borrow'] as const)('reuses %s options only in the same authorized scope and invalidates them after a write', async type => {
+    invalidateInventoryMovementReads();
+    const session = { role: 'inventory_admin', principalFingerprint: 'actor-a', authorizationVersion: 1 } as AccessSessionResponse;
+    const key = inventoryMovementOptionKey(type, 'A楼', inventoryReadScope(session));
+    const revision = inventoryMovementOptionReads.revision;
+    const load = jest.fn().mockResolvedValue([]);
+    await Promise.all([inventoryMovementOptionReads.read(key, load), inventoryMovementOptionReads.read(key, load)]);
+    await inventoryMovementOptionReads.read(key, load);
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(inventoryMovementOptionReads.peek(inventoryMovementOptionKey(type, 'B楼', inventoryReadScope(session)))).toBeUndefined();
+    for (const change of [{ principalFingerprint: 'actor-b' }, { authorizationVersion: 2 }, { specialties: ['暖通'] }]) {
+      expect(inventoryMovementOptionReads.peek(inventoryMovementOptionKey(type, 'A楼', inventoryReadScope({ ...session, ...change })))).toBeUndefined();
+    }
+    expect(inventoryMovementOptionKey(type, 'A楼', null)).toBeNull();
+    invalidateInventoryMovementReads();
+    expect(inventoryMovementOptionReads.revision).toBeGreaterThan(revision);
+    expect(inventoryMovementOptionReads.peek(key)).toBeUndefined();
+    await inventoryMovementOptionReads.read(key, load);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('removes the last item on a cached last page once and clamps the displayed page before the reload', async () => {
+    const key = 'building-a-page-two';
+    const cache = createInventoryReadCache<InventoryItemsResponse>();
+    const lastPage = { items: [{ recordId: 'recLast' }], categories: ['耗材'], page: 2, totalPages: 2,
+      total: 51, pageSize: 50 } as InventoryItemsResponse;
+    await cache.read(key, async () => lastPage);
+    const displayed = cache.peek(key)!;
+    cache.invalidate();
+    const remaining = removeDeletedInventoryItem(displayed, 'recLast');
+    expect(remaining).toEqual({ ...lastPage, items: [], page: 1, total: 50, totalPages: 1 });
+    expect(removeDeletedInventoryItem(remaining, 'recLast')).toBe(remaining);
+    expect(displayed.items).toHaveLength(1);
+    expect(cache.peek(key)).toBeUndefined();
+  });
 
   it('shares pending and recent reads, then refreshes while retaining a warm snapshot', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-11-13T10:00:00Z'));

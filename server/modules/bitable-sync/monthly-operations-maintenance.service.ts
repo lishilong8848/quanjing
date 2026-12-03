@@ -10,23 +10,10 @@ import {
   readLatestPersistedBitableRecordSnapshot,
 } from '../../common/feishu/bitable-direct-read';
 import { resourceRange } from './monthly-operations-resources.model';
-import { mapMaintenance, summarizeMonthlyMaintenance } from './monthly-operations-maintenance.model';
+import { maintenanceBusinessFields, mapMaintenance, summarizeMonthlyMaintenance } from './monthly-operations-maintenance.model';
 import type { MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
 import { readMonthlyPatrolSource } from './monthly-patrol-source';
-const common = [
-  '维护总项',
-  '维护项目',
-  '专业类别',
-  '类别',
-  '楼栋',
-  '维护周期',
-  '计划开始维护时间',
-  '计划结束维护时间',
-  '实际开始时间',
-  '实际结束时间',
-  '备注',
-  '更新时间',
-];
+const common = [...maintenanceBusinessFields, '更新时间'];
 export const MAINTENANCE_SOURCES = {
   planned: {
     tableId: 'tblzk7WrXxNWQy6V',

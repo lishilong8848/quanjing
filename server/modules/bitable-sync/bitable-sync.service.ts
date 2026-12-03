@@ -5768,8 +5768,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   private readonly WEATHER_CACHE_TTL_MS = 10 * 60 * 1000;
   private readonly WEATHER_WARNING_CACHE_TTL_MS = 10 * 60 * 1000;
   private readonly WEATHER_WARNING_STALE_AFTER_MS = 20 * 60 * 1000;
-  private weatherNowCache?: { expiresAt: number; data: unknown };
-  private weatherHourlyCache?: { expiresAt: number; data: unknown };
+  private readonly forecastCache = new Map<'now' | '24h', { expiresAt: number; data: unknown }>();
+  private readonly forecastReads = new Map<'now' | '24h', Promise<unknown>>();
+  private chinaWeatherRead?: Promise<ChinaWeatherResponse>;
   private weatherWarningCache?: {
     expiresAt: number;
     data: QWeatherWarningResponse;
@@ -5786,66 +5787,8 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   /**
    * 获取实时天气数据
    */
-  async getWeatherNow() {
-    if (this.weatherNowCache && this.weatherNowCache.expiresAt > Date.now()) {
-      return this.weatherNowCache.data;
-    }
-
-    try {
-      if (!this.QWEATHER_KEY) {
-        const data = await this.getFallbackWeatherNow();
-        this.weatherNowCache = {
-          data,
-          expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-        };
-        return data;
-      }
-      this.logger.log('开始获取实时天气数据');
-      const response = await this.httpService.axiosRef.get(
-        `${this.QWEATHER_BASE_URL}/weather/now?location=${this.NANTONG_LOCATION}&key=${this.QWEATHER_KEY}`,
-        { timeout: 3000 },
-      );
-
-      if (response.data.code !== '200') {
-        throw new Error(`天气API错误: ${response.data.code}`);
-      }
-
-      this.logger.log('获取实时天气数据成功');
-      this.weatherNowCache = {
-        data: response.data,
-        expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-      };
-      return response.data;
-    } catch (error) {
-      this.logger.warn(
-        `获取实时天气数据失败，尝试使用兜底天气源: ${error instanceof Error ? error.message : String(error)}`,
-      );
-      try {
-        const data = await this.getFallbackWeatherNow();
-        this.weatherNowCache = {
-          data,
-          expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-        };
-        return data;
-      } catch (fallbackError) {
-        this.logger.warn(
-          `兜底天气源也不可用: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
-        );
-      }
-      // 返回默认数据，避免前端显示错误
-      return {
-        code: '200',
-        now: {
-          temp: '--',
-          feelsLike: '--',
-          icon: '999',
-          text: '待更新',
-          windDir: '--',
-          windScale: '--',
-          humidity: '--',
-        },
-      };
-    }
+  getWeatherNow() {
+    return this.getWeatherForecast('now');
   }
 
   /**
@@ -6195,61 +6138,46 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   /**
    * 获取逐小时天气预报（未来24小时）
    */
-  async getWeatherHourly() {
-    if (
-      this.weatherHourlyCache &&
-      this.weatherHourlyCache.expiresAt > Date.now()
-    ) {
-      return this.weatherHourlyCache.data;
-    }
+  getWeatherHourly() {
+    return this.getWeatherForecast('24h');
+  }
 
-    try {
-      if (!this.QWEATHER_KEY) {
-        const data = await this.getFallbackWeatherHourly();
-        this.weatherHourlyCache = {
-          data,
-          expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-        };
+  private getWeatherForecast(kind: 'now' | '24h'): Promise<unknown> {
+    const cached = this.forecastCache.get(kind);
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.data);
+
+    const active = this.forecastReads.get(kind);
+    if (active) return active;
+    const request = this.fetchWeatherForecast(kind)
+      .then(data => {
+        this.forecastCache.set(kind, { data, expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS });
         return data;
-      }
-      this.logger.log('开始获取逐小时天气预报');
-      const response = await this.httpService.axiosRef.get(
-        `${this.QWEATHER_BASE_URL}/weather/24h?location=${this.NANTONG_LOCATION}&key=${this.QWEATHER_KEY}`,
-        { timeout: 3000 },
-      );
+      })
+      .catch((error: unknown) => {
+        this.logger.warn(`兜底天气源不可用: ${error instanceof Error ? error.message : String(error)}`);
+        return kind === '24h'
+          ? { code: '200', hourly: [] }
+          : { code: '200', now: { temp: '--', feelsLike: '--', icon: '999', text: '待更新', windDir: '--', windScale: '--', humidity: '--' } };
+      })
+      .finally(() => this.forecastReads.delete(kind));
+    this.forecastReads.set(kind, request);
+    return request;
+  }
 
-      if (response.data.code !== '200') {
-        throw new Error(`逐小时天气API错误: ${response.data.code}`);
-      }
-
-      this.logger.log('获取逐小时天气预报成功');
-      this.weatherHourlyCache = {
-        data: response.data,
-        expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-      };
-      return response.data;
-    } catch (error) {
-      this.logger.warn(
-        `获取逐小时天气预报失败，尝试使用兜底天气源: ${error instanceof Error ? error.message : String(error)}`,
-      );
+  private async fetchWeatherForecast(kind: 'now' | '24h') {
+    if (this.QWEATHER_KEY) {
       try {
-        const data = await this.getFallbackWeatherHourly();
-        this.weatherHourlyCache = {
-          data,
-          expiresAt: Date.now() + this.WEATHER_CACHE_TTL_MS,
-        };
-        return data;
-      } catch (fallbackError) {
-        this.logger.warn(
-          `兜底逐小时天气源也不可用: ${fallbackError instanceof Error ? fallbackError.message : String(fallbackError)}`,
+        const response = await this.httpService.axiosRef.get(
+          `${this.QWEATHER_BASE_URL}/weather/${kind}?location=${this.NANTONG_LOCATION}&key=${this.QWEATHER_KEY}`,
+          { timeout: 3000 },
         );
+        if (response.data.code !== '200') throw new Error(`天气API错误: ${response.data.code}`);
+        return response.data;
+      } catch (error) {
+        this.logger.warn(`获取天气失败，尝试兜底天气源: ${error instanceof Error ? error.message : String(error)}`);
       }
-      // 返回默认数据，避免前端显示错误
-      return {
-        code: '200',
-        hourly: [],
-      };
     }
+    return kind === 'now' ? this.getFallbackWeatherNow() : this.getFallbackWeatherHourly();
   }
 
   private async getFallbackWeatherNow() {
@@ -6367,7 +6295,13 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async fetchChinaWeather(): Promise<ChinaWeatherResponse> {
+  private fetchChinaWeather(): Promise<ChinaWeatherResponse> {
+    return this.chinaWeatherRead ??= this.readChinaWeather().finally(() => {
+      this.chinaWeatherRead = undefined;
+    });
+  }
+
+  private async readChinaWeather(): Promise<ChinaWeatherResponse> {
     const response = await this.httpService.axiosRef.get<ChinaWeatherResponse>(
       `${this.CHINA_WEATHER_BASE_URL}/${this.CHINA_WEATHER_CITY_ID}`,
       { timeout: 3000 },

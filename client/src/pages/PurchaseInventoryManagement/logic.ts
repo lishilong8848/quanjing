@@ -299,12 +299,14 @@ export function markPurchaseApplicationItemsUncertain(
 export function replacePurchaseApplicationOverlay(
   dashboard: PurchaseInventoryResponse,
   items: PurchaseInventoryRequestItem[],
+  source: 'projected' | 'server' = 'projected',
 ): PurchaseInventoryResponse {
+  if (source === 'server' && !items.length) return dashboard;
   const overlayIds = new Set(items.map((item) => item.recordId));
   const requests = [
     ...items,
     ...dashboard.requests.filter(
-      (item) => !item.clientMutationId && !overlayIds.has(item.recordId),
+      (item) => (source === 'server' || !item.clientMutationId) && !overlayIds.has(item.recordId),
     ),
   ];
   return replacePurchaseRequests(dashboard, requests);

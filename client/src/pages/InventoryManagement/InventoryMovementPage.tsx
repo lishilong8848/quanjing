@@ -432,6 +432,8 @@ export function InventoryMovementPage({
   const targetPurchaseRef = useRef<HTMLElement | null>(null);
   const handledPurchaseDeepLinkRef = useRef('');
   const activePurchaseDeepLinkRef = useRef('');
+  const isInboundWaitCurrent = useCallback(() =>
+    mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint, [principalFingerprint]);
   const requestAcceptedInboundRecoveryCheck = useCallback(() => {
     setAcceptedInboundRecoveryRevision((current) => current + 1);
   }, []);
@@ -938,7 +940,7 @@ export function InventoryMovementPage({
 
       toast.info('该采购入库已受理，正在查询后台任务最新状态。');
       try {
-        const result = await queryPurchaseInventoryInboundTask(recovery.taskId);
+        const result = await queryPurchaseInventoryInboundTask(recovery.taskId, readScope);
         if (isInventoryInboundTaskDeferred(result)) {
           if (mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint) {
             toast.info(result.message || '采购入库仍在后台同步，请稍后再查。');
@@ -951,6 +953,7 @@ export function InventoryMovementPage({
         ) {
           throw new Error('恢复的采购入库任务结果与原请求不一致');
         }
+        if (!isInboundWaitCurrent()) return;
         const finalized = finalizeInventoryInboundRecovery(
           recovery.clientMutationId,
           'completed', inboundRecoveryOwner,
@@ -959,6 +962,7 @@ export function InventoryMovementPage({
         toast.success(result.message || '采购入库后台同步已完成');
         await refreshInboundAfterTask();
       } catch (error) {
+        if (!isInboundWaitCurrent()) return;
         const outcome = classifyInventoryInboundFailure(error, true);
         if (outcome === 'rejected') {
           finalizeInventoryInboundRecovery(recovery.clientMutationId, 'failed', inboundRecoveryOwner);
@@ -1006,7 +1010,7 @@ export function InventoryMovementPage({
         }
       }
     },
-    [refreshInboundAfterTask, inboundRecoveryOwner, principalFingerprint, restoreSavedInboundRecovery],
+    [refreshInboundAfterTask, readScope, isInboundWaitCurrent, inboundRecoveryOwner, principalFingerprint, restoreSavedInboundRecovery],
   );
 
   const applyOutboundRecovery = useCallback(
@@ -1704,10 +1708,10 @@ export function InventoryMovementPage({
             if (!mountedRef.current || principalRequestPrincipalRef.current !== principalFingerprint) return { status: 'pending' as const };
             if (recovery.kind === 'manual') {
               const result = await queryManualInventoryInboundTask(
-                recovery.taskId!,
+                recovery.taskId!, readScope,
               );
               if (isInventoryInboundTaskDeferred(result)) {
-                return { status: 'pending' as const };
+                return { status: 'pending' as const, createdAt: result.createdAt };
               }
               const movement = result.movement;
               if (
@@ -1721,10 +1725,10 @@ export function InventoryMovementPage({
             }
 
             const result = await queryPurchaseInventoryInboundTask(
-              recovery.taskId!,
+              recovery.taskId!, readScope,
             );
             if (isInventoryInboundTaskDeferred(result)) {
-              return { status: 'pending' as const };
+              return { status: 'pending' as const, createdAt: result.createdAt };
             }
             const movement = result.movement;
             if (
@@ -1737,6 +1741,7 @@ export function InventoryMovementPage({
             return { status: 'completed' as const, value: movement };
           }),
           onCompleted: async (movement) => {
+            if (!isInboundWaitCurrent()) return;
             const finalized = finalizeInventoryInboundRecovery(
               recovery.clientMutationId,
               'completed', inboundRecoveryOwner,
@@ -1751,6 +1756,13 @@ export function InventoryMovementPage({
                 recovery.clientMutationId,
                 movement,
                 movementRequestRef.current,
+                movement.type === 'inbound' && movement.building === recovery.request?.building &&
+                  movement.quantity === recovery.request.quantity && canUseInventoryAction(currentPrincipalRef.current, 'read', movement) ? {
+                    clientMutationId: recovery.clientMutationId,
+                    draft: isPurchaseInboundRecoveryDraft(recovery.draft) ? recovery.draft.form : recovery.draft,
+                    startedAt: Date.now(),
+                    purchaseExecutionRecordId: recovery.purchaseExecutionRecordId,
+                  } : undefined,
               ),
             );
             toast.success('入库后台同步已完成');
@@ -1767,6 +1779,7 @@ export function InventoryMovementPage({
             }
           },
           onError: (error) => {
+            if (!isInboundWaitCurrent()) return;
             if (recovery.kind === 'purchase' && isRolledBackPurchaseInbound(error)) {
               finalizeInventoryInboundRecovery(recovery.clientMutationId, 'rolled-back', inboundRecoveryOwner);
               clearInventoryInboundRecovery(recovery.clientMutationId, inboundRecoveryOwner);
@@ -1865,6 +1878,8 @@ export function InventoryMovementPage({
     return () => cleanups.forEach((cleanup) => cleanup?.());
   }, [
     acceptedInboundRecoveryRevision,
+    readScope,
+    isInboundWaitCurrent,
     loadMovements,
     loadPendingPurchases,
     principalFingerprint,
@@ -2696,7 +2711,7 @@ export function InventoryMovementPage({
                 response.message || '入库已受理，正在后台同步，可安全离开。',
               );
             }
-            result = await waitForManualInventoryInboundTask(response);
+            result = await waitForManualInventoryInboundTask(response, { readScope, isActive: isInboundWaitCurrent });
           } else {
             result = response;
           }
@@ -2729,6 +2744,7 @@ export function InventoryMovementPage({
             throw new Error('后端返回的入库记录与本次请求不一致');
           }
         } catch (submissionError) {
+          if (acceptedTask && !isInboundWaitCurrent()) return;
           const outcome = classifyInventoryInboundFailure(
             submissionError,
             responseReceived,
@@ -2783,6 +2799,8 @@ export function InventoryMovementPage({
           return;
         }
 
+        // Leave the durable task for its current owner when this view has been replaced.
+        if (acceptedTask && !isInboundWaitCurrent()) return;
         invalidateInventoryMovementReads();
         if (acceptedTask) {
           finalizeInventoryInboundRecovery(
@@ -2810,7 +2828,7 @@ export function InventoryMovementPage({
       });
       return true;
     },
-    [requestAcceptedInboundRecoveryCheck, restoreSavedInboundRecovery, canCreate, canActOnRecord, inboundRecoveryOwner, principalFingerprint],
+    [readScope, isInboundWaitCurrent, requestAcceptedInboundRecoveryCheck, restoreSavedInboundRecovery, canCreate, canActOnRecord, inboundRecoveryOwner, principalFingerprint],
   );
 
   const submitPurchaseInbound = useCallback(
@@ -2924,7 +2942,7 @@ export function InventoryMovementPage({
                   '采购入库已受理，正在后台同步，可安全离开。',
               );
             }
-            result = await waitForPurchaseInventoryInboundTask(response);
+            result = await waitForPurchaseInventoryInboundTask(response, { readScope, isActive: isInboundWaitCurrent });
           } else {
             result = response;
           }
@@ -2963,6 +2981,7 @@ export function InventoryMovementPage({
             throw new Error('后端返回的采购入库记录与本次请求不一致');
           }
         } catch (submissionError) {
+          if (acceptedTask && !isInboundWaitCurrent()) return;
           if (isRolledBackPurchaseInbound(submissionError)) {
             finalizeInventoryInboundRecovery(submission.clientMutationId, 'rolled-back', inboundRecoveryOwner);
             clearInventoryInboundRecovery(submission.clientMutationId, inboundRecoveryOwner);
@@ -3032,6 +3051,8 @@ export function InventoryMovementPage({
           return;
         }
 
+        // Leave the durable task for its current owner when this view has been replaced.
+        if (acceptedTask && !isInboundWaitCurrent()) return;
         invalidateInventoryMovementReads();
         if (acceptedTask) {
           finalizeInventoryInboundRecovery(
@@ -3069,7 +3090,7 @@ export function InventoryMovementPage({
       });
       return true;
     },
-    [canConfirm, canStartPendingPurchase, canActOnRecord, inboundRecoveryOwner, principalFingerprint,
+    [readScope, isInboundWaitCurrent, canConfirm, canStartPendingPurchase, canActOnRecord, inboundRecoveryOwner, principalFingerprint,
       pendingPurchases,
       purchaseRetryDraft?.clientMutationId,
       refreshInboundAfterTask,
@@ -3243,7 +3264,7 @@ export function InventoryMovementPage({
   const refreshAfterBorrowCancel = useCallback(() => {
     invalidateInventoryMovementReads();
     if (mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint) {
-      void loadMovementsRef.current?.(true);
+      void loadMovementsRef.current?.(false);
     }
   }, [principalFingerprint]);
 
@@ -3860,9 +3881,8 @@ export function InventoryMovementPage({
           onOpenChange={setCreateOpen}
           initialBuilding={building === 'all' ? undefined : building}
           onCreated={() => {
-            invalidateInventoryMovementReads();
             if (page !== 1) setPage(1);
-            else void loadMovements(true);
+            else void loadMovements(false, true);
           }}
         />
       )}

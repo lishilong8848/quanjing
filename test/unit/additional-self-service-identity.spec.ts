@@ -25,7 +25,9 @@ describe('采购、变更总结、月报复用登录本人', () => {
       applicationService: { resolveCurrentApplicant, searchApplicants: jest.fn().mockResolvedValue([other, own]) },
     });
     expect(await controller.searchApplicants(request(principal), 'H楼', '他人乙', '30', 'true')).toEqual([own]);
-    expect(resolveCurrentApplicant).toHaveBeenCalledWith(principal, 'H楼');
+    expect(resolveCurrentApplicant).toHaveBeenCalledWith({
+      ...principal, permissionContext: { module: 'purchase', action: 'read' },
+    }, 'H楼');
   });
 
   it('签收等普通人员搜索仍保留其他人员候选', async () => {

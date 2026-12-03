@@ -73,7 +73,7 @@ const ACCESS_PRINCIPAL_FINGERPRINT = 'A'.repeat(43);
 const OTHER_ACCESS_PRINCIPAL_FINGERPRINT = 'B'.repeat(43);
 
 describe('PurchaseInventoryController purchase access gateways', () => {
-  let inventoryService: { getDisplayDashboard: jest.Mock };
+  let inventoryService: { getDisplayDashboard: jest.Mock; getOrdersDisplayDashboard: jest.Mock };
   let deletionService: { deleteRecords: jest.Mock };
   let editService: { updateRecord: jest.Mock };
   let onlineApprovalService: {
@@ -100,7 +100,7 @@ describe('PurchaseInventoryController purchase access gateways', () => {
   let controller: any;
 
   beforeEach(() => {
-    inventoryService = { getDisplayDashboard: jest.fn() };
+    inventoryService = { getDisplayDashboard: jest.fn(), getOrdersDisplayDashboard: jest.fn() };
     deletionService = { deleteRecords: jest.fn() };
     editService = { updateRecord: jest.fn() };
     onlineApprovalService = {
@@ -185,6 +185,17 @@ describe('PurchaseInventoryController purchase access gateways', () => {
     ).resolves.toBe(scoped);
     expect(inventoryService.getDisplayDashboard).toHaveBeenCalledWith(false);
     expect(policy.scopeDashboard).toHaveBeenCalledWith(applicantA, full, false);
+  });
+
+  it('scopes the orders-only read and applies the same refresh restriction for applicants', async () => {
+    const orders = { marker: 'orders' };
+    const scoped = { marker: 'scoped' };
+    inventoryService.getOrdersDisplayDashboard.mockResolvedValue(orders);
+    policy.scopeDashboard.mockReturnValue(scoped);
+    await expect(controller.getDashboard(requestFor(applicantA), 'true', 'orders')).resolves.toBe(scoped);
+    expect(inventoryService.getDisplayDashboard).not.toHaveBeenCalled();
+    expect(inventoryService.getOrdersDisplayDashboard).toHaveBeenCalledWith(false);
+    expect(policy.scopeDashboard).toHaveBeenCalledWith(applicantA, orders, false);
   });
 
   it('allows applicants to refresh active purchase records without granting a full refresh', async () => {
@@ -381,7 +392,7 @@ describe('PurchaseInventoryController purchase access gateways', () => {
       taskId: 'purchase-application-original',
       message: '原采购申请仍在确认中',
     };
-    applicationService.findAcceptedApplication.mockReturnValue(recovered);
+    applicationService.acceptApplications.mockReturnValue(recovered);
     applicationService.resolveApplicantForBuilding.mockRejectedValue(
       new Error('在职人员数据源不可用'),
     );
@@ -396,18 +407,21 @@ describe('PurchaseInventoryController purchase access gateways', () => {
       ),
     ).resolves.toBe(recovered);
 
-    expect(applicationService.findAcceptedApplication).toHaveBeenCalledWith(
+    expect(applicationService.acceptApplications).toHaveBeenCalledWith(
       request,
       [],
-      'A楼',
+      undefined,
       APPLICATION_IDEMPOTENCY_KEY,
       APPLICATION_SUBMISSION_FINGERPRINT,
+      request,
       ACCESS_PRINCIPAL_FINGERPRINT,
+      true,
     );
     expect(
       applicationService.resolveApplicantForBuilding,
     ).not.toHaveBeenCalled();
-    expect(applicationService.acceptApplications).not.toHaveBeenCalled();
+    expect(applicationService.acceptApplications).toHaveBeenCalledTimes(1);
+    expect(applicationService.findAcceptedApplication).not.toHaveBeenCalled();
   });
 
   it('accepts a new application before the external applicant directory settles', async () => {

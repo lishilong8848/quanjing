@@ -1032,6 +1032,7 @@ function mapActiveStat(record: BitableRecordItem): ActiveStat {
     required: asNumber(fields['本月需考核课程数量']),
     planned: asNumber(fields['本月培训课程数量']),
     completed:
+      asNumber(fields['已完成考核数量']) ??
       asNumber(fields['已完成考核的课程数量']) ??
       asNumber(fields['已完成培训课程数量']),
     people: asNumber(fields['培训人数']),

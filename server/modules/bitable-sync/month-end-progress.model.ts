@@ -14,11 +14,23 @@ import {
 import type { MonthlyPatrolProgressSection } from '../../../shared/monthly-patrol-progress';
 
 const buildings = ['A', 'B', 'C', 'D', 'E'];
+const riskCycleMonths = new Map([['季度', 3], ['半年度', 6], ['年度', 12]]);
 const text = (v: unknown) => extractDisplayText(v).trim();
 
 function quantity(value: unknown): number | null {
   const n = extractNumberValue(value);
   return n !== null && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+// The current rollup covers the building's task list, including inspections
+// completed earlier in the same quarter, half-year or year.
+function inspectionCoversMonth(checkedMonth: string, month: string, cycle: string): boolean {
+  if (checkedMonth === month) return true;
+  if (checkedMonth > month || checkedMonth.slice(0, 4) !== month.slice(0, 4)) return false;
+  const months = riskCycleMonths.get(cycle);
+  if (!months) return false;
+  return Math.floor((Number(checkedMonth.slice(5)) - 1) / months) ===
+    Math.floor((Number(month.slice(5)) - 1) / months);
 }
 
 export function summarizeMonthlyRisk(
@@ -65,17 +77,26 @@ export function summarizeMonthlyRisk(
     totals.set(place, { planned, checked, approved });
   }
   const inspected = new Map<string, Map<string, boolean>>();
+  const detailCounts = new Map<string, number>();
+  const carriedInspections = new Set<string>();
   for (const row of details) {
     const f = row.fields ?? {};
-    // Historical rows have no parent month. An audit alone cannot identify this month's inspection.
-    if (dateMonth(f['排查时间']) !== month) continue;
+    const checkedMonth = dateMonth(f['排查时间']);
+    const eligible = checkedMonth !== null && inspectionCoversMonth(checkedMonth, month, text(f['排查周期']));
     const areas = locations(f['楼栋']);
     if (areas.length !== 1) {
-      if (!text(f['楼栋']).includes('110')) unassigned = true;
+      if ((!checkedMonth || eligible) && !text(f['楼栋']).includes('110')) unassigned = true;
       continue;
     }
     const [place] = areas;
     if (!buildings.includes(place)) continue;
+    detailCounts.set(place, (detailCounts.get(place) ?? 0) + 1);
+    if (!checkedMonth) {
+      if (hasValue(text(f['排查时间']))) invalid.add(place);
+      continue;
+    }
+    if (!eligible) continue;
+    if (checkedMonth !== month) carriedInspections.add(place);
     const rows = inspected.get(place) ?? new Map<string, boolean>();
     const components = ['检查项目', '检查地点', '排查周期'].map((key) =>
       text(f[key]),
@@ -102,6 +123,7 @@ export function summarizeMonthlyRisk(
   for (const place of buildings) {
     const building = `${place}楼`;
     const total = totals.get(place);
+    const detailCount = detailCounts.get(place) ?? 0;
     const checked = inspected.get(place);
     const approvals = checked
       ? [...checked.values()].filter(Boolean).length
@@ -109,6 +131,8 @@ export function summarizeMonthlyRisk(
     if (
       !total ||
       invalid.has(place) ||
+      detailCount < total.planned ||
+      (carriedInspections.has(place) && detailCount !== total.planned) ||
       total.checked !== (checked?.size ?? 0) ||
       total.approved !== approvals
     ) {
@@ -203,14 +227,14 @@ export function selectMonthlyDrillPlans(month: string, plans: BitableRecordItem[
     if (!status && areas.some(area => buildings.includes(area))) incomplete = true;
     selected.push({ row, areas, done: ['完成', '已完成'].includes(status) });
   }
-  return { selected, incomplete: incomplete || !currentMonthSeen };
+  return { selected, incomplete: incomplete || !plans.length, currentMonthSeen };
 }
 
 export function summarizeMonthlyDrills(
   month: string,
   plans: BitableRecordItem[],
 ): MonthlyPatrolProgressSection {
-  const { selected, incomplete } = selectMonthlyDrillPlans(month, plans);
+  const { selected, incomplete, currentMonthSeen } = selectMonthlyDrillPlans(month, plans);
   const counts = new Map<string, { planned: number; done: number }>();
   for (const { areas, done } of selected) {
     for (const place of areas.filter(area => buildings.includes(area))) {
@@ -239,6 +263,7 @@ export function summarizeMonthlyDrills(
     rows.push({ text: '演练计划数据待核对' });
     return { summary: '演练计划数据待核对', rows };
   }
+  if (!currentMonthSeen) return { summary: '本月暂未登记演练计划', rows };
   return {
     summary: planned ? `完成 ${done}/${planned} 项，剩余 ${planned - done} 项` : '本月无演练计划',
     rows,

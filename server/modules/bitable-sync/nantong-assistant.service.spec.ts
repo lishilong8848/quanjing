@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { NantongAssistantService } from './nantong-assistant.service';
+import * as businessReader from './nantong-assistant-business-reader';
 
 const request = {
   messages: [{ role: 'user' as const, content: 'A楼有多少告警？' }],
@@ -125,6 +126,54 @@ describe('NantongAssistantService', () => {
   it('returns an actionable error when the provider fails', async () => {
     post.mockRejectedValueOnce(new Error('provider failure'));
     await expect(service.chat(request, 'user-three', 'guest')).rejects.toThrow('小帮手暂时无法回答，请重试');
+  });
+
+  it('renders business sources locally and never forwards a prior business reply to the chat provider', async () => {
+    const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
+      text: '隔离台账内容，余量 9 箱', source: { id: 'inventory-ledger', title: '库存台账', pagePath: '/inventory-management', status: 'ok', readAt: '2026-12-02T12:00:00Z' },
+    });
+    try {
+      const first = await service.chat({ messages: [{ role: 'user', content: 'H楼 C4019 库存' }] }, 'business-one', 'inventory_admin', {} as never, {} as never);
+      expect(first.answer).toContain('余量 9 箱');
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(post).not.toHaveBeenCalled();
+      await service.chat({ messages: [
+        { role: 'user', content: 'H楼 C4019 库存' }, { role: 'assistant', content: first.answer }, { role: 'user', content: '什么是交流电？' },
+      ] }, 'business-one', 'inventory_admin', {} as never, {} as never);
+      expect(post).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(post.mock.calls[0][1])).not.toContain('隔离台账内容');
+    } finally { read.mockRestore(); }
+  });
+
+  it('rejects unregistered source suggestions and ignores a model-provided URL or keyword absent from the question', async () => {
+    const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
+      text: '本次未能核实', source: { id: 'inventory-ledger', title: '台账', pagePath: '/inventory-management', status: 'partial', readAt: '2026-12-02T12:00:00Z' },
+    });
+    try {
+      post.mockResolvedValueOnce({ data: { choices: [{ message: { content: '{"ids":["/api/private/write"],"keyword":"x"}' } }] } });
+      const q = { messages: [{ role: 'user' as const, content: '帮我查蓝色瓶子' }] };
+      const no = await service.chat(q, 'business-two', 'admin', {} as never, {} as never);
+      expect(no.answer).toContain('写明');
+      expect(read).not.toHaveBeenCalled();
+      post.mockResolvedValueOnce({ data: { choices: [{ message: { content: '{"ids":["inventory-ledger"],"path":"https://example.test/other","keyword":"用户没有说的词"}' } }] } });
+      const yes = await service.chat(q, 'business-two', 'admin', {} as never, {} as never);
+      expect(yes.sources?.[0].status).toBe('partial');
+      expect(read.mock.calls[0][0].read?.path).toBe('/api/inventory-management/items');
+      expect(read.mock.calls[0][1].keyword).not.toBe('用户没有说的词');
+    } finally { read.mockRestore(); }
+  });
+
+  it('keeps the selected historical alarm period when the logged-in user asks about the monthly panel', async () => {
+    const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
+      text:'无匹配记录', source:{ id:'monthly-alarm-details', title:'告警明细', pagePath:'/monthly-operations', status:'ok', readAt:'2026-12-02T12:00:00Z' },
+    });
+    try {
+      await service.chat({ ...request, context: { ...request.context, scope:'monthly' }, pagePath:'/monthly-operations' },
+        'business-monthly', 'admin', {} as never, {} as never);
+      expect(read.mock.calls[0][0].id).toBe('monthly-alarm-details');
+      expect(read.mock.calls[0][1]).toMatchObject({ start:request.context.start, end:request.context.end, building:'A楼' });
+      expect(post).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
   });
 
   it('distinguishes provider timeout from other failures', async () => {

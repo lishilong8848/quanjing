@@ -21,7 +21,7 @@ import { getWarehouseInventoryLocationFieldName, INVENTORY_MOVEMENT_LOCATION_FIE
 import { extractDisplayText, extractNumberValue, getRecordId, invalidateBitableRecordCache, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import {
   INVENTORY_LEDGER_ZONE_FIELD, isInventoryLedgerPreparationPending, readCommittedInventoryOriginalLocation, readInventoryLedgerSpecialty,
-  readInventoryMovementMaterialValue,
+  readInventoryMovementMaterialValue, readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
 import { encodeInventoryLedgerEditValue, inventoryLedgerEditFields } from './inventory-ledger-edit-fields';
 import {
@@ -421,7 +421,7 @@ function ledgerEditState(source: EditSource, record: BitableRecordItem, schemas:
     const latest = stock.receipts.at(-1);
     form.adjustment = {
       quantity: stock.balance,
-      unit: text(record, '计数单位'),
+      unit: readInventoryUnit(record.fields?.计数单位),
       ...(latest ? { latest: ledgerAdjustmentSummary(latest) } : {}),
     };
   } else {

@@ -294,6 +294,21 @@ function waitForReconnectDelay(durationMs: number): Promise<void> {
   return new Promise((resolve) => globalThis.setTimeout(resolve, durationMs));
 }
 
+// A picker File can still refer to a temporary file that disappears before submission.
+export async function snapshotPurchaseComparisonFiles(files: readonly File[]): Promise<File[]> {
+  const snapshots: File[] = [];
+  for (const file of files) {
+    try {
+      const bytes = await file.arrayBuffer();
+      if (bytes.byteLength !== file.size) throw new Error('size changed');
+      snapshots.push(new File([bytes], file.name, { type: file.type, lastModified: file.lastModified }));
+    } catch {
+      throw new Error(`无法读取附件「${file.name}」。本次选择未添加，请将文件保存到本机后重新选择。`);
+    }
+  }
+  return snapshots;
+}
+
 export async function buildPurchaseApplicationSubmissionFingerprint(
   payload: PurchaseApplicationBatchRequest,
   files: readonly PurchaseApplicationFingerprintFile[],

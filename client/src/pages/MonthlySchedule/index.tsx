@@ -636,6 +636,7 @@ const SEALING_INFO_REVALIDATE_INTERVAL_MS = 60 * 1000;
 const EMERGENCY_DUTY_REVALIDATE_INTERVAL_MS = 60 * 1000;
 const SCHEDULE_SNAPSHOT_REVALIDATE_INTERVAL_MS = 15 * 1000;
 const SCHEDULE_SECONDARY_READ_MAX_WAIT_MS = 2_000;
+const EMPTY_LEAVE_SCHEDULES: MonthlySchedule[] = [];
 const TODAY_FOCUS_REFRESH_EVENT = 'today-focus-checklist-refresh';
 
 interface LoadSchedulesOptions {
@@ -1715,7 +1716,7 @@ interface StaffProfilePopoverProps {
   className?: string;
 }
 
-function StaffProfilePopover({
+const StaffProfilePopover = React.memo(function StaffProfilePopover({
   name,
   profile,
   className,
@@ -1826,7 +1827,7 @@ function StaffProfilePopover({
       </HoverCardContent>
     </HoverCard>
   );
-}
+});
 
 function EmergencyDutyProfileSummary({
   view,
@@ -1881,7 +1882,7 @@ interface StaffNameListProps {
   separatorClassName?: string;
 }
 
-function StaffNameList({
+const StaffNameList = React.memo(function StaffNameList({
   value,
   names,
   profileMap,
@@ -1926,7 +1927,7 @@ function StaffNameList({
       ))}
     </span>
   );
-}
+});
 
 interface ShiftInfo {
   shift: 'white' | 'night' | 'long_white';
@@ -4224,7 +4225,7 @@ function MonthlySchedulePageContent() {
       firstScheduleReadScope === scheduleReadScope ||
       hasSelectedMonthCache
     );
-  const canLoadTodayAttendance = canReadAttendance && canStartScheduleSecondaryReads;
+  const canLoadTodayAttendance = !access.isLoading && canReadAttendance;
   useEffect(() => {
     if (
       access.isLoading ||
@@ -4784,7 +4785,8 @@ function MonthlySchedulePageContent() {
         const hasCompleteScheduleWindow =
           (!refreshMonths || successfulFetchCount === monthsToFetch.length) &&
           monthsForWindow.every((item) => monthlyScheduleCache.has(item.key));
-        if (!options.preserveExistingOnError || hasCompleteScheduleWindow) {
+        if ((!showProgressively || successfulFetchCount === 0) &&
+            (!options.preserveExistingOnError || hasCompleteScheduleWindow)) {
           setSchedules(readWindow());
         }
         setScreenshotSectionState(
@@ -5495,7 +5497,7 @@ function MonthlySchedulePageContent() {
   }, [personnelMovementStaffSearch, travelStaffOptions]);
 
   const leaveStaffOptions = useMemo(() => {
-    if (!canReadPublicProfiles) return [];
+    if (!leaveRequestDialogOpen || !canReadPublicProfiles) return [];
     const names = personProfiles
       .filter((profile) => canSelectWorkforcePerson(access, profile.buildingsSpecialties))
       .map((profile) => profile.supervisorText || profile.code || '')
@@ -5504,7 +5506,7 @@ function MonthlySchedulePageContent() {
     return Array.from(new Set(names)).sort((a, b) =>
       a.localeCompare(b, 'zh-CN'),
     );
-  }, [canReadPublicProfiles, personProfiles, access.accountId, access.displayName]);
+  }, [leaveRequestDialogOpen, canReadPublicProfiles, personProfiles, access]);
 
   const selectedLeaveStaffProfile = useMemo(
     () => getStaffProfile(personProfileMap, leaveStaffName),
@@ -5583,21 +5585,7 @@ function MonthlySchedulePageContent() {
     leaveScheduleCoverageKey,
   ]);
 
-  const leaveRequestImpactSchedules = useMemo(
-    () =>
-      schedules.map((schedule) => ({
-        recordId: schedule.recordId,
-        scheduleDate: schedule.scheduleDate,
-        building: schedule.building,
-        buildingText: schedule.buildingText,
-        team: schedule.team,
-        teamText: schedule.teamText,
-        shift: schedule.shift,
-        shiftText: schedule.shiftText,
-        dutyStaffActual: schedule.dutyStaffActual,
-      })),
-    [schedules],
-  );
+  const leaveRequestImpactSchedules = leaveRequestDialogOpen ? schedules : EMPTY_LEAVE_SCHEDULES;
   const leaveTimeCandidates = useMemo(
     () =>
       createLeaveRequestTimeCandidates(leaveRequestImpactSchedules, {

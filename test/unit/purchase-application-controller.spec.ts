@@ -43,7 +43,7 @@ describe('PurchaseInventoryController purchase application submission', () => {
     );
     expect(source).toContain('accessPrincipalFingerprint?: string;');
     expect(method).toContain('requireAccessPrincipalFingerprint(req)');
-    expect(method).toContain('findAcceptedApplication(');
+    expect(method).not.toContain('findAcceptedApplication(');
     expect(method).not.toContain(
       'await this.applicationService.resolveApplicantForBuilding(',
     );

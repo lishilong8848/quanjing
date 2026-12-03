@@ -29,7 +29,6 @@ import type {
   PurchaseApplicationSubmitResponse,
 } from '../../../shared/purchase-application.interface';
 import {
-  getFeishuAuthPayload,
   parseFeishuBitableLink,
   readEnv,
 } from '../../common/config/external-services.config';
@@ -37,6 +36,7 @@ import {
   extractDisplayText,
   extractDisplayValues,
   getRecordId,
+  getTenantAccessToken,
   invalidateBitableRecordCache,
   pickField,
   resolveBitableAppToken,
@@ -123,8 +123,6 @@ const APPLICATION_OPTIONS: PurchaseApplicationOptionsResponse = {
 @Injectable()
 export class PurchaseApplicationService {
   private readonly logger = new Logger(PurchaseApplicationService.name);
-  private tenantToken: { value: string; expiresAt: number } | null = null;
-  private tenantTokenPromise: Promise<string> | null = null;
   private readonly ensuredOnlineLinkFieldCounts = new Map<string, number>();
   private readonly submissionTasks = new Map<
     string,
@@ -316,47 +314,14 @@ export class PurchaseApplicationService {
     principalFingerprintValue = '',
     revalidateApplicantInBackground = false,
   ): PurchaseApplicationSubmissionResponse {
-    const idempotencyKey = normalizeIdempotencyKey(idempotencyKeyValue);
-    const submissionFingerprint = normalizeSubmissionFingerprint(
-      submissionFingerprintValue,
+    const {
+      accepted, normalizedFiles, hasComparisonFiles, idempotencyKey,
+      requestFingerprint, submissionFingerprint, principalFingerprint,
+    } = this.checkSubmission(
+      fingerprintRequest, files, request?.shared?.building, idempotencyKeyValue,
+      submissionFingerprintValue, principalFingerprintValue,
     );
-    const principalFingerprint = normalizePrincipalFingerprint(
-      principalFingerprintValue,
-    );
-    const normalizedFiles = normalizePurchaseApplicationUploadFiles(files);
-    const requestFingerprint =
-      fingerprintPurchaseApplication(fingerprintRequest);
-    const requestedBuilding = clean(request?.shared?.building);
-    const fingerprintFiles = selectComparisonFiles(
-      fingerprintRequest,
-      normalizedFiles,
-    );
-    const suppliedFilesFingerprint = fingerprintFiles.length
-      ? buildPurchaseApplicationSubmissionFingerprint(
-          fingerprintRequest,
-          fingerprintFiles,
-        )
-      : '';
-    if (
-      suppliedFilesFingerprint &&
-      suppliedFilesFingerprint !== submissionFingerprint
-    ) {
-      throw new BadRequestException('采购申请幂等指纹与附件内容不一致');
-    }
-
-    const persistedEntry = this.submissionTaskLedger.findByIdentity(
-      requestedBuilding,
-      principalFingerprint,
-      idempotencyKey,
-    );
-    if (persistedEntry) {
-      this.assertMatchingSubmissionIdentity(persistedEntry, {
-        requestFingerprint,
-        submissionFingerprint,
-      });
-      this.restoreSubmissionTaskInMemory(persistedEntry);
-      return acceptedSubmission(persistedEntry.task);
-    }
+    if (accepted) return accepted;
 
     if (this.lifecycleNewApplications === true) {
       let readiness: unknown;
@@ -369,13 +334,8 @@ export class PurchaseApplicationService {
       throw new ServiceUnavailableException({ message: '采购全流程审批服务尚未就绪', writeDisposition: 'definitely-not-written' });
     }
 
-    const computedSubmissionFingerprint =
-      suppliedFilesFingerprint ||
-      buildPurchaseApplicationSubmissionFingerprint(
-        fingerprintRequest,
-        fingerprintFiles,
-      );
-    if (computedSubmissionFingerprint !== submissionFingerprint) {
+    if (!hasComparisonFiles &&
+        buildPurchaseApplicationSubmissionFingerprint(fingerprintRequest, []) !== submissionFingerprint) {
       throw new BadRequestException('采购申请幂等指纹与提交内容不一致');
     }
 
@@ -437,6 +397,20 @@ export class PurchaseApplicationService {
     submissionFingerprintValue: string,
     principalFingerprintValue: string,
   ): PurchaseApplicationSubmissionResponse | null {
+    return this.checkSubmission(
+      fingerprintRequest, files, buildingValue, idempotencyKeyValue,
+      submissionFingerprintValue, principalFingerprintValue,
+    ).accepted;
+  }
+
+  private checkSubmission(
+    fingerprintRequest: PurchaseApplicationBatchRequest,
+    files: PurchaseApplicationUploadFile[],
+    buildingValue: string,
+    idempotencyKeyValue: string,
+    submissionFingerprintValue: string,
+    principalFingerprintValue: string,
+  ) {
     const building = clean(buildingValue);
     const idempotencyKey = normalizeIdempotencyKey(idempotencyKeyValue);
     const submissionFingerprint = normalizeSubmissionFingerprint(
@@ -450,16 +424,9 @@ export class PurchaseApplicationService {
       fingerprintRequest,
       normalizedFiles,
     );
-    const suppliedFilesFingerprint = fingerprintFiles.length
-      ? buildPurchaseApplicationSubmissionFingerprint(
-          fingerprintRequest,
-          fingerprintFiles,
-        )
-      : '';
-    if (
-      suppliedFilesFingerprint &&
-      suppliedFilesFingerprint !== submissionFingerprint
-    ) {
+    const hasComparisonFiles = fingerprintFiles.length > 0;
+    if (hasComparisonFiles &&
+        buildPurchaseApplicationSubmissionFingerprint(fingerprintRequest, fingerprintFiles) !== submissionFingerprint) {
       throw new BadRequestException('采购申请幂等指纹与附件内容不一致');
     }
 
@@ -468,14 +435,16 @@ export class PurchaseApplicationService {
       principalFingerprint,
       idempotencyKey,
     );
-    if (!persistedEntry) return null;
-
-    this.assertMatchingSubmissionIdentity(persistedEntry, {
-      requestFingerprint: fingerprintPurchaseApplication(fingerprintRequest),
-      submissionFingerprint,
-    });
-    this.restoreSubmissionTaskInMemory(persistedEntry);
-    return acceptedSubmission(persistedEntry.task);
+    const requestFingerprint = fingerprintPurchaseApplication(fingerprintRequest);
+    if (persistedEntry) {
+      this.assertMatchingSubmissionIdentity(persistedEntry, { requestFingerprint, submissionFingerprint });
+      this.restoreSubmissionTaskInMemory(persistedEntry);
+    }
+    return {
+      accepted: persistedEntry ? acceptedSubmission(persistedEntry.task) : null,
+      normalizedFiles, hasComparisonFiles, idempotencyKey, requestFingerprint,
+      submissionFingerprint, principalFingerprint,
+    };
   }
 
   getSubmissionTaskStatus(
@@ -687,23 +656,30 @@ export class PurchaseApplicationService {
         submissionTableId, executionTableId,
       });
       stage = '验证飞书连接';
-      const accessToken = await this.getTenantAccessToken();
+      const accessToken = await getTenantAccessToken(this.httpService);
       stage = '校验采购链接字段';
       await this.ensureOnlineLinkFields(appToken, executionTableId,
         Math.max(0, ...request.items.map(item => item.onlineUrls?.length || 0)), accessToken);
       const attachmentTokens: string[] = [];
-      for (let index = 0; index < files.length; index += 2) {
-        const batch = files.slice(index, index + 2);
-        stage = `上传比价附件（${index + 1}—${index + batch.length}/${files.length}）`;
-        // Wait for both uploads before failing, so retries cannot overlap an old upload.
-        const results = await Promise.allSettled(
-          batch.map(file => this.uploadAttachment(appToken, file, accessToken)),
-        );
-        for (const result of results) {
-          if (result.status === 'rejected') throw result.reason;
-          attachmentTokens.push(result.value);
+      let nextIndex = 0;
+      let failed = false;
+      let firstError: unknown;
+      const uploadNext = async () => {
+        while (!failed && nextIndex < files.length) {
+          const index = nextIndex++;
+          try {
+            attachmentTokens[index] = await this.uploadAttachment(appToken, files[index], accessToken);
+          } catch (error) {
+            if (!failed) {
+              stage = `上传比价附件（${index + 1}/${files.length}）`;
+              firstError = error;
+              failed = true;
+            }
+          }
         }
-      }
+      };
+      await Promise.all(Array.from({ length: Math.min(2, files.length) }, uploadNext));
+      if (failed) throw firstError;
       return { appToken, executionTableId, requestCode, accessToken, attachmentTokens };
     } catch (error) {
       throw new DefinitelyNotWrittenApplicationSubmissionError(
@@ -987,39 +963,6 @@ export class PurchaseApplicationService {
         'FEISHU_ORGANIZATION_SOURCE_URL',
       ]) || DEFAULT_ACTIVE_EMPLOYEE_SOURCE_URL,
     );
-  }
-
-  private async getTenantAccessToken(): Promise<string> {
-    if (this.tenantToken && this.tenantToken.expiresAt > Date.now()) {
-      return this.tenantToken.value;
-    }
-    if (this.tenantTokenPromise) return this.tenantTokenPromise;
-
-    this.tenantTokenPromise = (async () => {
-      const response = await this.httpService.axiosRef.post(
-        'https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal',
-        getFeishuAuthPayload(),
-        { timeout: 30_000 },
-      );
-      assertFeishuSuccess(response.data, '获取飞书租户令牌失败');
-      const value = clean(response.data?.tenant_access_token);
-      if (!value) throw new Error('获取飞书租户令牌失败：响应缺少令牌');
-      const seconds = Number(response.data?.expire);
-      this.tenantToken = {
-        value,
-        expiresAt:
-          Date.now() +
-          (Number.isFinite(seconds) ? Math.max(60, seconds - 300) : 5400) *
-            1000,
-      };
-      return value;
-    })();
-
-    try {
-      return await this.tenantTokenPromise;
-    } finally {
-      this.tenantTokenPromise = null;
-    }
   }
 
   private async uploadAttachment(

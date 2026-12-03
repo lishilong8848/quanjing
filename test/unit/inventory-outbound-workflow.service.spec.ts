@@ -457,6 +457,55 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(approvalService.registerPending).toHaveBeenCalledWith(expect.objectContaining({ unit: '箱' }));
   });
 
+  it.each([
+    { type: 1, writable: true, optionNames: undefined, expected: '箱' },
+    { type: 3, writable: true, optionNames: ['个', '箱　'], expected: '箱　' },
+  ])('handles the H楼 C4019 ledger with a padded unit and a type-$type outbound field', async ({ expected, ...schema }) => {
+    const stock = recordsByTable[TABLES.inventory][0];
+    Object.assign(stock.fields, { 物品类别号: 'C4019', 名称: '娃哈哈矿泉水', 楼栋: 'H楼', 计数单位: [{ type: 'text', text: '箱 ' }], 剩余库存: 9 });
+    const request = { ...REQUEST, sku: 'C4019', building: 'H楼' as const, quantity: 1 };
+    gateway.getFieldSchemas.mockImplementation(async (_app, table) => fieldSchemas[table].map(item =>
+      item.fieldName === '计数单位' ? { ...item, ...schema } : item));
+    const service = createService();
+    const first = await service.createPending(request, ADMIN);
+    expect(first.movement).toMatchObject({ unit: '箱', quantity: 1 });
+    const row = recordsByTable[TABLES.outbound][0];
+    expect(row.fields.计数单位).toBe(expected);
+    expect(row.fields.出库数量).toBeUndefined();
+    expect(approvalService.registerPending).toHaveBeenCalledWith(expect.objectContaining({ unit: '箱' }));
+    approveForWarehouseConfirmation(first.recordId);
+    gateway.updateRecord.mockClear();
+    const confirmation = { clientMutationId: 'c4019-fixture-confirm' };
+    await expect(service.confirm(first.recordId, confirmation, ADMIN)).resolves.toMatchObject({ alreadyConfirmed: false, movement: { unit: '箱', status: '已出库' } });
+    await expect(service.confirm(first.recordId, confirmation, ADMIN)).resolves.toMatchObject({ alreadyConfirmed: true });
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(row.fields.出库数量).toBe(1);
+  });
+
+  it.each([
+    { type: 19, writable: false }, { type: 2, writable: true }, { type: 1, writable: false },
+    { type: 3, writable: true, optionNames: ['箱　', '箱 '] },
+  ])('stops before writing if the unit schema is incompatible or ambiguous', async schema => {
+    recordsByTable[TABLES.inventory][0].fields.计数单位 = '箱';
+    gateway.getFieldSchemas.mockImplementation(async (_app, table) => fieldSchemas[table].map(item =>
+      item.fieldName === '计数单位' ? { ...item, ...schema } : item));
+    await expect(createService().createPending(REQUEST, ADMIN)).rejects.toThrow('计数单位');
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+    expect(approvalService.registerPending).not.toHaveBeenCalled();
+  });
+
+  it('requires the approved unit to still match the selected ledger before debiting stock', async () => {
+    const service = createService();
+    const { recordId } = await service.createPending(REQUEST, ADMIN);
+    approveForWarehouseConfirmation(recordId);
+    recordsByTable[TABLES.inventory][0].fields.计数单位 = '箱';
+    gateway.updateRecord.mockClear();
+    await expect(service.confirm(recordId, { clientMutationId: 'changed-unit' }, ADMIN)).rejects.toThrow('计数单位');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
   it.each([null, { type: 3, value: ['箱', '个'] }])('rejects missing or ambiguous ledger units before creating the outbound', async cell => {
     recordsByTable[TABLES.inventory][0].fields.计数单位 = cell;
     await expect(createService().createPending(REQUEST, ADMIN)).rejects.toThrow('计数单位');

@@ -97,6 +97,7 @@ export interface PurchaseInventorySectionStatus {
   configured: boolean;
   count: number;
   message?: string;
+  omitted?: true;
 }
 
 export interface PurchaseInventoryResponse {

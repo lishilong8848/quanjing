@@ -4,6 +4,7 @@ import { dispatchAccessInvalidated } from '../access/access-events';
 import { constructionFetch } from './construction-fetch';
 import { applyCurrentCsrfToken, getCurrentCsrfToken } from './csrf-token';
 import { retryPurchaseReceiptAcceptance } from './purchase-receipt-retry';
+import { inventoryTaskPollDelay } from './inventory-task-poll';
 import type { InventoryBorrowReturnDetail, InventoryBorrowReturnRequest } from '@shared/inventory-borrow-return';
 import type { InventoryBorrowCancelPreview, InventoryBorrowCancelReceipt, InventoryBorrowCancelRequest } from '@shared/inventory-borrow-cancellation';
 import { isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
@@ -601,16 +602,15 @@ export async function logoutAccess(): Promise<AccessSessionResponse> {
 
 export async function getPurchaseInventoryDashboard(
   refresh: boolean | 'active' = false,
+  view?: 'orders',
 ): Promise<PurchaseInventoryResponse> {
   const response = await axiosForBackend({
     url: '/api/purchase-inventory/dashboard',
     method: 'GET',
-    params:
-      refresh === 'active'
-        ? { refresh: 'active' }
-        : refresh
-          ? { refresh: '1' }
-          : undefined,
+    params: view || refresh ? {
+      ...(view && { view }),
+      ...(refresh && { refresh: refresh === 'active' ? 'active' : '1' }),
+    } : undefined,
     timeout: 120_000,
   });
   return response.data;
@@ -1154,11 +1154,12 @@ export function getContractAttachmentInlineUrl(accessId: string): string {
 
 export async function getInventoryManagementDashboard(
   forceRefresh = false,
+  view?: 'overview',
 ): Promise<InventoryManagementDashboard> {
   const response = await axiosForBackend({
     url: '/api/inventory-management/dashboard',
     method: 'GET',
-    params: forceRefresh ? { refresh: '1' } : undefined,
+    params: view || forceRefresh ? { ...(view && { view }), ...(forceRefresh && { refresh: '1' }) } : undefined,
     timeout: 120_000,
   });
   return response.data;
@@ -1473,6 +1474,7 @@ export interface InventoryInboundTaskDeferredResult {
   kind: InventoryInboundTaskKind;
   status: 'pending' | 'running';
   message: string;
+  createdAt?: string;
 }
 
 export type InventoryInboundTaskWaitResult<
@@ -1481,6 +1483,8 @@ export type InventoryInboundTaskWaitResult<
 
 interface InventoryInboundTaskWaitOptions {
   maxWaitMs?: number;
+  readScope?: string | null;
+  isActive?: () => boolean;
 }
 
 const DEFAULT_INVENTORY_INBOUND_TASK_WAIT_MS = 30_000;
@@ -1491,14 +1495,27 @@ export function isInventoryInboundTaskDeferred(
   return 'deferred' in value && value.deferred === true;
 }
 
+const inboundTaskReads = new Map<string, Promise<InventoryInboundTaskStatusResponse>>();
+
+function readInboundTaskStatus(taskId: string, scope?: string | null) {
+  if (!scope) return getInventoryInboundTaskStatus(taskId);
+  const key = JSON.stringify([scope, taskId]);
+  const existing = inboundTaskReads.get(key);
+  if (existing) return existing;
+  const request = getInventoryInboundTaskStatus(taskId).finally(() => inboundTaskReads.delete(key));
+  inboundTaskReads.set(key, request);
+  return request;
+}
+
 async function queryInventoryInboundTaskResult<
   TResult extends InventoryInboundFinalResponse,
 >(
   taskId: string,
   expectedKind: InventoryInboundTaskKind,
   isExpectedResult: (value: unknown) => value is TResult,
+  readScope?: string | null,
 ): Promise<InventoryInboundTaskWaitResult<TResult>> {
-  const response = await getInventoryInboundTaskStatus(taskId);
+  const response = await readInboundTaskStatus(taskId, readScope);
   const task = response?.task;
   if (!task || task.id !== taskId || task.kind !== expectedKind) {
     throw new Error('入库后台任务响应与本次操作不一致');
@@ -1518,6 +1535,7 @@ async function queryInventoryInboundTaskResult<
     kind: expectedKind,
     status: task.status,
     message: task.message,
+    createdAt: task.createdAt,
   };
 }
 
@@ -1541,7 +1559,9 @@ async function awaitInventoryInboundTaskResult<
   const maxWaitMs = Number.isFinite(requestedMaxWaitMs)
     ? Math.max(0, requestedMaxWaitMs)
     : DEFAULT_INVENTORY_INBOUND_TASK_WAIT_MS;
-  const deadline = Date.now() + maxWaitMs;
+  let earlyChecksStartedAt: number | null = Date.now();
+  const deadline = earlyChecksStartedAt + maxWaitMs;
+  let pollAttempt = 0;
   let pollDelayMs = 800;
   let deferred: InventoryInboundTaskDeferredResult = {
     deferred: true,
@@ -1550,21 +1570,24 @@ async function awaitInventoryInboundTaskResult<
     status: accepted.status === 'running' ? 'running' : 'pending',
     message: accepted.message,
   };
-  while (Date.now() < deadline) {
-    await delayInventoryInboundPoll(
-      Math.min(pollDelayMs, Math.max(0, deadline - Date.now())),
-    );
-    if (Date.now() >= deadline) break;
+  while (Date.now() < deadline && options.isActive?.() !== false) {
+    const nextDelay = inventoryTaskPollDelay(earlyChecksStartedAt, pollAttempt++, pollDelayMs, Date.now());
+    await delayInventoryInboundPoll(Math.min(nextDelay, Math.max(0, deadline - Date.now())));
+    if (Date.now() >= deadline || options.isActive?.() === false) break;
     try {
       const resolution = await queryInventoryInboundTaskResult(
         accepted.taskId,
         expectedKind,
         isExpectedResult,
+        options.readScope,
       );
+      if (options.isActive?.() === false) break;
       if (!isInventoryInboundTaskDeferred(resolution)) return resolution;
       deferred = resolution;
     } catch (error) {
+      if (options.isActive?.() === false) break;
       if (!isRetryableInventoryInboundPollError(error)) throw error;
+      earlyChecksStartedAt = null;
       pollDelayMs = Math.min(5_000, Math.round(pollDelayMs * 1.5));
       continue;
     }
@@ -1599,21 +1622,25 @@ export function waitForPurchaseInventoryInboundTask(
 
 export function queryManualInventoryInboundTask(
   taskId: string,
+  readScope?: string | null,
 ): Promise<InventoryInboundTaskWaitResult<InventoryMovementCreateResponse>> {
   return queryInventoryInboundTaskResult(
     taskId,
     'manual',
     isInventoryMovementCreateResponse,
+    readScope,
   );
 }
 
 export function queryPurchaseInventoryInboundTask(
   taskId: string,
+  readScope?: string | null,
 ): Promise<InventoryInboundTaskWaitResult<PurchaseInboundConfirmResponse>> {
   return queryInventoryInboundTaskResult(
     taskId,
     'purchase',
     isPurchaseInboundConfirmResponse,
+    readScope,
   );
 }
 

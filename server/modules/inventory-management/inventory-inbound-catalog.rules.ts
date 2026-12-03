@@ -18,12 +18,15 @@ export function buildInventoryMovementMaterialFields(
   fields: BitableRecordItem['fields'],
   locationCategory?: WarehouseStorageLocationCategory,
   zoneFieldType: InventoryMovementZoneFieldType = 3,
+  unitOptionNames?: readonly string[],
 ): Record<string, string | string[]> {
   const snapshot: Record<string, string | string[]> = {};
   for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
     const value = name === INVENTORY_LEDGER_ZONE_FIELD && locationCategory
       ? locationCategory
-      : readInventoryMovementMaterialValue(fields?.[name]);
+      : name === '计数单位'
+        ? resolveInventoryUnitForWrite(fields?.[name], unitOptionNames)
+        : readInventoryMovementMaterialValue(fields?.[name]);
     if (value && (name !== INVENTORY_LEDGER_ZONE_FIELD || value === '库内' || value === '库外')) {
       snapshot[name] = name === INVENTORY_LEDGER_ZONE_FIELD && zoneFieldType === 4 ? [value] : value;
     }
@@ -32,12 +35,35 @@ export function buildInventoryMovementMaterialFields(
 }
 
 export function readInventoryMovementMaterialValue(value: unknown): string {
+  return singleMaterialLabel(value, false);
+}
+
+export function readInventoryUnit(value: unknown): string {
+  return singleMaterialLabel(value, true);
+}
+
+// Write the actual option label if a legacy select stores padding. Text fields use the clean unit.
+export function resolveInventoryUnitForWrite(value: unknown, optionNames?: readonly string[]): string {
+  const unit = readInventoryUnit(value);
+  if (!unit || !optionNames || optionNames.includes(unit)) return unit;
+  const exact = readInventoryMovementMaterialValue(value);
+  if (exact && optionNames.includes(exact)) return exact;
+  const matches = optionNames.filter(label => label.trim() === unit);
+  return matches.length > 1 ? '' : matches[0] ?? unit;
+}
+
+function singleMaterialLabel(value: unknown, trimLabel: boolean): string {
   const labels = new Set<string>();
   function collect(field: unknown): void {
     if (typeof field === 'string') {
-      if (field.trim()) labels.add(field);
+      if (field.trim()) labels.add(trimLabel ? field.trim() : field);
     } else if (Array.isArray(field)) {
-      field.forEach(collect);
+      // A Bitable text cell contains consecutive runs; a select array contains distinct labels.
+      if (field.length && field.every(run => run?.type === 'text' && typeof run.text === 'string')) {
+        collect(field.map(run => run.text).join(''));
+      } else {
+        field.forEach(collect);
+      }
     } else if (field && typeof field === 'object') {
       const option = field as Record<string, unknown>;
       collect(option.name ?? option.text ?? option.label ?? option.value ?? option.select);

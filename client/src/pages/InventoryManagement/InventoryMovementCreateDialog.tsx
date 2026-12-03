@@ -66,7 +66,7 @@ import {
   getInventorySecondaryCategoryOptions,
 } from '@shared/inventory-management.interface';
 import type { PurchaseApplicationApplicant } from '@shared/purchase-application.interface';
-import { inventoryReadScope, isInventoryReadDenied } from './inventory-read-cache';
+import { inventoryReadScope, isInventoryReadDenied, inventoryMovementOptionKey, inventoryMovementOptionReads, invalidateInventoryMovementReads } from './inventory-read-cache';
 import { inventoryInboundRecoveryOwner } from './inventory-inbound-recovery';
 
 const TYPE_META = {
@@ -96,10 +96,6 @@ const INVENTORY_OPTION_SNAPSHOT_LIMIT = 0;
 const INVENTORY_STALE_SNAPSHOT_WARNING =
   '库存更新失败，当前展示缓存数据；提交时系统会再次校验';
 const INVENTORY_OPTION_PICKER_LIMIT = 100;
-const inventoryMovementOptionSnapshotCache = new Map<
-  string,
-  InventoryMovementOptionItem[]
->();
 const INVENTORY_OUTBOUND_REASON_REQUIRED_ERROR = '请填写出库原因或使用地点';
 const INVENTORY_OUTBOUND_REASON_MAX_LENGTH_ERROR =
   '出库原因或使用地点不能超过 2000 个字符';
@@ -486,14 +482,6 @@ export function filterInventoryMovementOptionsForPicker(
     .slice(0, Math.max(1, limit));
 }
 
-function inventoryMovementOptionSnapshotKey(
-  type: InventoryMovementType,
-  building: WarehouseBuilding,
-  readScope: string | null = null,
-): string {
-  return type === 'borrow' ? JSON.stringify([type, building, readScope]) : `${type}:${building}`;
-}
-
 export function inventoryOptionErrorAfterLocalSelection(error: string): string {
   return error === INVENTORY_STALE_SNAPSHOT_WARNING ? error : '';
 }
@@ -654,7 +642,7 @@ export function InventoryMovementCreateDialog({
     const scope = accessBuildings(principal);
     return WAREHOUSE_BUILDINGS.filter(value => !scope || scope.includes(value));
   }, [principal, type]);
-  const readScope = useMemo(() => type === 'borrow' ? inventoryReadScope(principal) : null, [principal, type]);
+  const readScope = inventoryReadScope(principal);
   const borrowOwner = inventoryInboundRecoveryOwner(principal) || principal.principalFingerprint;
   const borrowRetryKey = type === 'borrow' && borrowOwner ? `inventory-borrow:pending:${borrowOwner}` : null;
   const [borrowAttempt, setBorrowAttempt] = useState<BorrowAttempt | null>(null);
@@ -688,6 +676,7 @@ export function InventoryMovementCreateDialog({
   const [itemLoading, setItemLoading] = useState(false);
   const [itemError, setItemError] = useState('');
   const [optionRetry, setOptionRetry] = useState(0);
+  const lastOptionRetry = useRef(0);
   const [applicant, setApplicant] =
     useState<PurchaseApplicationApplicant | null>(null);
   const [operator, setOperator] = useState<PurchaseApplicationApplicant | null>(
@@ -724,9 +713,7 @@ export function InventoryMovementCreateDialog({
     const restoredQuery =
       pendingBorrow?.selectedItem.name || restoredDraft?.itemQuery || restoredOutboundDraft?.itemQuery || '';
     const cachedSnapshot =
-      (type !== 'borrow' || readScope) && inventoryMovementOptionSnapshotCache.get(
-        inventoryMovementOptionSnapshotKey(type, restoredBuilding, readScope),
-      ) || [];
+      inventoryMovementOptionReads.peek(inventoryMovementOptionKey(type, restoredBuilding, readScope)) ?? [];
     setForm({
       ...(pendingBorrow?.form || createInitialForm(allowedBuildings.includes(initialBuilding) ? initialBuilding : allowedBuildings[0])),
       ...(restoredDraft
@@ -791,7 +778,7 @@ export function InventoryMovementCreateDialog({
     if (
       !open ||
       !form.building ||
-      (type === 'borrow' && (!canCreate || Boolean(borrowAttempt))) ||
+      !canCreate || (type === 'borrow' && Boolean(borrowAttempt)) ||
       (type === 'inbound' && inboundMode === 'new')
     ) {
       requestSequence.current += 1;
@@ -801,9 +788,10 @@ export function InventoryMovementCreateDialog({
       return;
     }
     const sequence = beginLatestRequest(requestSequence);
-    const cacheKey = inventoryMovementOptionSnapshotKey(type, form.building, readScope);
-    const cachedSnapshot =
-      (type !== 'borrow' || readScope) && inventoryMovementOptionSnapshotCache.get(cacheKey) || [];
+    const retryRequested = lastOptionRetry.current !== optionRetry;
+    lastOptionRetry.current = optionRetry;
+    const cacheKey = inventoryMovementOptionKey(type, form.building, readScope);
+    const cachedSnapshot = inventoryMovementOptionReads.peek(cacheKey) ?? [];
     let hasUsableSnapshot = cachedSnapshot.length > 0;
 
     if (hasUsableSnapshot) {
@@ -820,14 +808,9 @@ export function InventoryMovementCreateDialog({
     setItemLoading(!hasUsableSnapshot);
     setItemError('');
 
-    const applySnapshot = (result: InventoryMovementOptionItem[]) => {
+    const applySnapshot = (scopedResult: InventoryMovementOptionItem[]) => {
       if (!isLatestRequest(requestSequence, sequence)) return;
-      const scopedResult =
-        type === 'outbound'
-          ? filterInventoryOutboundOptions(result, form.building)
-          : result.filter((item) => item.building === form.building);
       hasUsableSnapshot = hasUsableSnapshot || scopedResult.length > 0;
-      if (type !== 'borrow' || readScope) inventoryMovementOptionSnapshotCache.set(cacheKey, scopedResult);
       setOptionSnapshot(scopedResult);
       setSelectedItem((current) =>
         reconcileInventoryMovementSelection(current, scopedResult, type),
@@ -846,24 +829,27 @@ export function InventoryMovementCreateDialog({
 
     const loadSnapshots = async () => {
       try {
-        applySnapshot(
-          await getInventoryMovementOptions({
+        applySnapshot(await inventoryMovementOptionReads.read(cacheKey, async () => {
+          const result = await getInventoryMovementOptions({
             type,
             building: form.building,
             query: '',
             limit: INVENTORY_OPTION_SNAPSHOT_LIMIT,
-          }),
-        );
+          });
+          return type === 'outbound'
+            ? filterInventoryOutboundOptions(result, form.building)
+            : result.filter(item => item.building === form.building);
+        }, retryRequested));
         return;
       } catch (error) {
         if (isLatestRequest(requestSequence, sequence)) {
           setItemLoading(false);
-          if (type === 'borrow' && isInventoryReadDenied(error)) {
-            inventoryMovementOptionSnapshotCache.delete(cacheKey);
+          if (isInventoryReadDenied(error)) {
             setSelectedItem(null);
+            setOutboundBatchLines([]);
             setOptionSnapshot([]);
             setItems([]);
-            setItemError(errorMessage(error, '当前账号无法读取该楼栋的借调物品'));
+            setItemError(errorMessage(error, '当前账号无法读取该楼栋的物品'));
             return;
           }
           setItemError(
@@ -1332,11 +1318,7 @@ export function InventoryMovementCreateDialog({
       dispatched = attempt;
       const result = await createInventoryBorrow(attempt.request);
       clearBorrowAttempt(attempt);
-      for (const building of [attempt.request.building, form.destinationBuilding]) {
-        for (const movementType of ['borrow', 'outbound', 'inbound'] as const) {
-          inventoryMovementOptionSnapshotCache.delete(inventoryMovementOptionSnapshotKey(movementType, building, readScope));
-        }
-      }
+      invalidateInventoryMovementReads();
       toast.success(result.message);
       onOpenChange(false);
       onCreated();
@@ -1596,7 +1578,7 @@ export function InventoryMovementCreateDialog({
                         </div>
                       )}
                   </div>
-                  {type === 'borrow' && itemError && !itemLoading && !borrowAttempt && (
+                    {itemError && !itemLoading && !borrowAttempt && (
                     <Button type="button" variant="outline" size="sm" onClick={() => setOptionRetry(count => count + 1)}>
                       重新读取物品
                     </Button>

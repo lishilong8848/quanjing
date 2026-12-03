@@ -2,6 +2,9 @@ import type { AccessSessionResponse } from '@shared/access-control.interface';
 import type {
   InventoryItemsResponse,
   InventoryManagementDashboard,
+  InventoryMovementOptionItem,
+  InventoryMovementType,
+  WarehouseBuilding,
   InventoryMovementsResponse,
   PurchasePendingInboundResponse,
 } from '@shared/inventory-management.interface';
@@ -25,6 +28,14 @@ export function isInventoryReadDenied(error: unknown): boolean {
   return status === 401 || status === 403;
 }
 
+export function removeDeletedInventoryItem(page: InventoryItemsResponse, recordId: string): InventoryItemsResponse {
+  const items = page.items.filter(item => item.recordId !== recordId);
+  if (items.length === page.items.length) return page;
+  const total = Math.max(0, page.total - 1);
+  const totalPages = Math.max(1, Math.ceil(total / page.pageSize));
+  return { ...page, total, totalPages, page: Math.min(page.page, totalPages), items };
+}
+
 interface ReadEntry<T> {
   value?: T;
   savedAt: number;
@@ -33,6 +44,7 @@ interface ReadEntry<T> {
 
 export function createInventoryReadCache<T>(isCacheable: (value: T) => boolean = () => true) {
   const entries = new Map<string, ReadEntry<T>>();
+  let revision = 0;
 
   function read(key: string | null, load: () => Promise<T>, bypass = false, forced = false) {
     if (!key) return load();
@@ -81,11 +93,13 @@ export function createInventoryReadCache<T>(isCacheable: (value: T) => boolean =
 
   return {
     read,
+    get revision() { return revision; },
     peek(key: string | null) {
       const entry = key ? entries.get(key) : undefined;
       return entry && Date.now() - entry.savedAt < RETAIN_MS ? entry.value : undefined;
     },
     invalidate(key?: string) {
+      revision++;
       if (key) entries.delete(key);
       else entries.clear();
     },
@@ -97,11 +111,16 @@ export const inventoryDashboardReads = createInventoryReadCache<InventoryManagem
 );
 export const inventoryItemReads = createInventoryReadCache<InventoryItemsResponse>();
 export const inventoryMovementReads = createInventoryReadCache<InventoryMovementsResponse>();
+export const inventoryMovementOptionReads = createInventoryReadCache<InventoryMovementOptionItem[]>();
+export function inventoryMovementOptionKey(type: InventoryMovementType, building: WarehouseBuilding, scope: string | null) {
+  return scope ? JSON.stringify([scope, type, building]) : null;
+}
 export const pendingPurchaseReads = createInventoryReadCache<PurchasePendingInboundResponse>(value => !value.refreshPending);
 
 export function invalidateInventoryMovementReads() {
   inventoryDashboardReads.invalidate();
   inventoryItemReads.invalidate();
   inventoryMovementReads.invalidate();
+  inventoryMovementOptionReads.invalidate();
   pendingPurchaseReads.invalidate();
 }

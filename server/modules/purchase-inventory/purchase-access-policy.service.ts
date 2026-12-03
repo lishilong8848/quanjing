@@ -98,7 +98,7 @@ export class PurchaseAccessPolicyService {
   }
 
   private assertFreshProfessionalDashboard(principal: AccessPrincipal, dashboard: PurchaseInventoryResponse) {
-    if (isProfessionalBusinessPrincipal(principal) && Object.values(dashboard.sectionStatus).some(status => !status.configured || status.message)) throw new ForbiddenException('采购数据刷新未完成，请重试后操作');
+    if (isProfessionalBusinessPrincipal(principal) && Object.values(dashboard.sectionStatus).some(status => !status.omitted && (!status.configured || status.message))) throw new ForbiddenException('采购数据刷新未完成，请重试后操作');
   }
 
   requireApplicantBuilding(principal: AccessPrincipal): PurchaseBuilding {
@@ -149,7 +149,7 @@ export class PurchaseAccessPolicyService {
       }
     }
     if (isProfessionalBusinessPrincipal(principal)) {
-      const dashboard = await this.inventoryService.getDashboard(true);
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
       this.assertFreshProfessionalDashboard(principal, dashboard);
       const item = resolveUniqueRouteItem(dashboard.requests, clean(routeRecordId));
       if (!item) denyAccess();
@@ -163,7 +163,7 @@ export class PurchaseAccessPolicyService {
     }
     if (principal.role === 'building_admin') {
       const building = this.requireApplicantBuilding(principal);
-      const dashboard = await this.inventoryService.getDashboard(true);
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
       this.assertFreshProfessionalDashboard(principal, dashboard);
       const item = resolveUniqueRouteItem(dashboard.requests, clean(routeRecordId));
       if (!item || !canAccessBuilding(principal, item.building)) denyAccess();
@@ -179,7 +179,7 @@ export class PurchaseAccessPolicyService {
 
       const routeId = clean(routeRecordId);
       if (!routeId) denyAccess();
-      const dashboard = await this.inventoryService.getDashboard(true);
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
       this.assertFreshProfessionalDashboard(principal, dashboard);
       const item = resolveUniqueRouteItem(dashboard.requests, routeId);
       if (!item) denyAccess();
@@ -197,7 +197,7 @@ export class PurchaseAccessPolicyService {
     const building = this.requireApplicantBuilding(principal);
     const routeId = clean(routeRecordId);
     if (!routeId) denyAccess();
-    const dashboard = await this.inventoryService.getDashboard(true);
+    const dashboard = await this.inventoryService.getFreshOrderDashboard();
     const item = resolveUniqueRouteItem(dashboard.requests, routeId);
     if (!item || !canApplicantMutate(item, principal)) denyAccess();
     assertTypedUpdateIdsMatch(dashboard.requests, item, request);
@@ -217,7 +217,7 @@ export class PurchaseAccessPolicyService {
     }
     if (FULL_DELETE_ROLES.has(principal.role) && !isProfessionalBusinessPrincipal(principal)) return request;
     if (isProfessionalBusinessPrincipal(principal)) {
-      const dashboard = await this.inventoryService.getDashboard(true);
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
       this.assertFreshProfessionalDashboard(principal, dashboard);
       const indexes = buildTypedItemIndexes(dashboard.requests);
       for (const target of request.records) {
@@ -232,7 +232,7 @@ export class PurchaseAccessPolicyService {
     }
     if (principal.role === 'building_admin') {
       const building = this.requireApplicantBuilding(principal);
-      const dashboard = await this.inventoryService.getDashboard(true);
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
       this.assertFreshProfessionalDashboard(principal, dashboard);
       const indexes = buildTypedItemIndexes(dashboard.requests);
       for (const target of request.records) {
@@ -248,7 +248,7 @@ export class PurchaseAccessPolicyService {
     ) {
       denyAccess();
     }
-    const dashboard = await this.inventoryService.getDashboard(true);
+    const dashboard = await this.inventoryService.getFreshOrderDashboard();
     const typedItemIndexes = buildTypedItemIndexes(dashboard.requests);
     if (principal.role === 'editor') {
       for (const target of request.records) {

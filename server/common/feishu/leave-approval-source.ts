@@ -34,6 +34,10 @@ const DEFAULT_LEAVE_REQUEST_SOURCE_URL =
 const LEAVE_APPROVAL_CACHE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_LEAVE_APPROVAL_LOCAL_MAX_AGE_MS = 30 * 60 * 1000;
 const LEAVE_APPROVAL_SOURCE_RETRY_DELAYS_MS = [1_000, 3_000];
+const shanghaiApprovalDateTime = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
 
 export const SYSTEM_APPROVED_LEAVE_STAFF_FIELD = '__systemApprovedLeaveStaff';
 export const SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD =
@@ -1093,15 +1097,7 @@ function formatShanghaiLocalDateTime(field: unknown): string | null {
   if (!iso) return null;
   const date = new Date(iso);
   if (!Number.isFinite(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  }).formatToParts(date);
+  const parts = shanghaiApprovalDateTime.formatToParts(date);
   const get = (type: Intl.DateTimeFormatPartTypes) =>
     parts.find((part) => part.type === type)?.value || '';
   const minute = get('minute');

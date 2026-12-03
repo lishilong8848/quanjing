@@ -34,10 +34,10 @@ function words(node: ReactNode): string { return typeof node === 'string' || typ
 const props = { open: true, onOpenChange: jest.fn(), onSubmissionStarted: jest.fn(), onSubmissionSettled: jest.fn(), onSubmissionUncertain: jest.fn() };
 function render() { mockCursor = 0; const tree = PurchaseApplicationDialog(props); mockEffects.splice(0).forEach(effect => effect()); return tree; }
 const selectedCount = () => words(render()).match(/已选 (\d+) 张图片 · 附件 (\d+)\/5/)?.[2];
-function chooseFiles() {
+async function chooseFiles() {
   render();
   const input = nodes(render()).find(node => node.type === 'input' && node.props.type === 'file')!;
-  input.props.onChange({ target: { files: [new File(['synthetic-one'], 'comparison-one.png', { type: 'image/png' }), new File(['synthetic-two'], 'comparison-two.png', { type: 'image/png' })], value: 'synthetic' } });
+  await input.props.onChange({ target: { files: [new File(['synthetic-one'], 'comparison-one.png', { type: 'image/png' }), new File(['synthetic-two'], 'comparison-two.png', { type: 'image/png' })], value: 'synthetic' } });
   expect(selectedCount()).toBe('2');
 }
 
@@ -94,15 +94,43 @@ describe('purchase application attachments survive same-identity session refresh
     expect(submitPurchaseApplications).not.toHaveBeenCalled();
     expect(window.localStorage.removeItem).toHaveBeenCalled();
   });
-  it('preserves selected file objects and avoids reloading options on context replacement or expiry-only renewal', () => {
-    chooseFiles(); const originalKey = purchaseUiPrincipalKey(mockAccess), reads = (getPurchaseApplicationOptions as jest.Mock).mock.calls.length;
+  it('discards a pending read when the account changes and never submits those bytes', async () => {
+    render();
+    const input = nodes(render()).find(node => node.type === 'input' && node.props.type === 'file')!;
+    const source = new File(['a'], 'old-account.png', { type: 'image/png' });
+    let finish!: (bytes: ArrayBuffer) => void;
+    jest.spyOn(source, 'arrayBuffer').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    const read = input.props.onChange({ target: { files: [source], value: 'old' } });
+    expect(words(render())).toContain('正在读取附件');
+    mockAccess = { ...mockAccess, accountId: 'another-account' };
+    render();
+    finish(new Uint8Array([1]).buffer);
+    await read;
+    expect(selectedCount()).toBe('0');
+    expect(words(render())).not.toContain('old-account.png');
+    expect(submitPurchaseApplications).not.toHaveBeenCalled();
+  });
+
+  it('keeps prior attachments and displays the failed filename when adding another batch fails', async () => {
+    await chooseFiles();
+    const input = nodes(render()).find(node => node.type === 'input' && node.props.type === 'file')!;
+    const source = new File(['a'], 'missing.png', { type: 'image/png' });
+    jest.spyOn(source, 'arrayBuffer').mockRejectedValue(new DOMException('File not found', 'NotFoundError'));
+    await input.props.onChange({ target: { files: [source], value: 'missing' } });
+    expect(selectedCount()).toBe('2');
+    expect(nodes(render()).some(node => node.props.message?.includes('无法读取附件「missing.png」'))).toBe(true);
+    expect(submitPurchaseApplications).not.toHaveBeenCalled();
+  });
+
+  it('preserves selected file objects and avoids reloading options on context replacement or expiry-only renewal', async () => {
+    await chooseFiles(); const originalKey = purchaseUiPrincipalKey(mockAccess), reads = (getPurchaseApplicationOptions as jest.Mock).mock.calls.length;
     mockAccess = { ...mockAccess, expiresAt: mockAccess.expiresAt + 60_000, buildings: [...mockAccess.buildings], specialties: [...mockAccess.specialties], personalRules: [], effectiveAuthorization: structuredClone(mockAccess.effectiveAuthorization), requestLogin: jest.fn() };
     expect(purchaseUiPrincipalKey(mockAccess)).toBe(originalKey);
     render(); expect(selectedCount()).toBe('2'); expect(words(render())).toContain('comparison-one.png'); expect(words(render())).toContain('comparison-two.png');
     expect(getPurchaseApplicationOptions).toHaveBeenCalledTimes(reads);
   });
-  it.each(['account', 'fingerprint', 'version', 'building', 'specialty', 'policy', 'display-name'] as const)('still discards sensitive attachments after a real %s change', change => {
-    chooseFiles();
+  it.each(['account', 'fingerprint', 'version', 'building', 'specialty', 'policy', 'display-name'] as const)('still discards sensitive attachments after a real %s change', async change => {
+    await chooseFiles();
     const next = { ...mockAccess, effectiveAuthorization: structuredClone(mockAccess.effectiveAuthorization) };
     if (change === 'account') next.accountId = 'local-synthetic-other';
     if (change === 'fingerprint') next.principalFingerprint = 'synthetic-other-session';

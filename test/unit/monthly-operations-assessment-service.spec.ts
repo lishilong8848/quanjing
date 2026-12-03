@@ -61,7 +61,8 @@ describe('智航四源只读边界', () => {
           fields: { 楼栋, 审核截止时间: '2026-11-30', 应完成条目: 2, 排查完成数量: 0, 审核完成数量: 0 },
         }));
       }
-      return [];
+      return ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'].flatMap(楼栋 =>
+        [1, 2].map(i => ({ record_id: 楼栋 + i, fields: { 楼栋, 风险编号: String(i) } })));
     });
     const task = service.getMonthlyPatrolProgress('2026-11-30');
     await jest.advanceTimersByTimeAsync(35_001);

@@ -44,5 +44,8 @@ describe('attendance history entry', () => {
     expect(button).toContain('canViewCorrectionEvidence');
     expect(dialog).not.toContain('举证未核验');
     expect(button).toContain('prefetchAttendanceHistory');
+    expect(button).not.toContain('setTimeout(warm');
+    expect(button).toContain('onPointerEnter={warm}');
+    expect(button).toContain('onFocus={warm}');
   });
 });

@@ -30,6 +30,24 @@ describe('阈值持久化与幂等', () => {
     store = new ThresholdStore(join(dir, 'records.json'), []);
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  test('小助手只读已保存快照，沿用楼栋权限并保持账本字节不变', () => {
+    const path = join(dir, 'records.json');
+    const first = { ...input, id: 'electric-a', version: 1, updatedAt: '', source: null } as ThresholdRecord;
+    const second = { ...first, id: 'electric-b', building: 'B楼' };
+    const store = new ThresholdStore(path, [first, second], [], true);
+    const sync = { refreshSource: jest.fn(), sourceStatus: () => ({ state: 'ready' }) };
+    const controller = new ThresholdController(store, sync as never);
+    const req = { accessPageRead: true, accessPrincipal: { role: 'building_admin', purchaseBuilding: 'A楼' } } as never;
+    expect(() => controller.list(req, undefined, 'snapshot')).toThrow('尚无已核对的快照');
+    store.mutate({ operation: 'update', clientMutationId: 'fixture-threshold', id: first.id,
+      expectedVersion: 1, record: { ...first, value: '240' } }, 'fixture');
+    const before = readFileSync(path);
+    const snapshot = controller.list(req, undefined, 'snapshot');
+    expect(snapshot.records.map(r => r.id)).toEqual(['electric-a']);
+    expect(snapshot.syncResults).toBeUndefined();
+    expect(readFileSync(path)).toEqual(before);
+    expect(sync.refreshSource).not.toHaveBeenCalled();
+  });
   test('只有管理员可以直接保存已有阈值，重复提交不重复修改', () => {
     const controller = new ThresholdController(store);
     const request = (role: string) =>

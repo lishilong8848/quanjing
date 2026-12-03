@@ -9,10 +9,12 @@ jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
   ...jest.requireActual('../../server/common/feishu/bitable-direct-read'),
   resolveBitableAppToken: jest.fn().mockResolvedValue('app-token'),
   fetchBitableRecords: jest.fn().mockResolvedValue([]),
+  fetchBitableRecordsByIds: jest.fn().mockResolvedValue([]),
 }));
 
 import {
   fetchBitableRecords,
+  fetchBitableRecordsByIds,
   invalidateBitableRecordCache,
   resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
@@ -40,6 +42,7 @@ describe('PurchaseInventoryService', () => {
     jest.clearAllMocks();
     (resolveBitableAppToken as jest.Mock).mockResolvedValue('app-token');
     (fetchBitableRecords as jest.Mock).mockResolvedValue([]);
+    jest.mocked(fetchBitableRecordsByIds).mockResolvedValue([]);
     process.env.FEISHU_PURCHASE_INVENTORY_SOURCE_URL =
       'https://vnet.feishu.cn/wiki/SiW9wuy9DiIsykkTkNUcM0HfnSb';
     process.env.FEISHU_PURCHASE_SUBMISSION_TABLE_ID = 'tblIfmOB4VTUMmMh';
@@ -60,6 +63,55 @@ describe('PurchaseInventoryService', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  });
+
+  it('reads only order sources in the procurement view and keeps the full dashboard independent', async () => {
+    const service = new PurchaseInventoryService({ axiosRef: {} } as never);
+    const read = jest.mocked(fetchBitableRecords);
+    const orders = await service.getOrdersDisplayDashboard(false);
+    expect(read.mock.calls.map(([, o]) => o.tableId).sort()).toEqual([
+      process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID, process.env.FEISHU_ITEM_CATEGORY_TABLE_ID,
+      process.env.FEISHU_ACTIVE_EMPLOYEE_TABLE_ID,
+    ].sort());
+    expect(orders.refreshState).toBe('fresh');
+    for (const key of ['inventory', 'inbound', 'outbound'] as const) {
+      expect(orders.sectionStatus[key].omitted).toBe(true);
+    }
+    read.mockClear();
+    const full = await service.getDashboard(false);
+    expect(read).toHaveBeenCalledTimes(6);
+    expect(full.sectionStatus.outbound.omitted).toBeUndefined();
+    read.mockClear();
+    expect(await service.getOrdersDisplayDashboard(false)).toBe(orders);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('requires a fresh order view before authorizing writes when a data source fails', async () => {
+    const service = new PurchaseInventoryService({ axiosRef: {} } as never);
+    await service.getOrdersDisplayDashboard(false);
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_, options) => {
+      if (options.tableId === process.env.FEISHU_ACTIVE_EMPLOYEE_TABLE_ID) throw new Error('unavailable');
+      return [];
+    });
+    await expect(service.getFreshOrderDashboard()).rejects.toThrow('刷新未完成');
+    jest.mocked(fetchBitableRecords).mockResolvedValue([]);
+    await expect(service.getFreshOrderDashboard()).resolves.toMatchObject({ refreshState: 'fresh' });
+  });
+
+  it('refreshes changed historical orders after a known write even on ordinary re-entry inside the cache TTL', async () => {
+    const service = new PurchaseInventoryService({ axiosRef: {} } as never);
+    const read = jest.mocked(fetchBitableRecords);
+    const tableId = process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID!;
+    read.mockImplementation(async (_, options) => options.tableId === tableId
+      ? [executionRecord('deleted-history', '采购完成（已入库）')] : []);
+    await service.getOrdersDisplayDashboard(false);
+    invalidateBitableRecordCache({ appToken: 'app-token', tableId });
+    read.mockClear();
+    read.mockResolvedValue([executionRecord('updated-history', '采购完成（已入库）')]);
+    const result = await service.getOrdersDisplayDashboard(false);
+    expect(result.requests.map(r => r.recordId)).toEqual(['updated-history']);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ tableId, forceRefresh: true }));
   });
 
   it('reads all configured purchase tables and the active employee table on refresh', async () => {
@@ -315,12 +367,8 @@ describe('PurchaseInventoryService', () => {
       executionRecord('just-stocked', '到货已签收（待入库）'),
       executionRecord('removed', '下单完成（待签收）'),
     ];
-    const current = [
-      history,
-      executionRecord('just-stocked', '采购完成（已入库）'),
-    ];
-    read.mockImplementation(async (_http, options) => options.tableId !== tableId ? []
-      : options.filter ? [] : options.forceRefresh ? current : previous);
+    jest.mocked(fetchBitableRecordsByIds).mockResolvedValue([executionRecord('just-stocked', '采购完成（已入库）')]);
+    read.mockImplementation(async (_http, options) => options.tableId === tableId && !options.filter ? previous : []);
     const service = new PurchaseInventoryService({ axiosRef: {} } as never);
     await service.getDashboard(false);
     read.mockClear();
@@ -329,7 +377,21 @@ describe('PurchaseInventoryService', () => {
     expect(dashboard.summary.stageCounts).toMatchObject({ executing: 0, receiving: 0, inbound: 0, stocked: 2 });
     expect(dashboard.requests.map(item => item.recordId).sort()).toEqual(['history', 'just-stocked']);
     expect(read.mock.calls.map(([, options]) => [options.tableId, Boolean(options.forceRefresh)]))
-      .toEqual([[tableId, false], [tableId, true]]);
+      .toEqual([[tableId, false]]);
+    expect(fetchBitableRecordsByIds).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ tableId }), ['just-stocked', 'removed']);
+  });
+
+  it('retains pending orders as stale when a disappeared row has no verified receipt', async () => {
+    const service = new PurchaseInventoryService({ axiosRef: {} } as never);
+    const read = jest.mocked(fetchBitableRecords);
+    read.mockImplementation(async (_, o) => o.tableId === process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID
+      ? [executionRecord('moving', '下单完成（待签收）')] : []);
+    await service.getOrdersDisplayDashboard(false);
+    read.mockResolvedValue([]);
+    jest.mocked(fetchBitableRecordsByIds).mockRejectedValue(new Error('精确读取回执不完整'));
+    const display = await service.getOrdersDisplayDashboard('active');
+    expect(display).toMatchObject({ refreshState: 'stale', requests: [{ recordId: 'moving', stage: 'receiving' }] });
+    expect(display.refreshError).toContain('回执不完整');
   });
 
   it('recovers execution history after an initial partial read before reporting it as fresh', async () => {

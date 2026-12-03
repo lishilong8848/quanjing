@@ -112,6 +112,17 @@ function createDraft(
 }
 
 describe('inventory inbound optimistic state', () => {
+  it.each(['manual', 'purchase'] as const)('shows one verified %s row after re-entry without a pending form', source => {
+    const state = createInitialInventoryInboundState<TestDraft>({ movementResponse: createMovementResponse() });
+    const id = 'accepted-before-leaving';
+    const movement = createMovement({ clientMutationId: id });
+    const recovery = { clientMutationId: id, draft: createDraft('手电筒', source), startedAt: 100 };
+    expect(confirmMutation(state, id, movement)).toBe(state);
+    const resumed = confirmMutation(state, id, movement, 0, recovery);
+    expect(selectVisibleMovementResponse(resumed)?.items).toEqual([{ ...movement, pendingSync: false }]);
+    expect(confirmMutation(resumed, id, movement, 0, recovery)).toBe(resumed);
+    expect(confirmMutation(state, 'another-request', movement, 0, recovery)).toBe(state);
+  });
   it('inserts a pending movement synchronously and forces its mutation markers', () => {
     const optimisticMovement = createMovement({
       recordId: 'temp:manual-1',

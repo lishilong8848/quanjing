@@ -69,7 +69,7 @@ export function synchronizeRollingSchedule(options: Source & {
   return operation;
 }
 
-function rollingScheduleReader(source: Source): DutyLocalMonthSnapshots {
+export function rollingScheduleReader(source: Pick<Source, 'appToken' | 'tableId'>): DutyLocalMonthSnapshots {
   const readerKey = JSON.stringify([resolve(process.env.FEISHU_LOCAL_CACHE_DIR || 'data/feishu-bitable-cache'), source.appToken, source.tableId]);
   let store = readers.get(readerKey);
   if (!store) { store = new DutyLocalMonthSnapshots(); readers.set(readerKey, store); if (readers.size > 32) readers.delete(readers.keys().next().value!); }

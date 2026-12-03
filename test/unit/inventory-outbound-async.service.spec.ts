@@ -1783,7 +1783,8 @@ describe('InventoryOutboundWorkflowService async submission', () => {
       status: 'failed',
       definitelyNotWritten: true,
     });
-    expect(gateway.listRecords).toHaveBeenCalledTimes(1);
+    // A uniqueness read can run alongside the formula check; the creation marker is checked only once.
+    expect(gateway.listRecords.mock.calls.map(([options]) => options.tableId)).toEqual(['tblOutbound', 'tblInventory']);
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 

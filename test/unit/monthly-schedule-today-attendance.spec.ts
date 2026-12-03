@@ -44,9 +44,9 @@ describe('monthly schedule startup read priority', () => {
     return { render, timeout, clearTimeout, dispose: () => dispose?.() };
   }
 
-  it('waits for the lead request but releases independent reads after two seconds if it hangs', () => {
+  it('starts visible attendance alongside schedules while keeping background revision checks deferred', () => {
     const started = gate();
-    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: false, canLoadTodayAttendance: false });
+    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: false, canLoadTodayAttendance: true });
     expect(started.timeout).toHaveBeenCalledWith(expect.any(Function), 2_000);
     started.timeout.mock.calls[0][0]();
     expect(started.render()).toEqual({ canStartScheduleSecondaryReads: true, canLoadTodayAttendance: true });
@@ -73,7 +73,7 @@ describe('monthly schedule startup read priority', () => {
 
   it('cancels the fallback on unmount and never bypasses attendance permission', () => {
     const started = gate({ canReadAttendance: false });
-    expect(started.render().canStartScheduleSecondaryReads).toBe(false);
+    expect(started.render()).toEqual({ canStartScheduleSecondaryReads: false, canLoadTodayAttendance: false });
     started.dispose();
     expect(started.clearTimeout).toHaveBeenCalledWith(1);
     const cached = gate({ cached: true, canReadAttendance: false });

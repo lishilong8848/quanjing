@@ -162,6 +162,20 @@ const sectionStatus = Object.fromEntries(
 ) as Record<InventorySourceKey, InventoryManagementSourceStatus>;
 
 describe('inventory management mapper', () => {
+  it('reuses movement snapshots while updating the overdue flag at its exact boundary', () => {
+    const due = '2026-12-03T12:00:00.000Z';
+    const records = [{ record_id: 'recBorrow', fields: {
+      借出楼栋: 'A楼', 借入楼栋: 'B楼', 是否需要归还: '是', 物品状态: '未归还', 预期归还时间: due, 借调数量: 1,
+    } }];
+    const inventory: typeof records = [];
+    const read = (now: number) => projectInventoryMovementRows(records, 'borrow', inventory, [], undefined, new Date(now));
+    const timestamp = Date.parse(due);
+    const before = read(timestamp - 1);
+    expect(before[0].overdue).toBe(false);
+    expect(read(timestamp)[0]).toBe(before[0]);
+    expect(read(timestamp + 1)[0].overdue).toBe(true);
+    expect(read(timestamp - 10)[0].overdue).toBe(false);
+  });
   it('uses the warehouse Base fields for inventory risks and movements', () => {
     const snapshot = buildInventoryManagementSnapshot({
       generatedAt: '2026-07-10T06:00:00.000Z',

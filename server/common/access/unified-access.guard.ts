@@ -307,6 +307,12 @@ export class UnifiedAccessGuard implements CanActivate {
         if (permitted && binding?.readable && permissions.configured) request.accessPageRead=true;
         return permitted;
       }
+      if (request.method === 'POST' && path === '/api/bitable/nantong-assistant/chat' &&
+          this.hasHandlerMetadata(GuestSubmittableMetadataKey, context)) {
+        // The chat itself is read-only. Each business lookup runs its own original GET guard.
+        this.reserveGuestSubmission(context, request, now);
+        return true;
+      }
       if (principal.accountId !== SITE_MEMBER_BACKUP_ACCOUNT_ID && String(request.method || '').toUpperCase() === 'POST' && permissions.paths.includes('/monthly-schedule') &&
         ['/api/duty-schedules/leave-request', '/api/duty-schedules/overtime-request'].includes(path) &&
         this.hasHandlerMetadata(GuestSubmittableMetadataKey, context)) {

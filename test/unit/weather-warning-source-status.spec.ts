@@ -15,8 +15,8 @@ function createDeferred<T>() {
   return { promise, resolve };
 }
 
-function createWeatherService(get: jest.Mock) {
-  process.env.QWEATHER_KEY = 'weather-warning-test-key';
+function createWeatherService(get: jest.Mock, key = 'weather-warning-test-key') {
+  process.env.QWEATHER_KEY = key;
   return new BitableSyncService({} as never, { axiosRef: { get } } as never);
 }
 
@@ -27,6 +27,41 @@ afterEach(() => {
   } else {
     process.env.QWEATHER_KEY = ORIGINAL_QWEATHER_KEY;
   }
+});
+
+describe('schedule weather forecast reads', () => {
+  it('shares simultaneous reads for each forecast and keeps the ten minute success TTL', async () => {
+    jest.useFakeTimers().setSystemTime(NOW_MS);
+    const get = jest.fn(async (url: string) => ({
+      data: url.includes('/24h?') ? { code: '200', hourly: [] } : { code: '200', now: { temp: '21' } },
+    }));
+    const service = createWeatherService(get);
+    const load = () => Promise.all([service.getWeatherNow(), service.getWeatherHourly()]);
+    const [first] = await Promise.all(Array.from({ length: 8 }, load));
+    expect(first).toEqual([{ code: '200', now: { temp: '21' } }, { code: '200', hourly: [] }]);
+    expect(get).toHaveBeenCalledTimes(2);
+    jest.setSystemTime(NOW_MS + 599_999);
+    await load();
+    expect(get).toHaveBeenCalledTimes(2);
+    jest.setSystemTime(NOW_MS + 600_000);
+    await load();
+    expect(get).toHaveBeenCalledTimes(4);
+  });
+
+  it('shares the city fallback, runs each fallback once, and immediately retries after failure', async () => {
+    const get = jest.fn().mockRejectedValue(new Error('offline'));
+    const service = createWeatherService(get, '');
+    const load = () => Promise.all([service.getWeatherNow(), service.getWeatherHourly()]);
+    const [failed] = await Promise.all([load(), load()]);
+    expect(failed).toMatchObject([{ now: { temp: '--' } }, { hourly: [] }]);
+    expect(get).toHaveBeenCalledTimes(3); // one city read, two distinct Open-Meteo forecasts
+
+    get.mockResolvedValue({ data: { status: 200, data: { wendu: '26', forecast: [] } } });
+    const [now, hourly] = await load();
+    expect(now).toMatchObject({ now: { temp: '26' } });
+    expect(hourly).toMatchObject({ hourly: expect.any(Array) });
+    expect(get).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe('weather warning source status', () => {

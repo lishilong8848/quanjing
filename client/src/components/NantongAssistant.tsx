@@ -3,9 +3,11 @@ import { PanoramaAssistantLogo } from './PanoramaAssistantLogo';
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { askNantongAssistant } from '@/api';
+import { NantongAssistantSources } from './NantongAssistantSources';
 import type {
   NantongAssistantContext,
   NantongAssistantMessage,
+  NantongAssistantSourceResult,
 } from '@shared/nantong-assistant.interface';
 import './nantong-assistant.css';
 
@@ -14,6 +16,7 @@ const VIEWPORT_GAP = 8;
 const DRAG_THRESHOLD = 5;
 
 type AssistantPosition = { right: number; bottom: number };
+type DisplayMessage = NantongAssistantMessage & { sources?: NantongAssistantSourceResult[] };
 type DragSession = AssistantPosition & {
   pointerId: number;
   startX: number;
@@ -60,16 +63,20 @@ export function NantongAssistant({
   context,
   contextLabel,
   conversationKey,
+  pagePath,
+  canOpenSource,
 }: {
   context?: NantongAssistantContext;
   contextLabel: string;
   conversationKey: string;
+  pagePath: string;
+  canOpenSource: (path: string) => boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [hidden, setHidden] = useState(false);
   const [position, setPosition] = useState<AssistantPosition | null>(null);
   const [draft, setDraft] = useState('');
-  const [messages, setMessages] = useState<NantongAssistantMessage[]>([]);
+  const [messages, setMessages] = useState<DisplayMessage[]>([]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const launcherRef = useRef<HTMLButtonElement>(null);
@@ -142,7 +149,7 @@ export function NantongAssistant({
     if (pendingRef.current) return;
     const content = question.trim();
     if (!content || content.length > MAX_QUESTION_LENGTH) return;
-    const next: NantongAssistantMessage[] = retry
+    const next: DisplayMessage[] = retry
       ? messages
       : [...messages, { role: 'user', content }];
     if (!retry) {
@@ -156,12 +163,15 @@ export function NantongAssistant({
     const controller = new AbortController();
     controllerRef.current = controller;
     try {
+      const previous = [...next].reverse().find(message => message.role === 'assistant');
       const response = await askNantongAssistant({
         messages: requestHistory(next),
         context,
+        pagePath,
+        previousSourceIds: previous?.sources?.map(source => source.id),
       }, controller.signal);
       if (requestId.current === currentId) {
-        setMessages([...next, { role: 'assistant' as const, content: response.answer }].slice(-40));
+        setMessages([...next, { role: 'assistant' as const, content: response.answer, sources: response.sources }].slice(-40));
       }
     } catch (cause) {
       if (requestId.current === currentId && !controller.signal.aborted) setError(readError(cause));
@@ -327,17 +337,15 @@ export function NantongAssistant({
       <div ref={feedRef} className="nantong-assistant-feed" role="log" aria-live="polite" aria-relevant="additions">
         {messages.length === 0 ? <div className="nantong-assistant-welcome">
           <span className="nantong-assistant-welcome-icon"><PanoramaAssistantLogo /></span>
-          <strong>{context ? '想了解哪些告警情况？' : '有什么想了解的？'}</strong>
-          <span>{context ? '我会结合当前页面的告警汇总回答。' : '可以提问；没有当前页面数据时，我会明确说明。'}</span>
+          <strong>想查哪项业务？</strong>
+          <span>可以指定月份、楼栋或单号，查询当前账号可查看的数据。</span>
           <div className="nantong-assistant-suggestions">
-            {(context
-              ? ['打标异常有多少条？', '各楼栋告警分布如何？', '还有多少告警待处理？']
-              : ['你能回答哪些问题？', '没有页面数据时如何回答？']
-            ).map((question) =>
+            {[context ? '本页还有多少告警待处理？' : '目前哪些物品库存不足？', '本月 D 楼的培训完成率是多少？'].map((question) =>
               <button key={question} type="button" onClick={() => void send(question)} disabled={pending}>
                 {question}
               </button>,
             )}
+            <button type="button" onClick={() => { setDraft('查询采购单进度，单号是 '); inputRef.current?.focus(); }}>按采购单号查进度</button>
           </div>
         </div> : messages.map((message, index) => <div
           key={`${index}-${message.role}`}
@@ -345,6 +353,7 @@ export function NantongAssistant({
         >
           <span className="nantong-assistant-speaker">{message.role === 'user' ? '我' : '全景小帮手'}</span>
           <div>{message.content}</div>
+          {message.sources?.length ? <NantongAssistantSources sources={message.sources} canOpenSource={canOpenSource} /> : null}
         </div>)}
         {pending && <div className="nantong-assistant-thinking" role="status">
           <span className="nantong-assistant-thinking-dots" aria-hidden="true"><i /><i /><i /></span>

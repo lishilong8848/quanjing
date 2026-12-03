@@ -22,13 +22,13 @@ const applicantA: AccessPrincipal = {
 
 describe('PurchaseAccessPolicyService dashboard scope', () => {
   let dashboard: PurchaseInventoryResponse;
-  let getDashboard: jest.Mock;
+  let getFreshOrderDashboard: jest.Mock;
   let policy: PurchaseAccessPolicyService;
 
   beforeEach(() => {
     dashboard = createDashboard();
-    getDashboard = jest.fn().mockResolvedValue(dashboard);
-    policy = new PurchaseAccessPolicyService({ getDashboard } as never);
+    getFreshOrderDashboard = jest.fn().mockResolvedValue(dashboard);
+    policy = new PurchaseAccessPolicyService({ getFreshOrderDashboard } as never);
   });
 
   it.each(['admin', 'editor', 'purchase_admin', 'supply_chain_admin'] as const)(
@@ -226,13 +226,13 @@ describe('PurchaseAccessPolicyService dashboard scope', () => {
 
 describe('PurchaseAccessPolicyService record authorization', () => {
   let dashboard: PurchaseInventoryResponse;
-  let getDashboard: jest.Mock;
+  let getFreshOrderDashboard: jest.Mock;
   let policy: PurchaseAccessPolicyService;
 
   beforeEach(() => {
     dashboard = createDashboard();
-    getDashboard = jest.fn().mockResolvedValue(dashboard);
-    policy = new PurchaseAccessPolicyService({ getDashboard } as never);
+    getFreshOrderDashboard = jest.fn().mockResolvedValue(dashboard);
+    policy = new PurchaseAccessPolicyService({ getFreshOrderDashboard } as never);
   });
 
   it.each(['admin', 'editor', 'purchase_admin', 'supply_chain_admin'] as const)(
@@ -244,7 +244,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.prepareUpdate(principal(role), item.recordId, request),
       ).resolves.toBe(request);
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -258,7 +258,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.prepareUpdate(principal(role), item.recordId, request),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -270,7 +270,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.prepareUpdate(principal('admin'), item.recordId, request),
     ).resolves.toBe(request);
-    expect(getDashboard).toHaveBeenCalledWith(true);
+    expect(getFreshOrderDashboard).toHaveBeenCalledWith();
   });
 
   it('lets an administrator revive a rejected purchase record', async () => {
@@ -283,7 +283,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.prepareUpdate(principal('admin'), item.recordId, request),
     ).resolves.toBe(request);
-    expect(getDashboard).toHaveBeenCalledWith(true);
+    expect(getFreshOrderDashboard).toHaveBeenCalledWith();
   });
 
   it('denies guest updates without reading the dashboard', async () => {
@@ -292,7 +292,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.prepareUpdate(principal('guest'), item.recordId, updateFor(item)),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).not.toHaveBeenCalled();
+    expect(getFreshOrderDashboard).not.toHaveBeenCalled();
   });
 
   it.each(['building', 'requesterOpenId', 'status'] as const)(
@@ -312,7 +312,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       expect(Object.prototype.hasOwnProperty.call(request.fields, field)).toBe(
         true,
       );
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -365,7 +365,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
         fields: { notes: 'missing typed identifier' },
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 
   it('rejects an ambiguous route even when a typed payload identifier narrows the match', async () => {
@@ -383,7 +383,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.prepareUpdate(applicantA, item.recordId, updateFor(item)),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 
   it.each(['submissionRecordId', 'executionRecordId'] as const)(
@@ -411,7 +411,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.prepareUpdate(applicantA, item.recordId, updateFor(item)),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(getDashboard).toHaveBeenCalledTimes(1);
+      expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -425,7 +425,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
         fields: { notes: 'swapped typed identifiers' },
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 
   it.each(['A-APPLICATION', 'A-APPROVAL'] as const)(
@@ -437,8 +437,8 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.prepareUpdate(applicantA, ` ${item.recordId} `, request),
       ).resolves.toBe(request);
-      expect(getDashboard).toHaveBeenCalledTimes(1);
-      expect(getDashboard).toHaveBeenCalledWith(true);
+      expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
+      expect(getFreshOrderDashboard).toHaveBeenCalledWith();
     },
   );
 
@@ -456,7 +456,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.authorizeDelete(principal(role), request),
       ).resolves.toBe(request);
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -470,7 +470,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
       await expect(
         policy.authorizeDelete(principal(role), request),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -482,8 +482,8 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.authorizeDelete(principal('editor'), request),
     ).resolves.toBe(request);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
-    expect(getDashboard).toHaveBeenCalledWith(true);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledWith();
   });
 
   it('atomically denies an editor batch containing a non-completed record', async () => {
@@ -497,7 +497,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.authorizeDelete(principal('editor'), request),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 
   it('rejects an empty delete request before role-specific authorization', async () => {
@@ -511,7 +511,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
         policy.authorizeDelete(accessPrincipal, { records: [] }),
       ).rejects.toBeInstanceOf(ForbiddenException);
     }
-    expect(getDashboard).not.toHaveBeenCalled();
+    expect(getFreshOrderDashboard).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -536,7 +536,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
           })),
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -560,7 +560,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
           policy.authorizeDelete(principal(role), malformedRequest as never),
         ).rejects.toBeInstanceOf(ForbiddenException);
       }
-      expect(getDashboard).not.toHaveBeenCalled();
+      expect(getFreshOrderDashboard).not.toHaveBeenCalled();
     },
   );
 
@@ -576,9 +576,9 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(policy.authorizeDelete(applicantA, request)).resolves.toBe(
       request,
     );
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
     expect(filterSpy).not.toHaveBeenCalled();
-    expect(getDashboard).toHaveBeenCalledWith(true);
+    expect(getFreshOrderDashboard).toHaveBeenCalledWith();
   });
 
   it('rejects a mixed-building batch atomically with one dashboard read', async () => {
@@ -592,7 +592,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
     await expect(
       policy.authorizeDelete(applicantA, request),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 
   it('rejects mixed identifiers, locked stages, and completed records', async () => {
@@ -651,7 +651,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
           records: [deleteTarget(item)],
         }),
       ).rejects.toBeInstanceOf(ForbiddenException);
-      expect(getDashboard).toHaveBeenCalledTimes(1);
+      expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
     },
   );
 
@@ -669,7 +669,7 @@ describe('PurchaseAccessPolicyService record authorization', () => {
         ],
       }),
     ).rejects.toBeInstanceOf(ForbiddenException);
-    expect(getDashboard).toHaveBeenCalledTimes(1);
+    expect(getFreshOrderDashboard).toHaveBeenCalledTimes(1);
   });
 });
 

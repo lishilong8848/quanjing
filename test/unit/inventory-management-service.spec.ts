@@ -259,6 +259,37 @@ describe('InventoryManagementService', () => {
     });
   });
 
+  it('reads only ledger and managers for the overview, keeps the full dashboard contract and isolates cache entries', async () => {
+    const service = new InventoryManagementService({} as never);
+    const fetch = jest.mocked(fetchBitableRecords);
+    fetch.mockImplementation(async (_, options) => options.tableId === TABLES.inventory
+      ? [{ record_id: 'recStock', fields: { 楼栋: 'A楼', 名称: '隔离耗材', 剩余库存: 3 } }] : []);
+    const panel = await service.getDashboard(false, undefined, true);
+    expect(fetch.mock.calls.map(([, source]) => source.tableId).sort()).toEqual([TABLES.inventory, TABLES.managers].sort());
+    expect(panel.summary.totalQuantity).toBe(3);
+    expect(panel.sectionStatus).not.toHaveProperty('inbound');
+    const full = await service.getDashboard();
+    expect(full.summary).toEqual(panel.summary);
+    expect(full.sectionStatus).toHaveProperty('inbound');
+    expect(fetch).toHaveBeenCalledTimes(8);
+    expect(await service.getDashboard(false, undefined, true)).toBe(panel);
+  });
+
+  it('keeps the borrowed row visible only to its source or destination for list and export, including reused raw snapshots', async () => {
+    const transfers = [{ record_id: 'recBorrow', fields: { 借出楼栋: 'E楼', 去向楼栋: 'D楼', 借调数量: 1, 名称: '样品' } }];
+    const ledger: typeof transfers = [];
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_, source) => source.tableId === TABLES.borrow ? transfers : ledger);
+    const service = new InventoryManagementService({} as never);
+    for (const scope of [['D楼'], ['E楼'], ['D楼', 'E楼'], ['A楼']] as const) {
+      const viewer = { role: 'inventory_admin' as const, purchaseBuilding: scope[0], buildings: [...scope] };
+      const expected = scope[0] === 'A楼' ? [] : ['recBorrow'];
+      const page = await service.getMovements({ type: 'borrow' }, false, viewer);
+      const file = await service.exportMovements({ type: 'borrow' }, viewer);
+      expect(page.items.map(row => row.recordId)).toEqual(expected);
+      expect(file.items.map(row => row.recordId)).toEqual(expected);
+    }
+  });
+
   it('keeps the dashboard available when one optional source fails', async () => {
     (fetchBitableRecords as jest.Mock).mockImplementation(
       (_httpService: unknown, options: { tableId: string }) => {

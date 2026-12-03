@@ -756,14 +756,14 @@ export async function fetchBitableRecordsByIds(
   if (ids.length === 0) return [];
   assertBitableTableConfig(source.tableName, source.appToken, source.tableId);
   if (ids.some(id => typeof id !== 'string' || !id || id.trim() !== id)) {
-    throw new Error(`${source.tableName}排班记录标识无效`);
+    throw new Error(`${source.tableName}记录标识无效`);
   }
 
   const assertCurrent = captureBitableRecordReadGuard(source.appToken, source.tableId);
   const token = await getTenantAccessToken(httpService, source.auth);
   const url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${encodeURIComponent(source.appToken)}/tables/${encodeURIComponent(source.tableId)}/records/batch_get`;
   const records: BitableRecordItem[] = [];
-  // The lookup can legitimately miss rows belonging to the other roster table.
+  // Distinguish missing records from forbidden or incomplete results.
   for (let offset = 0; offset < ids.length; offset += 100) {
     const batch = ids.slice(offset, offset + 100);
     const data = await withFeishuRequestRetry(() => runSerializedBitableAppRequest(source.appToken, async () => {
@@ -780,19 +780,19 @@ export async function fetchBitableRecordsByIds(
     const items = data?.records === undefined ? [] : data.records;
     const absent = data?.absent_record_ids === undefined ? [] : data.absent_record_ids;
     const forbidden = data?.forbidden_record_ids === undefined ? [] : data.forbidden_record_ids;
-    if (!Array.isArray(forbidden) || forbidden.length) throw new ForbiddenException(`飞书应用无权读取「${source.tableName}」的目标排班记录`);
+    if (!Array.isArray(forbidden) || forbidden.length) throw new ForbiddenException(`飞书应用无权读取「${source.tableName}」的目标记录`);
     const pending = new Set(batch);
     if (!data || !Array.isArray(items) || !Array.isArray(absent) ||
         absent.some(id => typeof id !== 'string' || !pending.delete(id))) {
-      throw new Error(`${source.tableName}排班记录精确读取回执无效`);
+      throw new Error(`${source.tableName}记录精确读取回执无效`);
     }
     for (const item of items) {
       if (!asPlainObject(item) || !asPlainObject(item.fields) || !pending.delete(getRecordId(item))) {
-        throw new Error(`${source.tableName}排班记录精确读取回执无效`);
+        throw new Error(`${source.tableName}记录精确读取回执无效`);
       }
       records.push(item);
     }
-    if (pending.size) throw new Error(`${source.tableName}排班记录精确读取回执不完整`);
+    if (pending.size) throw new Error(`${source.tableName}记录精确读取回执不完整`);
   }
   assertCurrent();
   return records;

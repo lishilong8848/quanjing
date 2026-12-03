@@ -29,7 +29,7 @@ describe('inventory ledger item thumbnails', () => {
     const page = readFileSync(join(process.cwd(), 'client/src/pages/InventoryManagement/index.tsx'), 'utf8');
     const table = page.slice(page.indexOf('function InventoryTable('), page.indexOf('function InventoryRiskBadges('));
     const headers = [...table.matchAll(/<th\s[^>]*>([^<]+)<\/th>/g)].map(([, label]) => label);
-    expect(headers).toEqual(['物品 / SKU', '分类', '楼栋 / 库位', '剩余库存', '最小库存', '年度频次', '库存价值', '状态']);
+    expect(headers).toEqual(['物品 / SKU', '分类', '楼栋 / 库位', '剩余库存', '最小库存', '年度频次', '库存价值', '状态', '操作']);
     const firstCell = table.match(/<td[^>]*>([\s\S]*?)<\/td>/)?.[1];
     expect(firstCell).toMatch(/items-center[^>]*>\s*<InventoryItemPhotoThumbnail[^>]*\/>[\s\S]*\{item\.name\}[\s\S]*\{item\.sku/);
     const mobileCards = table.slice(table.indexOf('<article'));

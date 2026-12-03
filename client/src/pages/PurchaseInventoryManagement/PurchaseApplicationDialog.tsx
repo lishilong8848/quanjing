@@ -93,6 +93,7 @@ import {
   savePurchaseApplicationSubmissionJournal,
   saveDraft,
   selectPurchaseComparisonFiles,
+  snapshotPurchaseComparisonFiles,
   scopePurchaseApplicationDraft,
   validatePurchaseApplicationForUi,
   type GroupedValidationIssues,
@@ -158,6 +159,8 @@ export function PurchaseApplicationDialog({
   const [referenceLoading, setReferenceLoading] = useState(false);
   const [referenceError, setReferenceError] = useState('');
   const [files, setFiles] = useState<File[]>([]);
+  const [readingAttachments, setReadingAttachments] = useState(false);
+  const attachmentReadRef = useRef<symbol | null>(null);
   const [errors, setErrors] = useState<GroupedValidationIssues>(EMPTY_ERRORS);
   const [submitting, setSubmitting] = useState(false);
   const [backgroundPending, setBackgroundPending] = useState(false);
@@ -504,6 +507,11 @@ export function PurchaseApplicationDialog({
   ]);
 
   useEffect(() => {
+    setReadingAttachments(false);
+    return () => { attachmentReadRef.current = null; };
+  }, [open, principalGeneration]);
+
+  useEffect(() => {
     if (!open) return;
     const restoredDraft =
       recoveryJournalRef.current?.request ||
@@ -593,10 +601,10 @@ export function PurchaseApplicationDialog({
     recoveryJournal &&
     !recoveryJournal.taskId &&
     recoveryJournal.attachments.length > 0 &&
-    !submitting,
+    !submitting && !backgroundPending && !resolvingUncertain,
   );
   const attachmentControlsLocked =
-    formLocked && !recoveryAttachmentSelectionEnabled;
+    readingAttachments || (formLocked && !recoveryAttachmentSelectionEnabled);
   const comparisonImageCount = files.filter((file) =>
     COMPARISON_IMAGE_MIME_TYPES.some((type) => type === file.type),
   ).length;
@@ -903,11 +911,12 @@ export function PurchaseApplicationDialog({
     setMobileItemIndex(draft.items.length);
   }
 
-  function handleFiles(selected: FileList | null) {
-    if (!selected) return;
+  async function handleFiles(selected: FileList | null) {
+    if (!selected?.length || attachmentControlsLocked || attachmentReadRef.current) return;
+    const picked = Array.from(selected);
     const next = recoveryAttachmentSelectionEnabled
-      ? Array.from(selected)
-      : [...files, ...Array.from(selected)];
+      ? picked
+      : [...files, ...picked];
     if (next.length > MAX_COMPARISON_ATTACHMENT_COUNT) {
       toast.warning(`三方比价附件最多上传 ${MAX_COMPARISON_ATTACHMENT_COUNT} 个`);
       return;
@@ -926,13 +935,32 @@ export function PurchaseApplicationDialog({
       toast.error('附件总大小不能超过 50MB');
       return;
     }
-    setFiles(next);
-    clearSharedError('comparisonAttachment');
+    const read = Symbol();
+    const generation = principalRequestGate.capture();
+    const isCurrent = () => attachmentReadRef.current === read && principalRequestGate.isCurrent(generation);
+    attachmentReadRef.current = read;
+    setReadingAttachments(true);
+    try {
+      const snapshots = await snapshotPurchaseComparisonFiles(picked);
+      if (!isCurrent()) return;
+      setFiles(recoveryAttachmentSelectionEnabled ? snapshots : [...files, ...snapshots]);
+      clearSharedError('comparisonAttachment');
+    } catch (error) {
+      if (!isCurrent()) return;
+      const message = readErrorMessage(error, '读取附件失败，请重新选择');
+      setErrors(current => ({ ...current, shared: { ...current.shared, comparisonAttachment: message } }));
+      toast.error(message);
+    } finally {
+      if (isCurrent()) {
+        attachmentReadRef.current = null;
+        setReadingAttachments(false);
+      }
+    }
   }
 
   async function handleSubmit() {
     if (access.isLoading || applicantLoading || applicantIdentityError || applicantIdentity.mode === 'login' || applicantIdentity.mode === 'error') return;
-    if (submissionInFlightRef.current) return;
+    if (submissionInFlightRef.current || attachmentReadRef.current) return;
     const retryState = retryMutationIdRef.current;
     if (retryState?.taskId) {
       startTaskMonitoring(retryState);
@@ -1117,6 +1145,7 @@ export function PurchaseApplicationDialog({
   }
 
   function handleRecoveryAction() {
+    if (attachmentReadRef.current) return;
     const journal = recoveryJournalRef.current;
     if (!journal) return;
     if (journal.taskId) {
@@ -1129,7 +1158,7 @@ export function PurchaseApplicationDialog({
   async function resolveUncertainSubmission(
     resolution: 'found' | 'missing',
   ): Promise<void> {
-    if (resolvingUncertain) return;
+    if (resolvingUncertain || attachmentReadRef.current) return;
     const journal = recoveryJournalRef.current;
     if (
       !journal ||
@@ -1297,7 +1326,7 @@ export function PurchaseApplicationDialog({
                         <Button
                           type="button"
                           size="sm"
-                          disabled={resolvingUncertain}
+                          disabled={resolvingUncertain || readingAttachments}
                           className="bg-rose-600 text-white hover:bg-rose-700"
                           onClick={() =>
                             void resolveUncertainSubmission(uncertainResolution)
@@ -1487,7 +1516,7 @@ export function PurchaseApplicationDialog({
                 value={draft.shared.procurementForm}
                 options={options?.procurementForms || []}
                 error={errors.shared.procurementForm}
-                disabled={formLocked || referenceLoading}
+                disabled={formLocked || referenceLoading || readingAttachments}
                 onChange={(value) => {
                   const procurementForm =
                     value as PurchaseApplicationSharedInput['procurementForm'];
@@ -1805,8 +1834,9 @@ export function PurchaseApplicationDialog({
                       }
                       disabled={attachmentControlsLocked}
                       onChange={(event) => {
-                        handleFiles(event.target.files);
+                        const reading = handleFiles(event.target.files);
                         event.target.value = '';
+                        return reading;
                       }}
                     />
                   </label>
@@ -1816,7 +1846,7 @@ export function PurchaseApplicationDialog({
                       : `必传 ${MIN_COMPARISON_IMAGE_COUNT} 张比价图片，另可选 ${MAX_COMPARISON_ATTACHMENT_COUNT - MIN_COMPARISON_IMAGE_COUNT} 项；单个 20MB，总计 50MB`}
                   </span>
                   <span className="text-xs text-slate-500" aria-live="polite">
-                    已选 {comparisonImageCount} 张图片 · 附件 {files.length}/{MAX_COMPARISON_ATTACHMENT_COUNT}
+                    {readingAttachments ? '正在读取附件…' : `已选 ${comparisonImageCount} 张图片 · 附件 ${files.length}/${MAX_COMPARISON_ATTACHMENT_COUNT}`}
                   </span>
                 </div>
                 <FieldError
@@ -1908,7 +1938,7 @@ export function PurchaseApplicationDialog({
                 <Button
                   type="button"
                   className="w-full bg-amber-600 text-white hover:bg-amber-700 max-sm:min-h-11 sm:w-auto"
-                  disabled={submitting}
+                  disabled={submitting || readingAttachments}
                   onClick={handleRecoveryAction}
                 >
                   {backgroundPending ? (
@@ -1922,7 +1952,7 @@ export function PurchaseApplicationDialog({
                 <Button
                   type="button"
                   className="w-full bg-blue-600 text-white hover:bg-blue-700 max-sm:min-h-11 sm:w-auto"
-                  disabled={formLocked || referenceLoading || !options || access.isLoading || applicantLoading || Boolean(applicantIdentityError) || applicantIdentity.mode === 'login' || applicantIdentity.mode === 'error'}
+                  disabled={formLocked || readingAttachments || referenceLoading || !options || access.isLoading || applicantLoading || Boolean(applicantIdentityError) || applicantIdentity.mode === 'login' || applicantIdentity.mode === 'error'}
                   onClick={() => void handleSubmit()}
                 >
                   {submitting ? (

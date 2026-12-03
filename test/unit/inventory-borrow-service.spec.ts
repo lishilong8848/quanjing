@@ -502,6 +502,42 @@ describe('跨楼栋借调收支', () => {
       名称: itemFields.名称,
     });
   });
+
+  it.each([1, 3])('跨楼建账兼容台账文本规格、品牌与单位，按借调表自身的单位类型 %i 写入并回转', async type => {
+    const original = gateway.getFieldSchemas.getMockImplementation()!;
+    gateway.getFieldSchemas.mockImplementation(async (...args) => (await original(...args)).map(f => {
+      if (f.fieldName === '计数单位') {
+        return args[1] === tables.inventory ? { ...f, type: 1 } : { ...f, type, optionNames: ['箱 '] };
+      }
+      return args[1] === tables.inventory && ['品牌', '规格型号、设备序列号'].includes(f.fieldName) ? { ...f, type: 1 } : f;
+    }));
+    try {
+      rows[tables.inventory][0].fields.计数单位 = [{ text: '箱 ', type: 'text' }];
+      const receipt = await createService().create(request, principal);
+      expect(rows[tables.inventory][1].fields.计数单位).toBe('箱');
+      expect(rows[tables.borrow][0].fields.计数单位).toBe(type === 1 ? '箱' : '箱 ');
+      const cancel = cancellationService();
+      const preview = await cancel.preview(receipt.recordId, principal);
+      await cancel.cancel(receipt.recordId, { clientMutationId: 'test-unit-cancel', revision: preview.revision }, principal);
+      expect(stocks()).toEqual([15, 0]);
+    } finally {
+      gateway.getFieldSchemas.mockImplementation(original);
+    }
+  });
+
+  it.each(['名称', '品牌', '计数单位'])('目的台账的 %s 是只读查找引用时，原单、库存和流水都不变', async name => {
+    const original = gateway.getFieldSchemas.getMockImplementation()!;
+    gateway.getFieldSchemas.mockImplementation(async (...args) => (await original(...args)).map(f =>
+      args[1] === tables.inventory && f.fieldName === name ? { ...f, type: 19, writable: false } : f));
+    try {
+      await expect(createService().create(request, principal)).rejects.toThrow(name);
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      expect(gateway.updateRecord).not.toHaveBeenCalled();
+      expect(stocks()).toEqual([15]);
+    } finally {
+      gateway.getFieldSchemas.mockImplementation(original);
+    }
+  });
   it.each([tables.inventory, tables.borrow])(
     '在 %s 新增后丢回执，原请求从持久记录恢复且次数不增加',
     async (table) => {

@@ -1,7 +1,9 @@
+import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
+
 const RECHECK_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
 
 export type InventoryInboundTaskReconciliationResult<TResult> =
-  | { status: 'pending' }
+  | { status: 'pending'; createdAt?: string }
   | { status: 'completed'; value: TResult };
 
 export type InventoryInboundTaskReconciliationPhase =
@@ -52,11 +54,12 @@ export function createInventoryInboundTaskReconciliationCoordinator<TResult>(
     timerHandle = null;
   }
 
-  function scheduleNext(): void {
+  function scheduleNext(createdAt?: string): void {
     if (stopped || timerHandle !== null) return;
     phase = 'waiting';
-    const delay =
+    const normalDelay =
       RECHECK_DELAYS_MS[Math.min(retryAttempt, RECHECK_DELAYS_MS.length - 1)];
+    const delay = inventoryTaskPollDelay(createdAt ? Date.parse(createdAt) : null, retryAttempt, normalDelay, Date.now());
     retryAttempt += 1;
     timerHandle = setTimer(() => {
       timerHandle = null;
@@ -77,7 +80,7 @@ export function createInventoryInboundTaskReconciliationCoordinator<TResult>(
         const result = await dependencies.query();
         if (stopped) return;
         if (result.status === 'pending') {
-          scheduleNext();
+          scheduleNext(result.createdAt);
           return;
         }
         phase = 'completed';

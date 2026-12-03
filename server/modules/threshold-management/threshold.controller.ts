@@ -7,6 +7,7 @@ import {
   Post,
   Query,
   BadRequestException,
+  ServiceUnavailableException,
   Req,
 } from '@nestjs/common';
 import type { Request } from 'express';
@@ -42,15 +43,21 @@ export class ThresholdController {
   list(
     @Req() request: Request & { accessPrincipal?: AccessPrincipal },
     @Query('force') force?: string,
+    @Query('view') view?: string,
   ) {
     this.read(request);
     if (force === 'true') this.actor(request);
-    this.sync?.refreshSource(force === 'true');
-    const snapshot = this.store.list();
+    const snapshotOnly = view === 'snapshot';
+    if (!snapshotOnly) this.sync?.refreshSource(force === 'true');
+    const snapshot = this.store.list(snapshotOnly);
+    const status = this.sync?.sourceStatus();
+    if (snapshotOnly && !snapshot.updatedAt && !status?.checkedAt) {
+      throw new ServiceUnavailableException('阈值尚无已核对的快照');
+    }
     return {
       ...snapshot,
       records: filterProfessionalRecords(request.accessPrincipal && { ...request.accessPrincipal, permissionContext: { module: 'thresholds', action: 'read' } }, snapshot.records, record => record.profession).filter(record => !request.accessPrincipal || isProfessionalBusinessPrincipal({ ...request.accessPrincipal, permissionContext: { module: 'thresholds', action: 'read' } }) || accessBuildings(request.accessPrincipal) === null || canAccessBuilding(request.accessPrincipal, record.building)),
-      ...(this.sync ? { sourceSync: this.sync.sourceStatus() } : {}),
+      ...(status ? { sourceSync: status } : {}),
     };
   }
   @AdminOnly()

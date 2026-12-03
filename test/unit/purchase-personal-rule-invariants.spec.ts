@@ -7,8 +7,8 @@ const rules = (actions: ('read' | 'update' | 'delete')[] = ['read', 'update', 'd
 ];
 function setup(stage: PurchaseInventoryRequestItem['stage'] = 'approval', completed = false) {
   const item = { recordId: 'recRoute', submissionRecordId: 'recSubmission', executionRecordId: 'recExecution', building: 'B楼', specialty: '电气', stage, purchaseCompleted: completed } as PurchaseInventoryRequestItem;
-  const getDashboard = jest.fn(async () => ({ requests: [item], sectionStatus: {} } as PurchaseInventoryResponse));
-  return { item, getDashboard, policy: new PurchaseAccessPolicyService({ getDashboard } as never) };
+  const getFreshOrderDashboard = jest.fn(async () => ({ requests: [item], sectionStatus: {} } as PurchaseInventoryResponse));
+  return { item, getFreshOrderDashboard, policy: new PurchaseAccessPolicyService({ getFreshOrderDashboard } as never) };
 }
 const request = { submissionRecordId: 'recSubmission', executionRecordId: 'recExecution', fields: { notes: 'synthetic edit' } };
 const targets = { records: [{ submissionRecordId: 'recSubmission', executionRecordId: 'recExecution' }] };
@@ -16,9 +16,9 @@ const applicant: AccessPrincipal = { role: 'purchase_applicant', purchaseBuildin
 
 describe('personal purchase scope cannot override business invariants', () => {
   it.each(['editor', 'building_admin', 'purchase_admin', 'purchase_applicant', 'professional_admin'] as const)('%s cannot edit status through a personal rule', async role => {
-    const { policy, getDashboard } = setup();
+    const { policy, getFreshOrderDashboard } = setup();
     await expect(policy.prepareUpdate({ ...applicant, role, specialties: ['电气'] }, 'recRoute', { ...request, fields: { status: 'stocked' } })).rejects.toThrow();
-    expect(getDashboard).not.toHaveBeenCalled();
+    expect(getFreshOrderDashboard).not.toHaveBeenCalled();
   });
   it('retains the admin status override with matching typed record identities', async () => {
     const { policy } = setup();

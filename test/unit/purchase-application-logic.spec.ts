@@ -28,6 +28,7 @@ import {
   savePurchaseApplicationSubmissionJournal,
   saveDraft,
   selectPurchaseComparisonFiles,
+  snapshotPurchaseComparisonFiles,
   scopePurchaseApplicationDraft,
   validatePurchaseApplicationForUi,
   type PurchaseApplicationSubmissionJournal,
@@ -44,6 +45,27 @@ const applicantB: AccessPrincipal = {
 };
 
 describe('purchase application draft logic', () => {
+  it('hashes and uploads the bytes captured at selection after the original file becomes unavailable', async () => {
+    const source = new File(['比价截图'], '报价.png', { type: 'image/png', lastModified: 12345 });
+    const original = await buildPurchaseApplicationSubmissionFingerprint(createBlankDraft(), [source]);
+    const snapshots = await snapshotPurchaseComparisonFiles([source]);
+    jest.spyOn(source, 'arrayBuffer').mockRejectedValue(new DOMException('File not found', 'NotFoundError'));
+    const draft = createBlankDraft();
+    expect((await buildPurchaseApplicationSubmissionFingerprint(draft, snapshots)).attachments).toEqual(original.attachments);
+    const form = new FormData();
+    form.append('comparisonAttachments', snapshots[0]);
+    const attached = form.get('comparisonAttachments') as File;
+    expect([attached.name, attached.type, attached.lastModified, await attached.text()])
+      .toEqual(['报价.png', 'image/png', 12345, '比价截图']);
+  });
+
+  it.each(['NotFoundError', 'NotReadableError'])('names the unreadable attachment before it can be submitted (%s)', async (name) => {
+    const missing = new File(['报价'], '第二份.png', { type: 'image/png' });
+    jest.spyOn(missing, 'arrayBuffer').mockRejectedValue(new DOMException('file access failed', name));
+    await expect(snapshotPurchaseComparisonFiles([new File(['1'], '第一份.png'), missing]))
+      .rejects.toThrow('无法读取附件「第二份.png」');
+  });
+
   it('reconnects a lost acceptance with the original identity and a bounded attempt count', async () => {
     const accepted = {
       pending: true as const,

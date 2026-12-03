@@ -294,6 +294,7 @@ describe('DutyScheduleService construction crew ledger views', () => {
       await load();
       expect(service.mapFeishuScheduleRecord).toHaveBeenCalledTimes(5);
     } finally {
+      monthRead.mockRestore();
       approvalRead.mockRestore();
     }
   });

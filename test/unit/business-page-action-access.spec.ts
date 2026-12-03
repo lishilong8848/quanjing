@@ -59,6 +59,15 @@ describe('business page action inputs', () => {
 describe('inventory and stocktake record actions', () => {
   const scoped = (module: 'inventory' | 'stocktake', actions: BusinessAction[]) => rule(module, actions, { buildings: ['A楼'], specialties: ['电气'] });
   const aElectrical = { building: 'A楼', specialty: '电气' };
+  it('uses the server creation policy for legacy users and scoped personal rules before profile migration', () => {
+    const scopedUser: AccessPrincipal = { role: 'site_member', purchaseBuilding: null, personalRules: [scoped('inventory', ['read', 'create'])] };
+    expect(canUseInventoryAction(scopedUser, 'create')).toBe(true);
+    expect(canUseInventoryAction(scopedUser, 'create', aElectrical)).toBe(true);
+    expect(canUseInventoryAction(scopedUser, 'create', { ...aElectrical, building: 'B楼' })).toBe(false);
+    expect(canUseInventoryAction(scopedUser, 'confirm', aElectrical)).toBe(false);
+    expect(canUseInventoryAction({ role: 'guest', purchaseBuilding: null }, 'create')).toBe(false);
+    expect(canUseInventoryAction({ role: 'admin', purchaseBuilding: null, requiresPasswordChange: true }, 'create')).toBe(false);
+  });
   it('does not turn inventory create into stocktake access', () => {
     const user = profile([scoped('inventory', ['read', 'create'])]);
     expect(canUseInventoryAction(user, 'create', aElectrical)).toBe(true);

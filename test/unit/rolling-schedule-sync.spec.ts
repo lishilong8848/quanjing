@@ -12,7 +12,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DutyLocalMonthSnapshots } from '../../server/modules/duty-schedule/duty-local-sync.snapshot';
-import { synchronizeRollingSchedule, readRollingScheduleRange } from '../../server/modules/duty-schedule/rolling-schedule-sync';
+import { synchronizeRollingSchedule, readRollingScheduleRange, readRollingScheduleDisplayRevisions } from '../../server/modules/duty-schedule/rolling-schedule-sync';
 import { readLatestPersistedBitableRecordSnapshot, readBitableCacheScopeRevision, fetchBitableRecords, observePersistedBitableCacheInvalidation } from '../../server/common/feishu/bitable-direct-read';
 import { readCachedLeaveApprovalSnapshot, fetchLeaveApprovalSnapshot, refreshVerifiedLeaveApprovalSnapshot, isResolvedLeaveApprovalCacheScope, readCachedLeaveApprovalSnapshotState, LeaveApprovalCacheError } from '../../server/common/feishu/leave-approval-source';
 import { BitableSyncService } from '../../server/modules/bitable-sync/bitable-sync.service';
@@ -40,6 +40,34 @@ describe('rolling local schedule synchronization', () => {
   });
   const row = (id: string, date: string) => ({ record_id: id, fields: { 排班日期: date } });
   const dateOf = (record: any) => record.fields.排班日期;
+
+  it('shares the monthly view and revision check disk parse for the same schedule table', async () => {
+    const before = [process.env.FEISHU_SCHEDULE_APP_TOKEN, process.env.FEISHU_SCHEDULE_TABLE_ID];
+    process.env.FEISHU_SCHEDULE_APP_TOKEN = source.appToken;
+    process.env.FEISHU_SCHEDULE_TABLE_ID = source.tableId;
+    try {
+      const service = new DutyScheduleService({} as never, {} as never);
+      const store = service['localMonthSnapshots'];
+      const now = Date.now();
+      const range = { startDate: '2026-12-01', endDate: '2026-12-31', months: ['2026-12'] };
+      await store.publish(source.appToken, source.tableId, range, [row('row1', range.startDate)], now, null, dateOf);
+      const load = jest.spyOn(DutyLocalMonthSnapshots.prototype as any, 'load');
+      try {
+        const [month, revisions] = await Promise.all([
+          store.readPreferredMonth(source.appToken, source.tableId, range.months[0], null, null),
+          readRollingScheduleDisplayRevisions(source, range.months),
+        ]);
+        expect(month?.records.map(r => r.record_id)).toEqual(['row1']);
+        expect(revisions).toMatchObject([{ month: range.months[0], sourceStartedAt: now }]);
+        expect(load).toHaveBeenCalledTimes(1);
+      } finally { load.mockRestore(); }
+    } finally {
+      ['FEISHU_SCHEDULE_APP_TOKEN', 'FEISHU_SCHEDULE_TABLE_ID'].forEach((key, i) => {
+        if (before[i] === undefined) delete process.env[key];
+        else process.env[key] = before[i];
+      });
+    }
+  });
 
   it('coalesces background approval recovery by exact scope and stops on shutdown', async () => {
     const previousSmoke = process.env.NANTONG_HOTFIX_SMOKE_MODE;

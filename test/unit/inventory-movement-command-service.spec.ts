@@ -107,14 +107,18 @@ function createDeferred<T>(): {
   return { promise, resolve };
 }
 
-const MOVEMENT_MATERIAL_SCHEMAS = [
+const SINGLE_SELECT_MATERIAL_SCHEMAS = [
   ...INVENTORY_MOVEMENT_ITEM_FIELDS
     .map(fieldName => ({ fieldName, type: 3, uiType: 'SingleSelect', writable: true })),
   { fieldName: '物品类别号', type: 1, uiType: 'Text', writable: true },
 ];
 
+const MOVEMENT_MATERIAL_SCHEMAS = SINGLE_SELECT_MATERIAL_SCHEMAS.map(field =>
+  field.fieldName === '计数单位' ? { ...field, type: 1, uiType: 'Text' } : field,
+);
+
 const MATERIAL_SCHEMAS = [
-  ...MOVEMENT_MATERIAL_SCHEMAS.filter(schema => schema.fieldName !== '库内外'),
+  ...SINGLE_SELECT_MATERIAL_SCHEMAS.filter(schema => schema.fieldName !== '库内外'),
   { fieldName: '最小库存量', type: 2, uiType: 'Number', writable: true },
 ];
 
@@ -784,6 +788,7 @@ describe('InventoryMovementCommandService', () => {
     );
     const trusted = service as unknown as TrustedInboundTestService;
     const request = trustedNewRequest('purchase-prepared-complete');
+    request.newItem.unit = '箱';
     const principal = { role: 'admin', purchaseBuilding: null } as const;
     const sourceKey = '采购:exec-prepared-complete';
 
@@ -809,6 +814,8 @@ describe('InventoryMovementCommandService', () => {
     });
     expect(recordsByTable[TABLES.inventory]).toHaveLength(1);
     expect(recordsByTable[TABLES.inbound]).toHaveLength(1);
+    expect(recordsByTable[TABLES.inventory][0].fields).toMatchObject({ 物品类别号: prepared.sku, 计数单位: '箱' });
+    expect(recordsByTable[TABLES.inbound][0].fields).toMatchObject({ 物品类别号: prepared.sku, 计数单位: '箱' });
     expect(gateway.createRecord.mock.calls.map((call) => call[1])).toEqual([
       TABLES.inventory,
       TABLES.inbound,
@@ -1372,6 +1379,51 @@ describe('InventoryMovementCommandService', () => {
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });
 
+  it.each<[number, boolean]>([
+    [19, false], [2, true], [4, true], [1, false],
+  ])('rejects a non-writable or incompatible inbound unit before any write (%i, %s)', async (type, writable) => {
+    gateway.getFieldSchemas.mockResolvedValueOnce(MATERIAL_SCHEMAS).mockResolvedValueOnce(
+      MOVEMENT_MATERIAL_SCHEMAS.map(field => field.fieldName === '计数单位' ? { ...field, type, writable } : field),
+    );
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toThrow('入库填写字段“计数单位”必须是可写文本或单选类型');
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.ensureTextField).not.toHaveBeenCalled();
+    expect(gateway.ensureNumberField).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 3])('creates the native ledger with text specification, brand and unit, then writes the inbound table unit of type %i', async type => {
+    installStatefulGateway();
+    const original = gateway.getFieldSchemas.getMockImplementation()!;
+    gateway.getFieldSchemas.mockImplementation(async (...args) => (await original(...args)).map(field => {
+      if (args[1] === TABLES.inventory && ['计数单位', '品牌', '规格型号、设备序列号'].includes(field.fieldName))
+        return { ...field, type: 1, uiType: 'Text' };
+      return args[1] === TABLES.inbound && field.fieldName === '计数单位'
+        ? { ...field, type, optionNames: ['箱 '] } : field;
+    }));
+    const request = { ...trustedNewRequest('fixture-unit'), newItem: {
+      ...trustedNewRequest('fixture-unit').newItem, brand: '隔离品牌', unit: '箱',
+    } };
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    await service.createMovement(request);
+    expect(recordsByTable[TABLES.inventory].find(r => r.fields.品牌 === '隔离品牌')?.fields.计数单位).toBe('箱');
+    expect(recordsByTable[TABLES.inbound][0].fields.计数单位).toBe(type === 1 ? '箱' : '箱 ');
+  });
+
+  it('rejects ambiguous unit options before creating a procurement preparation or its inventory row', async () => {
+    installStatefulGateway();
+    const original = gateway.getFieldSchemas.getMockImplementation()!;
+    gateway.getFieldSchemas.mockImplementation(async (...args) => (await original(...args)).map(field =>
+      args[1] === TABLES.inbound && field.fieldName === '计数单位'
+        ? { ...field, type: 3, optionNames: [' 箱', '箱 '] } : field));
+    const request = trustedNewRequest('prepare-ambiguous-unit');
+    request.newItem.unit = '箱';
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    await expect(service.prepareTrustedNewInboundCatalog('采购:fixture-unit', request)).rejects.toThrow('计数单位');
+    expect(gateway.createRecord).not.toHaveBeenCalled();
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
   it('snapshots exact material and destination zone from the existing native ledger and keeps a retry immutable', async () => {
     recordsByTable[TABLES.inventory][0].fields['所属专业/设备/所持人'] = '配电/示例';
     recordsByTable[TABLES.inventory][0].fields['库内外'] = { value: [{ text: '库外' }, { text: '库外' }] };
@@ -1395,7 +1447,11 @@ describe('InventoryMovementCommandService', () => {
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
-  it('includes direct material on the legacy manual inbound form without reading the category table', async () => {
+  it.each([
+    { label: 'text', schemas: MOVEMENT_MATERIAL_SCHEMAS },
+    { label: 'single select', schemas: SINGLE_SELECT_MATERIAL_SCHEMAS },
+  ])('writes a manual inbound with a $label unit and no retired catalog', async ({ schemas }) => {
+    gateway.getFieldSchemas.mockResolvedValueOnce(schemas);
     installStatefulGateway();
     const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
     await expect(service.createMovement({

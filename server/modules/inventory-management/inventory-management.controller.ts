@@ -127,11 +127,13 @@ export class InventoryManagementController {
   async getDashboard(
     @Req() request: AccessRequest,
     @Query('refresh') refresh?: string,
+    @Query('view') view?: string,
   ) {
     const principal = requirePrincipal(request);
     const dashboard = await this.service.getDashboard(
       isRefreshRequested(refresh),
       principal,
+      view === 'overview',
     );
     return scopeInventoryDashboard(principal, dashboard);
   }

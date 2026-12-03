@@ -1,5 +1,6 @@
-import type { PurchaseInventoryResponse } from '../../shared/purchase-inventory.interface';
+import type { PurchaseInventoryRequestItem, PurchaseInventoryResponse } from '../../shared/purchase-inventory.interface';
 import { createPurchaseDashboardReadCache } from '../../client/src/pages/PurchaseInventoryManagement/purchase-dashboard-read-cache';
+import { createEmptyPurchaseInventoryDashboard } from '../../client/src/pages/PurchaseInventoryManagement/logic';
 
 function dashboard(generatedAt: string, refreshState: PurchaseInventoryResponse['refreshState'] = 'fresh') {
   return { generatedAt, refreshState } as PurchaseInventoryResponse;
@@ -14,6 +15,53 @@ function pendingDashboard() {
 describe('purchase dashboard revisit cache', () => {
   beforeEach(() => { jest.useFakeTimers().setSystemTime(1_000); });
   afterEach(() => { jest.useRealTimers(); });
+
+  it('retains the confirmed batch across route changes until its submission or execution IDs appear', async () => {
+    const baseline = { ...createEmptyPurchaseInventoryDashboard(), refreshState: 'fresh' as const, refreshError: undefined };
+    const row = {recordId:'recSubmission', executionRecordId:'recExecution', stage:'approval', estimatedAmount:1,
+      clientMutationId:'batch', clientLineId:'line-1', pendingSync:false} as PurchaseInventoryRequestItem;
+    const previous = pendingDashboard();
+    const read = jest.fn().mockResolvedValueOnce(baseline).mockReturnValueOnce(previous.promise);
+    const store = createPurchaseDashboardReadCache(read);
+    const scope = store.activate('qa-A')!;
+    await scope.read(false);
+    const old = scope.read('active');
+    scope.invalidate(true);
+    scope.pendingApplications.set('batch',[row]);
+    previous.resolve({ ...baseline, requests:[row] });
+    await old;
+    expect(scope.pendingApplications.has('batch')).toBe(true);
+    expect(store.recentSnapshot('qa-A')?.requests).toEqual([row]);
+    expect(store.recentSnapshot('qa-B')).toBeNull();
+    read.mockResolvedValueOnce({...baseline,refreshPending:true,refreshState:'stale'});
+    await scope.read(false);
+    expect(store.activate('qa-A')!.recentSnapshot()?.requests).toEqual([row]);
+    const official = { ...row, recordId:'recExecution', clientMutationId:undefined, pendingSync:undefined };
+    read.mockResolvedValueOnce({...baseline,requests:[official]});
+    await scope.read(false);
+    expect(scope.pendingApplications.size).toBe(0);
+    expect(scope.recentSnapshot()?.requests).toEqual([official]);
+  });
+
+  it('preserves a first usable pending response and a real source error, but evicts all data on access denial', async () => {
+    const pending = { ...createEmptyPurchaseInventoryDashboard(), refreshError:undefined, refreshPending:true };
+    const read = jest.fn().mockResolvedValueOnce(pending).mockRejectedValueOnce(new Error('Feishu source offline'))
+      .mockRejectedValueOnce({response:{status:403}});
+    const store = createPurchaseDashboardReadCache(read);
+    const scope = store.activate('qa-A')!;
+    await scope.read(false);
+    expect(scope.recentSnapshot()).toBe(pending);
+    expect(scope.readError).toBeNull();
+    await expect(scope.read('active')).rejects.toThrow('offline');
+    expect(scope.readError).toContain('读取失败');
+    expect(scope.recentSnapshot()).toBe(pending);
+    scope.pendingApplications.set('batch',[]);
+    await expect(scope.read(false)).rejects.toEqual({response:{status:403}});
+    expect(scope.readError).toContain('权限');
+    expect(scope.recentSnapshot()).toBeNull();
+    expect(scope.pendingApplications.size).toBe(0);
+    expect(store.activate('qa-B')!.readError).toBeNull();
+  });
 
   it('reuses a prior response and in-flight read across route mounts in the same session', async () => {
     const pending = pendingDashboard();

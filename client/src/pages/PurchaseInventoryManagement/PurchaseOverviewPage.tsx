@@ -67,7 +67,7 @@ import { PurchaseDeleteDialog } from './PurchaseDeleteDialog';
 import { PurchaseOnlineApprovalDialog } from './PurchaseOnlineApprovalDialog';
 import { PurchaseWorkflowDialog } from './PurchaseWorkflowDialog';
 import { canCheckPurchaseWorkflowActions } from './purchase-workflow-action.logic';
-import { createPurchaseDashboardReadCache, type DashboardRefreshMode } from './purchase-dashboard-read-cache';
+import { createPurchaseDashboardReadCache, purchaseDashboardReadFailure, reconcileDashboardApplications, type DashboardRefreshMode } from './purchase-dashboard-read-cache';
 import {
   buildPendingPurchaseApplicationItems,
   markPurchaseApplicationItemsUncertain,
@@ -97,7 +97,8 @@ import {
 const AUTO_REFRESH_MS = 4 * 60 * 60 * 1000;
 const ACTIVE_AUTO_REFRESH_MS = 15 * 1000;
 const EMPTY_REQUESTS: PurchaseInventoryRequestItem[] = [];
-const purchaseDashboardReadScope = createPurchaseDashboardReadCache(getPurchaseInventoryDashboard);
+const readPurchaseOrders = (mode: DashboardRefreshMode) => getPurchaseInventoryDashboard(mode, 'orders');
+const purchaseDashboardReadScope = createPurchaseDashboardReadCache(readPurchaseOrders);
 
 interface DashboardRequestInFlight {
   mode: DashboardRefreshMode;
@@ -258,7 +259,8 @@ export default function PurchaseOverviewPage() {
     () => purchaseUiPrincipal(access),
     [access],
   );
-  const canReadDashboard = !access.isChangingIdentity && !access.requiresPasswordChange &&
+  const canReadDashboard = (!access.isLoading || Boolean(principal.principalFingerprint)) &&
+    !access.isChangingIdentity && !access.requiresPasswordChange &&
     !access.isConfirmingIdentity &&
     (access.expiresAt === null || access.expiresAt > Date.now()) &&
     canAccessPage(access.role, PURCHASE_INVENTORY_MANAGEMENT_PATH, access.pagePaths);
@@ -318,9 +320,10 @@ export default function PurchaseOverviewPage() {
     useState<PurchaseInventoryResponse | null>(() => purchaseDashboardReadScope.recentSnapshot(readScopeKey));
   const [loading, setLoading] = useState(!dashboardState);
   const [refreshing, setRefreshing] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(() =>
+    purchaseDashboardReadScope.current(readScopeKey)?.readError ?? null);
   const [dashboardNotice, setDashboardNotice] = useState<string | null>(null);
-  const [dashboardSyncPending, setDashboardSyncPending] = useState(false);
+  const [dashboardSyncPending, setDashboardSyncPending] = useState(dashboardState?.refreshPending === true);
   const dashboardRef = useRef(dashboardState);
   const readScopeRef = useRef<ReturnType<typeof purchaseDashboardReadScope.activate>>(undefined);
   const dashboardAccessRef = useRef({ canReadDashboard, expiresAt: access.expiresAt });
@@ -343,6 +346,8 @@ export default function PurchaseOverviewPage() {
     dashboardAccessRef.current = { canReadDashboard, expiresAt: access.expiresAt };
     canForceRefreshRef.current = canForceRefresh;
     readScopeRef.current = purchaseDashboardReadScope.activate(readScopeKey);
+    if (readScopeRef.current) pendingApplicationItemsRef.current = readScopeRef.current.pendingApplications;
+    return () => { activePrincipalKeyRef.current = ''; };
   }, [principalKey, canReadDashboard, canForceRefresh, readScopeKey, access.expiresAt]);
   const principalMatchesRenderedData =
     canReadDashboard && previousPrincipalKeyRef.current === principalKey;
@@ -387,7 +392,7 @@ export default function PurchaseOverviewPage() {
     const promise = (async () => {
       try {
         const response = await (
-          readScopeRef.current?.read(refresh) ?? getPurchaseInventoryDashboard(refresh)
+          readScopeRef.current?.read(refresh) ?? readPurchaseOrders(refresh)
         );
         if (
           activePrincipalKeyRef.current !== requestPrincipalKey ||
@@ -400,27 +405,20 @@ export default function PurchaseOverviewPage() {
         const refreshError = incomplete
           ? response.refreshError || (syncPending ? null : '采购数据暂未完全同步，当前显示最近一次可用结果。')
           : null;
-        setDashboardSyncPending(syncPending);
-        setLoadError((previous) => refreshError ?? (syncPending ? previous : null));
+        if (!readScopeRef.current && !syncPending) {
+          reconcileDashboardApplications(pendingApplicationItemsRef.current, response.requests);
+        }
+        const awaitingCreatedRows = [...pendingApplicationItemsRef.current.values()].some(rows =>
+          rows.some(row => row.pendingSync === false));
+        setDashboardSyncPending(syncPending || awaitingCreatedRows);
+        setLoadError(previous => refreshError ?? (syncPending ? previous : null));
         // The server is returning a prior snapshot. Keep any newer visible work
         // in place until a verified response arrives, including optimistic changes.
-        if (syncPending && dashboardRef.current) return true;
-        const responseIds = new Set(
-          response.requests.map((item) => item.recordId),
-        );
-        for (const [mutationId, items] of pendingApplicationItemsRef.current) {
-          const remaining = items.filter(
-            (item) => item.pendingSync || !responseIds.has(item.recordId),
-          );
-          if (remaining.length) {
-            pendingApplicationItemsRef.current.set(mutationId, remaining);
-          } else {
-            pendingApplicationItemsRef.current.delete(mutationId);
-          }
-        }
+        if (syncPending && dashboardRef.current && !dashboardRef.current.refreshError?.includes('正在加载')) return true;
         const withApplicationOverlay = replacePurchaseApplicationOverlay(
           response,
           [...pendingApplicationItemsRef.current.values()].flat(),
+          'server',
         );
         const visibleResponse = removeDeletedPurchaseRequests(
           withApplicationOverlay,
@@ -430,7 +428,7 @@ export default function PurchaseOverviewPage() {
         setDashboard(visibleResponse);
         setDashboardNotice(null);
         return true;
-      } catch {
+      } catch (error) {
         if (
           activePrincipalKeyRef.current !== requestPrincipalKey ||
           dashboardRequestSequenceRef.current !== requestSequence
@@ -438,7 +436,16 @@ export default function PurchaseOverviewPage() {
           return false;
         }
         setDashboardSyncPending(false);
-        setLoadError('采购数据读取失败，请检查网络或飞书数据源后重试。');
+        const failure = purchaseDashboardReadFailure(error);
+        setLoadError(failure.message);
+        if (failure.denied) {
+          readScopeRef.current?.invalidate();
+          pendingApplicationItemsRef.current.clear();
+          dashboardRef.current = null;
+          setDashboard(null);
+          setDashboardNotice(null);
+          return false;
+        }
         if (dashboardRef.current?.refreshError?.includes('正在加载')) {
           setDashboardNotice('采购基础数据尚未同步，本次申请已先显示。');
         }
@@ -467,7 +474,8 @@ export default function PurchaseOverviewPage() {
   }, []);
 
   const loadInitialDashboard = useCallback(() => {
-    if (!dashboardRef.current) {
+    const scope = readScopeRef.current;
+    if (!dashboardRef.current || scope?.hasInFlight() || scope?.pendingApplications.size || scope?.readError) {
       void loadDashboard(false);
     } else if (
       document.visibilityState !== 'hidden' &&
@@ -489,7 +497,7 @@ export default function PurchaseOverviewPage() {
     dashboardRef.current = null;
     optimisticItemSnapshotsRef.current = new Map();
     deletedRequestIdsRef.current = new Set();
-    pendingApplicationItemsRef.current = new Map();
+    pendingApplicationItemsRef.current = readScopeRef.current?.pendingApplications ?? new Map();
     dashboardRequestInFlightRef.current = null;
     dashboardRequestSequenceRef.current += 1;
     setDashboard(null);
@@ -526,6 +534,19 @@ export default function PurchaseOverviewPage() {
       document.removeEventListener('visibilitychange', refreshActiveDashboard);
     };
   }, [loadDashboard, loadInitialDashboard]);
+
+  useEffect(() => {
+    if (!dashboardSyncPending) return;
+    let cancelled = false;
+    let delay = 1500;
+    let timer = window.setTimeout(recheck, delay);
+    async function recheck() {
+      if (document.visibilityState !== 'hidden') await loadDashboard(false);
+      delay *= 2;
+      if (!cancelled && delay < ACTIVE_AUTO_REFRESH_MS) timer = window.setTimeout(recheck, delay);
+    }
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [dashboardSyncPending, loadDashboard, principalKey]);
 
   useEffect(() => {
     if (!canCreateApplication) setApplicationDialogOpen(false);
@@ -768,7 +789,11 @@ export default function PurchaseOverviewPage() {
     mutationId: string,
     request: PurchaseApplicationBatchRequest,
   ) {
-    readScopeRef.current?.invalidate();
+    if (activePrincipalKeyRef.current !== principalKey) return;
+    if (pendingApplicationItemsRef.current.has(mutationId)) return;
+    readScopeRef.current?.invalidate(true);
+    dashboardRequestSequenceRef.current += 1;
+    dashboardRequestInFlightRef.current = null;
     const pendingItems = buildPendingPurchaseApplicationItems(
       request,
       mutationId,
@@ -794,6 +819,7 @@ export default function PurchaseOverviewPage() {
     message: string,
     result?: PurchaseApplicationSubmitResponse,
   ) {
+    if (activePrincipalKeyRef.current !== principalKey) return;
     const items = pendingApplicationItemsRef.current.get(mutationId);
     if (!items) return;
     pendingApplicationItemsRef.current.set(
@@ -812,6 +838,7 @@ export default function PurchaseOverviewPage() {
     mutationId: string,
     result: PurchaseApplicationSubmitResponse | null,
   ): Promise<boolean> {
+    if (activePrincipalKeyRef.current !== principalKey) return false;
     const pendingItems = pendingApplicationItemsRef.current.get(mutationId);
     if (result && pendingItems) {
       const reconciled = reconcilePendingPurchaseApplicationItems(
@@ -833,16 +860,16 @@ export default function PurchaseOverviewPage() {
       ),
     );
     if (!result?.created.length) return true;
-    return refreshDashboardAfterMutation('active');
+    return refreshDashboardAfterMutation('active', true);
   }
 
   function requestForceRefresh() {
     void loadDashboard(canForceRefresh ? true : 'active');
   }
 
-  function refreshDashboardAfterMutation(mode: DashboardRefreshMode = true): Promise<boolean> {
+  function refreshDashboardAfterMutation(mode: DashboardRefreshMode = true, keepSnapshot = false): Promise<boolean> {
     if (activePrincipalKeyRef.current !== principalKey) return Promise.resolve(false);
-    readScopeRef.current?.invalidate();
+    readScopeRef.current?.invalidate(keepSnapshot);
     dashboardRequestSequenceRef.current += 1;
     dashboardRequestInFlightRef.current = null;
     return loadDashboard(mode === true && !canForceRefresh ? 'active' : mode);
@@ -928,6 +955,7 @@ export default function PurchaseOverviewPage() {
   }
 
   function handleRecordsDeleted() {
+    reconcileDashboardApplications(pendingApplicationItemsRef.current, deleteItems);
     const deletedIds = deleteItems.map((item) => item.recordId);
     deletedRequestIdsRef.current = new Set([
       ...deletedRequestIdsRef.current,
@@ -2487,7 +2515,7 @@ function SourceStatus({
     { label: '出库表', status: dashboard.sectionStatus.outbound },
   ];
   const unavailable = sources.filter(
-    (item) => !item.status.configured || Boolean(item.status.message),
+    (item) => !item.status.omitted && (!item.status.configured || Boolean(item.status.message)),
   );
   if (!unavailable.length) return null;
 

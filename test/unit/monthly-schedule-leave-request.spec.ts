@@ -2404,12 +2404,9 @@ describe('Monthly schedule leave request tool', () => {
       'utf8',
     );
 
-    expect(source).toContain('building: schedule.building');
-    expect(source).toContain('buildingText: schedule.buildingText');
-    expect(source).toContain('team: schedule.team');
-    expect(source).toContain('teamText: schedule.teamText');
-    expect(source).toContain('shift: schedule.shift');
-    expect(source).toContain('shiftText: schedule.shiftText');
+    expect(source).toMatch(/const leaveRequestImpactSchedules\s*=\s*leaveRequestDialogOpen\s*\?\s*schedules\s*:\s*EMPTY_LEAVE_SCHEDULES\s*;/);
+    expect(source).toMatch(/createLeaveRequestTimeCandidates\(\s*leaveRequestImpactSchedules,/);
+    expect(source).toMatch(/calculateLeaveRequestImpact\(\s*leaveRequestImpactSchedules,/);
   });
 
   it('blocks invalid or unsafe impacts and uses the hourly API contract', () => {

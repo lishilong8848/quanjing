@@ -383,7 +383,7 @@ describe('TrainingDashboardService', () => {
     jest.mocked(fetchBitableRecords).mockClear();
     const card = await service.getMonthlyPatrolParticipation('2026-09');
     const tableCalls = jest.mocked(fetchBitableRecords).mock.calls;
-    expect(tableCalls.map(([, options]) => configForTableId(options.tableId).key)).toEqual(['activeStats', 'activeScores', 'activePlans']);
+    expect(tableCalls.map(([, options]) => configForTableId(options.tableId).key)).toEqual(['activeScores', 'activePlans']);
     expect(tableCalls.every(([, options]) => options.forceRefresh && options.strict)).toBe(true);
 
     const page = buildParticipationRows(await service.getDashboard('2026-09'));
@@ -499,22 +499,33 @@ describe('TrainingDashboardService', () => {
     expect(sharingConfig?.fieldNames).not.toContain('类型');
   });
 
-  it('projects the current active assessment and training summary fields', () => {
-    const activeStatsConfig = TRAINING_DASHBOARD_TABLE_CONFIGS.find(
-      ({ key }) => key === 'activeStats',
-    );
-
-    expect(activeStatsConfig?.fieldNames).toEqual(
-      expect.arrayContaining([
-        '本月需考核课程数量',
-        '已完成考核的课程数量',
-        '考试人数（2026）',
-        '考核达标率',
-        '已完成培训课程数量',
-        '培训人数（2026）',
-        '培训完成率',
-      ]),
-    );
+  it.each([false, true])('reads the dashboard with only compatible summary fields (legacy=%s)', async legacy => {
+    const sources = validSources();
+    const completedField = legacy ? '已完成考核的课程数量' : '已完成考核数量';
+    const removedFields = legacy ? ['已完成考核数量'] : [
+      '已完成考核的课程数量', '考试人数（2026）', '已完成培训课程数量', '培训人数（2026）',
+    ];
+    sources.activeStats[0].fields![completedField] = 2;
+    sources.activeStats[0].fields!['本月需考核课程数量'] = 4;
+    const statsReads: (readonly string[])[] = [];
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_, options) => {
+      const { key } = configForTableId(options.tableId);
+      if (key === 'activeStats') {
+        const projection = options.fieldNames ?? [];
+        statsReads.push(projection);
+        if (projection.some(field => removedFields.includes(field))) {
+          throw Object.assign(new Error('FieldNameNotFound'), { feishuCode: 1254045 });
+        }
+        expect(projection).toContain(completedField);
+      }
+      options.validateRecords?.(sources[key]);
+      return sources[key];
+    });
+    const dashboard = await new TrainingDashboardService({ axiosRef: {} } as never).refresh('2026-07');
+    expect(statsReads).toHaveLength(legacy ? 2 : 1);
+    expect(dashboard.sourceStatus).toBe('fresh');
+    expect(dashboard.progress.find(row => row.building === 'A楼')).toMatchObject({ completed: 2, planned: 4 });
+    expect(dashboard.details.reconciliationNotes.join(' ')).toContain('统计表楼栋完成合计=2');
   });
 
   it('reuses the synchronized source bundle for the daily window and refreshes it after expiry', async () => {

@@ -16,6 +16,15 @@ const pathname =
   base && window.location.pathname.startsWith(`/${base}/`)
     ? window.location.pathname.slice(base.length + 1)
     : window.location.pathname;
+// Fetch the route code alongside the app shell. RouteAccessGuard still controls mounting and data reads.
+if (pathname === '/monthly-schedule') {
+  void import('./pages/MonthlySchedule').catch(() => undefined);
+} else if (pathname === '/inventory-management') {
+  void import('./pages/InventoryManagement').catch(() => undefined);
+} else if (pathname === '/purchase-inventory-management') {
+  void import('./pages/PurchaseInventoryManagement').catch(() => undefined);
+}
+
 const Entry = React.lazy(() =>
   isChangeRequestDirectPath(pathname)
     ? import('./pages/ChangeRequestApply')

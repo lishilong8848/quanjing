@@ -17,6 +17,11 @@ import {
 const text = (v: unknown) => extractDisplayText(v).trim();
 const day = (v: string | null) =>
   v ? new Date(Date.parse(v) + 8 * 3600000).toISOString().slice(0, 10) : null;
+// 计划表的编号、两个状态及更新时间即使在空白行也会自动生成。
+export const maintenanceBusinessFields = [
+  '维护总项', '维护项目', '专业类别', '类别', '楼栋', '维护周期',
+  '计划开始维护时间', '计划结束维护时间', '实际开始时间', '实际结束时间', '备注',
+];
 export function mapMaintenance(
   kind: MaintenanceType,
   input: BitableRecordItem[],
@@ -29,19 +34,26 @@ export function mapMaintenance(
     const f = item.fields ?? {},
       t = (n: string) => text(f[n]),
       id = getRecordId(item);
-    if (!id) {
-      if (Object.values(f).some(value => text(value))) invalid++;
-      continue;
-    }
-    if (seen.has(id)) continue;
-    seen.add(id);
+    if (id && seen.has(id)) continue;
     const plannedStart = assessmentDate(f['计划开始维护时间']),
       plannedEnd = assessmentDate(f['计划结束维护时间']),
       actualStart = assessmentDate(f['实际开始时间']),
       actualEnd = assessmentDate(f['实际结束时间']);
     const execution = t(kind === 'planned' ? '维护实施状态' : '维护状态'),
       status = t('维护实施状态（新）') || execution || '状态待核对';
+    const date = day(plannedStart ?? (kind === 'unplanned' ? actualStart : null));
+    if (range && date && (date < range.start || date > range.end)) continue;
+    if (!date && !maintenanceBusinessFields.some(name => t(name)) &&
+        !(kind === 'unplanned' && execution)) continue;
+    if (!id) {
+      invalid++;
+      continue;
+    }
+    seen.add(id);
+    if (!date || !execution) invalid++;
+    if (range && !date) continue;
     const tags: string[] = [];
+    if (!execution) tags.push('执行状态待核对');
     if (/延期未开始|延迟结束|超时结束|异常/.test(execution))
       tags.push(execution);
     if (
@@ -54,13 +66,8 @@ export function mapMaintenance(
     if (/记录单/.test(status)) tags.push('记录待补充');
     if (/确认中/.test(status)) tags.push(status);
     const abnormal = tags.some((t) => /延期|延迟|超时|异常/.test(t));
-    const date = day(
-      plannedStart ?? (kind === 'unplanned' ? actualStart : null),
-    );
-    if (range && date && (date < range.start || date > range.end)) continue;
-    if (!date || !execution) invalid++;
-    if (range && !date) continue;
     const done =
+      !!execution &&
       !tags.includes('结束时间异常') &&
       (['正常结束', '延迟结束', '超时结束'].includes(execution) ||
         !!(actualStart && actualEnd));
@@ -96,7 +103,7 @@ export function mapMaintenance(
       planType: kind,
       specialty: t('专业类别') || '未标注',
       abnormal,
-      running: !done && (execution === '进行中' || !!actualStart),
+      running: !!execution && !done && (execution === '进行中' || !!actualStart),
     });
   }
   return { records, invalid };
@@ -111,24 +118,36 @@ export function summarizeMonthlyMaintenance(
   const asOf = Date.parse(`${businessDate}T09:30:00+08:00`);
   const planned = source.kind === 'planned';
   const metrics = (records: MaintenanceRow[]) => {
-    let done = 0, running = 0, overdue = 0, dueDateUnavailable = false;
+    let done = 0, running = 0, notStarted = 0, overdue = 0, overdueUnknown = 0, missingStatus = 0;
     for (const row of records) {
       if (row.done) {
         done++;
         continue;
       }
       if (row.running) running++;
+      const execution = row.detail.find(detail => detail.label === '执行状态')?.value;
+      if (!execution) missingStatus++;
+      else if (!row.running && execution.includes('未开始')) notStarted++;
       if (!planned) continue;
       const end = row.detail.find(detail => detail.label === '计划结束')?.value;
-      if (row.tags.includes('延期未开始') || (end && Date.parse(end) < asOf)) overdue++;
-      else if (!end) dueDateUnavailable = true;
+      if (row.tags.includes('延期未开始')) overdue++;
+      else if (!end) overdueUnknown++;
+      else if (Date.parse(end) < asOf) {
+        if (execution) overdue++;
+        else overdueUnknown++;
+      }
     }
+    const summary = planned
+      ? `计划 ${records.length} 项，已完成 ${done} 项（${(100 * done / records.length).toFixed(1)}%），进行中 ${running} 项`
+      : `共 ${records.length} 项，已完成 ${done} 项，进行中 ${running} 项`;
+    const parts = [summary];
+    if (notStarted) parts.push(`未开始 ${notStarted} 项`);
+    if (planned) parts.push(`逾期未完成 ${overdue} 项${overdueUnknown ? `（另 ${overdueUnknown} 项待核对）` : ''}`);
+    if (missingStatus) parts.push(`${missingStatus} 项执行状态待核对`);
     return {
       complete: done === records.length,
-      dueDateUnavailable,
-      text: planned
-        ? `计划 ${records.length} 项，已完成 ${done} 项（${(100 * done / records.length).toFixed(1)}%），进行中 ${running} 项，逾期未完成 ${dueDateUnavailable ? '待核对' : `${overdue} 项`}`
-        : `共 ${records.length} 项，已完成 ${done} 项，进行中 ${running} 项`,
+      missingStatus,
+      text: parts.join('，'),
     };
   };
   const rows = MONTHLY_OPERATION_BUILDINGS.flatMap(building => {
@@ -137,12 +156,15 @@ export function summarizeMonthlyMaintenance(
     const m = metrics(records);
     return m.complete ? [] : [{ building, text: m.text }];
   });
-  const invalid = source.invalid > 0 ||
-    source.records.some(row => !MONTHLY_OPERATION_BUILDINGS.some(building => building === row.building));
+  const totals = source.records.length ? metrics(source.records) : undefined;
+  const summary = totals ? [totals.text] : [];
+  const excluded = source.invalid - (totals?.missingStatus ?? 0);
+  if (excluded > 0) summary.push(`另有 ${excluded} 条记录未计入，归属日期或记录标识待核对`);
+  const missingBuilding = source.records.filter(row =>
+    !MONTHLY_OPERATION_BUILDINGS.some(building => building === row.building)).length;
+  if (missingBuilding) summary.push(`已计入的 ${missingBuilding} 项楼栋待核对`);
   return {
-    summary: invalid ? '数据待核对' : source.records.length
-      ? metrics(source.records).text
-      : planned ? '本月无维护计划' : '本月无非计划性维护',
+    summary: summary.join('；') || (planned ? '本月无维护计划' : '本月无非计划性维护'),
     rows,
   };
 }
