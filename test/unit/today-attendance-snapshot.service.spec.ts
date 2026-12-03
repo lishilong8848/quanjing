@@ -5,6 +5,27 @@ describe('TodayAttendanceSnapshotService', () => {
   beforeEach(() => { jest.useFakeTimers(); jest.setSystemTime(now); });
   afterEach(() => { jest.useRealTimers(); jest.restoreAllMocks(); });
 
+  it('reconciles a saved day substitute anomaly against both current shift rosters', async () => {
+    const names = ['已转夜班', '仍兼白班', '排班未明'];
+    const anomalies = names.map(name => ({
+      name, key: `2026-09-05:building_b:white:OnDuty:${name}`, building: 'B楼',
+      shiftLabel: '白班', direction: 'OnDuty', status: 'substitute', reason: '未打卡',
+      expectedAt: '2026-09-05 09:00:00',
+    }));
+    const archive = { readArchivedAttendanceSummary: async () => ({
+      normalByBuilding: {}, anomalies, fetchedAt: '2026-09-05 09:30',
+    }) };
+    const row = { scheduleDate: '2026-09-05', building: 'building_b', team: 'team_a' };
+    const schedules = { getDutySchedules: async () => [
+      { ...row, shift: 'white', dutyStaffActual: ['当班人员'], substituteStaff: ['仍兼白班'] },
+      { ...row, shift: 'night', dutyStaffActual: ['已转夜班', '仍兼白班'], substituteStaff: [] },
+    ] };
+    const service = new TodayAttendanceSnapshotService(archive as never, undefined, undefined, schedules as never);
+    const snapshot = await service.getSnapshot(now);
+    expect(snapshot.entries.map(entry => entry.name).sort()).toEqual(names.slice(1).sort());
+    expect(snapshot.summary).toMatchObject({ expected: 2, anomaly: 2, excluded: 1 });
+  });
+
   it('preserves same-phase verified results when the leave refresh fails', async () => {
     const archive = {
       readApprovedAttendanceLeave: jest.fn().mockResolvedValue([]),

@@ -1,8 +1,10 @@
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'ConfirmedPackage')]
 param(
   [Parameter(Mandatory = $true)][string]$BaselineManifestPath,
-  [Parameter(Mandatory = $true)][string]$ProductionReleaseStatePath,
-  [Parameter(Mandatory = $true)][string]$ProductionPackageRoot
+  [Parameter(Mandatory = $true, ParameterSetName = 'ConfirmedPackage')][string]$ProductionReleaseStatePath,
+  [Parameter(Mandatory = $true, ParameterSetName = 'ConfirmedPackage')][string]$ProductionPackageRoot,
+  [Parameter(Mandatory = $true, ParameterSetName = 'InstalledReceipt')][string]$ProductionInstalledReceiptPath,
+  [Parameter(Mandatory = $true, ParameterSetName = 'InstalledReceipt')][string]$ProductionInstalledReceiptSha256
 )
 
 Set-StrictMode -Version Latest
@@ -23,6 +25,62 @@ function Read-ZipJson {
   if ($null -eq $entry -or $entry.Length -gt 16777216) { throw "Missing or oversized ZIP manifest: $EntryName" }
   $reader = [System.IO.StreamReader]::new($entry.Open(), [System.Text.Encoding]::UTF8)
   try { return ($reader.ReadToEnd() | ConvertFrom-Json) } finally { $reader.Dispose() }
+}
+
+if ($PSCmdlet.ParameterSetName -eq 'InstalledReceipt') {
+  # The expected hash must be collected over the authenticated production connection.
+  if ($ProductionInstalledReceiptSha256 -cnotmatch '^[a-f0-9]{64}$') {
+    throw 'An authenticated production receipt SHA-256 is required.'
+  }
+  $receiptBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $ProductionInstalledReceiptPath).Path)
+  $algorithm = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $receiptHash = ([BitConverter]::ToString($algorithm.ComputeHash($receiptBytes)) -replace '-', '').ToLowerInvariant()
+  } finally { $algorithm.Dispose() }
+  if ($receiptHash -cne $ProductionInstalledReceiptSha256) {
+    throw 'Production installed receipt SHA-256 does not match the authenticated value.'
+  }
+  $receipt = [Text.Encoding]::UTF8.GetString($receiptBytes).TrimStart([char]0xFEFF) | ConvertFrom-Json
+  if (
+    [int]$receipt.schemaVersion -ne 2 -or
+    [string]$receipt.receiptType -cne 'nantong-hotfix-installed-release' -or
+    [string]$receipt.deploymentId -cnotmatch '^nantong-safe-full-runtime-hotfix-[0-9]{8}-[0-9]{6}$'
+  ) { throw 'Production installed receipt identity is invalid.' }
+
+  $baseline = Get-Content -LiteralPath $BaselineManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  $actualFiles = @{}
+  foreach ($file in @($baseline.files)) {
+    $path = [string]$file.path
+    if (!$path -or $actualFiles.ContainsKey($path)) { throw "Invalid or duplicate baseline path: $path" }
+    $actualFiles[$path] = $file
+  }
+  $strictRuntime = @{}
+  foreach ($group in @('runtimeFiles', 'activeClientFiles', 'releaseFiles')) {
+    if (@($receipt.$group).Count -lt 1) { throw "Production receipt is missing $group." }
+    $seen = @{}
+    foreach ($entry in @($receipt.$group)) {
+      $path = if ($group -eq 'releaseFiles') { [string]$entry.targetPath } else { [string]$entry.path }
+      if (!$path -or $seen.ContainsKey($path) -or [string]$entry.sha256 -cnotmatch '^[a-f0-9]{64}$') {
+        throw "Invalid or duplicate production receipt path in ${group}: $path"
+      }
+      $seen[$path] = $true
+      if ($group -eq 'runtimeFiles') {
+        if ($path -cnotmatch '^dist/(server|shared)/') { throw "Unexpected production runtime path: $path" }
+        $strictRuntime[$path] = $true
+      }
+      $file = $actualFiles[$path]
+      if (!$file -or [string]$file.sha256 -cne [string]$entry.sha256 -or [int64]$file.size -ne [int64]$entry.size) {
+        throw "Baseline differs from production receipt $($receipt.deploymentId): $path"
+      }
+    }
+  }
+  foreach ($path in $actualFiles.Keys) {
+    if ($path -match '^dist/(server|shared)/' -and !$strictRuntime.ContainsKey($path)) {
+      throw "Selected baseline has an unexpected strict runtime file: $path"
+    }
+  }
+  Write-Output "[OK] Baseline matches authenticated production receipt $($receipt.deploymentId) ($($strictRuntime.Count) strict runtime files)."
+  return
 }
 
 $state = Get-Content -LiteralPath $ProductionReleaseStatePath -Raw -Encoding UTF8 | ConvertFrom-Json

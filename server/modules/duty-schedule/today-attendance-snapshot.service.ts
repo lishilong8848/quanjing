@@ -30,6 +30,7 @@ import {
   getShanghaiDateKey,
   getTodayAttendanceFinalTasks,
 } from './today-attendance.tasks';
+import { DutyScheduleService } from './duty-schedule.service';
 import { excludesApprovedLeave } from './attendance-approved-leave';
 
 const CACHE_TTL_MS = 15_000;
@@ -58,6 +59,7 @@ export class TodayAttendanceSnapshotService {
     private readonly dailySummaryStore?: AttendanceDailySummaryStore,
     @Optional()
     private readonly automationCoordinator?: AttendanceAutomationCoordinatorService,
+    @Optional() private readonly schedules?: DutyScheduleService,
   ) {}
 
   getCorrectionEvidence(
@@ -230,13 +232,13 @@ export class TodayAttendanceSnapshotService {
               runStatus?.executionId &&
                 localSummary.checks?.[latestTask]?.executionId === runStatus.executionId,
             );
-            return this.excludeNewlyApprovedLeave({
+            return this.reconcileAnomalies({
               ...snapshot,
               sourceStatus: currentResultReady && incompleteSourceStatus === 'running'
                 ? 'fresh'
                 : incompleteSourceStatus || 'fresh',
               ...(runStatus ? { runStatus: currentResultReady ? { ...runStatus, resultReady: true } : runStatus } : {}),
-            });
+            }, Object.values(localSummary.checks || {}).flatMap(check => check.anomalies));
           }
         }
       } catch (error) {
@@ -299,7 +301,7 @@ export class TodayAttendanceSnapshotService {
         reason: item.reason,
       }))
       .sort(compareEntries);
-    return this.excludeNewlyApprovedLeave({
+    return this.reconcileAnomalies({
       date,
       displayScope,
       fetchedAt: archived.fetchedAt,
@@ -313,11 +315,12 @@ export class TodayAttendanceSnapshotService {
         excluded: 0,
       },
       entries,
-    });
+    }, archived.anomalies);
   }
 
-  private async excludeNewlyApprovedLeave(
+  private async reconcileAnomalies(
     snapshot: TodayAttendanceSnapshot,
+    anomalies: ArchivedAttendanceSummary['anomalies'],
   ): Promise<TodayAttendanceSnapshot> {
     if (snapshot.entries.length === 0) return snapshot;
     let approvedLeave;
@@ -328,9 +331,26 @@ export class TodayAttendanceSnapshotService {
     } catch (error) {
       throw new Error(`请休假审批状态核验失败：${safeErrorMessage(error)}`);
     }
-    if (!approvedLeave) return snapshot;
+    const obsolete = new Set<string>();
+    const substitutes = new Set(anomalies.filter(item => item.status === 'substitute').map(item => item.key));
+    const candidates = snapshot.entries.filter(entry => entry.shiftLabel === '白班' && substitutes.has(entry.key));
+    if (snapshot.displayScope === 'today' && candidates.length && this.schedules) {
+      const rows = await this.schedules.getDutySchedules(snapshot.date, snapshot.date);
+      for (const entry of candidates) {
+        const name = entry.name.replace(/\s+/g, '');
+        const matches = (people: string[]) => people.some(person => person.replace(/\s+/g, '') === name);
+        const shifts = rows.filter(row => row.scheduleDate === snapshot.date &&
+          row.building === entry.key.split(':')[1] && row.team !== 'long_white');
+        const day = shifts.filter(row => row.shift === 'white');
+        if (day.length && day.every(row => row.dutyStaffActual.length > 0 &&
+          !matches(row.dutyStaffActual) && !matches(row.substituteStaff)) &&
+          shifts.some(row => row.shift === 'night' && matches(row.dutyStaffActual))) {
+          obsolete.add(entry.key);
+        }
+      }
+    }
     const entries = snapshot.entries.filter(
-      (entry) => !excludesApprovedLeave(entry, approvedLeave),
+      (entry) => !obsolete.has(entry.key) && !excludesApprovedLeave(entry, approvedLeave || []),
     );
     const newlyExcluded = snapshot.entries.length - entries.length;
     if (!newlyExcluded) return snapshot;

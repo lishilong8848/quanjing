@@ -7,6 +7,8 @@ param(
   [string]$BuildNpmPath,
   [string]$VerifiedProductionNodeModulesRoot,
   [string]$BuildSourceRoot,
+  [string]$ProductionInstalledReceiptPath,
+  [string]$ProductionInstalledReceiptSha256,
   [switch]$ValidateBaselineOnly
 )
 
@@ -2434,10 +2436,22 @@ try {
         throw 'Production baseline gate changed during initial code freeze.'
       }
       $baselineGateToolIdentityAtStart = $baselineGateControlAtStart.Identity
-      & $baselineGateToolPath `
-        -BaselineManifestPath (Join-Path $baselineExportRootPath 'server-baseline-manifest.json') `
-        -ProductionReleaseStatePath (Join-Path $projectRoot 'docs\engineering\production-release-state.json') `
-        -ProductionPackageRoot (Join-Path $projectRoot 'output\hotfix')
+      $baselineManifestPath = Join-Path $baselineExportRootPath 'server-baseline-manifest.json'
+      $verifiedBaselineManifestHash = (Get-FileHash -LiteralPath $baselineManifestPath -Algorithm SHA256).Hash
+      $baselineGateArguments = @{
+        BaselineManifestPath = $baselineManifestPath
+      }
+      if ($ProductionInstalledReceiptPath -or $ProductionInstalledReceiptSha256) {
+        if (!$ProductionInstalledReceiptPath -or !$ProductionInstalledReceiptSha256) {
+          throw 'Production installed receipt path and authenticated SHA-256 are both required.'
+        }
+        $baselineGateArguments.ProductionInstalledReceiptPath = $ProductionInstalledReceiptPath
+        $baselineGateArguments.ProductionInstalledReceiptSha256 = $ProductionInstalledReceiptSha256
+      } else {
+        $baselineGateArguments.ProductionReleaseStatePath = Join-Path $projectRoot 'docs\engineering\production-release-state.json'
+        $baselineGateArguments.ProductionPackageRoot = Join-Path $projectRoot 'output\hotfix'
+      }
+      & $baselineGateToolPath @baselineGateArguments
     } finally {
       $baselineGateControlAtStart.Stream.Dispose()
     }
@@ -2451,6 +2465,9 @@ try {
     -LiteralPath (Join-Path $baselineExportRootPath 'server-baseline-manifest.json') `
     -Algorithm SHA256
   ).Hash.ToLowerInvariant()
+  if (!$ValidateBaselineOnly -and $baselineExportSourceManifestShaAtStart -ine $verifiedBaselineManifestHash) {
+    throw 'Baseline manifest changed during production verification.'
+  }
   if ($ValidateBaselineOnly) {
     [ordered]@{
       success = $true
