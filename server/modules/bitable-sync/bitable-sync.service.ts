@@ -64,6 +64,7 @@ import {
   fetchLeaveApprovalSnapshot,
   isResolvedLeaveApprovalCacheScope,
   readApprovedLeaveAssignmentsFromFields,
+  projectManualLeaveMovement,
   readCachedLeaveApprovalSnapshot,
   readCachedLeaveApprovalSnapshotState,
   refreshVerifiedLeaveApprovalSnapshot,
@@ -588,8 +589,13 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
   private refreshLeaveApprovalCache(): Promise<void> {
     if (this.leaveApprovalRefresh) return this.leaveApprovalRefresh;
     const refresh = refreshVerifiedLeaveApprovalSnapshot(this.httpService)
-      .then(snapshot => {
+      .then(async snapshot => {
         this.logger.log(`Feishu leave approval cache refreshed: ${snapshot.requests.length}`);
+        try {
+          await this.syncManualLeaveMovements(snapshot);
+        } catch (error) {
+          this.logger.warn(`飞书手动结审排班回填失败，将在下次审批刷新重试：${error instanceof Error ? error.message : String(error)}`);
+        }
       })
       .catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error);
@@ -600,6 +606,74 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       });
     this.leaveApprovalRefresh = refresh;
     return refresh;
+  }
+
+  private async syncManualLeaveMovements(approval: LeaveApprovalSnapshot): Promise<void> {
+    if (!approval.verified || !this.SCHEDULE_APP_TOKEN ||
+        this.SCHEDULE_TABLE_ID !== LEAVE_MOVEMENT_SCHEDULE_TABLE) return;
+    const rolling = dutyThreeMonthRange();
+    const requests = approval.requests.filter(request => request.manualBaseApproval &&
+      request.startAt && request.endAt && request.endAt.slice(0, 10) >= rolling.startDate &&
+      request.startAt.slice(0, 10) <= rolling.endDate);
+    if (!requests.length) return;
+
+    const first = requests.map(request => request.startAt!.slice(0, 10)).sort()[0];
+    const last = requests.map(request => request.endAt!.slice(0, 10)).sort().at(-1)!;
+    const previousDay = new Date(Date.parse(first) - 86_400_000).toISOString().slice(0, 10);
+    const startDate = previousDay < rolling.startDate ? rolling.startDate : previousDay;
+    const endDate = last > rolling.endDate ? rolling.endDate : last;
+    const revision = await this.readLeaveRosterRevision('schedule');
+    const records = await this.fetchLeaveRosterRange('schedule', { startDate, endDate });
+    const manualMovementFields = new Map<string, Map<MovementField, Set<string>>>();
+    for (const record of records) {
+      const { leave, substitutes } = projectManualLeaveMovement(record, requests);
+      if (!leave.length) continue;
+      const fields = record.fields || {};
+      const currentLeave = this.readMovementField(fields, SCHEDULE_LEAVE);
+      const currentSubstitutes = this.readMovementField(fields, SCHEDULE_SUBSTITUTE);
+      const nextLeave = new Set([...currentLeave, ...leave]);
+      const nextSubstitutes = new Set([...currentSubstitutes, ...substitutes]);
+      const currentActual = this.readMovementField(fields, SCHEDULE_ACTUAL);
+      const hasActualCell = Object.hasOwn(fields, SCHEDULE_ACTUAL) ||
+        Object.hasOwn(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
+      const fallbackActual = hasActualCell ? [] : extractDisplayValues(
+        pickDutyStaffActualField(fields) ?? pickField(fields, [
+          'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
+        ]),
+      ).flatMap(name => this.splitStaffNames(name));
+      const nextActual = new Set([...currentActual, ...fallbackActual, ...substitutes]);
+      for (const name of leave) nextActual.delete(name);
+
+      if (sameStringSet(currentLeave, nextLeave) && sameStringSet(currentSubstitutes, nextSubstitutes) &&
+          sameStringSet(currentActual, nextActual)) continue;
+      manualMovementFields.set(getRecordId(record), new Map([
+        [SCHEDULE_LEAVE, nextLeave], [SCHEDULE_SUBSTITUTE, nextSubstitutes],
+        [SCHEDULE_ACTUAL, nextActual],
+      ]));
+    }
+    if (manualMovementFields.size === 0) return;
+    if (!isDeepStrictEqual(await readCachedLeaveApprovalSnapshot(), approval)) {
+      throw new ConflictException('请休假审批来源已变化，请重新同步');
+    }
+    const { writes } = await this.syncApprovedLeaveActualStaff({
+      nonDutyRecords: [], scheduleRecords: records,
+      affectedRecordIds: new Set(manualMovementFields.keys()),
+      revisions: { schedule: revision, 'non-duty': revision },
+      manualMovementFields,
+    });
+    try {
+      const [, verified] = await this.fetchApprovedLeaveScheduleRows([], [...manualMovementFields.keys()], undefined, approval);
+      for (const [id, expected] of manualMovementFields) {
+        const row = verified.find(record => getRecordId(record) === id);
+        if (!row || [...expected].some(([field, names]) => !sameStringSet(this.readMovementField(row.fields || {}, field), names))) {
+          throw new ServiceUnavailableException('飞书手动结审排班回填回读不一致');
+        }
+      }
+      for (const write of writes) await this.patchVerifiedLeaveRoster(write, verified);
+    } catch (error) {
+      this.recoverLeaveRoster('schedule');
+      throw error;
+    }
   }
 
   private async refreshFeishuLocalCache(): Promise<void> {
@@ -3988,6 +4062,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     affectedRecordIds: Set<string>;
     revisions: Record<LeaveRosterKind, LeaveRosterRevision>;
     movement?: LeaveMovementScope;
+    manualMovementFields?: ReadonlyMap<string, Map<MovementField, Set<string>>>;
   }): Promise<{ updated: boolean; names: Map<string, Set<string>>; movementFields: Map<string, Map<MovementField, Set<string>>>; writes: Array<{
     kind: LeaveRosterKind; ids: Set<string>; before: LeaveRosterRevision; after: LeaveRosterRevision;
   }> }> {
@@ -4007,6 +4082,14 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         const recordId = getRecordId(record);
         if (!recordId || !input.affectedRecordIds.has(recordId)) continue;
         const fields = record.fields || {};
+        const manualFields = input.manualMovementFields?.get(recordId);
+        if (manualFields) {
+          const patch = Object.fromEntries([...manualFields]
+            .filter(([name, desired]) => !sameStringSet(this.readMovementField(fields, name), desired))
+            .map(([name, desired]) => [name, [...desired].join(name === SCHEDULE_ACTUAL ? ' ' : '、')]));
+          if (Object.keys(patch).length) updates.push({ record_id: recordId, fields: patch });
+          continue;
+        }
         if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] === false) {
           throw new ServiceUnavailableException(`请休假审批后排班记录尚未核验: ${recordId}`);
         }

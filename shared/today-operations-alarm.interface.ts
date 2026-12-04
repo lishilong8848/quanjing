@@ -133,6 +133,31 @@ export interface TodayOperationsAlarmOptions {
   recoveryStatuses: TodayOperationsAlarmRecoveryStatus[];
 }
 
+export interface TodayOperationsAlarmDrilldown {
+  buildings: {
+    building: string;
+    total: number;
+    levels: { level: string; total: number; types: { type: string; total: number }[] }[];
+  }[];
+  groups: Record<'pending' | 'unknown' | 'closed', number>;
+}
+
+export function alarmFollowUpRank(
+  item: Pick<TodayOperationsAlarmItem, 'processingStatus' | 'recoveryStatus'>,
+): number {
+  const unprocessed = item.processingStatus.trim() === '未处理';
+  const unrecovered = item.recoveryStatus.trim() === '未恢复';
+  if (unprocessed && unrecovered) return 0;
+  if (unprocessed) return 1;
+  if (unrecovered) return 2;
+  return item.processingStatus.trim() === '已处理' && item.recoveryStatus.trim() === '已恢复' ? 4 : 3;
+}
+
+export function alarmFollowUpGroup(item: Parameters<typeof alarmFollowUpRank>[0]) {
+  const rank = alarmFollowUpRank(item);
+  return rank < 3 ? 'pending' : rank === 3 ? 'unknown' : 'closed';
+}
+
 export interface TodayOperationsAlarmDashboardResponse {
   window: TodayOperationsAlarmWindow;
   summary: TodayOperationsAlarmSummary;
@@ -140,6 +165,7 @@ export interface TodayOperationsAlarmDashboardResponse {
   yesterdayByBuilding: TodayOperationsAlarmBuildingPoint[];
   options: TodayOperationsAlarmOptions;
   page: TodayOperationsAlarmPage;
+  drilldown?: TodayOperationsAlarmDrilldown;
   sourceUpdatedAt: string | null;
   syncedAt: string;
   sourceStatus: 'fresh' | 'stale';
@@ -160,5 +186,7 @@ export interface TodayOperationsAlarmDashboardQuery {
   recoveryStatus?: string;
   q?: string;
   tagIssueCode?: string;
+  drilldown?: string;
+  alarmType?: string;
   refresh?: string;
 }

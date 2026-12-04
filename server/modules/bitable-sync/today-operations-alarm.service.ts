@@ -11,12 +11,13 @@ import type {
   TodayOperationsAlarmDashboardQuery,
   TodayOperationsAlarmDashboardResponse,
   TodayOperationsAlarmExpectation,
+  TodayOperationsAlarmDrilldown,
   TodayOperationsAlarmHandlingStatus,
   TodayOperationsAlarmItem,
   TodayOperationsAlarmTagIssueCode,
   TodayOperationsAlarmWindow,
 } from '../../../shared/today-operations-alarm.interface';
-import { TODAY_OPERATIONS_ALARM_BUILDINGS } from '../../../shared/today-operations-alarm.interface';
+import { TODAY_OPERATIONS_ALARM_BUILDINGS, alarmFollowUpGroup, alarmFollowUpRank } from '../../../shared/today-operations-alarm.interface';
 import {
   parseFeishuBitableLink,
   readEnv,
@@ -33,7 +34,7 @@ import {
   resolveBitableAppToken,
 } from '../../common/feishu/bitable-direct-read';
 import { AlarmTagSemanticReviewer, getAlarmTagSemanticReviewer } from './today-operations-alarm-tag-ai';
-import { detectAlarmTagRuleIssues } from './today-operations-alarm-tag-rules';
+import { detectAlarmTagRuleIssues, readAlarmTag } from './today-operations-alarm-tag-rules';
 import { ALARM_REVIEW_OUTCOMES, type AlarmReviewOutcome } from '../../../shared/today-operations-alarm-review.interface';
 import { ALARM_REVIEW_FIELD, ALARM_REVIEW_PERSON_FIELD, ALARM_REVIEW_REPLY_FIELD, readAlarmReviewReply, reviewVersion } from './alarm-review.rules';
 
@@ -424,7 +425,11 @@ function mapDashboard(
     tagAnomalyByBuilding,
   };
   const metricAlarms = applyMetricFilter(alarms, yesterdayAlarms, query.metric);
-  const filtered = applyQueryFilters(metricAlarms, query);
+  const useDrilldown = isTruthyQueryFlag(query.drilldown);
+  const alarmType = useDrilldown ? query.alarmType?.trim() : undefined;
+  const matching = applyQueryFilters(metricAlarms, query);
+  const filtered = alarmType ? matching.filter(alarm => alarmDrilldownType(alarm) === alarmType) : matching;
+  if (useDrilldown) filtered.sort((left, right) => alarmFollowUpRank(left) - alarmFollowUpRank(right));
   const pageSize = normalizePositiveInteger(
     query.pageSize,
     DEFAULT_PAGE_SIZE,
@@ -474,6 +479,7 @@ function mapDashboard(
       total: filtered.length,
       totalPages,
     },
+    ...(useDrilldown ? { drilldown: buildAlarmDrilldown(metricAlarms, filtered) } : {}),
     sourceUpdatedAt,
     syncedAt,
     sourceStatus,
@@ -481,6 +487,43 @@ function mapDashboard(
     warnings: sourceStatus === 'stale' ? [STALE_WARNING] : [],
     tagReview: tagReview.status,
   };
+}
+
+function alarmDrilldownType(alarm: MappedAlarm): string {
+  return readAlarmTag(alarm.confirmationDescription) ??
+    readAlarmTag(alarm.acceptanceDescription) ?? '未标注';
+}
+
+function buildAlarmDrilldown(alarms: MappedAlarm[], filtered: MappedAlarm[]): TodayOperationsAlarmDrilldown {
+  const byBuilding = new Map<string, MappedAlarm[]>();
+  for (const alarm of alarms) {
+    const records = byBuilding.get(alarm.building);
+    if (records) records.push(alarm);
+    else byBuilding.set(alarm.building, [alarm]);
+  }
+  const buildings = buildSortedOptions([...byBuilding.keys()], [...TODAY_OPERATIONS_ALARM_BUILDINGS, 'H楼', '110站', '未标注'])
+    .map(building => {
+      const records = byBuilding.get(building)!;
+      const byLevel = new Map<string, { total: number; byType: Map<string, number> }>();
+      for (const alarm of records) {
+        const level = byLevel.get(alarm.level) ?? { total: 0, byType: new Map<string, number>() };
+        const type = alarmDrilldownType(alarm);
+        level.total += 1;
+        level.byType.set(type, (level.byType.get(type) ?? 0) + 1);
+        byLevel.set(alarm.level, level);
+      }
+      const levels = buildSortedOptions([...byLevel.keys()], ALARM_LEVEL_ORDER).map(level => {
+        const { total, byType } = byLevel.get(level)!;
+        const types = [...byType].map(([type, count]) => ({ type, total: count }))
+          .sort((left, right) => Number(left.type === '未标注') - Number(right.type === '未标注') ||
+            right.total - left.total || left.type.localeCompare(right.type, 'zh-CN'));
+        return { level, total, types };
+      });
+      return { building, total: records.length, levels };
+    });
+  const groups = { pending: 0, unknown: 0, closed: 0 };
+  for (const alarm of filtered) groups[alarmFollowUpGroup(alarm)] += 1;
+  return { buildings, groups };
 }
 
 function mapAlarm(record: BitableRecordItem): MappedAlarm | null {

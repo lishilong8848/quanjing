@@ -26,6 +26,44 @@ describe('TodayAttendanceSnapshotService', () => {
     expect(snapshot.summary).toMatchObject({ expected: 2, anomaly: 2, excluded: 1 });
   });
 
+  it('rechecks missing white, night and long-white punches using the scheduled shift date', async () => {
+    const date = '2026-09-05';
+    const yesterday = '2026-09-04';
+    const entry = (name: string, shiftLabel: string, direction = 'OnDuty', reason = '未打卡') => ({
+      name, key: name, building: 'B楼', shiftLabel, direction, reason, expectedAt: date + ' 09:00:00',
+    });
+    const anomalies = [
+      entry('改白班', '夜班'),
+      entry('改长白', '白班', 'OnDuty', '未查询到有效打卡'),
+      entry('改夜班', '长白班'),
+      entry('昨夜正常排班', '夜班', 'OffDuty'),
+      entry('昨夜班次不符', '夜班', 'OffDuty'),
+      entry('保留迟到', '白班', 'OnDuty', '迟到'),
+      entry('查无排班', '夜班'),
+    ];
+    const archive = { readArchivedAttendanceSummary: async () => ({
+      normalByBuilding: {}, anomalies, fetchedAt: date + ' 18:35',
+    }) };
+    const row = (scheduleDate: string, shift: string, dutyStaffActual: string[]) =>
+      ({ scheduleDate, building: 'building_b', team: 'team_a', shift, dutyStaffActual, substituteStaff: [] });
+    const schedules = {
+      getDutySchedules: jest.fn().mockResolvedValue([
+        row(date, 'white', ['改白班', '昨夜正常排班']),
+        row(date, 'night', ['改夜班', '保留迟到', '昨夜班次不符']),
+        row(yesterday, 'white', ['昨夜班次不符']),
+        row(yesterday, 'night', ['昨夜正常排班']),
+      ]),
+      getLongWhiteDutyStaff: jest.fn().mockResolvedValue({
+        buildings: [{ building: 'building_b', staff: ['改长白'] }],
+      }),
+    };
+    const service = new TodayAttendanceSnapshotService(archive as never, undefined, undefined, schedules as never);
+    const snapshot = await service.getSnapshot(new Date(date + 'T19:00:00+08:00'));
+    expect(schedules.getDutySchedules).toHaveBeenCalledWith(yesterday, date, undefined);
+    expect(snapshot.entries.map(item => item.name)).toEqual(expect.arrayContaining(['昨夜正常排班', '保留迟到', '查无排班']));
+    expect(snapshot.summary).toMatchObject({ expected: 3, anomaly: 3, excluded: 4 });
+  });
+
   it('preserves same-phase verified results when the leave refresh fails', async () => {
     const archive = {
       readApprovedAttendanceLeave: jest.fn().mockResolvedValue([]),

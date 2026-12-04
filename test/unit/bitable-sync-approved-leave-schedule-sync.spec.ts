@@ -15,6 +15,67 @@ const createService = () => Object.assign(Object.create(BitableSyncService.proto
 describe('BitableSyncService approved leave schedule sync', () => {
   afterEach(() => jest.restoreAllMocks());
 
+  it('backfills completed Base approvals by original person and overlapping shift, preserving unrelated cells', async () => {
+    const service = createService();
+    service.SCHEDULE_APP_TOKEN = 'app_schedule';
+    service.SCHEDULE_TABLE_ID = 'tblRV9KeWFh9xCkm';
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
+    const date = day.format(new Date());
+    const manual = {
+      recordId: 'manual_leave', manualBaseApproval: true, leaveStaff: ['请假甲'],
+      substituteStaff: ['替班甲'], startAt: `${date}T18:00`, endAt: `${date}T23:00`,
+      building: 'B楼', team: 'B班', shift: '夜班', impactedScheduleRecordIds: [],
+    };
+    const approval = { verified: true, requests: [
+      manual,
+      { ...manual, recordId: 'card_leave', manualBaseApproval: undefined, platformManaged: true, substituteStaff: ['程序替班'] },
+      { ...manual, recordId: 'ambiguous', substituteStaff: ['替班乙', '替班丙'] },
+    ] };
+    const row = (record_id: string, shift: string, staff = '请假甲') => ({
+      record_id,
+      fields: {
+        排班日期: Date.parse(`${date}T00:00:00+08:00`), 机楼: 'B楼', 班组: 'B班', 班次: shift,
+        '人员（文本）': staff, '请假人员（请假表）': '其他请假', '替班人员（请假表）': '其他替班',
+        '值班人员（实际）程序修改': '请假甲 原实际人员',
+      },
+    });
+    const night = row('night', '夜班');
+    const saved = structuredClone(night);
+    saved.fields['请假人员（请假表）'] = '其他请假、请假甲';
+    saved.fields['替班人员（请假表）'] = '其他替班、替班甲';
+    saved.fields['值班人员（实际）程序修改'] = '原实际人员 替班甲';
+    const earlierBackfill = row('earlier', '夜班', '请假甲 同班乙');
+    earlierBackfill.fields['请假人员（请假表）'] = saved.fields['请假人员（请假表）'];
+    earlierBackfill.fields['替班人员（请假表）'] = saved.fields['替班人员（请假表）'];
+    const { '值班人员（实际）程序修改': _actual, ...withoutActual } = earlierBackfill.fields;
+    const repaired = { ...earlierBackfill, fields: { ...withoutActual, '值班人员（实际）程序修改': '同班乙 替班甲' } };
+    service.fetchLeaveRosterRange = jest.fn()
+      .mockResolvedValueOnce([night, { ...earlierBackfill, fields: withoutActual }, row('white', '白班'), row('not-rostered', '夜班', '其他在岗')])
+      .mockResolvedValueOnce([saved, repaired]);
+    service.fetchApprovedLeaveScheduleRows = jest.fn().mockResolvedValue([[], [saved, repaired], approval]);
+    jest.spyOn(approvalSource, 'readCachedLeaveApprovalSnapshot').mockResolvedValue(approval);
+    jest.spyOn(bitableRead, 'getTenantAccessToken').mockResolvedValue('tenant_token');
+    service.httpService = { axiosRef: { post: jest.fn().mockResolvedValue({ data: { code: 0 } }) } };
+
+    await service.syncManualLeaveMovements({ ...approval, verified: false });
+    expect(service.fetchLeaveRosterRange).not.toHaveBeenCalled();
+    await service.syncManualLeaveMovements(approval);
+    await service.syncManualLeaveMovements(approval);
+
+    expect(service.httpService.axiosRef.post).toHaveBeenCalledTimes(1);
+    expect(service.httpService.axiosRef.post.mock.calls[0][1]).toEqual({ records: [{
+      record_id: 'night',
+      fields: {
+        '请假人员（请假表）': '其他请假、请假甲', '替班人员（请假表）': '其他替班、替班甲',
+        '值班人员（实际）程序修改': '原实际人员 替班甲',
+      },
+    }, {
+      record_id: 'earlier',
+      fields: { '值班人员（实际）程序修改': '同班乙 替班甲' },
+    }] });
+    expect(service.patchVerifiedLeaveRoster).toHaveBeenCalledTimes(1);
+  });
+
   it('writes the effective actual staff and verifies the forced readback', async () => {
     const service = createService();
     service.SCHEDULE_APP_TOKEN = 'app_schedule';

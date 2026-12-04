@@ -570,6 +570,45 @@ describe('TodayOperationsAlarmService', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('counts drilldown facets by metric and orders matching alarm statuses before pagination', async () => {
+    const record = (id: string, time: string, fields: Record<string, unknown>) =>
+      alarmRecord(id, time, { 楼栋: 'E楼', 等级: '次要', '预期外/预期内': '预期外', ...fields });
+    mockedFetch.mockResolvedValue([
+      record('closed', '2026-07-19T15:00:00', { 受理描述: '【设备故障】已处理' }),
+      record('recovery-pending', '2026-07-19T14:00:00', { 受理描述: '【设备故障】UPS告警', 恢复状态: '未恢复' }),
+      record('processing-pending', '2026-07-19T13:00:00', { 受理描述: '【维护】初步判断', 确认描述: '【设备故障】已恢复', 处理状态: '未处理' }),
+      record('both', '2026-07-19T12:00:00', { 受理描述: '【设备故障】电池异常', 确认描述: '待确认', 处理状态: '未处理', 恢复状态: '未恢复' }),
+      record('another-type', '2026-07-19T11:00:00', { 受理描述: '【设备调整】操作中' }),
+      record('unlabeled', '2026-07-19T10:00:00', { 受理描述: '正文含【设备故障】' }),
+      record('other-building', '2026-07-19T09:00:00', { 楼栋: 'H楼', 等级: '严重', 受理描述: '【变更】检查' }),
+      record('expected', '2026-07-18T15:00:00', { '预期外/预期内': '预期内', 受理描述: '【检修】实验' }),
+      record('older', '2026-07-18T09:00:00', { 受理描述: '【维护】巡检' }),
+    ]);
+    const service = new TodayOperationsAlarmService(httpService);
+    const dashboard = await service.getDashboard({ metric: 'yesterday', drilldown: '1' });
+    expect(dashboard.drilldown?.buildings).toEqual([
+      { building: 'E楼', total: 6, levels: [{ level: '次要', total: 6, types: [
+        { type: '设备故障', total: 4 }, { type: '设备调整', total: 1 }, { type: '未标注', total: 1 },
+      ] }] },
+      { building: 'H楼', total: 1, levels: [{ level: '严重', total: 1, types: [{ type: '变更', total: 1 }] }] },
+    ]);
+    const filters = { metric: 'unexpected', drilldown: '1', building: 'E楼', level: '次要', alarmType: '设备故障', pageSize: '2' };
+    const first = await service.getDashboard(filters);
+    const second = await service.getDashboard({ ...filters, page: '2' });
+    expect(first.page.items.map(item => item.id)).toEqual(['both', 'processing-pending']);
+    expect(second.page.items.map(item => item.id)).toEqual(['recovery-pending', 'closed']);
+    expect(first.drilldown?.groups).toEqual({ pending: 3, unknown: 0, closed: 1 });
+    expect(first.drilldown?.buildings[0].levels[0].types).toContainEqual({ type: '维护', total: 1 });
+    const expected = await service.getDashboard({ metric: 'expected', drilldown: '1' });
+    expect(expected.drilldown?.buildings[0].levels[0].types).toEqual([{ type: '检修', total: 1 }]);
+    const all = await service.getDashboard({ metric: 'all', drilldown: '1' });
+    expect(all.drilldown?.buildings[0].total).toBe(8);
+    const legacy = await service.getDashboard({ metric: 'unexpected' });
+    expect(legacy.drilldown).toBeUndefined();
+    expect(legacy.page.items[0].id).toBe('closed');
+    expect(mockedFetch).toHaveBeenCalledTimes(1);
+  });
+
   it('maps alarm KPI metrics to cached detail lists without refetching Feishu', async () => {
     const service = new TodayOperationsAlarmService(httpService);
 

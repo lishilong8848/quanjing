@@ -169,6 +169,8 @@ export class BitableSyncController {
     @Query('tagIssueCode') tagIssueCode?: string,
     @Query('refresh') refresh?: string,
     @Query('date') date?: string,
+    @Query('drilldown') drilldown?: string,
+    @Query('alarmType') alarmType?: string,
   ) {
     return this.todayOperationsAlarmService.getDashboard({
       page,
@@ -183,6 +185,8 @@ export class BitableSyncController {
       tagIssueCode,
       refresh,
       date,
+      drilldown,
+      alarmType,
     });
   }
 

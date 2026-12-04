@@ -3330,6 +3330,8 @@ export async function getTodayOperationsAlarmDashboard(
     recoveryStatus?: TodayOperationsAlarmRecoveryStatus;
     q?: string;
     tagIssueCode?: string;
+    drilldown?: boolean;
+    alarmType?: string;
     refresh?: boolean;
   } = {},
 ): Promise<TodayOperationsAlarmDashboardResponse> {
@@ -3349,6 +3351,8 @@ export async function getTodayOperationsAlarmDashboard(
         recoveryStatus: options.recoveryStatus,
         q: options.q,
         tagIssueCode: options.tagIssueCode,
+        drilldown: options.drilldown ? '1' : undefined,
+        alarmType: options.alarmType,
         refresh: options.refresh ? '1' : undefined,
       },
       headers: options.refresh ? { 'Cache-Control': 'no-cache' } : undefined,

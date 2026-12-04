@@ -145,6 +145,7 @@ export interface ApprovedLeaveRequest {
   shift: string;
   impactedScheduleRecordIds: string[];
   platformManaged?: boolean;
+  manualBaseApproval?: boolean;
   isBusinessTravel?: boolean;
   assignmentRevision?: number;
   invalidAssignmentRevision?: boolean;
@@ -739,6 +740,9 @@ function mapApprovedLeaveRequest(
     impactedScheduleRecordIds: extractStaffNames(
       pickField(fields, ['系统影响排班记录ID']),
     ),
+    ...(!isPlatformApproval(fields) && leaveType && leaveType !== '差旅'
+      ? { manualBaseApproval: true }
+      : {}),
     ...(leaveType && isPlatformApproval(fields) ? {
       platformManaged: true,
       isBusinessTravel: leaveType === '差旅',
@@ -1015,6 +1019,36 @@ function buildLeaveImpactSchedule(
     shiftText,
     dutyStaffActual: [leaveName],
   };
+}
+
+export function projectManualLeaveMovement(
+  record: BitableRecordItem,
+  requests: readonly ApprovedLeaveRequest[],
+): { leave: string[]; substitutes: string[] } {
+  const fields = record.fields || {};
+  const rostered = new Set(extractStaffNames(pickField(fields, [
+    'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
+  ])).map(normalizeStaffName));
+  const recordId = getRecordId(record);
+  const leave = new Set<string>();
+  const substitutes = new Set<string>();
+  for (const request of requests) {
+    if (!request.manualBaseApproval || request.platformManaged || request.unavailableReason ||
+        request.invalidAssignmentRevision || !request.startAt || !request.endAt ||
+        (request.impactedScheduleRecordIds.length && !request.impactedScheduleRecordIds.includes(recordId))) continue;
+    const names = request.shiftDetails?.length
+      ? request.shiftDetails.filter(detail => detail.scheduleRecordIds.includes(recordId)).flatMap(detail => detail.substituteStaff)
+      : request.substituteStaff;
+    if (!request.shiftDetails?.length && names.length > 1) continue;
+    for (const name of request.leaveStaff) {
+      if (!rostered.has(normalizeStaffName(name)) ||
+          !requestAffectsSchedule({ ...request, impactedScheduleRecordIds: [] }, record, name) ||
+          names.some(substitute => normalizeStaffName(substitute) === normalizeStaffName(name))) continue;
+      leave.add(name);
+      names.forEach(substitute => substitutes.add(substitute));
+    }
+  }
+  return { leave: [...leave], substitutes: [...substitutes] };
 }
 
 function requestAffectsSchedule(

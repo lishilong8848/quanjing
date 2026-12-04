@@ -328,8 +328,11 @@ describe('leave approval source', () => {
       { record_id: 'program-leave', fields: programFields },
       { record_id: 'old-cache', fields: { ...programFields, 休假类型: '' } },
       { record_id: 'legacy-leave', fields: { ...programFields, 审批来源: '', 系统审批完成标记: '审批结束' } },
+      { record_id: 'manual-in-progress', fields: { ...programFields, 审批来源: '飞书工作流', 系统审批完成标记: '' } },
+      { record_id: 'manual-travel', fields: { ...programFields, 审批来源: '飞书工作流', 系统审批完成标记: '审批结束', 休假类型: '差旅' } },
       { record_id: 'pending-leave', fields: { ...programFields, 请假工作流状态: '待主管审批' } },
     ]);
+    expect(snapshot.requests.filter(request => request.manualBaseApproval).map(request => request.recordId)).toEqual(['legacy-leave']);
     const withoutRawLeave = { ...scheduleRecord, fields: { ...scheduleRecord.fields, fld4xMPICY: '' } };
     const [exact, neighboring] = enrichScheduleRecordsWithLeaveApproval(
       [withoutRawLeave, { ...withoutRawLeave, record_id: 'schedule-2' }],
