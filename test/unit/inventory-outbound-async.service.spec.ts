@@ -1492,14 +1492,14 @@ describe('InventoryOutboundWorkflowService async submission', () => {
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
   });
 
-  it.each([99991400, 1254290])(
-    'requeues a definitely rejected rate-limited POST with code %s under its original task id',
-    async (feishuCode) => {
+  it.each([[99991400, 'TooManyRequest'], [1254290, 'TooManyRequest'], [1254045, 'FieldNameNotFound']])(
+    'requeues a retryable, definitely rejected POST with code %s (%s) under its original task id',
+    async (feishuCode, msg) => {
       gateway.createRecord.mockRejectedValueOnce(
         new InventoryWorkflowRecordDefinitelyNotWrittenError('出库填写', {
           response: {
             status: 400,
-            data: { code: feishuCode, msg: 'TooManyRequest' },
+            data: { code: feishuCode, msg },
           },
         }),
       );

@@ -904,7 +904,10 @@ export class InventoryOutboundWorkflowService
       const option = inventoryOption({ ...request, inventoryRecord });
       validateMovementCreateRequest(request, option);
       const material = buildNativeOutboundMaterial(outboundSchema, inventoryRecord.fields);
-      await this.gateway.ensureTextField(config.appToken, config.outboundTableId, INVENTORY_MOVEMENT_LOCATION_FIELD, TABLES.outbound.name);
+      await this.gateway.ensureTextField(
+        config.appToken, config.outboundTableId, INVENTORY_MOVEMENT_LOCATION_FIELD, TABLES.outbound.name,
+        { requireFilterReadiness: false },
+      );
       await this.ensureNativeLedgerKey(config, inventoryRecord, request);
       const { 物品类别号: _legacyLink, ...fields } = buildMovementCreateFields(request, option, fingerprint);
       return {
@@ -1219,13 +1222,15 @@ export class InventoryOutboundWorkflowService
       await this.persistCompletedTask(persistedRunning, result);
     } catch (error) {
       if (error instanceof InventoryWorkflowRecordDefinitelyNotWrittenError) {
-        if (isFeishuRequestRateLimit(error)) {
+        const rateLimited = isFeishuRequestRateLimit(error);
+        if (rateLimited || isFeishuFieldNotReady(error.cause)) {
+          const reason = rateLimited ? '飞书请求暂时限流' : '飞书出库字段尚未就绪';
           await this.taskLedger.requeueDefinitelyRejectedWrite(
             taskId,
-            '飞书请求暂时限流，出库申请已保留原编号并将在后台重试',
+            `${reason}，出库申请已保留原编号并将在后台重试`,
           );
           this.logger.warn(
-            `出库任务写入被飞书限流，已按原编号重新排队: task=${taskId}`,
+            `出库任务写入被飞书拒绝，已按原编号重新排队: task=${taskId}, reason=${reason}`,
           );
           return;
         }
@@ -2984,7 +2989,10 @@ async function withOutboundRecoveryStage<T>(
 }
 
 function isRetryablePreflightError(error: unknown): boolean {
-  if (isRetryableReconciliationReadError(error)) return true;
+  return isRetryableReconciliationReadError(error) || isFeishuFieldNotReady(error);
+}
+
+function isFeishuFieldNotReady(error: unknown): boolean {
   const candidate = error as {
     feishuCode?: unknown;
     response?: { data?: { code?: unknown } };

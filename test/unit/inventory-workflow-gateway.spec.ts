@@ -689,17 +689,16 @@ describe('InventoryWorkflowGateway', () => {
     expect(recordPostCalls(post)).toHaveLength(1);
   });
 
-  it('classifies a TooManyRequest record POST as definitely not written', async () => {
-    post.mockResolvedValueOnce({
-      status: 200,
-      data: { code: 1254290, msg: 'TooManyRequest' },
-    });
+  it.each([[1254290, 'TooManyRequest'], [1254045, 'FieldNameNotFound']])(
+    'classifies record POST error %s (%s) as definitely not written', async (code, msg) => {
+    post.mockResolvedValueOnce({ status: 200, data: { code, msg } });
 
     await expect(
       gateway.createRecord('app-token', 'tbl-target', { 名称: '测试' }, '目标表'),
     ).rejects.toBeInstanceOf(InventoryWorkflowRecordDefinitelyNotWrittenError);
     expect(recordPostCalls(post)).toHaveLength(1);
-  });
+    },
+  );
 
   it.each([
     ['missing code', { data: { record: { record_id: 'rec-written' } } }],
@@ -1528,6 +1527,27 @@ describe('InventoryWorkflowGateway', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('lets writes proceed during a filter probe and shares the newly created field', async () => {
+    const fields = ['app-token', 'tbl-outbound', '存放位置（提交时）', '出库填写'] as const;
+    const emptyPage = { data: { code: 0, data: { items: [], has_more: false } } };
+    let resolveProbe!: (result: typeof emptyPage) => void;
+    const probe = new Promise<typeof emptyPage>(resolve => { resolveProbe = resolve; });
+    get.mockResolvedValueOnce(emptyPage).mockReturnValueOnce(probe);
+    post.mockResolvedValueOnce({ data: { code: 0, data: { field: { field_id: 'fld-location' } } } });
+
+    await gateway.ensureTextField(...fields, { requireFilterReadiness: false });
+    expect(get).toHaveBeenCalledTimes(1);
+
+    const filterConsumer = gateway.ensureTextField(...fields);
+    const secondFilterConsumer = gateway.ensureTextField(...fields);
+    await gateway.ensureTextField(...fields, { requireFilterReadiness: false });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(post.mock.calls.filter(([url]) => String(url).endsWith('/fields'))).toHaveLength(1);
+    resolveProbe(emptyPage);
+    await Promise.all([filterConsumer, secondFilterConsumer, gateway.ensureTextField(...fields)]);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
   it('waits for a newly created text field to become filterable', async () => {

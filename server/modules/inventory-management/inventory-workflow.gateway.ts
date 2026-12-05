@@ -146,6 +146,7 @@ export class InventoryWorkflowGateway {
   private tokenPromise: Promise<string> | null = null;
   private readonly ensuredTextFields = new Set<string>();
   private readonly ensuringTextFields = new Map<string, Promise<void>>();
+  private readonly checkingTextFieldFilters = new Map<string, Promise<void>>();
   private readonly ensuredNumberFields = new Set<string>();
   private readonly ensuringNumberFields = new Map<string, Promise<void>>();
   private readonly fieldsPendingFilterReadiness = new Set<string>();
@@ -630,70 +631,69 @@ export class InventoryWorkflowGateway {
     tableId: string,
     fieldName: string,
     tableName: string,
+    options?: { requireFilterReadiness?: boolean },
   ): Promise<void> {
     assertTableConfig(tableName, appToken, tableId);
     const normalizedFieldName = fieldName.trim();
     if (!normalizedFieldName) throw new Error(`${tableName}字段名不能为空`);
     const cacheKey = `${appToken}:${tableId}:${normalizedFieldName}`;
-    if (this.ensuredTextFields.has(cacheKey)) return;
-    const active = this.ensuringTextFields.get(cacheKey);
-    if (active) return active;
-
-    const operation = (async () => {
-      const token = await this.getTenantAccessToken();
-      const fields = await this.listFields(appToken, tableId, token, tableName);
-      const existing = fields.find(
-        (field) => clean(field?.field_name) === normalizedFieldName,
-      );
-      if (existing) {
-        if (Number(existing.type) !== 1) {
-          throw new Error(
-            `${tableName}字段“${normalizedFieldName}”必须是文本类型`,
-          );
-        }
-        if (this.fieldsPendingFilterReadiness.has(cacheKey)) {
-          await this.waitForTextFieldFilterAvailability(
-            appToken,
-            tableId,
-            normalizedFieldName,
-            token,
-            tableName,
-          );
-          this.fieldsPendingFilterReadiness.delete(cacheKey);
-        }
-        this.ensuredTextFields.add(cacheKey);
-        return;
+    if (!this.ensuredTextFields.has(cacheKey)) {
+      let schema = this.ensuringTextFields.get(cacheKey);
+      if (!schema) {
+        schema = this.ensureTextFieldSchema(appToken, tableId, normalizedFieldName, tableName, cacheKey);
+        this.ensuringTextFields.set(cacheKey, schema);
       }
-
-      const response = await this.httpService.axiosRef.post(
-        fieldCollectionUrl(appToken, tableId),
-        { field_name: normalizedFieldName, type: 1 },
-        {
-          headers: authorizationHeader(token),
-          timeout: 30_000,
-        },
-      );
-      assertFeishuSuccess(response.data, `新增${tableName}字段失败`);
-      invalidateBitableRecordCache({ appToken, tableId, deletePersisted: true });
-      this.fieldsPendingFilterReadiness.add(cacheKey);
-      await this.waitForTextFieldFilterAvailability(
-        appToken,
-        tableId,
-        normalizedFieldName,
-        token,
-        tableName,
-      );
-      this.fieldsPendingFilterReadiness.delete(cacheKey);
-      this.ensuredTextFields.add(cacheKey);
-    })();
-    this.ensuringTextFields.set(cacheKey, operation);
-    try {
-      await operation;
-    } finally {
-      if (this.ensuringTextFields.get(cacheKey) === operation) {
-        this.ensuringTextFields.delete(cacheKey);
+      try {
+        await schema;
+      } finally {
+        if (this.ensuringTextFields.get(cacheKey) === schema) this.ensuringTextFields.delete(cacheKey);
       }
     }
+    if (options?.requireFilterReadiness === false || !this.fieldsPendingFilterReadiness.has(cacheKey)) return;
+
+    const activeCheck = this.checkingTextFieldFilters.get(cacheKey);
+    if (activeCheck) return activeCheck;
+    const check = (async () => {
+      const token = await this.getTenantAccessToken();
+      await this.waitForTextFieldFilterAvailability(
+        appToken, tableId, normalizedFieldName, token, tableName,
+      );
+      this.fieldsPendingFilterReadiness.delete(cacheKey);
+    })();
+    this.checkingTextFieldFilters.set(cacheKey, check);
+    try {
+      await check;
+    } catch (error) {
+      this.ensuredTextFields.delete(cacheKey);
+      throw error;
+    } finally {
+      this.checkingTextFieldFilters.delete(cacheKey);
+    }
+  }
+
+  private async ensureTextFieldSchema(
+    appToken: string,
+    tableId: string,
+    fieldName: string,
+    tableName: string,
+    cacheKey: string,
+  ): Promise<void> {
+    const token = await this.getTenantAccessToken();
+    const fields = await this.listFields(appToken, tableId, token, tableName);
+    const existing = fields.find(field => clean(field?.field_name) === fieldName);
+    if (existing) {
+      if (Number(existing.type) !== 1) throw new Error(`${tableName}字段“${fieldName}”必须是文本类型`);
+    } else {
+      const response = await this.httpService.axiosRef.post(
+        fieldCollectionUrl(appToken, tableId),
+        { field_name: fieldName, type: 1 },
+        { headers: authorizationHeader(token), timeout: 30_000 },
+      );
+      assertFeishuSuccess(response.data, `新增${tableName}字段失败`);
+      this.fieldsPendingFilterReadiness.add(cacheKey);
+      invalidateBitableRecordCache({ appToken, tableId, deletePersisted: true });
+    }
+    this.ensuredTextFields.add(cacheKey);
   }
 
   async ensureNumberField(
@@ -1030,9 +1030,10 @@ function httpStatus(error: unknown): number {
 }
 
 function recordPostWasDefinitelyRejected(error: unknown): boolean {
+  const code = feishuErrorCode(error);
   return (
     DEFINITELY_REJECTED_RECORD_POST_HTTP_STATUSES.has(httpStatus(error)) ||
-    DEFINITELY_REJECTED_RECORD_POST_FEISHU_CODES.has(feishuErrorCode(error))
+    code === 1254045 || DEFINITELY_REJECTED_RECORD_POST_FEISHU_CODES.has(code)
   );
 }
 

@@ -299,7 +299,10 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(fields).not.toHaveProperty('出库数量');
     expect(fields).not.toHaveProperty('流程');
     expect(fields).not.toHaveProperty('物品类别号');
-    expect(gateway.ensureTextField).toHaveBeenCalledWith('app-token', TABLES.outbound, '存放位置（提交时）', '出库填写');
+    expect(gateway.ensureTextField).toHaveBeenCalledWith(
+      'app-token', TABLES.outbound, '存放位置（提交时）', '出库填写',
+      { requireFilterReadiness: false },
+    );
     expect(gateway.ensureNumberField).not.toHaveBeenCalled();
     expect(gateway.getRecord).not.toHaveBeenCalledWith(expect.anything(), TABLES.catalog, expect.anything(), expect.anything());
     expect(result).toMatchObject({
