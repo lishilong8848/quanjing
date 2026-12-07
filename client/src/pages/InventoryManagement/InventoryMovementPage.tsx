@@ -104,7 +104,7 @@ import {
 import { InventoryOutboundConfirmationDialog } from './InventoryOutboundConfirmationDialog';
 import { InventoryBorrowReturnDialog } from './InventoryBorrowReturnDialog';
 import { InventoryBorrowCancelDialog } from './InventoryBorrowCancelDialog';
-import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
+import { InventoryMovementEditDialog, InventoryRecordEditButton, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
 import {
   INVENTORY_OUTBOUND_APPROVAL_REFRESH_MS,
   buildInventoryOutboundConfirmationSubmission,
@@ -3838,7 +3838,7 @@ export function InventoryMovementPage({
       </Card>
 
       {movementEdit && canEditMovement(movementEdit) && (
-        <InventoryRecordEditDialog
+        <InventoryMovementEditDialog
           key={movementEdit.recordId}
           kind={type}
           recordId={movementEdit.recordId}

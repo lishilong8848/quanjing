@@ -270,6 +270,11 @@ export class PurchaseApplicationService {
     return matches.length === 1 ? matches[0] : null;
   }
 
+  async resolveActiveApplicantByOpenId(openId: string): Promise<PurchaseApplicationApplicant | null> {
+    const matches = (await this.readActiveApplicants(false)).filter(applicant => applicant.openId === openId);
+    return matches.length === 1 ? matches[0] : null;
+  }
+
   private async readActiveApplicants(
     forceRefresh: boolean,
   ): Promise<PurchaseApplicationApplicant[]> {

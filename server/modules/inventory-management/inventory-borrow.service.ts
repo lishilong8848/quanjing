@@ -63,6 +63,7 @@ import {
   InventoryMovementOperationCoordinator,
   inventoryStockResource,
 } from './inventory-movement-operation-coordinator';
+import { readMovementCorrection } from './inventory-movement-correction';
 import {
   buildMovementOptions,
   readInventoryMovementSourceLocation,
@@ -457,11 +458,14 @@ export class InventoryBorrowService {
       return;
     }
     if (original.length !== 1 || text(original[0], BORROW_FIELDS.sourceId) !== ledgerIds[0] ||
-        text(original[0], BORROW_FIELDS.destinationId) !== ledgerIds[1] ||
-        extractNumberValue(original[0].fields?.['借调数量']) !== plan.request.quantity) throw reconciliation();
+        text(original[0], BORROW_FIELDS.destinationId) !== ledgerIds[1]) throw reconciliation();
+    const quantity = extractNumberValue(original[0].fields?.['借调数量']);
+    const correction = readMovementCorrection(original[0], 'borrow');
+    if (quantity === null || (correction?.original.quantity ?? quantity) !== plan.request.quantity ||
+        (correction && correction.original.occurredAt !== new Date(plan.request.occurredAt).toISOString())) throw reconciliation();
     if (await this.store.hasUnverifiedDebit(plan.request.destinationBuilding, plan.request.sku, plan.key))
       throw new ConflictException('借入楼该物品有库存变动待核对，请稍后确认归还');
-    if (balances[1] < plan.request.quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
+    if (balances[1] < quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
   }
   async verifyUnboundBorrowFormula(source: Source) {
     await this.verifySchema(source);
@@ -1098,7 +1102,7 @@ export class InventoryBorrowService {
         (plan.request.requiresReturn &&
           extractNumberValue(row.fields?.['预期归还时间']) !==
             Date.parse(plan.request.expectedReturnAt!)) ||
-        extractNumberValue(row.fields?.['借调数量']) !== plan.request.quantity ||
+        (readMovementCorrection(row, 'borrow')?.original.quantity ?? extractNumberValue(row.fields?.['借调数量'])) !== plan.request.quantity ||
         Object.entries(plan.movementItemFields || {}).some(([name, value]) =>
           (name === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD ? text : ledgerLabel)(row, name) !==
             (name === '计数单位' ? readInventoryUnit(value) : Array.isArray(value) ? value[0] : value)))

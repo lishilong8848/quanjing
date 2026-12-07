@@ -23,11 +23,12 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
-import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
+import { INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
 import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { describeInventoryLedgerImages, INVENTORY_PHOTO_FIELD } from './inventory-inbound-photo.service';
+import { extractOpenIds } from './inventory-workflow.rules';
 import {
   extractDisplayText,
   extractDisplayValues,
@@ -792,14 +793,8 @@ function buildMovements(
               approvalRejectionReason: text(fields, ['出库驳回原因']),
             }
           : {}),
-        operator: text(
-          fields,
-          inbound
-            ? ['责任人', '入库责任人', '经办人']
-            : outbound && status === '待审批'
-              ? ['出库当前审批人', '经办人']
-              : ['经办人'],
-        ),
+        operator: inbound ? inventoryInboundResponsibleDisplay(fields)
+          : text(fields, outbound && status === '待审批' ? ['经办人', '出库当前审批人'] : ['经办人']),
         applicant: text(fields, ['物品申请人']),
         status,
         occurredAt,
@@ -820,6 +815,11 @@ function buildMovements(
     .sort(
       (left, right) => dateScore(right.occurredAt) - dateScore(left.occurredAt),
     );
+}
+
+export function inventoryInboundResponsibleDisplay(fields: RecordFields): string {
+  const assigned = INVENTORY_INBOUND_RESPONSIBLE_FIELDS.find(name => extractOpenIds(fields[name]).length > 0);
+  return text(fields, assigned ? [assigned, ...INVENTORY_INBOUND_RESPONSIBLE_FIELDS] : [...INVENTORY_INBOUND_RESPONSIBLE_FIELDS]);
 }
 
 export function inventoryMovementSku(fields: RecordFields): string {

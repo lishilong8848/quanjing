@@ -63,6 +63,7 @@ import type {
 } from '../inventory-outbound-approval/inventory-outbound-approval.types';
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
 import { InventoryMovementOperationCoordinator, inventoryStockResource } from './inventory-movement-operation-coordinator';
+import { readMovementCorrection } from './inventory-movement-correction';
 import { InventoryBorrowStore } from './inventory-borrow.store';
 import {
   buildInventoryMovementMaterialFields,
@@ -2255,7 +2256,7 @@ function mapOutboundMovement(
     operator: fieldText(
       fields,
       status === APPROVAL_PENDING_STATUS
-        ? ['出库当前审批人', '经办人']
+        ? ['经办人', '出库当前审批人']
         : ['经办人'],
     ),
     applicant: fieldText(fields, ['物品申请人']),
@@ -2336,7 +2337,8 @@ function assertRecoverableCreateRecord(
     throw consistencyConflict('程序出库申请数量与请求不一致');
   }
   if (status === CONFIRMED_STATUS) {
-    if (persistedFormalQuantity !== request.quantity) {
+    const original = readMovementCorrection(record, 'outbound')?.original;
+    if ((original?.quantity ?? persistedFormalQuantity) !== request.quantity) {
       throw consistencyConflict('出库数量与程序申请数量不一致');
     }
   } else if (persistedFormalQuantity !== null) {
@@ -2497,16 +2499,17 @@ function assertConfirmedApplicationConsistency(
   }
   const applicationQuantity = fieldOptionalNumber(fields, ['程序出库申请数量']);
   const formalQuantity = fieldOptionalNumber(fields, ['出库数量']);
+  const original = readMovementCorrection(record, 'outbound')?.original;
   if (
     applicationQuantity === null ||
     formalQuantity === null ||
-    applicationQuantity !== formalQuantity
+    applicationQuantity !== (original?.quantity ?? formalQuantity)
   ) {
     throw consistencyConflict('正式出库数量与程序申请数量不一致');
   }
   const applicationTime = fieldDateIso(fields, ['程序出库申请时间']);
   const formalTime = fieldDateIso(fields, ['出库时间']);
-  if (!applicationTime || !formalTime || applicationTime !== formalTime) {
+  if (!applicationTime || !formalTime || applicationTime !== (original?.occurredAt ?? formalTime)) {
     throw consistencyConflict('正式出库时间与程序申请时间不一致');
   }
   const persistedMutationId = fieldText(fields, ['出库创建标识']);

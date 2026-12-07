@@ -1207,10 +1207,19 @@ export async function getInventoryRecordEditForm(
   if (!form || typeof form.revision !== 'string' || !/^[a-f0-9]{64}$/.test(form.revision) ||
       !Array.isArray(form.fields) || !form.fields.every(isInventoryRecordEditField) ||
       new Set(form.fields.map((field) => field.key)).size !== form.fields.length ||
+      (form.linkedLedger !== undefined && (kind === 'ledger' || !form.linkedLedger ||
+        !isInventoryEditableRecordId(form.linkedLedger.recordId) || typeof form.linkedLedger.name !== 'string' ||
+        typeof form.linkedLedger.building !== 'string')) ||
+      (form.movementNotice !== undefined && typeof form.movementNotice !== 'string') ||
       (form.ledger !== undefined && (kind !== 'ledger' || !validInventoryLedgerEdit(form.ledger, recordId)))) {
     throw new Error('未收到有效的库存编辑资料');
   }
-  return { revision: form.revision, fields: form.fields, ...(form.ledger ? { ledger: form.ledger } : {}) };
+  return {
+    revision: form.revision, fields: form.fields,
+    ...(form.ledger ? { ledger: form.ledger } : {}),
+    ...(form.linkedLedger ? { linkedLedger: form.linkedLedger } : {}),
+    ...(form.movementNotice ? { movementNotice: form.movementNotice } : {}),
+  };
 }
 
 function validInventoryLedgerEdit(value: NonNullable<InventoryRecordEditForm['ledger']>, recordId: string): boolean {
@@ -1234,12 +1243,14 @@ function isInventoryRecordEditField(value: unknown): value is InventoryRecordEdi
   const field = value as Partial<InventoryRecordEditField>;
   if (typeof field.key !== 'string' || !field.key.trim() ||
       typeof field.label !== 'string' || !field.label.trim() ||
-      !field.input || !['text', 'note', 'number', 'select', 'datetime'].includes(field.input) ||
+      !field.input || !['text', 'note', 'number', 'select', 'datetime', 'person'].includes(field.input) ||
+      (field.displayName !== undefined && typeof field.displayName !== 'string') ||
       (field.required !== undefined && typeof field.required !== 'boolean')) return false;
   if ((field.options !== undefined || field.input === 'select') &&
       (!Array.isArray(field.options) || field.options.some((option) => typeof option !== 'string'))) return false;
   if (field.value === null) return true;
   if (field.input === 'number') return typeof field.value === 'number' && Number.isFinite(field.value);
+  if (field.input === 'person') return typeof field.value === 'string' && /^ou_[a-zA-Z0-9]+$/u.test(field.value);
   return typeof field.value === 'string' &&
     (field.input !== 'datetime' || Number.isFinite(Date.parse(field.value)));
 }
@@ -1889,7 +1900,7 @@ export async function searchPurchaseApplicationApplicants(
 }
 
 export async function searchInventoryApplicants(
-  params: PurchaseApplicationApplicantSearchParams & { type?: 'borrow' },
+  params: PurchaseApplicationApplicantSearchParams & { type?: 'borrow'; purpose?: 'record-edit' },
 ): Promise<PurchaseApplicationApplicant[]> {
   const response = await axiosForBackend({
     url: '/api/inventory-management/applicant-search',

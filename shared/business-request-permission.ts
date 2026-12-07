@@ -62,7 +62,10 @@ export function classifyBusinessRequest(target: string, method: string, force = 
   if (!route.permission) return { kind: 'denied', declared: true, route, reason: 'missing-business-permission' };
   const borrowLookup = verb === 'GET' && parsed.query.getAll('type').length === 1 && parsed.query.get('type') === 'borrow' &&
     ['/api/inventory-management/movement-options', '/api/inventory-management/applicant-search'].includes(route.path);
-  const original: BusinessPermissionContext = borrowLookup ? { module: 'inventory', action: 'borrow' } : { ...route.permission };
+  const editPersonLookup = verb === 'GET' && route.path === '/api/inventory-management/applicant-search' &&
+    parsed.query.getAll('purpose').length === 1 && parsed.query.get('purpose') === 'record-edit';
+  const original: BusinessPermissionContext = editPersonLookup ? { module: 'inventory', action: 'update' }
+    : borrowLookup ? { module: 'inventory', action: 'borrow' } : { ...route.permission };
   if (route.selectorPermissions) {
     return { kind: 'business', declared: true, route, permission: original, permissions: [], candidatePermissions: route.selectorPermissions };
   }

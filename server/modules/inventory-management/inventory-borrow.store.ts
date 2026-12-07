@@ -73,6 +73,7 @@ export interface BorrowReturnCommand {
   actorName: string;
   requestedAt: string;
   fromRevision: string;
+  quantity?: number;
   next: BorrowReturnState;
 }
 export type InventoryBorrowReturnNoticeItem = InventoryBorrowReceipt &
@@ -424,7 +425,8 @@ export class InventoryBorrowStore extends PurchaseInboundCategoryTaskLedgerStore
 function returnNotice(
   plan: BorrowPlan,
 ): InventoryBorrowReturnNoticeItem | undefined {
-  const state = plan.returnHistory?.at(-1)?.next;
+  const command = plan.returnHistory?.at(-1);
+  const state = command?.next;
   if (!plan.completed || !state) return undefined;
   const {
     stage,
@@ -437,6 +439,7 @@ function returnNotice(
   } = state;
   return {
     ...plan.completed,
+    quantity: command?.quantity ?? plan.completed.quantity,
     stage,
     revision,
     returnedAt,

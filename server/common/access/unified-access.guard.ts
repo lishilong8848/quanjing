@@ -238,7 +238,14 @@ export class UnifiedAccessGuard implements CanActivate {
 
     if (path.startsWith('/api/access/configuration')) return principal.role === 'admin' && !principal.impersonation;
 
-    const permissionPath = request.method === 'GET' && request.query?.type === 'borrow' ? path + '?type=borrow' : path;
+    let permissionPath = path;
+    if (request.method === 'GET') {
+      if (path === '/api/inventory-management/applicant-search' && request.query?.purpose === 'record-edit') {
+        permissionPath += '?purpose=record-edit';
+      } else if (request.query?.type === 'borrow') {
+        permissionPath += '?type=borrow';
+      }
+    }
     const classification = classifyBusinessRequest(permissionPath, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
     const business = classification.permission;
     if (business) principal.permissionContext = business;
@@ -266,7 +273,7 @@ export class UnifiedAccessGuard implements CanActivate {
     if (isAuthorizedCampusOperationsScreenshotRequest(request, path, now)) return true;
 
     if (!principal.effectiveAuthorization && request.method === 'GET' && path === '/api/inventory-management/applicant-search') {
-      return hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: request.query?.type === 'borrow' ? 'borrow' : 'create' });
+      return !!business && hasBusinessPermissionSomewhere(principal, business);
     }
 
     if (principal.effectiveAuthorization && principal.role !== 'admin') {

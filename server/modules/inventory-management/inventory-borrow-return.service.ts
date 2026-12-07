@@ -48,6 +48,7 @@ import {
   inventoryStockResource,
 } from './inventory-movement-operation-coordinator';
 import { parseDeterministicDateTime, readBorrowRecordTerms } from './inventory-management.mapper';
+import { readMovementCorrection } from './inventory-movement-correction';
 import {
   InventoryWorkflowGateway,
   InventoryWorkflowRecordNotFoundError,
@@ -104,6 +105,7 @@ export function validBorrowReturnRow(row: BitableRecordItem, plan: BorrowPlan, s
   const completed = state?.stage === 'completed';
   const proof = parseBorrowReturnEvidence(row.fields?.[F.evidence]);
   const itemIds = extractLinkedRecordIds(row.fields?.['物品类别号']);
+  const correction = readMovementCorrection(row, 'borrow');
   if (
     state
       ? !proof || Object.keys(state).some((key) => proof[key] !== state[key])
@@ -129,10 +131,10 @@ export function validBorrowReturnRow(row: BitableRecordItem, plan: BorrowPlan, s
     text(row, BORROW_FIELDS.fingerprint) === plan.fingerprint &&
     text(row, '借出楼栋') === plan.request.building &&
     (plan.ledgerFields ? itemIds.length === 0 : itemIds.length === 1 && itemIds[0] === plan.request.catalogRecordId) &&
-    dateMatches('借调时间', plan.request.occurredAt) &&
+    (correction ? correction.original.occurredAt === new Date(plan.request.occurredAt).toISOString() : dateMatches('借调时间', plan.request.occurredAt)) &&
     text(row, BORROW_FIELDS.destination) === plan.request.destinationBuilding &&
     text(row, BORROW_FIELDS.requiresReturn) === (plan.request.requiresReturn ? '是' : '否') &&
-    extractNumberValue(row.fields?.['借调数量']) === plan.request.quantity &&
+    (correction?.original.quantity ?? extractNumberValue(row.fields?.['借调数量'])) === plan.request.quantity &&
     text(row, BORROW_FIELDS.sourceId) === (completed ? '' : plan.sourceInventoryId) &&
     text(row, BORROW_FIELDS.destinationId) === (completed ? '' : plan.records.inventory) &&
     (!plan.request.requiresReturn || text(row, '物品状态') === (completed ? '已归还' : '未归还')) &&
@@ -243,9 +245,11 @@ export class InventoryBorrowReturnService {
       : undefined;
   }
 
-  private detail(plan: BorrowPlan, verified: boolean, actor?: Actor): InventoryBorrowReturnDetail {
+  private detail(plan: BorrowPlan, verified: boolean, actor?: Actor, row?: BitableRecordItem): InventoryBorrowReturnDetail {
     const state = lastState(plan),
       receipt = plan.completed!;
+    const correction = verified && row ? readMovementCorrection(row, 'borrow') : undefined;
+    const revision = state?.revision || 'initial';
     const stage =
       !verified || plan.pendingReturn
         ? 'unverified'
@@ -263,13 +267,13 @@ export class InventoryBorrowReturnService {
       recordId: receipt.recordId,
       stage,
       actions,
-      revision: state?.revision || 'initial',
+      revision: correction ? digest([revision, correction.corrected]) : revision,
       sourceBuilding: receipt.building,
       destinationBuilding: receipt.destinationBuilding,
       itemName: receipt.itemName,
       sku: receipt.sku,
       unit: receipt.unit,
-      quantity: receipt.quantity,
+      quantity: correction?.corrected.quantity ?? receipt.quantity,
       expectedReturnAt: state?.expectedReturnAt || receipt.expectedReturnAt,
       returnedAt: state?.returnedAt || null,
       confirmedAt: state?.confirmedAt || null,
@@ -372,6 +376,7 @@ export class InventoryBorrowReturnService {
       plan,
       ok,
       canAct ? await this.actor(plan, principal, sideFor(lastState(plan))) : undefined,
+      row,
     );
   }
 
@@ -382,6 +387,7 @@ export class InventoryBorrowReturnService {
       plan,
       validBorrowReturnRow(row, plan),
       sideFor(lastState(plan)) === verifiedSide ? actor : undefined,
+      row,
     );
   }
 
@@ -416,11 +422,11 @@ export class InventoryBorrowReturnService {
         throw notWritten('另一笔归还办理已完成，请刷新记录');
       }
       if (!validBorrowReturnRow(row, plan)) throw notWritten('借调记录与原入账凭证不一致，请先核对原单');
-      if (input.revision !== (state?.revision || 'initial'))
+      const detail = this.detail(plan, true, actor, row);
+      if (input.revision !== detail.revision)
         throw notWritten('借调状态已变化，请刷新后再办理');
-      const allowed = this.detail(plan, true, actor).actions;
-      if (!allowed.includes(input.action)) throw notWritten('当前阶段不能执行该操作');
-      const command = this.command(plan, input, principal, actor, fingerprint);
+      if (!detail.actions.includes(input.action)) throw notWritten('当前阶段不能执行该操作');
+      const command = this.command(plan, input, principal, actor, fingerprint, row);
       const schemas = await this.gateway.getFieldSchemas(source.appToken, source.borrow, tableName);
       for (const [key, type] of [
         [F.evidence, 1],
@@ -447,7 +453,8 @@ export class InventoryBorrowReturnService {
       const fresh = await this.actor(plan, principal, side);
       if (fresh?.openId !== actor.openId) throw new ForbiddenException('办理人的库房职责已变化');
       row = await this.gateway.getRecord(source.appToken, source.borrow, recordId, tableName);
-      if (!validBorrowReturnRow(row, plan)) throw notWritten('借调记录已变化，请刷新后再办理');
+      if (!validBorrowReturnRow(row, plan) || this.detail(plan, true, actor, row).revision !== input.revision)
+        throw notWritten('借调记录已变化，请刷新后再办理');
       await this.store.claimReturn(plan.key, command);
       plan.pendingReturn = command;
       const next = command.next;
@@ -493,14 +500,16 @@ export class InventoryBorrowReturnService {
     principal: AccessPrincipal,
     actor: Actor,
     fingerprint: string,
+    row: BitableRecordItem,
   ): BorrowReturnCommand {
     const previous = lastState(plan),
       side = sideFor(previous),
       requestedAt = new Date().toISOString();
+    const correction = readMovementCorrection(row, 'borrow');
     if (
       input.returnedAt &&
       (Date.parse(input.returnedAt) > Date.parse(requestedAt) ||
-        Date.parse(input.returnedAt) < Date.parse(plan.request.occurredAt))
+        Date.parse(input.returnedAt) < Date.parse(correction?.corrected.occurredAt ?? plan.request.occurredAt))
     )
       throw notWritten('实际归还时间应在借调时间与当前时间之间');
     const due = previous?.expectedReturnAt || new Date(plan.request.expectedReturnAt!).toISOString();
@@ -549,7 +558,8 @@ export class InventoryBorrowReturnService {
       fingerprint,
       action: input.action,
       side,
-      fromRevision: input.revision,
+      fromRevision: previous?.revision || 'initial',
+      ...(correction ? { quantity: correction.corrected.quantity } : {}),
       actorName: actor.name,
       actorOpenId: actor.openId,
       requestedAt,

@@ -39,13 +39,23 @@ describe('canEditInventoryRecord — movement policy unchanged', () => {
     expect(canEditInventoryRecord(admin, { building: A })).toBe(true));
 });
 
-describe('generic roles never gain ledger editing; no expansion to B', () => {
-  const roles = ['admin', 'editor', 'site_member', 'supply_chain_admin'] as const satisfies readonly AccessRole[];
+describe('ledger editing uses the existing inventory update permission', () => {
+  const roles = ['admin', 'editor', 'supply_chain_admin'] as const satisfies readonly AccessRole[];
 
-  it.each(roles)('%s with allow rule stays false for ledger', (role) => {
-    const actor = { role, purchaseBuilding: null, personalRules: [allow] } as const satisfies AccessPrincipal;
+  it.each(roles)('%s can edit ledger records when inventory update is allowed', (role) => {
+    const actor = { role, purchaseBuilding: null } as const satisfies AccessPrincipal;
+    expect(canEditInventoryLedger(actor, { building: A })).toBe(true);
+    expect(canEditInventoryLedger(actor, { building: B })).toBe(true);
+    expect(canEditInventoryLedger(actor, { building: '未配置' })).toBe(false);
+  });
+
+  it('matches explicit update grants to the record and respects a password reset', () => {
+    const actor = { role: 'site_member', purchaseBuilding: null } as const satisfies AccessPrincipal;
+    const granted: AccessPrincipal = { ...actor, personalRules: [{ ...allow, buildings: [A] }] };
     expect(canEditInventoryLedger(actor, { building: A })).toBe(false);
-    expect(canEditInventoryLedger(actor, { building: B })).toBe(false);
+    expect(canEditInventoryLedger(granted, { building: A })).toBe(true);
+    expect(canEditInventoryLedger(granted, { building: B })).toBe(false);
+    expect(canEditInventoryLedger({ ...granted, requiresPasswordChange: true }, { building: A })).toBe(false);
   });
 
   const deny: PersonalPermissionRule = { ...allow, id: 'deny', effect: 'deny', specialties: ['暖通'] };

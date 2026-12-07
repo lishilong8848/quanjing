@@ -7,15 +7,11 @@ export function isInventoryEditableRecordId(value: unknown): value is string {
   return typeof value === 'string' && /^rec[A-Za-z0-9_-]{1,125}$/.test(value);
 }
 
-export function isInventoryLedgerEditor(principal: AccessPrincipal): boolean {
-  return !principal.requiresPasswordChange && (principal.role === 'building_admin' || principal.role === 'inventory_admin');
-}
-
 export function canEditInventoryLedger(
   principal: AccessPrincipal,
   record: { building: string; specialty?: string },
 ): boolean {
-  if (!isInventoryLedgerEditor(principal) || !canAccessBuilding(principal, record.building)) return false;
+  if (principal.requiresPasswordChange || !canAccessBuilding(principal, record.building)) return false;
   return decideBusinessPermission(principal, {
     module: 'inventory', action: 'update', building: record.building, specialty: record.specialty,
   }).allowed;

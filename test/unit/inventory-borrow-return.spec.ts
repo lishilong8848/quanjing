@@ -9,6 +9,7 @@ import {
 } from '../../server/modules/inventory-management/inventory-borrow.store';
 import { InventoryBorrowReturnService } from '../../server/modules/inventory-management/inventory-borrow-return.service';
 import { InventoryMovementOperationCoordinator } from '../../server/modules/inventory-management/inventory-movement-operation-coordinator';
+import { INVENTORY_MOVEMENT_CORRECTION_FIELD, movementCorrectionWrite } from '../../server/modules/inventory-management/inventory-movement-correction';
 import { BORROW_FIELDS as B } from '../../shared/inventory-borrow-schema';
 import {
   BORROW_RETURN_FIELDS as F,
@@ -191,6 +192,23 @@ describe('跨楼借调同一行双向归还', () => {
     action: 'confirm-receipt',
     clientMutationId: 'receipt-0001',
     revision,
+  });
+  it('uses the corrected count and time while keeping the existing return workflow', async () => {
+    const updatedAt = new Date(Date.parse(past) - 60000).toISOString();
+    const changes = new Map<string, number | string>([['借调数量', 6], ['借调时间', updatedAt]]);
+    fields[INVENTORY_MOVEMENT_CORRECTION_FIELD] = movementCorrectionWrite({ record_id: recordId, fields }, 'borrow', changes);
+    fields.借调数量 = 6;
+    fields.借调时间 = Date.parse(updatedAt);
+    const initial = await service.getDetail(recordId, to);
+    expect(initial.quantity).toBe(6);
+    expect(initial.revision).not.toBe('initial');
+    await expect(atSource()).rejects.toThrow('借调状态已变化');
+    const reported = await service.apply(recordId, { ...report, revision: initial.revision }, to);
+    expect(reported).toMatchObject({ quantity: 6, stage: 'awaiting-receipt' });
+    expect(await store.listAwaitingSource()).toMatchObject([{ quantity: 6, recordId }]);
+    await expect(service.apply(recordId, confirm(reported.revision), from))
+      .resolves.toMatchObject({ quantity: 6, stage: 'completed' });
+    expect(fields).toMatchObject({ [B.sourceId]: null, [B.destinationId]: null, 借调数量: 6 });
   });
   it('双方分两步；去向方登记不会还库存，来源方确认只改原记录一次；两边重复点击不重记', async () => {
     const events: string[] = [];

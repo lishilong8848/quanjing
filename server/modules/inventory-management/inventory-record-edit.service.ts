@@ -14,22 +14,31 @@ import {
   type InventoryRecordEditRequest,
   type InventoryRecordEditResponse,
   type InventoryRecordEditValue,
+  type InventoryMovementType,
 } from '../../../shared/inventory-management.interface';
-import { INVENTORY_ADJUSTMENT_FIELDS } from '../../../shared/inventory-borrow-schema';
-import { canEditInventoryLedger, canEditInventoryRecord, isInventoryEditableRecordId, isInventoryLedgerEditor } from '../../../shared/inventory-record-edit-access';
+import { BORROW_FIELDS, INVENTORY_ADJUSTMENT_FIELDS } from '../../../shared/inventory-borrow-schema';
+import { BORROW_RETURN_FIELDS, hasBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
+import { canEditInventoryLedger, canEditInventoryRecord, isInventoryEditableRecordId } from '../../../shared/inventory-record-edit-access';
 import { getWarehouseInventoryLocationFieldName, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { extractDisplayText, extractNumberValue, getRecordId, invalidateBitableRecordCache, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
+import { extractLinkedRecordIds } from '../contract-management/contract-management.mapper';
+import { PurchaseApplicationService } from '../purchase-inventory/purchase-application.service';
 import {
   INVENTORY_LEDGER_ZONE_FIELD, isInventoryLedgerPreparationPending, readCommittedInventoryOriginalLocation, readInventoryLedgerSpecialty,
   readInventoryMovementMaterialValue, readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
 import { encodeInventoryLedgerEditValue, inventoryLedgerEditFields } from './inventory-ledger-edit-fields';
 import {
-  inventoryMovementSku, inventoryMovementSourceLedgerId, normalizeBuilding, parseDeterministicDateTime,
+  inventoryMovementSku, inventoryMovementSourceLedgerId, normalizeBuilding, parseDeterministicDateTime, readBorrowRecordTerms,
 } from './inventory-management.mapper';
 import { InventoryManagementService } from './inventory-management.service';
 import { InventoryBorrowStore } from './inventory-borrow.store';
-import { inventoryManagementNoteFields, inventoryMovementEditFields, inventoryMovementEditTarget } from './inventory-movement-edit-fields';
+import { hasProgramMovementIdentity, inventoryManagementNoteFields, inventoryMovementEditFields, inventoryMovementEditTarget } from './inventory-movement-edit-fields';
+import {
+  INVENTORY_MOVEMENT_CORRECTION_FIELD, inventoryMovementEditKeys, movementCorrectionText, movementCorrectionWrite,
+  movementFacts, readMovementCorrection,
+} from './inventory-movement-correction';
+import { validBorrowReturnRow } from './inventory-borrow-return.service';
 import { inventoryLedgerResource, inventoryStockResource, InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
 import { InventoryStorageLocationService } from './inventory-storage-location.service';
 import { inventoryRecordPutWasRejected, InventoryWorkflowGateway, type InventoryWorkflowFieldSchema } from './inventory-workflow.gateway';
@@ -49,6 +58,17 @@ type EditTarget = ReturnType<typeof inventoryMovementEditTarget>;
 type LedgerEditState = ReturnType<typeof ledgerEditState>;
 const text = (record: BitableRecordItem, field: string) => extractDisplayText(record.fields?.[field]).trim();
 const materialIdentityFields = ['名称', '规格型号、设备序列号'];
+type MovementLedger = { source: EditSource; row: BitableRecordItem };
+type MovementStock = { ledger: MovementLedger; sign: number };
+type MovementEditContext = {
+  editFacts: boolean;
+  editQuantity: boolean;
+  editResponsible: boolean;
+  workflow: boolean;
+  linkedLedger?: NonNullable<InventoryRecordEditForm['linkedLedger']>;
+  stock: MovementStock[];
+  notice?: string;
+};
 
 @Injectable()
 export class InventoryRecordEditService {
@@ -59,16 +79,23 @@ export class InventoryRecordEditService {
     private readonly locations: InventoryStorageLocationService,
     @Optional() private readonly photos?: InventoryInboundPhotoService,
     private readonly borrowStore?: InventoryBorrowStore,
+    @Optional() private readonly people?: PurchaseApplicationService,
   ) {}
 
   async getForm(principal: AccessPrincipal, rawKind: string, recordId: string): Promise<InventoryRecordEditForm> {
     const { kind, source } = await this.resolveSource(principal, rawKind, recordId);
     const { record, target } = await this.loadRecord(principal, kind, source, recordId);
     const schemas = await this.gateway.getFieldSchemas(source.appToken, source.tableId, source.tableName);
-    const fields = recordFields(principal, kind, record, target, schemas);
+    const movement = kind === 'ledger' ? undefined : await this.movementEditContext(principal, kind, record, target);
+    const fields = recordFields(kind, record, schemas, movement);
     const ledger = kind === 'ledger' ? ledgerEditState(source, record, schemas, Boolean(this.photos)) : undefined;
-    if (!fields.length && !ledger) throw new ServiceUnavailableException('当前多维表没有可编辑的字段');
-    return { revision: editRevision(source, record, target, fields, ledger), fields, ...(ledger ? { ledger: ledger.form } : {}) };
+    if (!fields.length && !ledger && !movement?.linkedLedger) throw new ServiceUnavailableException('当前多维表没有可编辑的字段');
+    return {
+      revision: editRevision(source, record, target, fields, ledger, movement), fields,
+      ...(ledger ? { ledger: ledger.form } : {}),
+      ...(movement?.linkedLedger ? { linkedLedger: movement.linkedLedger } : {}),
+      ...(movement?.notice ? { movementNotice: movement.notice } : {}),
+    };
   }
 
   async stageLedgerPhotos(principal: AccessPrincipal, recordId: string, mutationId: unknown, files: readonly InventoryPhotoUpload[]) {
@@ -107,8 +134,16 @@ export class InventoryRecordEditService {
       actor: principal.impersonation?.actorAccountId || principal.accountId || principal.displayName || principal.role,
     });
     const resources = [kind === 'ledger' ? inventoryLedgerResource(source.tableId, recordId) : `movement:${kind}:${recordId}`];
+    let initialMovement: MovementEditContext | undefined;
     if (photoEdit || adjustment || entries.some(([key]) => key !== INVENTORY_MOVEMENT_NOTE_FIELD)) {
       const initial = await this.loadRecord(principal, kind, source, recordId);
+      if (kind !== 'ledger') {
+        initialMovement = await this.movementEditContext(principal, kind, initial.record, initial.target);
+        for (const { ledger } of initialMovement.stock) {
+          const sku = inventoryMovementSku(ledger.row.fields || {});
+          resources.push(inventoryStockResource(text(ledger.row, '楼栋'), sku));
+        }
+      }
       const sku = inventoryMovementSku(initial.record.fields || {});
       if (sku && kind === 'ledger' && entries.some(([key]) => materialIdentityFields.includes(key))) {
         resources.push(`inventory-edit-material:${source.tableId}:${sku.toUpperCase()}`);
@@ -131,7 +166,8 @@ export class InventoryRecordEditService {
         throw new ConflictException('该借调已申请撤销，请先核对撤销结果');
       }
       const schemas = await this.gateway.getFieldSchemas(source.appToken, source.tableId, source.tableName);
-      const fields = recordFields(principal, kind, record, target, schemas);
+      const movement = kind === 'ledger' ? undefined : await this.movementEditContext(principal, kind, record, target);
+      const fields = recordFields(kind, record, schemas, movement);
       const ledger = kind === 'ledger' ? ledgerEditState(source, record, schemas, Boolean(this.photos)) : undefined;
       const persistedAdjustment = adjustment && ledger?.stock?.receipts.find(receipt => receipt.id === adjustment.mutationId);
       if (persistedAdjustment) {
@@ -147,7 +183,7 @@ export class InventoryRecordEditService {
         const next = normalizeEditValue(field, value);
         if (next !== field.value) changes.set(key, next);
       }
-      const revision = editRevision(source, record, target, fields, ledger);
+      const revision = editRevision(source, record, target, fields, ledger, movement);
       const adjustsQuantity = Boolean(adjustment && ledger?.stock && adjustment.quantity !== ledger.stock.balance);
       let desiredPhotos: InventoryBitablePhoto[] | undefined;
       if (photoEdit) {
@@ -167,6 +203,67 @@ export class InventoryRecordEditService {
       if (!changes.size && !adjustsQuantity && !desiredPhotos) return { updated: false };
       if (request.revision !== revision) {
         throw new ConflictException('这条记录已更新，请重新打开后编辑');
+      }
+      for (const [key, value] of changes) {
+        if (byKey.get(key)?.input !== 'person') continue;
+        if (typeof value !== 'string' || !(await this.people?.resolveActiveApplicantByOpenId(value))) {
+          throw new BadRequestException('请选择在职人员作为责任人');
+        }
+      }
+      let correction: string | undefined;
+      let stockChecks: { ledger: MovementLedger; expected: number }[] = [];
+      if (kind !== 'ledger' && movement) {
+        const { quantity, date } = inventoryMovementEditKeys[kind];
+        if (changes.has(quantity) || changes.has(date)) {
+          if (movementStockIdentity(movement) !== movementStockIdentity(initialMovement)) {
+            throw new ConflictException('关联库存已变化，请重新打开后编辑');
+          }
+          const nextQuantity = changes.get(quantity);
+          if (nextQuantity !== undefined) {
+            if (typeof nextQuantity !== 'number' || !Number.isSafeInteger(nextQuantity) || nextQuantity <= 0 || nextQuantity > 1e9) {
+              throw new BadRequestException(`${quantity}必须是 1 至 10 亿之间的整数`);
+            }
+            const original = extractNumberValue(record.fields?.[quantity]);
+            if (original === null || original <= 0) throw new ConflictException('原流转数量无法核对');
+            stockChecks = await Promise.all(movement.stock.map(async ({ ledger, sign }) => {
+              const building = WAREHOUSE_BUILDINGS.find(value => value === normalizeBuilding(text(ledger.row, '楼栋')));
+              if (!building) throw new ConflictException('关联台账的库存楼栋无法核对');
+              if (await this.borrowStore?.hasUnverifiedDebit(building, inventoryMovementSku(ledger.row.fields || {}))) {
+                throw new ConflictException('关联库存有变动正在核对，请稍后编辑数量');
+              }
+              const balance = extractNumberValue(ledger.row.fields?.剩余库存);
+              if (balance === null) throw new ConflictException('关联台账库存暂无法核对');
+              const expected = balance + sign * (nextQuantity - original);
+              if (expected < 0 && expected < balance) throw new ConflictException('关联楼栋库存不足，无法保存本次数量修改');
+              return { ledger, expected };
+            }));
+          }
+          const nextDate = changes.get(date);
+          if (kind === 'borrow' && typeof nextDate === 'string') {
+            const terms = readBorrowRecordTerms(record.fields || {});
+            const returned = parseDeterministicDateTime(record.fields?.[BORROW_RETURN_FIELDS.returnedAt]);
+            if ((terms.expectedReturnAt && nextDate > terms.expectedReturnAt) || (returned && nextDate > returned)) {
+              throw new BadRequestException('借调时间不得晚于预计归还或实际归还时间');
+            }
+          }
+          if (movement.workflow) {
+            if (kind === 'outbound') {
+              const original = readMovementCorrection(record, kind)?.original ?? movementFacts(record, kind);
+              if (!original || original.quantity !== extractNumberValue(record.fields?.程序出库申请数量) ||
+                original.occurredAt !== parseDeterministicDateTime(record.fields?.程序出库申请时间)) {
+                throw new ConflictException('原出库数量或时间与已审批申请不一致');
+              }
+            }
+            correction = movementCorrectionWrite(record, kind, changes);
+            const schema = schemas.find(field => field.fieldName === INVENTORY_MOVEMENT_CORRECTION_FIELD);
+            if (schema && (!schema.writable || schema.type !== 1)) {
+              throw new ServiceUnavailableException('多维表流转更正凭证字段不可写');
+            }
+            if (!schema) {
+              await this.gateway.ensureTextField(source.appToken, source.tableId, INVENTORY_MOVEMENT_CORRECTION_FIELD, source.tableName);
+            }
+          }
+        }
       }
       if (kind === 'ledger') {
         const sku = inventoryMovementSku(record.fields || {});
@@ -202,17 +299,24 @@ export class InventoryRecordEditService {
         await this.gateway.ensureTextField(source.appToken, source.tableId, INVENTORY_MOVEMENT_NOTE_FIELD, source.tableName);
       }
       const latest = await this.loadRecord(principal, kind, source, recordId);
-      const latestFields = recordFields(principal, kind, latest.record, latest.target, schemas);
+      const latestMovement = kind === 'ledger' ? undefined : await this.movementEditContext(principal, kind, latest.record, latest.target);
+      const latestFields = recordFields(kind, latest.record, schemas, latestMovement);
       const latestLedger = kind === 'ledger' ? ledgerEditState(source, latest.record, schemas, Boolean(this.photos)) : undefined;
-      if (request.revision !== editRevision(source, latest.record, latest.target, latestFields, latestLedger)) {
+      if (request.revision !== editRevision(source, latest.record, latest.target, latestFields, latestLedger, latestMovement)) {
         throw new ConflictException('保存前记录已变化，请重新打开后编辑');
+      }
+      if (stockChecks.some((check, index) => extractNumberValue(latestMovement?.stock[index]?.ledger.row.fields?.剩余库存) !==
+        extractNumberValue(check.ledger.row.fields?.剩余库存))) {
+        throw new ConflictException('保存前库存已变化，请重新打开后核对');
       }
       const payload: Record<string, unknown> = Object.fromEntries([...changes].map(([key, value]) => [
         key,
         kind === 'ledger' ? encodeInventoryLedgerEditValue(key, value, schemas)
-          : byKey.get(key)?.input === 'datetime' && typeof value === 'string' ? Date.parse(value) : value,
+          : byKey.get(key)?.input === 'datetime' && typeof value === 'string' ? Date.parse(value)
+            : byKey.get(key)?.input === 'person' ? [{ id: value }] : value,
       ]));
       if (desiredPhotos) payload[INVENTORY_PHOTO_FIELD] = desiredPhotos;
+      if (correction) payload[INVENTORY_MOVEMENT_CORRECTION_FIELD] = correction;
       const plannedAdjustment = adjustsQuantity && adjustment && latestLedger?.stock && adjustmentFingerprint
         ? prepareLedgerAdjustment(latestLedger.stock, adjustment, principal, adjustmentFingerprint) : undefined;
       if (plannedAdjustment) {
@@ -228,32 +332,43 @@ export class InventoryRecordEditService {
         invalidateBitableRecordCache({ appToken: source.appToken, tableId: source.tableId, deletePersisted: true });
       }
       this.management.invalidateCache();
+      for (const { ledger } of stockChecks) {
+        invalidateBitableRecordCache({ appToken: ledger.source.appToken, tableId: ledger.source.tableId, deletePersisted: true });
+      }
       let adjustmentWritten = false;
-      for (const delay of plannedAdjustment ? [0, 120, 350, 700, 1200] : [0, 120, 350]) {
+      for (const delay of plannedAdjustment || stockChecks.length ? [0, 120, 350, 700, 1200] : [0, 120, 350]) {
         if (delay) await wait(delay);
         const persisted = await this.gateway.tryGetRecord(source.appToken, source.tableId, recordId, source.tableName)
           .catch(() => undefined);
         if (!persisted || getRecordId(persisted) !== recordId) continue;
-        const persistedFields = recordFields(principal, kind, persisted, latest.target, schemas);
+        const persistedFields = recordFields(kind, persisted, schemas, latestMovement);
         const persistedValues = new Map(persistedFields.map(field => [field.key, field.value]));
         const persistedLedger = kind === 'ledger' ? ledgerEditState(source, persisted, schemas, Boolean(this.photos)) : undefined;
         const savedFields = (!desiredPhotos || inventoryLedgerPhotosMatch(persisted.fields?.[INVENTORY_PHOTO_FIELD], desiredPhotos)) &&
+          (!correction || movementCorrectionText(persisted) === correction) &&
           [...changes].every(([key, value]) => persistedValues.get(key) === value);
         if (savedFields) {
-          if (!plannedAdjustment) return { updated: true };
-          if (persistedLedger?.stock?.auditText === plannedAdjustment.auditText && persistedLedger.stock.delta === plannedAdjustment.delta) {
+          if (!plannedAdjustment) {
+            const balances = await Promise.all(stockChecks.map(async ({ ledger, expected }) => {
+              const live = await this.gateway.tryGetRecord(ledger.source.appToken, ledger.source.tableId, getRecordId(ledger.row), ledger.source.tableName)
+                .catch(() => undefined);
+              const balance = extractNumberValue(live?.fields?.剩余库存);
+              return balance !== null && Math.abs(balance - expected) < 1e-6;
+            }));
+            if (balances.every(Boolean)) return { updated: true };
+            adjustmentWritten = true;
+          }
+          if (plannedAdjustment && persistedLedger?.stock?.auditText === plannedAdjustment.auditText && persistedLedger.stock.delta === plannedAdjustment.delta) {
             if (persistedLedger.stock.balance === plannedAdjustment.receipt.after) return { updated: true };
             adjustmentWritten = true;
           }
         }
-        if (rejected && editRevision(source, persisted, latest.target, persistedFields, persistedLedger) === request.revision) {
+        if (rejected && editRevision(source, persisted, latest.target, persistedFields, persistedLedger, latestMovement) === request.revision) {
           throw new BadRequestException('多维表拒绝保存，请核对字段配置和编辑权限');
         }
       }
       if (adjustmentWritten) return { updated: true, balancePending: true };
-      throw new ServiceUnavailableException(kind === 'ledger'
-        ? '多维表保存结果暂未确认，请核对原请求'
-        : '多维表保存结果暂未确认，请重新打开记录核对后再保存');
+      throw new ServiceUnavailableException('多维表保存结果暂未确认，请核对原请求');
     });
   }
 
@@ -266,10 +381,8 @@ export class InventoryRecordEditService {
       throw new BadRequestException('库存记录类型无效');
     }
     if (!isInventoryEditableRecordId(recordId)) throw new BadRequestException('库存记录编号无效');
-    if (kind === 'ledger' && !isInventoryLedgerEditor(principal)) {
-      throw new ForbiddenException('库存台账仅限楼长和库房管理员编辑');
-    }
-    if (!hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'update' })) {
+    if ((kind === 'ledger' && principal.requiresPasswordChange) ||
+        !hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'update' })) {
       throw new ForbiddenException('当前账号没有库存编辑权限');
     }
     return { kind, source: await this.management.resolveRecordEditSource(kind) };
@@ -337,6 +450,86 @@ export class InventoryRecordEditService {
     }
   }
 
+  private async movementEditContext(
+    principal: AccessPrincipal, type: InventoryMovementType, record: BitableRecordItem, target: EditTarget,
+  ): Promise<MovementEditContext> {
+    const fields = record.fields || {};
+    const sku = inventoryMovementSku(fields);
+    const sourceId = inventoryMovementSourceLedgerId(type, fields);
+    const legacyIds = extractLinkedRecordIds(fields['物品类别号']);
+    const source = (sku || sourceId || legacyIds.length === 1)
+      ? await this.management.resolveRecordEditSource('ledger').catch(() => undefined) : undefined;
+    const linked = source ? await this.findMovementLedger(source, target.building, sku, sourceId,
+      legacyIds.length === 1 ? legacyIds[0] : undefined).catch(() => undefined) : undefined;
+    const allowed = (ledger: MovementLedger) => canEditInventoryLedger(principal, {
+      building: normalizeBuilding(text(ledger.row, '楼栋')), specialty: readInventoryLedgerSpecialty(ledger.row),
+    });
+    const sourceAllowed = canEditInventoryRecord(principal, { building: target.building, specialty: target.specialty });
+    const workflow = !!text(record, inventoryMovementEditKeys[type].fingerprint);
+    let ready = sourceAllowed;
+    let stock: MovementStock[] = [];
+    let noStockEffect = false;
+    if (type === 'outbound') {
+      const status = text(record, '程序出库状态');
+      const legacyPending = fields['是否借出本楼栋'] === true || ['true', '是', '1'].includes(text(record, '是否借出本楼栋'));
+      ready &&= status ? status === '已出库' && (!workflow || text(record, '出库工作流状态') === '已通过') : !legacyPending && !workflow;
+    } else if (type === 'inbound') {
+      const status = text(record, '是否添加');
+      ready &&= (!status || ['已入库', '已添加', '添加', '已有', '是', 'true'].includes(status)) &&
+        (!hasProgramMovementIdentity(type, fields) || workflow && Boolean(linked));
+    } else if (hasProgramMovementIdentity(type, fields)) {
+      const plan = await this.borrowStore?.getByBorrowRecord(getRecordId(record));
+      ready &&= Boolean(workflow && plan && !plan.pendingReturn && plan.returnHistory?.at(-1)?.next.stage !== 'awaiting-receipt' &&
+        validBorrowReturnRow(record, plan) &&
+        !(await this.borrowStore?.getCancellation(getRecordId(record))));
+      noStockEffect = readBorrowRecordTerms(fields).status === '已归还';
+      if (ready && !noStockEffect && plan && linked && allowed(linked)) {
+        const destination = await this.findMovementLedger(linked.source, target.destinationBuilding, sku,
+          text(record, BORROW_FIELDS.destinationId)).catch(() => undefined);
+        if (destination && allowed(destination) && getRecordId(destination.row) === plan.records.inventory) {
+          stock = [{ ledger: linked, sign: -1 }, { ledger: destination, sign: 1 }];
+        }
+      }
+    } else {
+      noStockEffect = true; // Historical loans without stock bindings contribute zero to the inventory formula.
+    }
+    if (type !== 'borrow' && linked && allowed(linked)) stock = [{ ledger: linked, sign: type === 'inbound' ? 1 : -1 }];
+    const editFacts = ready && (!workflow || Boolean(movementFacts(record, type)));
+    const editQuantity = editFacts && (noStockEffect || stock.length > 0);
+    const linkedLedger = linked && allowed(linked) ? {
+      recordId: getRecordId(linked.row), building: target.building, name: text(linked.row, '名称') || sku || '库存台账',
+    } : undefined;
+    return {
+      editFacts, editQuantity, editResponsible: sourceAllowed, workflow, linkedLedger, stock,
+      notice: !editFacts ? '该记录的业务状态或原始凭证暂不支持修改数量和时间。'
+        : !editQuantity ? '关联台账或楼栋权限未能核对，暂不能修改数量。' : undefined,
+    };
+  }
+
+  private async findMovementLedger(
+    source: EditSource, building: string, sku: string, exactId: string, legacyId?: string,
+  ): Promise<MovementLedger | undefined> {
+    if (!WAREHOUSE_BUILDINGS.some(value => value === building)) return;
+    const matches = (row: BitableRecordItem) =>
+      isInventoryEditableRecordId(getRecordId(row)) && normalizeBuilding(text(row, '楼栋')) === building &&
+      Boolean(inventoryMovementSku(row.fields || {})) && (!sku || inventoryMovementSku(row.fields || {}) === sku) &&
+      !isInventoryLedgerPreparationPending(row);
+    const id = exactId || legacyId;
+    if (isInventoryEditableRecordId(id)) {
+      const row = await this.gateway.tryGetRecord(source.appToken, source.tableId, id, source.tableName);
+      if (row && getRecordId(row) === id && matches(row)) return { source, row };
+    }
+    if (exactId || !sku) return;
+    const rows = (await this.gateway.searchRecords({
+      ...source,
+      filter: { conjunction: 'and', conditions: [
+        { field_name: '楼栋', operator: 'is', value: [building] },
+        { field_name: '物品类别号', operator: 'is', value: [sku] },
+      ] },
+    })).filter(matches);
+    return rows.length === 1 ? { source, row: rows[0] } : undefined;
+  }
+
   private async loadRecord(principal: AccessPrincipal, kind: InventoryRecordEditKind, source: EditSource, recordId: string) {
     const record = await this.gateway.tryGetRecord(source.appToken, source.tableId, recordId, source.tableName);
     if (!record || getRecordId(record) !== recordId) throw new NotFoundException('库存记录不存在或已删除');
@@ -378,11 +571,10 @@ export class InventoryRecordEditService {
 }
 
 function recordFields(
-  principal: AccessPrincipal,
   kind: InventoryRecordEditKind,
   record: BitableRecordItem,
-  target: EditTarget,
   schemas: readonly InventoryWorkflowFieldSchema[],
+  movement?: MovementEditContext,
 ) {
   if (kind === 'ledger') {
     // These facts are matched against the original request when a linked inbound or borrow is recovered.
@@ -396,10 +588,8 @@ function recordFields(
       ...inventoryManagementNoteFields(record, schemas),
     ];
   }
-  if (kind === 'borrow' && !canEditInventoryRecord(principal, { building: target.building, specialty: target.specialty })) {
-    return inventoryManagementNoteFields(record, schemas);
-  }
-  return inventoryMovementEditFields(kind, record, schemas);
+  return inventoryMovementEditFields(kind, record, schemas,
+    Boolean(movement?.editFacts), Boolean(movement?.editQuantity), Boolean(movement?.editResponsible));
 }
 
 function hasPhotoField(schemas: readonly InventoryWorkflowFieldSchema[]) {
@@ -445,13 +635,23 @@ function normalizeLedgerPhotoEdit(raw: unknown): NonNullable<InventoryRecordEdit
   return { mutationId, keepImageIds, newPhotoIds: normalizeInventoryInboundPhotoIds(newPhotoIds) ?? [] };
 }
 
-function editRevision(source: EditSource, record: BitableRecordItem, target: object, fields: InventoryRecordEditField[], ledger?: LedgerEditState): string {
+function movementStockIdentity(movement?: MovementEditContext): string {
+  return JSON.stringify(movement?.stock.map(({ ledger, sign }) => [
+    ledger.source.tableId, getRecordId(ledger.row), text(ledger.row, '楼栋'), inventoryMovementSku(ledger.row.fields || {}), sign,
+  ]) ?? []);
+}
+
+function editRevision(
+  source: EditSource, record: BitableRecordItem, target: object, fields: InventoryRecordEditField[],
+  ledger?: LedgerEditState, movement?: MovementEditContext,
+): string {
   return createHash('sha256').update(JSON.stringify([
     source.appToken, source.tableId, source.tableName, getRecordId(record), target,
     inventoryMovementSku(record.fields || {}),
     fields.map(field => [field.key, field.input, field.required, field.value]),
     ledger?.photoTokens,
     ledger?.stock ? [ledger.stock.balance, ledger.stock.delta, ledger.stock.auditText] : null,
+    movement ? [movement.linkedLedger?.recordId, movementStockIdentity(movement), movementCorrectionText(record)] : undefined,
   ])).digest('hex');
 }
 
@@ -467,6 +667,10 @@ function normalizeEditValue(field: InventoryRecordEditField, value: unknown): In
   if (typeof value !== 'string') throw new BadRequestException(`${field.label}格式无效`);
   const next = value.trim();
   if (!next) return normalizeEditValue(field, null);
+  if (field.input === 'person') {
+    if (/^ou_[a-zA-Z0-9]+$/u.test(next)) return next;
+    throw new BadRequestException('请选择有效的责任人账号');
+  }
   if (field.directory === 'storage-location') return next;
   if (field.input === 'select') {
     if (field.options?.includes(next) || field.value === next) return next;

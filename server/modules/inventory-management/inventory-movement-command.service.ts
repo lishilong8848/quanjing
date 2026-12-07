@@ -64,9 +64,11 @@ import {
   validateMovementCreateRequest,
 } from './inventory-movement-command.rules';
 import { InventoryManagementService } from './inventory-management.service';
+import { inventoryInboundResponsibleDisplay } from './inventory-management.mapper';
 import { InventoryBorrowService } from './inventory-borrow.service';
 import { InventoryStorageLocationService } from './inventory-storage-location.service';
 import { inventoryLedgerResource, inventoryStockResource, InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
+import { readMovementCorrection } from './inventory-movement-correction';
 import type { CompletedPurchaseInboundRollback } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryOutboundWorkflowService } from './inventory-outbound-workflow.service';
 import {
@@ -218,6 +220,7 @@ interface PersistedInboundItem {
   building: WarehouseBuilding;
   quantity: number;
   occurredAt: string;
+  original?: { quantity: number; occurredAt: string };
   operator: string;
   location: string;
 }
@@ -1826,6 +1829,7 @@ function parsePersistedInbound(
 ): PersistedInboundItem {
   const quantity = fieldNumber(record.fields, ['入库数量']);
   const occurredAt = fieldDate(record.fields, ['入库日期']);
+  const correction = readMovementCorrection(record, 'inbound');
   const item: PersistedInboundItem = {
     recordId: getRecordId(record),
     sourceKey: fieldText(record.fields, ['入库来源']),
@@ -1836,7 +1840,8 @@ function parsePersistedInbound(
     building: requireBuilding(record.fields, '入库填写'),
     quantity,
     occurredAt: occurredAt || '',
-    operator: fieldText(record.fields, ['责任人', '入库责任人', '经办人']),
+    ...(correction ? { original: correction.original } : {}),
+    operator: inventoryInboundResponsibleDisplay(record.fields || {}),
     location: firstNonEmptyFieldText(record.fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]),
   };
   requirePersistedText(item.recordId, '入库填写 record_id');
@@ -1931,9 +1936,9 @@ function assertInboundMatchesRequest(
   assertPersistedEqual(inbound.sku, inventory.sku, '入库填写库存关联');
   assertPersistedEqual(inbound.building, catalog.building, '入库填写楼栋');
   assertPersistedEqual(inbound.building, request.building, '入库目标楼栋');
-  assertPersistedEqual(inbound.quantity, request.quantity, '入库数量');
+  assertPersistedEqual(inbound.original?.quantity ?? inbound.quantity, request.quantity, '入库数量');
   assertPersistedEqual(
-    inbound.occurredAt,
+    inbound.original?.occurredAt ?? inbound.occurredAt,
     normalizeFingerprintDate(request.occurredAt, '入库日期', true),
     '入库日期',
   );

@@ -133,9 +133,10 @@ export type InventoryRecordEditValue = string | number | null;
 export interface InventoryRecordEditField {
   key: string;
   label: string;
-  input: 'text' | 'note' | 'number' | 'select' | 'datetime';
+  input: 'text' | 'note' | 'number' | 'select' | 'datetime' | 'person';
   directory?: 'storage-location';
   value: InventoryRecordEditValue;
+  displayName?: string;
   options?: string[];
   required?: boolean;
 }
@@ -143,6 +144,8 @@ export interface InventoryRecordEditField {
 export interface InventoryRecordEditForm {
   revision: string;
   fields: InventoryRecordEditField[];
+  linkedLedger?: { recordId: string; building: string; name: string };
+  movementNotice?: string;
   ledger?: {
     images?: Array<InventoryItemImage & { id: string }>;
     adjustment?: {

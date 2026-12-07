@@ -9,6 +9,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { Textarea } from '@/components/ui/textarea';
 import { InventoryPhotoPicker, type SelectedInventoryPhoto } from './InventoryInboundPhotos';
 import { InventoryLedgerStockEdit } from './InventoryLedgerStockEdit';
+import { EmployeePicker } from './InventoryMovementCreateDialog';
 import { WarehouseStorageLocationField } from './WarehouseStorageLocationField';
 import { WAREHOUSE_BUILDINGS, type WarehouseStorageLocation } from '@shared/inventory-management.interface';
 import { isInventoryInboundPhotoIds } from './inventory-inbound-photos';
@@ -19,6 +20,7 @@ import type {
   InventoryRecordEditKind,
   InventoryRecordEditRequest,
   InventoryRecordEditValue,
+  InventoryMovementType,
 } from '@shared/inventory-management.interface';
 
 const recordLabels = { ledger: '库存台账', inbound: '入库', outbound: '出库', borrow: '借调' };
@@ -43,6 +45,7 @@ function changedValues(
   const entries: Array<[string, InventoryRecordEditValue]> = [];
   for (const field of fields) {
     const value = draft[field.key];
+    if (field.input === 'person' && value === '') throw new Error('请从搜索结果选择责任人');
     if (value === undefined || value === inputValue(field)) continue;
     const text = value.trim();
     let changed: InventoryRecordEditValue = text || null;
@@ -108,6 +111,34 @@ export function InventoryRecordManagementNote({ note }: { note?: string }) {
   );
 }
 
+type LinkedLedger = NonNullable<InventoryRecordEditForm['linkedLedger']>;
+type InventoryRecordEditDialogProps = {
+  kind: InventoryRecordEditKind;
+  recordId: string;
+  name: string;
+  building: string;
+  onClose: () => void;
+  onSaved: () => void;
+  onEditLinkedLedger?: (ledger: LinkedLedger) => void;
+  closeLabel?: string;
+};
+
+export function InventoryMovementEditDialog(props: InventoryRecordEditDialogProps & { kind: InventoryMovementType }) {
+  const [linkedLedger, setLinkedLedger] = useState<LinkedLedger | null>(null);
+  return linkedLedger ? (
+    <InventoryRecordEditDialog
+      key={`ledger:${linkedLedger.recordId}`}
+      {...linkedLedger}
+      kind="ledger"
+      closeLabel="返回流转记录"
+      onClose={() => setLinkedLedger(null)}
+      onSaved={props.onSaved}
+    />
+  ) : (
+    <InventoryRecordEditDialog key={props.recordId} {...props} onEditLinkedLedger={setLinkedLedger} />
+  );
+}
+
 export function InventoryRecordEditDialog({
   kind,
   recordId,
@@ -115,14 +146,9 @@ export function InventoryRecordEditDialog({
   building,
   onClose,
   onSaved,
-}: {
-  kind: InventoryRecordEditKind;
-  recordId: string;
-  name: string;
-  building: string;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
+  onEditLinkedLedger,
+  closeLabel = '取消',
+}: InventoryRecordEditDialogProps) {
   const id = useId();
   const mounted = useRef(false);
   const saving = useRef(false);
@@ -131,6 +157,7 @@ export function InventoryRecordEditDialog({
   const adjustmentAttempt = useRef<AdjustmentAttempt | null>(null);
   const [form, setForm] = useState<InventoryRecordEditForm | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
+  const [responsible, setResponsible] = useState<{ openId: string; name: string } | null>(null);
   const [selectedLocation, setSelectedLocation] = useState<WarehouseStorageLocation | null>(null);
   const [imagesToAdd, setImagesToAdd] = useState<SelectedInventoryPhoto[]>([]);
   const [imagesToRemove, setImagesToRemove] = useState<string[]>([]);
@@ -184,7 +211,13 @@ export function InventoryRecordEditDialog({
     setReadError('');
     setSaveError('');
     void getInventoryRecordEditForm(kind, recordId).then((result) => {
-      if (current) setForm(result);
+      if (current) {
+        const person = result.fields.find(field => field.input === 'person');
+        setResponsible(person && (person.displayName || person.value) ? {
+          openId: String(person.value ?? ''), name: person.displayName || '当前责任人',
+        } : null);
+        setForm(result);
+      }
     }).catch((error: unknown) => {
       if (current) setReadError(errorMessage(error, '编辑资料读取失败，请重试。'));
     });
@@ -262,20 +295,20 @@ export function InventoryRecordEditDialog({
       const result = await updateInventoryRecord(kind, recordId, request).finally(invalidateInventoryMovementReads);
       savingRecord = false;
       if (mounted.current) {
-        if (result.balancePending) toast.info('调整记录已保存，剩余库存请以重新读取的台账为准');
+        if (result.balancePending) toast.info('记录已保存，关联台账的剩余库存仍在核对');
         else toast.success(result.updated ? '记录已保存' : '记录已核对');
         onSaved();
         onClose();
       }
     } catch (error) {
       const fallback = savingRecord
-        ? kind === 'ledger' ? '保存结果暂未确认，可使用原内容重试核对。' : '保存结果暂未确认，请重新读取记录后核对。'
+        ? '保存结果暂未确认，可使用原内容重试核对。'
         : error instanceof Error && !('isAxiosError' in error) ? error.message : '照片上传失败，请重试。';
       if (mounted.current) {
         const status = (error as { response?: { status?: number } } | null)?.response?.status;
         // A timeout may follow an applied write. Retry that exact revision, photo batch and adjustment ID.
         const unknownResult = !status || status >= 500 || status === 408 || status === 429;
-        setPendingRequest(kind === 'ledger' && savingRecord && unknownResult ? request : null);
+        setPendingRequest(savingRecord && unknownResult ? request : null);
         setSaveError(errorMessage(error, fallback));
       }
     } finally {
@@ -305,6 +338,23 @@ export function InventoryRecordEditDialog({
             ) : form.fields.length > 0 && (
               <div className="grid gap-4 sm:grid-cols-2">
                 {form.fields.map((field, index) => {
+                  if (field.input === 'person') {
+                    return (
+                      <div key={field.key} className="min-w-0 sm:col-span-2">
+                        <EmployeePicker
+                          label={field.label}
+                          required
+                          value={responsible}
+                          disabled={fieldsLocked}
+                          purpose="record-edit"
+                          onChange={person => {
+                            setResponsible(person);
+                            setDraft(current => ({ ...current, [field.key]: person?.openId ?? '' }));
+                          }}
+                        />
+                      </div>
+                    );
+                  }
                   const fieldId = `${id}-${index}`;
                   const value = draft[field.key] ?? inputValue(field);
                   if (field.directory === 'storage-location') {
@@ -396,10 +446,24 @@ export function InventoryRecordEditDialog({
                 {ledger.adjustmentUnavailable}
               </p>
             )}
+            {form?.movementNotice && <p className="text-sm text-slate-600">{form.movementNotice}</p>}
+            {form?.linkedLedger && onEditLinkedLedger && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200 p-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-slate-800">关联库存台账</p>
+                  <p className="break-words text-xs text-slate-600">{form.linkedLedger.name} · {form.linkedLedger.building}</p>
+                </div>
+                <Button type="button" size="sm" variant="outline" disabled={fieldsLocked || hasChanges}
+                  onClick={() => form.linkedLedger && onEditLinkedLedger(form.linkedLedger)}>
+                  编辑台账信息
+                </Button>
+                {hasChanges && <p className="w-full text-xs text-slate-500">保存本条流转记录后，再编辑关联台账。</p>}
+              </div>
+            )}
             {saveError && <p role="alert" className="rounded-md bg-rose-50 p-3 text-sm text-rose-700">{saveError}</p>}
           </div>
           <DialogFooter className="shrink-0 flex-row flex-wrap justify-end gap-2 border-t border-slate-100 px-5 py-3">
-            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{pendingRequest ? '关闭' : '取消'}</Button>
+            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{pendingRequest ? '关闭' : closeLabel}</Button>
             {(readError || saveError) && !pendingRequest && (
               <Button type="button" variant="outline" disabled={busy} onClick={() => {
                 if (kind === 'ledger' && saveError) resetDraft();

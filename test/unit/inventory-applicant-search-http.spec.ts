@@ -13,7 +13,7 @@ const person = (building = 'H楼', id = 'self'): PurchaseApplicationApplicant =>
   recordId: `rec_${id}`, openId: `ou_${id}`, name: '合成领用人',
   employeeNo: id, position: '运维', building, specialty: '暖通',
 });
-const independent = (actions: ('read' | 'create')[] = ['create']): AccessPrincipal => ({
+const independent = (actions: ('read' | 'create' | 'update')[] = ['create']): AccessPrincipal => ({
   role: 'guest', purchaseBuilding: null,
   effectiveAuthorization: { mode: 'independent',
     baseline: { nativeRole: null, pages: [], rules: [{ id: 'inventory-h',
@@ -100,6 +100,15 @@ describe('inventory applicant search through the real guard and HTTP controller'
     expect(businessRequestPermission('/api/inventory-management/applicant-search', 'GET')).toEqual({ module: 'inventory', action: 'create' });
     expect(businessRequestPermission('/api/purchase-inventory/applicant-search', 'GET')).toEqual({ module: 'purchase', action: 'read' });
     expect(businessRequestPermission('/api/inventory-management/outbounds', 'POST')).toEqual({ module: 'inventory', action: 'create' });
+  });
+  it('lets an update-only operator search for an editable record’s responsible person', async () => {
+    const editLookup = '/api/inventory-management/applicant-search?purpose=record-edit&query=合成';
+    expect(businessRequestPermission(editLookup, 'GET')).toEqual({ module: 'inventory', action: 'update' });
+    expect((await get(editLookup)).status).toBe(403);
+    expect(readDirectory).not.toHaveBeenCalled();
+    actor = independent(['update']);
+    expect(await get(editLookup)).toEqual({ status: 200, body: [person()] });
+    expect((await get()).status).toBe(403);
   });
   it('surfaces a source failure as failure and allows a later retry', async () => {
     readDirectory.mockRejectedValueOnce(new Error('synthetic directory failure'));

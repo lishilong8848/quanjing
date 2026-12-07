@@ -294,9 +294,10 @@ export class InventoryManagementController {
     @Query('limit') limit = '30',
     @Query('self') self = 'false',
     @Query('type') type = '',
+    @Query('purpose') purpose = '',
   ) {
     const principal = requirePrincipal(request);
-    movementPrincipal(principal, type === 'borrow' ? 'borrow' : 'create');
+    movementPrincipal(principal, purpose === 'record-edit' ? 'update' : type === 'borrow' ? 'borrow' : 'create');
     if (self === 'true') {
       return [await this.applicationService.resolveCurrentApplicant(principal, '')];
     }
@@ -693,10 +694,11 @@ function streamInventoryPhoto(response: Response, file: { buffer: Buffer; type: 
   return new StreamableFile(file.buffer, { type: file.type });
 }
 
-function movementPrincipal(principal: AccessPrincipal, action: 'create' | 'borrow'): AccessPrincipal {
+function movementPrincipal(principal: AccessPrincipal, action: 'create' | 'borrow' | 'update'): AccessPrincipal {
   const permissionContext = { module: 'inventory' as const, action };
   if (!hasBusinessPermissionSomewhere(principal, permissionContext)) {
-    throw new ForbiddenException(action === 'borrow' ? '当前账号没有借调权限' : '当前账号没有办理出入库权限');
+    throw new ForbiddenException(action === 'update' ? '当前账号没有库存编辑权限'
+      : action === 'borrow' ? '当前账号没有借调权限' : '当前账号没有办理出入库权限');
   }
   return { ...principal, permissionContext };
 }

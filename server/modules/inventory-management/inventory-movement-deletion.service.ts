@@ -46,6 +46,7 @@ import {
   type InventoryMovementDeletionTaskLedgerEntry,
 } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryMovementOperationCoordinator } from './inventory-movement-operation-coordinator';
+import { readMovementCorrection } from './inventory-movement-correction';
 import {
   buildPendingPurchaseInbounds,
   normalizePurchaseInboundBuilding,
@@ -1035,7 +1036,7 @@ function assertPurchaseMovementLink(
   purchase: ReturnType<typeof purchaseExecutionIdentity>,
 ): void {
   const movementSku = normalizeSku(fieldText(movement, ['物品类别号']));
-  const quantity = movementQuantity('inbound', movement);
+  const quantity = readMovementCorrection(movement, 'inbound')?.original.quantity ?? movementQuantity('inbound', movement);
   const requestCode = fieldText(movement, ['采购编码']);
   if (!movementSku || movementSku !== purchase.sku) throw new BadRequestException('入库记录与关联采购执行的物品类别号不一致');
   if (quantity !== purchase.quantity) throw new BadRequestException('入库记录与关联采购执行的数量不一致');

@@ -27,6 +27,7 @@ import {
   resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
 import { InventoryOutboundWorkflowService } from '../../server/modules/inventory-management/inventory-outbound-workflow.service';
+import { INVENTORY_MOVEMENT_CORRECTION_FIELD, movementCorrectionWrite } from '../../server/modules/inventory-management/inventory-movement-correction';
 import { InventoryWorkflowRecordNotFoundError } from '../../server/modules/inventory-management/inventory-workflow.gateway';
 
 const ENV_KEYS = [
@@ -1054,6 +1055,30 @@ describe('InventoryOutboundWorkflowService', () => {
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
     expect(approvalService.registerPending).toHaveBeenCalledTimes(1);
     expect(managementService.invalidateCache).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers a corrected outbound without changing its approved application or confirming a second time', async () => {
+    const service = createService();
+    const created = await service.createPending(REQUEST, ADMIN);
+    approveForWarehouseConfirmation(created.recordId);
+    const confirmation = { clientMutationId: 'outbound-confirm-1' };
+    await service.confirm(created.recordId, confirmation, ADMIN);
+    const row = recordsByTable[TABLES.outbound][0];
+    const occurredAt = '2026-07-12T11:05:00.000Z';
+    const changes = new Map<string, number | string>([['出库数量', 3], ['出库时间', occurredAt]]);
+    const correction = movementCorrectionWrite(row, 'outbound', changes);
+    Object.assign(row.fields, { 出库数量: 3, 出库时间: Date.parse(occurredAt), [INVENTORY_MOVEMENT_CORRECTION_FIELD]: correction });
+    gateway.updateRecord.mockClear();
+
+    await expect(service.createPending(REQUEST, ADMIN)).resolves.toMatchObject({
+      alreadyProcessed: true, recordId: created.recordId, movement: { quantity: 3, occurredAt },
+    });
+    await expect(service.confirm(created.recordId, confirmation, ADMIN)).resolves.toMatchObject({
+      alreadyConfirmed: true, movement: { quantity: 3, occurredAt },
+    });
+    expect(row.fields.程序出库申请数量).toBe(REQUEST.quantity);
+    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
 
   it.each<[string, (fields: Record<string, unknown>) => void]>([

@@ -4,42 +4,68 @@ import {
   type InventoryRecordEditField,
 } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS } from '../../../shared/inventory-borrow-schema';
+import { INVENTORY_INBOUND_RESPONSIBLE_FIELDS } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, hasBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
-import { extractDisplayText, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
+import { extractDisplayText, extractNumberValue, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
 import {
   isProgramInventoryOutboundRecord,
+  inventoryInboundResponsibleDisplay,
   normalizeBuilding,
   parseDeterministicDateTime,
   readBorrowRecordTerms,
   readInventoryMovementEditText,
 } from './inventory-management.mapper';
 import type { InventoryWorkflowFieldSchema } from './inventory-workflow.gateway';
+import { extractOpenIds } from './inventory-workflow.rules';
+import { inventoryMovementEditKeys } from './inventory-movement-correction';
 
 export { INVENTORY_MOVEMENT_NOTE_FIELD, readInventoryMovementEditText };
 
-const editFields: Record<InventoryMovementType, { date: string; reason?: string }> = {
-  inbound: { date: '入库日期' },
-  outbound: { date: '出库时间', reason: '出库原因/出库后使用地点' },
-  borrow: { date: '借调时间', reason: '借调原因' },
+const reasonFields: Partial<Record<InventoryMovementType, string>> = {
+  outbound: '出库原因/出库后使用地点',
+  borrow: '借调原因',
 };
 
 export function inventoryMovementEditFields(
   type: InventoryMovementType,
   record: BitableRecordItem,
   schemas: readonly InventoryWorkflowFieldSchema[],
+  editFacts = !hasProgramMovementIdentity(type, record.fields || {}),
+  editQuantity = false,
+  editResponsible = false,
 ): InventoryRecordEditField[] {
   const fields = record.fields || {};
   const schemaByName = new Map(schemas.map((schema) => [schema.fieldName, schema]));
   const result = inventoryManagementNoteFields(record, schemas);
-  // Program requests retain their original facts because approval, recovery and stock use their fingerprints.
-  if (hasProgramIdentity(type, fields)) return result;
-  const { date, reason } = editFields[type];
+  if (editResponsible) {
+    const personFields = type === 'inbound' ? INVENTORY_INBOUND_RESPONSIBLE_FIELDS : ['经办人'];
+    const key = personFields.find(name => {
+      const field = schemaByName.get(name);
+      return field?.type === 11 && field.writable;
+    });
+    if (key) {
+      const people = extractOpenIds(fields[key]);
+      const value = people.length === 1 ? people[0] : null;
+      const name = extractDisplayText(fields[key]).trim() || (type === 'inbound' ? inventoryInboundResponsibleDisplay(fields) : '');
+      result.push({
+        key, label: '责任人', input: 'person', value, required: true,
+        ...(name && name !== value ? { displayName: name } : {}),
+      });
+    }
+  }
+  if (!editFacts) return result;
+  const { date, quantity } = inventoryMovementEditKeys[type];
+  const reason = reasonFields[type];
+  const quantitySchema = schemaByName.get(quantity);
+  if (editQuantity && quantitySchema?.writable && quantitySchema.type === 2) {
+    result.push({ key: quantity, label: quantity, input: 'number', value: extractNumberValue(fields[quantity]), required: true });
+  }
   const dateSchema = schemaByName.get(date);
   if (dateSchema?.writable && dateSchema.type === 5) {
     result.push({ key: date, label: date, input: 'datetime', value: parseDeterministicDateTime(fields[date]), required: true });
   }
-  if (reason) {
+  if (reason && !hasProgramMovementIdentity(type, fields)) {
     const reasonSchema = schemaByName.get(reason);
     if (reasonSchema?.writable && reasonSchema.type === 1) {
       result.push({ key: reason, label: reason, input: 'note', value: readInventoryMovementEditText(fields[reason]) });
@@ -72,7 +98,7 @@ export function inventoryMovementEditTarget(type: InventoryMovementType, record:
   };
 }
 
-function hasProgramIdentity(type: InventoryMovementType, fields: Record<string, unknown>): boolean {
+export function hasProgramMovementIdentity(type: InventoryMovementType, fields: Record<string, unknown>): boolean {
   if (type === 'outbound') {
     return isProgramInventoryOutboundRecord(fields) ||
       Boolean(extractDisplayText(fields[NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId]));

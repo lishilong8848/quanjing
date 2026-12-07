@@ -1942,7 +1942,7 @@ export function InventoryMovementCreateDialog({
   );
 }
 
-function EmployeePicker({
+export function EmployeePicker({
   label,
   required,
   value,
@@ -1950,14 +1950,18 @@ function EmployeePicker({
   error,
   defaultToSelf = false,
   movementType,
+  purpose,
+  disabled = false,
 }: {
   label: string;
   required?: boolean;
-  value: PurchaseApplicationApplicant | null;
+  value: Pick<PurchaseApplicationApplicant, 'openId' | 'name'> | null;
   onChange: (value: PurchaseApplicationApplicant | null) => void;
   error?: string;
   defaultToSelf?: boolean;
   movementType?: 'borrow';
+  purpose?: 'record-edit';
+  disabled?: boolean;
 }) {
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<PurchaseApplicationApplicant[]>([]);
@@ -1991,6 +1995,7 @@ function EmployeePicker({
           query: query.trim(),
           limit: 20,
           ...(movementType ? { type: movementType } : {}),
+          ...(purpose ? { purpose } : {}),
         });
         if (sequence.current === current) setResults(found);
       } catch (error) {
@@ -2007,7 +2012,7 @@ function EmployeePicker({
         invalidateEmployeeSearch();
       }
     };
-  }, [invalidateEmployeeSearch, label, query, retry, value, movementType]);
+  }, [invalidateEmployeeSearch, label, query, retry, value, movementType, purpose]);
 
   // Initialize only once; typing or selecting takes ownership of the applicant.
   useEffect(() => {
@@ -2045,6 +2050,7 @@ function EmployeePicker({
         <Input
           aria-label={label}
           value={query}
+          disabled={disabled}
           onChange={(event) => {
             invalidateEmployeeSearch();
             setQuery(event.target.value);
@@ -2058,8 +2064,9 @@ function EmployeePicker({
         {loading && (
           <Loader2 className="absolute right-3 top-2.5 h-4 w-4 animate-spin text-blue-500" />
         )}
-        {!value && (query.trim() || loading || searchError) && (
-          <div className="absolute z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-lg border border-blue-100 bg-white p-1 shadow-xl">
+        {!disabled && !value && (query.trim() || loading || searchError) && (
+          <div className={cn('z-20 mt-1 max-h-56 w-full overflow-y-auto rounded-lg border border-blue-100 bg-white p-1',
+            purpose !== 'record-edit' && 'absolute shadow-xl')}>
             {loading ? (
               <p role="status" className="px-3 py-4 text-center text-xs text-slate-400">
                 正在搜索…

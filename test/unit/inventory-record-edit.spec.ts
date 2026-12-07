@@ -7,6 +7,10 @@ import type { BitableRecordItem } from '../../server/common/feishu/bitable-direc
 import { InventoryMovementOperationCoordinator } from '../../server/modules/inventory-management/inventory-movement-operation-coordinator';
 import { InventoryRecordEditService } from '../../server/modules/inventory-management/inventory-record-edit.service';
 import { InventoryWorkflowRecordDefinitelyNotWrittenError } from '../../server/modules/inventory-management/inventory-workflow.gateway';
+import { INVENTORY_MOVEMENT_CORRECTION_FIELD, inventoryMovementEditKeys, readMovementCorrection } from '../../server/modules/inventory-management/inventory-movement-correction';
+import { validBorrowReturnRow } from '../../server/modules/inventory-management/inventory-borrow-return.service';
+import type { BorrowPlan, InventoryBorrowStore } from '../../server/modules/inventory-management/inventory-borrow.store';
+import type { InventoryMovementType } from '../../shared/inventory-management.interface';
 
 const adminA: AccessPrincipal = { role: 'inventory_admin', purchaseBuilding: 'A楼' };
 const adminB: AccessPrincipal = { role: 'inventory_admin', purchaseBuilding: 'B楼' };
@@ -64,7 +68,146 @@ function adjustableStock() {
   return { ...test, saved, write, delta, audit };
 }
 
+const startTime = '2026-12-01T00:30:00.000Z';
+const changedTime = '2026-12-01T01:45:00.000Z';
+const allBuildings = { role: 'admin', purchaseBuilding: null } satisfies AccessPrincipal;
+
+function movementCorrectionFixture(kind: InventoryMovementType) {
+  const { quantity, date, fingerprint } = inventoryMovementEditKeys[kind];
+  const ledger = { record_id: 'recLedgerA', fields: { 楼栋: 'A楼', 名称: '风机', 物品类别号: 'A2301', 剩余库存: 8 } };
+  const destination = { record_id: 'recLedgerB', fields: { 楼栋: 'B楼', 名称: '风机', 物品类别号: 'A2301', 剩余库存: 4 } };
+  const record: BitableRecordItem = { record_id: id, fields: {
+    楼栋: 'A楼', 物品类别号: 'A2301', [quantity]: 2, [date]: Date.parse(startTime), [fingerprint]: 'original-fingerprint',
+  } };
+  const plan = {
+    key: 'fixture-borrow', fingerprint: 'original-fingerprint', owner: 'fixture', source: 'fixture', authorization: {},
+    request: { type: 'borrow', sku: 'A2301', building: 'A楼', destinationBuilding: 'B楼', quantity: 2,
+      occurredAt: startTime, requiresReturn: true, expectedReturnAt: '2026-12-05T03:00:00.000Z', catalogRecordId: 'recCatalog',
+      operator: '库管', reason: '设备维护', clientMutationId: 'fixture-borrow' },
+    sourceInventoryId: ledger.record_id, records: { inventory: destination.record_id, borrow: id },
+    completed: { recordId: id }, ledgerFields: {}, createdDestinationInventory: false,
+    itemName: '风机', unit: '个', specialty: '',
+  } as BorrowPlan;
+  if (kind === 'inbound') Object.assign(record.fields!, { 入库来源: '采购:recOrder' });
+  if (kind === 'outbound') Object.assign(record.fields!, {
+    出库库存记录ID: ledger.record_id, 出库创建标识: 'fixture-outbound', 程序出库状态: '已出库',
+    出库工作流状态: '已通过', 程序出库申请数量: 2, 程序出库申请时间: Date.parse(startTime),
+  });
+  if (kind === 'borrow') Object.assign(record.fields!, {
+    物品类别号: undefined, '物品类别号（程序）': 'A2301', 借出楼栋: 'A楼', 去向楼栋: 'B楼', 是否需要归还: '是', 物品状态: '未归还',
+    借出库存记录ID: ledger.record_id, 借入库存记录ID: destination.record_id, 借调创建标识: '借调:fixture-borrow',
+    预期归还时间: Date.parse(plan.request.expectedReturnAt!),
+  });
+  const management = {
+    resolveRecordEditSource: jest.fn(async (name: string) => ({ appToken: 'fixture', tableId: name, tableName: name })),
+    invalidateCache: jest.fn(),
+  };
+  const gateway = {
+    tryGetRecord: jest.fn(async (_app, table, recordId) => {
+      const selected = table === 'ledger' ? [ledger, destination].find(row => row.record_id === recordId) : record;
+      return selected && structuredClone(selected);
+    }),
+    searchRecords: jest.fn(async () => [structuredClone(ledger)]),
+    getFieldSchemas: jest.fn(async () => [
+      {fieldName: quantity, type: 2, writable: true},
+      {fieldName: date, type: 5, writable: true},
+    ]),
+    ensureTextField: jest.fn(async () => undefined),
+    updateRecord: jest.fn(async (_app, _table, _id, patch: Record<string, unknown>) => {
+      if (typeof patch[quantity] === 'number') {
+        const difference = (patch[quantity] as number) - Number(record.fields?.[quantity]);
+        ledger.fields.剩余库存 += kind === 'inbound' ? difference : -difference;
+        if (kind === 'borrow') destination.fields.剩余库存 += difference;
+      }
+      Object.assign(record.fields!, patch);
+    }),
+  };
+  const store = {
+    getByBorrowRecord: async () => plan,
+    getCancellation: async () => undefined,
+    hasUnverifiedDebit: async () => false,
+  } as unknown as InventoryBorrowStore;
+  const people = { resolveActiveApplicantByOpenId: jest.fn(async (openId: string) =>
+    openId === 'ou_newmanager' ? { openId, name: '新责任人' } : null) };
+  const service = new InventoryRecordEditService(management as never, gateway as never,
+    new InventoryMovementOperationCoordinator(), {} as never, undefined, store, people as never);
+  return { service, gateway, record, ledger, destination, plan, quantity, date, people };
+}
+
 describe('stockroom record edits', () => {
+  it.each(['inbound', 'outbound', 'borrow'] as const)('prefills and saves the %s responsible person as a Feishu user on the same record', async kind => {
+    const { service, gateway, record, quantity, date, people } = movementCorrectionFixture(kind);
+    const key = kind === 'inbound' ? '入库责任人' : '经办人';
+    const schemas = await gateway.getFieldSchemas();
+    gateway.getFieldSchemas.mockResolvedValue([...schemas, { fieldName: '责任人', type: 20, writable: false },
+      { fieldName: key, type: 11, writable: true }]);
+    record.fields![key] = [{ id: 'ou_oldmanager', name: '原责任人' }];
+    const form = await service.getForm(allBuildings, kind, id);
+    expect(form.fields).toContainEqual({
+      key, label: '责任人', input: 'person', value: 'ou_oldmanager', displayName: '原责任人', required: true,
+    });
+    const originalQuantity = record.fields![quantity], originalTime = record.fields![date];
+    await expect(service.updateRecord(allBuildings, kind, id, { revision: form.revision, values: { [key]: 'ou_inactive' } }))
+      .rejects.toThrow('请选择在职人员');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+
+    const request = { revision: form.revision, values: { [key]: 'ou_newmanager' } };
+    await expect(service.updateRecord(allBuildings, kind, id, request)).resolves.toEqual({ updated: true });
+    expect(people.resolveActiveApplicantByOpenId).toHaveBeenLastCalledWith('ou_newmanager');
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', kind, id, { [key]: [{ id: 'ou_newmanager' }] }, kind);
+    expect(record.fields).toMatchObject({ [quantity]: originalQuantity, [date]: originalTime });
+    await expect(service.updateRecord(allBuildings, kind, id, request)).resolves.toEqual({ updated: false });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['inbound', 'outbound', 'borrow'] as const)('corrects the %s quantity and time on the same row and retains its original workflow facts', async (kind) => {
+    const { service, gateway, record, ledger, destination, plan, quantity, date } = movementCorrectionFixture(kind);
+    const form = await service.getForm(allBuildings, kind, id);
+    expect(form.fields.map(field => field.key)).toEqual(['管理备注', quantity, date]);
+    expect(form.linkedLedger).toEqual({ recordId: ledger.record_id, name: '风机', building: 'A楼' });
+    const values = { [quantity]: 4, [date]: changedTime };
+    await expect(service.updateRecord(allBuildings, kind, id, { revision: form.revision, values })).resolves.toEqual({ updated: true });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', kind, id, {
+      [quantity]: 4, [date]: Date.parse(changedTime), [INVENTORY_MOVEMENT_CORRECTION_FIELD]: expect.any(String),
+    }, kind);
+    expect(ledger.fields.剩余库存).toBe(kind === 'inbound' ? 10 : 6);
+    expect(destination.fields.剩余库存).toBe(kind === 'borrow' ? 6 : 4);
+    expect(readMovementCorrection(record, kind)).toMatchObject({
+      original: { quantity: 2, occurredAt: startTime }, corrected: { quantity: 4, occurredAt: changedTime },
+    });
+    if (kind === 'borrow') expect(validBorrowReturnRow(record, plan)).toBe(true);
+
+    await expect(service.updateRecord(allBuildings, kind, id, { revision: form.revision, values })).resolves.toEqual({ updated: false });
+    expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+    const current = await service.getForm(allBuildings, kind, id);
+    await expect(service.updateRecord(allBuildings, kind, id, { revision: current.revision, values: { [quantity]: 3 } })).resolves.toEqual({ updated: true });
+    expect(readMovementCorrection(record, kind)).toMatchObject({
+      original: { quantity: 2, occurredAt: startTime }, corrected: { quantity: 3, occurredAt: changedTime },
+    });
+  });
+
+  it('rejects an increased outbound quantity when it would overdraw the linked ledger', async () => {
+    const { service, gateway, quantity } = movementCorrectionFixture('outbound');
+    const { revision } = await service.getForm(allBuildings, 'outbound', id);
+    await expect(service.updateRecord(allBuildings, 'outbound', id, { revision, values: { [quantity]: 11 } }))
+      .rejects.toThrow('库存不足');
+    expect(gateway.updateRecord).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending outbound application and a borrowed destination outside the editor scope from being changed', async () => {
+    const outbound = movementCorrectionFixture('outbound');
+    outbound.record.fields!.程序出库状态 = '待审批';
+    const pending = await outbound.service.getForm(allBuildings, 'outbound', id);
+    expect(pending.fields.map(field => field.key)).toEqual(['管理备注']);
+    expect(pending.movementNotice).toBeTruthy();
+    const borrow = movementCorrectionFixture('borrow');
+    const sourceOnly = await borrow.service.getForm(adminA, 'borrow', id);
+    expect(sourceOnly.fields.map(field => field.key)).toEqual(['管理备注', borrow.date]);
+    await expect(borrow.service.updateRecord(adminA, 'borrow', id, { revision: sourceOnly.revision, values: { [borrow.quantity]: 3 } }))
+      .rejects.toThrow('不允许编辑');
+    expect(borrow.gateway.updateRecord).not.toHaveBeenCalled();
+  });
   it('adjusts linked-ledger stock and swaps photos with one audited write, safely retrying a lost reply', async () => {
     const { service, gateway, photos, saved, write, delta, audit } = adjustableStock();
     const operator = { ...adminA, displayName: '测试库管', accountId: 'mgr-a' };
@@ -229,15 +372,14 @@ describe('stockroom record edits', () => {
     expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
 
-  it('enforces the same ledger role and building scope for form, write, and photo staging', async () => {
+  it('enforces the same ledger update permission and building scope for form, write, and photo staging', async () => {
     const { service, gateway, photos } = fixture({
       楼栋: 'A楼', 物品类别号: 'A2301', 最小库存量: 2,
     }, [{ fieldName: '最小库存量', type: 2 }]);
     const supervisor = { role: 'building_admin', purchaseBuilding: 'A楼' } satisfies AccessPrincipal;
     const outside = { ...supervisor, purchaseBuilding: 'B楼' } satisfies AccessPrincipal;
-    const global = { role: 'admin', purchaseBuilding: null } satisfies AccessPrincipal;
     const { revision } = await service.getForm(supervisor, 'ledger', id);
-    for (const rejected of [global, outside]) {
+    for (const rejected of [viewer, outside, { ...supervisor, requiresPasswordChange: true }]) {
       await expect(service.getForm(rejected, 'ledger', id)).rejects.toBeInstanceOf(ForbiddenException);
       await expect(service.updateRecord(rejected, 'ledger', id, { revision, values: { 最小库存量: 3 } }))
         .rejects.toBeInstanceOf(ForbiddenException);
@@ -284,14 +426,15 @@ describe('stockroom record edits', () => {
     expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
   });
 
-  it('saves a normal ledger note and material fields back to the same Feishu ledger record', async () => {
-    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', 品牌: '原品牌', 剩余库存: 6 };
+  it('lets the administrator edit a ledger row and saves to that same Feishu record', async () => {
+    const saved = { 楼栋: 'D楼', 物品类别号: 'A2301', 品牌: '原品牌', 剩余库存: 6 };
     const { service, gateway, management } = fixture(saved, [{ fieldName: '品牌', type: 1 }]);
-    const { revision, fields } = await service.getForm(adminA, 'ledger', id);
+    const administrator = { role: 'admin', purchaseBuilding: null } satisfies AccessPrincipal;
+    const { revision, fields } = await service.getForm(administrator, 'ledger', id);
     expect(fields.map(field => field.key)).toEqual(['品牌', '管理备注']);
 
     const values = { 品牌: '更新品牌', 管理备注: '仓储现场复核\n标签已更换' };
-    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values })).resolves.toEqual({ updated: true });
+    await expect(service.updateRecord(administrator, 'ledger', id, { revision, values })).resolves.toEqual({ updated: true });
 
     expect(gateway.ensureTextField).toHaveBeenCalledWith('fixture', 'ledger', '管理备注', 'ledger');
     expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', 'ledger', id, values, 'ledger');
