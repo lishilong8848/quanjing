@@ -42,6 +42,7 @@ export interface LeaveSubstituteUpdateCardAction {
   expectedRevision: number;
   substitutePersonRecordId?: string;
   shiftSelections?: LeaveShiftAssignmentSelection[];
+  clearShiftKey?: string;
   pagedSubstitution?: true;
   pageViewKey?: string;
 }
@@ -150,6 +151,17 @@ export function parseLeaveLongConnectionCardAction(
   }
   if (value.action === 'substitute_page' || value.action === 'finish_substitute_page') {
     return finishParsedAction(event, parseSubstitutePageAction(action, value));
+  }
+  if (value.action === 'clear_shift_substitute') {
+    if (value.version !== 1 || !isRecordId(value.recordId) || !Number.isSafeInteger(value.expectedRevision) ||
+        value.expectedRevision < 0 || typeof value.shiftKey !== 'string' || !SHIFT_KEY_PATTERN.test(value.shiftKey) ||
+        (value.pageViewKey !== undefined && (typeof value.pageViewKey !== 'string' || !PAGE_VIEW_KEY_PATTERN.test(value.pageViewKey)))) {
+      throw new BadRequestException('清空替班班次无效');
+    }
+    return finishParsedAction(event, {
+      kind: 'substitute_update' as const, recordId: value.recordId, expectedRevision: value.expectedRevision,
+      clearShiftKey: value.shiftKey, ...(value.pageViewKey ? { pageViewKey: value.pageViewKey } : {}),
+    });
   }
   if (value.action === 'retry_substitute_review' || value.action === 'retry_substitute_adjustment') {
     if (value.version !== 1 || !isRecordId(value.recordId)) throw new BadRequestException('替班核对重试参数无效');
@@ -262,6 +274,8 @@ function parseSubstitutePageAction(action: Record<string, any>, value: Record<st
       pageState.candidatePage = Number(destination[3]);
       command = undefined;
       form = {};
+    } else if (choice.startsWith('clear:') && expectedRevision !== undefined && pageState.step === 'substitute' && SHIFT_KEY_PATTERN.test(choice.slice(6))) {
+      return { kind: 'substitute_update' as const, recordId, expectedRevision, clearShiftKey: choice.slice(6), ...pageView };
     } else if (choice === 'finish') {
       finish = true;
       command = undefined;

@@ -175,7 +175,8 @@ export function buildLeaveSubstitutePageCard(
     const backfill = originalGroups.length && selection?.originalPostSignature === originalPostSignature(originalGroups)
       ? choice?.backfillCandidates.find((person) => person.personRecordId === selection.backfillPersonRecordId)
       : undefined;
-    return { substitute, choice, originalGroups, backfill, complete: !!substitute && (!originalGroups.length || !!backfill) };
+    const intentionallyEmpty = adjustment && !selection && !savedAssignments.has(shift.shiftKey);
+    return { substitute, choice, originalGroups, backfill, complete: intentionallyEmpty || !!substitute && (!originalGroups.length || !!backfill) };
   });
   const missingIndex = selected.findIndex((selection) => !selection.complete);
   const completeCount = selected.reduce((count, selection) => count + Number(selection.complete), 0);
@@ -202,8 +203,8 @@ export function buildLeaveSubstitutePageCard(
     const changed = adjustment && state.draft.some((selection) => {
       const current = savedAssignments.get(selection.shiftKey);
       return current?.substitutePersonRecordId !== selection.substitutePersonRecordId ||
-        (current.backfillPersonRecordId || '') !== (selection.backfillPersonRecordId || '') ||
-        (current.originalPostSignature || '') !== (selection.originalPostSignature || '');
+        (current?.backfillPersonRecordId || '') !== (selection.backfillPersonRecordId || '') ||
+        (current?.originalPostSignature || '') !== (selection.originalPostSignature || '');
     });
     if (adjustment && missingIndex < 0 && !changed) rows.push('替班人员未变更，无需提交。');
     elements.push({ tag: 'markdown', content: [...progress, ...rows].join('\n') });
@@ -231,6 +232,11 @@ export function buildLeaveSubstitutePageCard(
     const end = start + page.length;
     const totalPages = Math.max(1, Math.ceil(choices.length / LEAVE_SUBSTITUTE_CANDIDATES_PER_PAGE));
     const saved = savedAssignments.get(group.shiftKey);
+    if (adjustment && !backfillStep && saved) {
+      const label = `清空本班替班 · ${saved.substituteName}`;
+      elements.push(clearShiftSubstituteButton(context, group.shiftKey, label, expectedRevision, pageViewKey));
+      compactOptions.push({ text: { tag: 'plain_text', content: label }, value: `clear:${group.shiftKey}` });
+    }
     const previous = saved?.substitutePersonRecordId === active.substitute?.personRecordId ? undefined : saved;
     progress.push(
       `**第 ${state.shiftIndex + 1}/${groups.length} 班 · ${backfillStep ? '原岗补位' : '选择替班'}**`,
@@ -289,6 +295,16 @@ export function buildLeaveSubstitutePageCard(
 
 function assignmentSelection({ shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature }: LeaveShiftSubstituteAssignment): LeaveShiftAssignmentSelection {
   return { shiftKey, substitutePersonRecordId, backfillPersonRecordId, originalPostSignature };
+}
+
+function clearShiftSubstituteButton(context: LeaveCardContext, shiftKey: string, label: string, expectedRevision: number, pageViewKey?: string) {
+  return {
+    tag: 'button', type: 'danger', width: 'fill', text: { tag: 'plain_text', content: label },
+    behaviors: [{ type: 'callback', value: {
+      workflowType: 'leave', version: 1, action: 'clear_shift_substitute', recordId: context.recordId,
+      expectedRevision, shiftKey, ...(pageViewKey ? { pageViewKey } : {}),
+    } }],
+  };
 }
 
 function pagedCandidateLabel(person: LeaveSubstituteCandidate, groups: LeaveRequestShiftGroup[]): string {
@@ -540,8 +556,11 @@ function multiShiftSubstituteForm(
     groups.some((group) => !currentByShiftKey.has(group.shiftKey));
   const showShiftElements =
     !includeOptionalDecision || context.substituteRequiredChoice === true;
+  const renderedGroups = mode === 'adjustment' && reviewing
+    ? groups.filter(group => reviewByShiftKey.has(group.shiftKey))
+    : groups;
   const shiftElements = showShiftElements
-    ? groups.flatMap((group) => {
+    ? renderedGroups.flatMap((group) => {
         const current = currentByShiftKey.get(group.shiftKey);
         const selected = reviewByShiftKey.get(group.shiftKey);
         const choices = context.candidateSets?.find((set) => set.shiftKey === group.shiftKey)?.twoLevelCandidates || [];
@@ -590,7 +609,7 @@ function multiShiftSubstituteForm(
   const actionName =
     mode === 'approval'
       ? `${hasOnDutyChoices && !reviewing ? 'leave_substitute_review_submit' : 'leave_approve_submit'}:${context.recordId}:${context.stageKey}:${context.stageVersion}:g${groups.length}:r${requireEverySelection ? 1 : 0}${includeOptionalDecision ? ':o1' : context.substituteRequiredChoice === true ? ':d1' : ''}`
-      : `${hasOnDutyChoices && !reviewing ? 'leave_substitute_review_update_submit' : 'leave_substitute_update_submit'}:${context.recordId}:${context.assignmentRevision || 0}:g${groups.length}:r${reviewing ? 1 : 0}`;
+      : `${hasOnDutyChoices && !reviewing ? 'leave_substitute_review_update_submit' : 'leave_substitute_update_submit'}:${context.recordId}:${context.assignmentRevision || 0}:g${renderedGroups.length}:r${reviewing ? 1 : 0}`;
   return {
     tag: 'form',
     name: includeOptionalDecision
@@ -801,7 +820,10 @@ export function buildLeaveSubstituteAdjustmentCard(
     ...(context.shiftGroups?.length
       ? []
       : [detail('当前替班', context.substituteName || '未安排')]),
-    ...(form ? [form, ...substituteReviewNavigation(cardContext, 'adjustment')] : [
+    ...(form ? [form, ...substituteReviewNavigation(cardContext, 'adjustment'),
+      ...(context.substitutionReview ? [] : (context.shiftAssignments || []).map(assignment =>
+        clearShiftSubstituteButton(cardContext, assignment.shiftKey, `清空 ${assignment.scheduleDate} ${assignment.shift} · ${assignment.substituteName}`, expectedRevision))),
+    ] : [
       ...(context.shiftGroups || []).map(group => shiftSubstituteDetail(
         group, context.shiftAssignments?.find(assignment => assignment.shiftKey === group.shiftKey),
       )),
@@ -817,9 +839,12 @@ export function buildLeaveSubstituteAdjustmentTerminalCard(
   context: LeaveCardContext,
   actorName: string,
 ): Record<string, unknown> {
+  const substitutes = [...new Set((context.shiftAssignments || []).map(assignment => assignment.substituteName))];
+  const listedSubstitutes = substitutes.slice(0, 8).join('、');
+  const currentSubstitutes = substitutes.length > 8 ? `${listedSubstitutes}等 ${substitutes.length} 人` : listedSubstitutes;
   return buildCard('green', '替班调整已提交', [
     ...summary(context),
-    detail('当前替班', context.substituteName || '未安排'),
+    detail('当前替班', currentSubstitutes || context.substituteName || '未安排'),
     detail('调整人', actorName),
     {
       tag: 'markdown',

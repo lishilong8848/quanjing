@@ -5,6 +5,7 @@ import {
 import * as approvalSource from '../../server/common/feishu/leave-approval-source';
 import * as bitableRead from '../../server/common/feishu/bitable-direct-read';
 import { BitableSyncService } from '../../server/modules/bitable-sync/bitable-sync.service';
+import * as manualLedger from '../../server/modules/bitable-sync/manual-leave-assignment-ledger';
 
 const createService = () => Object.assign(Object.create(BitableSyncService.prototype), {
   readLeaveRosterRevision: jest.fn().mockResolvedValue({ generation: 0, token: null }),
@@ -13,7 +14,41 @@ const createService = () => Object.assign(Object.create(BitableSyncService.proto
 });
 
 describe('BitableSyncService approved leave schedule sync', () => {
+  let manualAssignments: manualLedger.ManualLeaveAssignmentLedger;
+
+  beforeEach(() => {
+    manualAssignments = {};
+    jest.spyOn(manualLedger, 'readManualLeaveAssignmentLedger').mockImplementation(async () => structuredClone(manualAssignments));
+    jest.spyOn(manualLedger, 'saveManualLeaveAssignmentLedger').mockImplementation(async (_path, rows) => {
+      manualAssignments = structuredClone(rows);
+    });
+  });
+
   afterEach(() => jest.restoreAllMocks());
+
+  it('matches a manual 白 leave for the 长白 team only to its long-white roster', () => {
+    const date = '2026-12-07';
+    const request = {
+      recordId: 'manual-long-white', manualBaseApproval: true, leaveStaff: ['请假甲'],
+      substituteStaff: [], startAt: `${date}T09:00`, endAt: `${date}T18:00`,
+      building: 'H楼', team: '长白', shift: '白', impactedScheduleRecordIds: [],
+    };
+    const row = (team: string, shift: string, building = 'H楼') => ({
+      record_id: 'roster',
+      fields: {
+        排班日期: Date.parse(`${date}T00:00:00+08:00`), 机楼: building, 班组: team,
+        班次: shift, '人员（文本）': '请假甲 同班乙',
+      },
+    });
+    const project = approvalSource.projectManualLeaveMovement;
+    expect(project(row('长白', '长白'), [request])).toEqual({ leave: ['请假甲'], substitutes: [] });
+    expect(project(row('长白', '长白'), [{ ...request, substituteStaff: ['替班甲'] }]))
+      .toEqual({ leave: ['请假甲'], substitutes: ['替班甲'] });
+    expect(project(row('C班', '白'), [request]).leave).toEqual([]);
+    expect(project(row('长白', '夜'), [request]).leave).toEqual([]);
+    expect(project(row('长白', '长白', 'B楼'), [request]).leave).toEqual([]);
+    expect(project(row('长白', '长白'), [{ ...request, team: '' }]).leave).toEqual([]);
+  });
 
   it('backfills completed Base approvals by original person and overlapping shift, preserving unrelated cells', async () => {
     const service = createService();
@@ -74,6 +109,66 @@ describe('BitableSyncService approved leave schedule sync', () => {
       fields: { '值班人员（实际）程序修改': '同班乙 替班甲' },
     }] });
     expect(service.patchVerifiedLeaveRoster).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['白班', 'B班', '白', '10:00', '12:00'],
+    ['夜班', 'B班', '夜', '21:00', '23:00'],
+    ['长白班', '长白', '白', '10:00', '12:00'],
+  ])('replaces and clears only the manual request substitutes on %s', async (shift, team, leaveShift, start, end) => {
+    const service = createService();
+    service.SCHEDULE_APP_TOKEN = 'app_schedule';
+    service.SCHEDULE_TABLE_ID = 'tblRV9KeWFh9xCkm';
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(new Date());
+    const request = {
+      recordId: 'recManualLeave', manualBaseApproval: true, leaveStaff: ['申请人'],
+      substituteStaff: ['替班甲', '替班丙'], startAt: `${date}T${start}`, endAt: `${date}T${end}`,
+      building: 'B楼', team, shift: leaveShift, impactedScheduleRecordIds: [],
+    };
+    const otherRequest = { ...request, recordId: 'recOtherLeave', leaveStaff: ['同班请假'], substituteStaff: ['替班丁'] };
+    const row = {
+      record_id: 'recRoster',
+      fields: {
+        排班日期: date, 机楼: 'B楼', 班组: team, 班次: shift, '人员（文本）': '申请人 同班请假 原值班',
+        '请假人员（请假表）': '申请人',
+        '替班人员（请假表）': '人工补位、替班甲、替班丙',
+        '值班人员（实际）程序修改': '同班请假 原值班 人工补位 替班甲 替班丙',
+      },
+    };
+    const previous = { verified: true, requests: [request] };
+    let approval = { verified: true, requests: [{ ...request, substituteStaff: ['替班乙', '替班丙'] }, otherRequest] };
+    service.fetchLeaveRosterRange = jest.fn(async () => [structuredClone(row)]);
+    service.fetchApprovedLeaveScheduleRows = jest.fn(async () => [[], [structuredClone(row)], approval]);
+    jest.spyOn(approvalSource, 'readCachedLeaveApprovalSnapshot').mockImplementation(async () => approval);
+    jest.spyOn(bitableRead, 'getTenantAccessToken').mockResolvedValue('tenant_token');
+    const write = jest.fn(async (_url, body) => {
+      for (const update of body.records) Object.assign(row.fields, update.fields);
+      return { data: { code: 0 } };
+    });
+    service.httpService = { axiosRef: { post: write } };
+
+    await service.syncManualLeaveMovements(approval, previous);
+    expect(row.fields).toMatchObject({
+      '替班人员（请假表）': '人工补位、替班丙、替班乙、替班丁',
+      '值班人员（实际）程序修改': '原值班 人工补位 替班丙 替班乙 替班丁',
+    });
+
+    approval = { ...approval, requests: [{ ...request, substituteStaff: ['替班丙'] }, otherRequest] };
+    await service.syncManualLeaveMovements(approval);
+    expect(row.fields).toMatchObject({
+      '替班人员（请假表）': '人工补位、替班丙、替班丁',
+      '值班人员（实际）程序修改': '原值班 人工补位 替班丙 替班丁',
+    });
+
+    approval = { ...approval, requests: [{ ...request, substituteStaff: [] }, otherRequest] };
+    await service.syncManualLeaveMovements(approval);
+    await service.syncManualLeaveMovements(approval);
+    expect(row.fields).toMatchObject({
+      '请假人员（请假表）': '申请人、同班请假',
+      '替班人员（请假表）': '人工补位、替班丁',
+      '值班人员（实际）程序修改': '原值班 人工补位 替班丁',
+    });
+    expect(write).toHaveBeenCalledTimes(3);
   });
 
   it('writes the effective actual staff and verifies the forced readback', async () => {
@@ -390,6 +485,42 @@ describe('BitableSyncService approved leave schedule sync', () => {
     expect(row.fields).toMatchObject({
       '替班人员（请假表）': '手工替班人、同时替另一人、新替班',
       '值班人员（实际）程序修改': '手工值班人 同时替另一人 新替班',
+    });
+  });
+
+  it('clears one card shift and requires verified details for the remaining shift', async () => {
+    const night = rawRow('recNight072', '2026-08-31', '夜班');
+    const { service, row, scope, verifiedApproval, write } = createMovementFixture([night]);
+    scope.request.scheduleRecordIds.push(night.record_id);
+    scope.request.previousAssignments = [
+      { scheduleRecordIds: [row.record_id], substituteName: '白班替班' },
+      { scheduleRecordIds: [night.record_id], substituteName: '夜班替班' },
+    ];
+    Object.assign(row.fields, {
+      '替班人员（请假表）': '白班替班、手工替班人',
+      '值班人员（实际）程序修改': '白班替班 手工值班人',
+    });
+    Object.assign(night.fields, {
+      '替班人员（请假表）': '夜班替班',
+      '值班人员（实际）程序修改': '夜班替班',
+    });
+    const request = verifiedApproval.requests[0];
+    request.impactedScheduleRecordIds.push(night.record_id);
+    request.substituteStaff = ['夜班替班'];
+    const assignments = [{ shiftKey: 'night', scheduleRecordIds: [night.record_id], substituteName: '夜班替班' }];
+
+    await expect(service.syncApprovedLeaveScheduleSnapshot(assignments, scope)).rejects.toThrow('逐班替班明细');
+    expect(write).not.toHaveBeenCalled();
+    request.shiftDetails = [{ ...assignments[0], substituteStaff: ['夜班替班'], revision: 0 }];
+    await service.syncApprovedLeaveScheduleSnapshot(assignments, scope);
+
+    expect(row.fields).toMatchObject({
+      '替班人员（请假表）': '手工替班人',
+      '值班人员（实际）程序修改': '手工值班人',
+    });
+    expect(night.fields).toMatchObject({
+      '替班人员（请假表）': '夜班替班',
+      '值班人员（实际）程序修改': '夜班替班',
     });
   });
 

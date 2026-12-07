@@ -86,6 +86,24 @@ describe('LeaveWorkflowDetailGateway', () => {
     );
   });
 
+  it('retires only the cleared shift and never reactivates it from a stale retry', async () => {
+    const api = fakeApi();
+    const gateway = new LeaveWorkflowDetailGateway(api.httpService);
+    const [white, night] = groups();
+    const whiteAssignment = assignment(white, 'zhang');
+    const nightAssignment = assignment(night, 'li');
+    await gateway.upsertCurrentAssignments('rec_leave_1', 1, [whiteAssignment, nightAssignment]);
+    await gateway.upsertCurrentAssignments('rec_leave_1', 2, [nightAssignment], [white]);
+    await gateway.upsertCurrentAssignments('rec_leave_1', 2, [nightAssignment], [white]);
+    await expect(gateway.upsertCurrentAssignments('rec_leave_1', 1, [whiteAssignment, nightAssignment]))
+      .rejects.toThrow('明细版本已更新');
+    expect(api.rows.map(row => row.fields)).toMatchObject([
+      { 班次键: white.shiftKey, 状态: 'pending', 替班安排版本: 2, 替班人员姓名: '', 替班用户: [] },
+      { 班次键: night.shiftKey, 状态: 'active', 替班安排版本: 2, 替班人员姓名: nightAssignment.substituteName },
+    ]);
+    expect(api.updateCalls).toHaveLength(2);
+  });
+
   it('fails closed when semantic reread returns the wrong schedule set', async () => {
     const api = fakeApi();
     const gateway = new LeaveWorkflowDetailGateway(api.httpService);

@@ -887,6 +887,51 @@ describe('LeaveWorkflowStore', () => {
     );
   });
 
+  it('clears only the selected card shift and retains the previous assignment for roster reconciliation', async () => {
+    const multiShift = multiShiftApplication();
+    const [white, night] = multiShift.snapshot.shiftGroups;
+    const whiteAssignment = assignment(white, substituteZhang);
+    const nightAssignment = assignment(night, substituteLi);
+    await store.acceptApplication({
+      ...multiShift,
+      snapshot: { ...multiShift.snapshot, shiftAssignments: [whiteAssignment, nightAssignment] },
+    });
+    await store.patchApplication('rec_leave_1', { status: 'approved' });
+    const action = {
+      eventId: 'evt_clear_white', recordId: 'rec_leave_1', expectedRevision: 0,
+      actorOpenId: 'ou_supervisor', actorName: '主管', messageId: 'om_adjustment',
+      clearShiftKey: white.shiftKey,
+    };
+    await expect(store.claimSubstituteUpdate(action, new Date(), () => true)).rejects.toThrow('已投递卡片');
+    await store.recordSubstituteAdjustmentCardDelivery('rec_leave_1', {
+      businessKey: 'leave:rec_leave_1:substitute-adjustment:0:ou_supervisor',
+      messageId: action.messageId, recipientOpenId: action.actorOpenId,
+    });
+
+    await expect(store.claimSubstituteUpdate(action, new Date(), () => true)).resolves.toMatchObject({
+      accepted: true,
+      entry: { snapshot: { assignmentRevision: 1, shiftAssignments: [nightAssignment] } },
+      update: { changedShiftKeys: [white.shiftKey], previousShiftAssignments: [whiteAssignment, nightAssignment] },
+    });
+    await expect(store.getScheduleAssignmentHistory('rec_leave_1')).resolves.toEqual(
+      expect.arrayContaining([whiteAssignment, nightAssignment]),
+    );
+
+    await store.recordSubstituteAdjustmentCardDelivery('rec_leave_1', {
+      businessKey: 'leave:rec_leave_1:substitute-adjustment:1:ou_supervisor',
+      messageId: 'om_adjustment_1', recipientOpenId: action.actorOpenId,
+    });
+    await expect(store.claimSubstituteUpdate({
+      ...action, eventId: 'evt_replace_night', expectedRevision: 1, messageId: 'om_adjustment_1',
+      clearShiftKey: undefined, shiftAssignments: [assignment(night, substituteZhang)],
+    }, new Date(), () => true)).resolves.toMatchObject({
+      accepted: true,
+      entry: { snapshot: { assignmentRevision: 2, shiftAssignments: [
+        { shiftKey: night.shiftKey, substitutePersonRecordId: substituteZhang.personRecordId },
+      ] } },
+    });
+  });
+
   it('allows a second-stage manager decision after a supervisor approval', async () => {
     await store.acceptApplication(application());
     await store.setPendingStage('rec_leave_1', {

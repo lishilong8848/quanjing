@@ -276,6 +276,7 @@ export class FeishuCardActionRouter {
           ...(result.pageViewKey ? { pageViewKey: result.pageViewKey } : {}),
           substitutePersonRecordId: result.substitutePersonRecordId,
           shiftSelections: result.shiftSelections,
+          ...(result.clearShiftKey ? { clearShiftKey: result.clearShiftKey } : {}),
           ...(result.pagedSubstitution ? { pagedSubstitution: true as const } : {}),
         }));
       if (!('card' in claim)) {

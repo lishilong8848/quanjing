@@ -1024,6 +1024,7 @@ function buildLeaveImpactSchedule(
 export function projectManualLeaveMovement(
   record: BitableRecordItem,
   requests: readonly ApprovedLeaveRequest[],
+  allowMultipleOnSingleRoster = false,
 ): { leave: string[]; substitutes: string[] } {
   const fields = record.fields || {};
   const rostered = new Set(extractStaffNames(pickField(fields, [
@@ -1039,7 +1040,7 @@ export function projectManualLeaveMovement(
     const names = request.shiftDetails?.length
       ? request.shiftDetails.filter(detail => detail.scheduleRecordIds.includes(recordId)).flatMap(detail => detail.substituteStaff)
       : request.substituteStaff;
-    if (!request.shiftDetails?.length && names.length > 1) continue;
+    if (!request.shiftDetails?.length && names.length > 1 && !allowMultipleOnSingleRoster) continue;
     for (const name of request.leaveStaff) {
       if (!rostered.has(normalizeStaffName(name)) ||
           !requestAffectsSchedule({ ...request, impactedScheduleRecordIds: [] }, record, name) ||
@@ -1049,6 +1050,33 @@ export function projectManualLeaveMovement(
     }
   }
   return { leave: [...leave], substitutes: [...substitutes] };
+}
+
+export function projectManualLeaveByRoster(
+  records: readonly BitableRecordItem[],
+  requests: readonly ApprovedLeaveRequest[],
+  range: { startDate: string; endDate: string },
+) {
+  const result = new Map<string, Map<string, ReturnType<typeof projectManualLeaveMovement>>>();
+  for (const request of requests) {
+    let uniqueRoster: BitableRecordItem | undefined;
+    if (!request.shiftDetails?.length && request.substituteStaff.length > 1) {
+      if (!request.startAt || !request.endAt || request.startAt.slice(0, 10) <= range.startDate ||
+          request.endAt.slice(0, 10) > range.endDate) continue;
+      const matched = records.filter(record => projectManualLeaveMovement(record, [{ ...request, substituteStaff: [] }]).leave.length);
+      if (matched.length !== 1) continue;
+      uniqueRoster = matched[0];
+    }
+    for (const record of uniqueRoster ? [uniqueRoster] : records) {
+      const movement = projectManualLeaveMovement(record, [request], Boolean(uniqueRoster));
+      if (!movement.leave.length) continue;
+      const id = getRecordId(record);
+      const assignments = result.get(id) || new Map();
+      assignments.set(request.recordId, movement);
+      result.set(id, assignments);
+    }
+  }
+  return result;
 }
 
 function requestAffectsSchedule(
@@ -1065,6 +1093,11 @@ function requestAffectsSchedule(
   const schedule = buildLeaveImpactSchedule(scheduleRecord, leaveName);
   if (!schedule) return false;
 
+  // The Base leave formula labels long-white staff as 白; the roster uses 长白.
+  const manualLongWhite = request.manualBaseApproval &&
+    normalizeTeamForFrontend(request.team) === 'long_white' &&
+    schedule.team === 'long_white' && schedule.shift === 'long_white' &&
+    normalizeShiftForFrontend(request.shift) === 'white';
   if (
     !scopeMatches(
       request.building,
@@ -1076,11 +1109,11 @@ function requestAffectsSchedule(
       schedule.teamText || '',
       normalizeTeamForFrontend,
     ) ||
-    !scopeMatches(
+    (!manualLongWhite && !scopeMatches(
       request.shift,
       schedule.shiftText || '',
       normalizeShiftForFrontend,
-    )
+    ))
   ) {
     return false;
   }

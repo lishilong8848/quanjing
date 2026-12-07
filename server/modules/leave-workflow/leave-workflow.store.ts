@@ -878,6 +878,7 @@ export class LeaveWorkflowStore {
       substituteRequired?: boolean;
       substitutePersonRecordId?: string;
       shiftAssignments?: LeaveShiftSubstituteAssignment[];
+      clearShiftKey?: string;
       rejectionReason?: string;
     },
     now: Date | number = new Date(),
@@ -1217,7 +1218,7 @@ export class LeaveWorkflowStore {
         };
       }
       if (
-        (validation || normalized.messageId && application.substituteAdjustmentCards.length > 0) &&
+        (normalized.clearShiftKey || validation || normalized.messageId && application.substituteAdjustmentCards.length > 0) &&
         !application.substituteAdjustmentCards.some(
           (item) =>
             item.recipientOpenId === normalized.actorOpenId &&
@@ -1264,16 +1265,24 @@ export class LeaveWorkflowStore {
       const previousShiftAssignments = [
         ...(application.snapshot.shiftAssignments || []),
       ];
-      const shiftAssignments = (application.snapshot.shiftGroups || []).length
+      const groups = application.snapshot.shiftGroups || [];
+      if (normalized.clearShiftKey && (!groups.some(group => group.shiftKey === normalized.clearShiftKey) ||
+          !previousShiftAssignments.some(row => row.shiftKey === normalized.clearShiftKey))) {
+        throw new BadRequestException('该班次已没有可清空的替班安排');
+      }
+      const shiftAssignments = normalized.clearShiftKey
+        ? previousShiftAssignments.filter(row => row.shiftKey !== normalized.clearShiftKey)
+        : groups.length
         ? resolveCompleteShiftAssignments(
             application.snapshot,
             normalized.shiftAssignments,
             normalized.actorOpenId,
             normalized.actorName,
             timestamp,
+            currentRevision > 0 ? previousShiftAssignments : undefined,
           )
         : [];
-      const substitute = shiftAssignments.length
+      const substitute = groups.length
         ? null
         : (application.snapshot.substituteCandidates || []).find(
             (candidate) =>
@@ -1281,7 +1290,7 @@ export class LeaveWorkflowStore {
           );
       assertTwoLevelApplicantIdentity(application, shiftAssignments);
       assertAssignmentsAvailable(ledger.applications, application.recordId, shiftAssignments);
-      if (!shiftAssignments.length && !substitute) {
+      if (!shiftAssignments.length && !substitute && !normalized.clearShiftKey) {
         throw new BadRequestException('所选替班人员不在当前可用人员清单中');
       }
       const changedShiftKeys = findChangedShiftKeys(
@@ -1315,7 +1324,7 @@ export class LeaveWorkflowStore {
                 substitutePersonRecordId: substitute.personRecordId,
                 substituteName: substitute.name,
               }
-            : {}),
+            : groups.length ? { substituteOpenId: '', substitutePersonRecordId: '', substituteName: '' } : {}),
           substituteRevision: revision,
           shiftAssignments,
           assignmentRevision: revision,
@@ -2405,6 +2414,7 @@ function normalizeSubstituteUpdateInput(input: {
   messageId?: string;
   substitutePersonRecordId?: string;
   shiftAssignments?: LeaveShiftSubstituteAssignment[];
+  clearShiftKey?: string;
 }) {
   if (
     !Number.isSafeInteger(input.expectedRevision) ||
@@ -2423,6 +2433,7 @@ function normalizeSubstituteUpdateInput(input: {
     messageId: input.messageId ? requireMessageId(input.messageId) : '',
     substitutePersonRecordId: optionalRecordId(input.substitutePersonRecordId),
     shiftAssignments: normalizeShiftAssignments(input.shiftAssignments || []),
+    ...(input.clearShiftKey ? { clearShiftKey: requireText(input.clearShiftKey, '清空替班班次无效', 64) } : {}),
   };
 }
 
@@ -2444,7 +2455,7 @@ function validatePendingSelections(
   for (const selected of application.snapshot.shiftAssignments || []) {
     if (selected.substitutePersonRecordId) submitted.add(selected.shiftKey);
   }
-  if (groups.some(group => !submitted.has(group.shiftKey))) throw new BadRequestException('请为每个班次选择替班人员');
+  if (application.status !== 'approved' && groups.some(group => !submitted.has(group.shiftKey))) throw new BadRequestException('请为每个班次选择替班人员');
   return normalized;
 }
 
@@ -2530,20 +2541,22 @@ function resolveCompleteShiftAssignments(
   actorOpenId: string,
   actorName: string,
   timestamp: string,
+  previouslyAssigned?: LeaveShiftSubstituteAssignment[],
 ): LeaveShiftSubstituteAssignment[] {
   const groups = snapshot.shiftGroups || [];
-  if (requested.length !== groups.length) {
+  if (!previouslyAssigned && requested.length !== groups.length) {
     throw new BadRequestException('请为每个班次选择替班人员');
   }
   const requestedByShiftKey = new Map(
     requested.map((assignment) => [assignment.shiftKey, assignment] as const),
   );
-  if (requestedByShiftKey.size !== requested.length) {
+  if (requestedByShiftKey.size !== requested.length || requested.some(row => !groups.some(group => group.shiftKey === row.shiftKey))) {
     throw new BadRequestException('同一班次只能保存一名替班人员');
   }
-  return groups.map((group) => {
+  return groups.flatMap((group) => {
     const source = requestedByShiftKey.get(group.shiftKey);
     if (!source) {
+      if (previouslyAssigned && !previouslyAssigned.some(row => row.shiftKey === group.shiftKey)) return [];
       throw new BadRequestException('请为每个班次选择替班人员');
     }
     const substitute = {
@@ -2602,14 +2615,15 @@ function findChangedShiftKeys(
   const previousByShiftKey = new Map(
     previous.map((assignment) => [assignment.shiftKey, assignment] as const),
   );
-  return current
+  const currentKeys = new Set(current.map(row => row.shiftKey));
+  return [...previousByShiftKey.keys()].filter(key => !currentKeys.has(key)).concat(current
     .filter(
       (assignment) =>
         previousByShiftKey.get(assignment.shiftKey)
           ?.substitutePersonRecordId !== assignment.substitutePersonRecordId ||
         JSON.stringify(previousByShiftKey.get(assignment.shiftKey)?.originalPostBackfills || []) !== JSON.stringify(assignment.originalPostBackfills || []),
     )
-    .map((assignment) => assignment.shiftKey);
+    .map((assignment) => assignment.shiftKey));
 }
 
 function normalizeOriginalPostBackfills(assignment: LeaveShiftSubstituteAssignment): Partial<LeaveShiftSubstituteAssignment> {

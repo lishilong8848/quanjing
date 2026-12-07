@@ -16,6 +16,7 @@ import { HttpService } from '@nestjs/axios';
 import { isDeepStrictEqual } from 'node:util';
 import { synchronizeRollingSchedule, readRollingScheduleRange, readRollingScheduleDisplayRevisions } from '../duty-schedule/rolling-schedule-sync';
 import { DutyLocalMonthSnapshots, dutyThreeMonthRange } from '../duty-schedule/duty-local-sync.snapshot';
+import { manualLeaveAssignmentLedgerPath, readManualLeaveAssignmentLedger, saveManualLeaveAssignmentLedger } from './manual-leave-assignment-ledger';
 import {
   appBitableSyncRecords,
   appSyncConfig,
@@ -64,7 +65,7 @@ import {
   fetchLeaveApprovalSnapshot,
   isResolvedLeaveApprovalCacheScope,
   readApprovedLeaveAssignmentsFromFields,
-  projectManualLeaveMovement,
+  projectManualLeaveByRoster,
   readCachedLeaveApprovalSnapshot,
   readCachedLeaveApprovalSnapshotState,
   refreshVerifiedLeaveApprovalSnapshot,
@@ -588,11 +589,12 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
 
   private refreshLeaveApprovalCache(): Promise<void> {
     if (this.leaveApprovalRefresh) return this.leaveApprovalRefresh;
-    const refresh = refreshVerifiedLeaveApprovalSnapshot(this.httpService)
-      .then(async snapshot => {
+    const refresh = readCachedLeaveApprovalSnapshot()
+      .then(async previous => {
+        const snapshot = await refreshVerifiedLeaveApprovalSnapshot(this.httpService);
         this.logger.log(`Feishu leave approval cache refreshed: ${snapshot.requests.length}`);
         try {
-          await this.syncManualLeaveMovements(snapshot);
+          await this.syncManualLeaveMovements(snapshot, previous);
         } catch (error) {
           this.logger.warn(`飞书手动结审排班回填失败，将在下次审批刷新重试：${error instanceof Error ? error.message : String(error)}`);
         }
@@ -608,7 +610,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     return refresh;
   }
 
-  private async syncManualLeaveMovements(approval: LeaveApprovalSnapshot): Promise<void> {
+  private async syncManualLeaveMovements(approval: LeaveApprovalSnapshot, previous?: LeaveApprovalSnapshot): Promise<void> {
     if (!approval.verified || !this.SCHEDULE_APP_TOKEN ||
         this.SCHEDULE_TABLE_ID !== LEAVE_MOVEMENT_SCHEDULE_TABLE) return;
     const rolling = dutyThreeMonthRange();
@@ -624,15 +626,46 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     const endDate = last > rolling.endDate ? rolling.endDate : last;
     const revision = await this.readLeaveRosterRevision('schedule');
     const records = await this.fetchLeaveRosterRange('schedule', { startDate, endDate });
+    const ledgerPath = manualLeaveAssignmentLedgerPath(this.SCHEDULE_APP_TOKEN, this.SCHEDULE_TABLE_ID);
+    const stored = await readManualLeaveAssignmentLedger(ledgerPath);
+    const prepared = Object.fromEntries(Object.entries(stored).filter(([, row]) => row.date >= rolling.startDate && row.date <= rolling.endDate));
+    const settled = { ...prepared };
+    const range = { startDate, endDate };
+    const current = projectManualLeaveByRoster(records, requests, range);
+    const prior = previous?.verified
+      ? projectManualLeaveByRoster(records, previous.requests.filter(request => request.manualBaseApproval), range)
+      : undefined;
+    const verified = enrichScheduleRecordsWithLeaveApproval(records, {
+      ...approval, requests: approval.requests.filter(request => !request.manualBaseApproval),
+    });
     const manualMovementFields = new Map<string, Map<MovementField, Set<string>>>();
-    for (const record of records) {
-      const { leave, substitutes } = projectManualLeaveMovement(record, requests);
-      if (!leave.length) continue;
+    for (const record of verified) {
+      const id = getRecordId(record);
+      const date = this.scheduleRecordDate(record);
+      const movements = current.get(id);
       const fields = record.fields || {};
+      if (!date || !movements?.size || fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) continue;
       const currentLeave = this.readMovementField(fields, SCHEDULE_LEAVE);
       const currentSubstitutes = this.readMovementField(fields, SCHEDULE_SUBSTITUTE);
+      const before = { ...(prepared[id]?.requests || {}) };
+      const after = { ...before };
+      const pending = { ...before };
+      const leave = new Set<string>();
+      const substitutes = new Set<string>();
+      for (const [requestId, movement] of movements) {
+        const priorMovement = prior?.get(id)?.get(requestId);
+        if (!Object.hasOwn(before, requestId) && priorMovement?.leave.every(name => currentLeave.has(name))) {
+          before[requestId] = priorMovement.substitutes.filter(name => currentSubstitutes.has(name));
+        }
+        after[requestId] = movement.substitutes;
+        pending[requestId] = [...new Set([...(before[requestId] || []), ...movement.substitutes])];
+        movement.leave.forEach(name => leave.add(name));
+        movement.substitutes.forEach(name => substitutes.add(name));
+      }
+      const protectedSubstitutes = new Set([...Object.values(after).flat(), ...extractDisplayValues(fields[SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD]).flatMap(name => this.splitStaffNames(name))]);
+      const obsolete = new Set([...movements.keys()].flatMap(requestId => before[requestId] || []).filter(name => !protectedSubstitutes.has(name)));
       const nextLeave = new Set([...currentLeave, ...leave]);
-      const nextSubstitutes = new Set([...currentSubstitutes, ...substitutes]);
+      const nextSubstitutes = new Set([...currentSubstitutes, ...substitutes].filter(name => !obsolete.has(name)));
       const currentActual = this.readMovementField(fields, SCHEDULE_ACTUAL);
       const hasActualCell = Object.hasOwn(fields, SCHEDULE_ACTUAL) ||
         Object.hasOwn(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
@@ -642,19 +675,31 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         ]),
       ).flatMap(name => this.splitStaffNames(name));
       const nextActual = new Set([...currentActual, ...fallbackActual, ...substitutes]);
+      const rosteredOrCovering = new Set(extractDisplayValues(pickField(fields, [
+        'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
+      ])).concat(extractDisplayValues(pickField(fields, ['缺岗替班人员', '缺岗替班', '缺岗替代', '缺岗人员替班'])))
+        .flatMap(name => this.splitStaffNames(name)));
+      for (const name of obsolete) if (!rosteredOrCovering.has(name)) nextActual.delete(name);
       for (const name of leave) nextActual.delete(name);
 
+      prepared[id] = { date, requests: pending };
+      settled[id] = { date, requests: after };
       if (sameStringSet(currentLeave, nextLeave) && sameStringSet(currentSubstitutes, nextSubstitutes) &&
           sameStringSet(currentActual, nextActual)) continue;
-      manualMovementFields.set(getRecordId(record), new Map([
+      manualMovementFields.set(id, new Map([
         [SCHEDULE_LEAVE, nextLeave], [SCHEDULE_SUBSTITUTE, nextSubstitutes],
         [SCHEDULE_ACTUAL, nextActual],
       ]));
     }
-    if (manualMovementFields.size === 0) return;
     if (!isDeepStrictEqual(await readCachedLeaveApprovalSnapshot(), approval)) {
       throw new ConflictException('请休假审批来源已变化，请重新同步');
     }
+    if (manualMovementFields.size === 0) {
+      if (!isDeepStrictEqual(stored, settled)) await saveManualLeaveAssignmentLedger(ledgerPath, settled);
+      return;
+    }
+    // Keep both old and proposed names until every physical cell is read back.
+    if (!isDeepStrictEqual(stored, prepared)) await saveManualLeaveAssignmentLedger(ledgerPath, prepared);
     const { writes } = await this.syncApprovedLeaveActualStaff({
       nonDutyRecords: [], scheduleRecords: records,
       affectedRecordIds: new Set(manualMovementFields.keys()),
@@ -670,6 +715,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         }
       }
       for (const write of writes) await this.patchVerifiedLeaveRoster(write, verified);
+      if (!isDeepStrictEqual(prepared, settled)) await saveManualLeaveAssignmentLedger(ledgerPath, settled);
     } catch (error) {
       this.recoverLeaveRoster('schedule');
       throw error;
@@ -3718,7 +3764,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
             !sameStringSet(requestIds, new Set(verifiedRequest.impactedScheduleRecordIds))) {
           throw new ServiceUnavailableException('请休假审批来源与目标班次尚未核对一致');
         }
-        if (new Set(assignments.map((row) => row.substituteName)).size > 1 &&
+        const clearedRoster = request.previousAssignments.some(row =>
+          row.scheduleRecordIds.some(id => requestIds.has(id) && !primaryRecordIds.has(id)));
+        if ((clearedRoster || new Set(assignments.map(row => row.substituteName)).size > 1) &&
             assignments.some((assignment) => !verifiedRequest.shiftDetails?.some((detail) =>
               detail.shiftKey === assignment.shiftKey &&
               detail.substituteStaff.includes(assignment.substituteName) &&
@@ -4006,11 +4054,11 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       const physicalNames = scope.request.isBusinessTravel ? travel : leave;
       physicalNames.add(scope.applicantName);
       const requestedSubstitutes = scope.primaryRecordIds.has(recordId)
-        ? scope.expectedByRecordId.get(recordId) || [] : [];
+        ? scope.expectedByRecordId.get(recordId) : undefined;
       const requestSubstitutes = readApprovedLeaveAssignmentsFromFields(fields)
         .filter((row) => row.requestRecordId === scope.request.recordId && row.leaveStaffName === scope.applicantName)
         .flatMap((row) => row.substituteStaff);
-      for (const name of requestedSubstitutes) {
+      for (const name of requestedSubstitutes || []) {
         if (!requestSubstitutes.includes(name)) {
           throw new ServiceUnavailableException(`目标班次未核对到已审批替班人员: ${recordId}`);
         }
@@ -4018,7 +4066,8 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         additions.add(name);
       }
       for (const row of scope.request.previousAssignments) {
-        if (row.scheduleRecordIds.includes(recordId) && !approvedSubstitutes.has(row.substituteName)) {
+        if (row.scheduleRecordIds.includes(recordId) && !approvedSubstitutes.has(row.substituteName) &&
+            !requestedSubstitutes?.has(row.substituteName)) {
           obsoleteSubstitutes.add(row.substituteName);
           substitutes.delete(row.substituteName);
         }

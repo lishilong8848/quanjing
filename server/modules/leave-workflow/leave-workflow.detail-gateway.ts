@@ -72,15 +72,16 @@ export class LeaveWorkflowDetailGateway {
     recordId: string,
     revision: number,
     assignments: LeaveShiftSubstituteAssignment[],
+    clearedGroups: LeaveRequestShiftGroup[] = [],
   ): Promise<void> {
     requireRecordId(recordId);
     if (!Number.isSafeInteger(revision) || revision < 0) {
       throw new BadRequestException('替班安排版本无效');
     }
-    const existingDetails = await this.readExistingDetails(recordId, assignments);
-    if ([...existingDetails.values()].some((record) =>
-      record.fields['状态'] === 'active' && Number(record.fields['替班安排版本']) > revision,
-    )) throw new BadGatewayException('请假替班班次明细版本已更新，请刷新后重试');
+    const existingDetails = await this.readExistingDetails(recordId, [...assignments, ...clearedGroups]);
+    if ([...existingDetails.values()].some(record => Number(record.fields['替班安排版本']) > revision)) {
+      throw new BadGatewayException('请假替班班次明细版本已更新，请刷新后重试');
+    }
     for (const assignment of assignments) {
       const detailId = stableDetailId(recordId, assignment.shiftKey);
       const expected: LeaveShiftDetailRow = {
@@ -105,6 +106,23 @@ export class LeaveWorkflowDetailGateway {
           );
       await this.assertReadback(stored.record_id, expected);
     }
+    for (const group of clearedGroups) {
+      const detailId = stableDetailId(recordId, group.shiftKey);
+      const expected: LeaveShiftDetailRow = {
+        detailId, leaveRecordId: recordId, shiftKey: group.shiftKey,
+        scheduleRecordIds: [...new Set(group.scheduleRecordIds)].sort(),
+        assignment: null, revision, status: 'pending',
+      };
+      const existing = existingDetails.get(detailId);
+      if (existing && detailRowsEqual(parseDetailRecord(existing), expected) && hasEmptySubstitute(existing.fields)) continue;
+      const fields = {
+        ...pendingFields(recordId, detailId, group), 替班安排版本: revision,
+        替班人员记录ID: '', 替班人员姓名: '', 替班人员OpenID: '', 替班用户: [],
+      };
+      const saved = existing ? await this.updateRecord(existing.record_id, fields)
+        : await this.createRecord(fields, stableClientToken(`clear:${detailId}:${revision}`));
+      await this.assertReadback(saved.record_id, expected, true);
+    }
   }
 
   async readByLeaveRecordIds(
@@ -126,6 +144,7 @@ export class LeaveWorkflowDetailGateway {
   private async assertReadback(
     recordId: string,
     expected: LeaveShiftDetailRow,
+    requireEmptySubstitute = false,
   ): Promise<void> {
     const response = await this.httpService.axiosRef.get(
       `${await this.recordsUrl()}/${encodeURIComponent(recordId)}`,
@@ -138,7 +157,7 @@ export class LeaveWorkflowDetailGateway {
     if (!sameTextSet(actual.scheduleRecordIds, expected.scheduleRecordIds)) {
       throw new BadGatewayException('请假替班班次明细排班记录集合回读不一致');
     }
-    if (!detailRowsEqual(actual, expected)) {
+    if (!detailRowsEqual(actual, expected) || (requireEmptySubstitute && !hasEmptySubstitute(record.fields))) {
       throw new BadGatewayException('请假替班班次明细语义回读不一致');
     }
   }
@@ -503,6 +522,11 @@ function readStringArray(value: unknown): string[] {
   } catch {
     return [];
   }
+}
+
+function hasEmptySubstitute(fields: FeishuRecord['fields']): boolean {
+  return ['替班人员记录ID', '替班人员姓名', '替班人员OpenID'].every(name => !detailText(fields[name])) &&
+    (!fields['替班用户'] || (Array.isArray(fields['替班用户']) && fields['替班用户'].length === 0));
 }
 
 function detailText(value: unknown): string {

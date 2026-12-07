@@ -114,6 +114,48 @@ describe('paged leave adjustment admission', () => {
     expect(update!.shiftAssignments[0].originalPostBackfills || []).toEqual([]);
     expect((await reopened.listTasks()).filter(task => task.kind === 'apply_substitute_update')).toHaveLength(1);
   });
+
+  it('clears the last substitute through the card and still runs roster sync with the old assignment', async () => {
+    jest.spyOn(service, 'runPendingTasks').mockResolvedValue({ processed: 0, failed: 0 });
+    const submission = pagedSubmission();
+    const data = fixture();
+    const shiftKey = data.selection.shiftKey;
+    const response = await router.handle({
+      ...submission,
+      action: {
+        tag: 'button',
+        value: { version: 1, workflowType: 'leave', action: 'clear_shift_substitute', recordId, expectedRevision: 3, shiftKey },
+      },
+    });
+    expect(response).toMatchObject({ toast: { type: 'info' }, card: expect.any(Object) });
+    expect(await store.getSubstituteUpdate(recordId, 4)).toMatchObject({
+      changedShiftKeys: [shiftKey],
+      previousShiftAssignments: [{ substitutePersonRecordId: primary.personRecordId }],
+      shiftAssignments: [],
+    });
+
+    const fields: Record<string, unknown> = {};
+    const updateLeaveRecord = jest.fn(async (_id, patch) => { Object.assign(fields, patch); });
+    const readLeaveRecord = jest.fn(async () => ({ fields }));
+    const detail = { ensurePendingRows: jest.fn(), upsertCurrentAssignments: jest.fn() };
+    const syncApprovedLeaveScheduleSnapshot = jest.fn();
+    const worker = new LeaveWorkflowService(store, { ...gateway, readLeaveRecord, updateLeaveRecord } as never,
+      { ...sync, syncApprovedLeaveScheduleSnapshot } as never, detail as never,
+      { canUseFeishuBusinessIdentity: () => true } as never);
+    await expect(worker.runPendingTasks(new Date(), 3)).resolves.toEqual({ processed: 3, failed: 0 });
+    expect(updateLeaveRecord).toHaveBeenCalledWith(recordId, expect.objectContaining({
+      '是否需要替班（替班打√）': false, '替班人员（填姓名）': '', 替班安排: '', 替班调整版本: 4,
+    }));
+    expect(detail.upsertCurrentAssignments).toHaveBeenCalledWith(recordId, 4, [], expect.arrayContaining([
+      expect.objectContaining({ shiftKey }),
+    ]));
+    expect(syncApprovedLeaveScheduleSnapshot).toHaveBeenCalledWith([], expect.objectContaining({
+      request: expect.objectContaining({ revision: 4, previousAssignments: [
+        { scheduleRecordIds: data.assignments[0].scheduleRecordIds, substituteName: primary.name },
+      ] }),
+    }));
+  });
+
   it('keeps the previous schedule and restores the same card if a paged selection fails validation', async () => {
     const payload = pagedSubmission('rec_missing_candidate');
     await expect(router.handle(payload)).resolves.toMatchObject({ toast: { type: 'info' } });

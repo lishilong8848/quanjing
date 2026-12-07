@@ -140,6 +140,7 @@ export interface LeaveSubstituteUpdateAcceptanceInput {
   pageViewKey?: string;
   substitutePersonRecordId?: string;
   shiftSelections?: LeaveShiftAssignmentSelection[];
+  clearShiftKey?: string;
   pagedSubstitution?: true;
 }
 
@@ -527,7 +528,9 @@ export class LeaveWorkflowService {
       const previous = selected.get(selection.shiftKey);
       selected.set(selection.shiftKey, previous?.substitutePersonRecordId === selection.substitutePersonRecordId ? { ...previous, ...selection } : { ...selection });
     }
-    return (application.snapshot.shiftGroups || []).map((group) => {
+    const groups = application.snapshot.shiftGroups || [];
+    const groupsToReview = application.status === 'approved' ? groups.filter(group => selected.has(group.shiftKey)) : groups;
+    return groupsToReview.map((group) => {
       const selection = selected.get(group.shiftKey);
       const choice = candidateSets.find((set) => set.shiftKey === group.shiftKey)?.twoLevelCandidates?.find((row) => row.person.personRecordId === selection?.substitutePersonRecordId);
       if (!selection || !choice) throw new BadRequestException('请为每个班次选择当前可用的替班人员');
@@ -635,7 +638,7 @@ export class LeaveWorkflowService {
     }
     if (input.pageViewKey) this.assertCurrentSubstitutePage(input.messageId, input.pageViewKey);
     let shiftAssignments: LeaveShiftSubstituteAssignment[] | undefined;
-    if (!input.pagedSubstitution) {
+    if (!input.pagedSubstitution && !input.clearShiftKey) {
       const current = await this.requireApplication(input.recordId);
       if (current.snapshot.shiftGroups?.length) {
         const candidateSets = hasCompleteCandidateSets(current.snapshot)
@@ -648,7 +651,9 @@ export class LeaveWorkflowService {
     }
     const updateInput = { ...input, shiftAssignments };
     const authorize = (application: LeaveWorkflowApplicationEntry, actorOpenId: string) => this.canAdjustSubstitute(application, actorOpenId);
-    const result = input.pagedSubstitution
+    const result = input.clearShiftKey
+      ? await this.store.claimSubstituteUpdate(updateInput, new Date(), authorize)
+      : input.pagedSubstitution
       ? await this.store.claimSubstituteUpdate(updateInput, new Date(), authorize, { selections: input.shiftSelections || [] })
       : typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
         ? await this.store.claimSubstituteUpdate(updateInput, new Date(), authorize)
@@ -1558,7 +1563,7 @@ export class LeaveWorkflowService {
       ...(application.snapshot.shiftAssignments || []).map((row) => [row.shiftKey, row] as const),
       ...submitted.map((row) => [row.shiftKey, row] as const),
     ]) : undefined;
-    if (selections && (application.snapshot.shiftGroups || []).some((group) => !selections.get(group.shiftKey)?.substitutePersonRecordId)) {
+    if (selections && application.status !== 'approved' && (application.snapshot.shiftGroups || []).some((group) => !selections.get(group.shiftKey)?.substitutePersonRecordId)) {
       throw new BadRequestException('请为每个班次选择替班人员');
     }
     const directory =
@@ -1610,8 +1615,12 @@ export class LeaveWorkflowService {
     for (const selection of submitted) {
       selections.set(selection.shiftKey, selection);
     }
+    const groups = application.snapshot.shiftGroups || [];
+    if (submitted.some(selection => !groups.some(group => group.shiftKey === selection.shiftKey))) {
+      throw new BadRequestException('提交中包含未知班次，请刷新卡片后重试');
+    }
     const result = validateLeaveShiftAssignmentPlan({
-      groups: application.snapshot.shiftGroups || [],
+      groups: rejectUnchanged ? groups.filter(group => selections.has(group.shiftKey)) : groups,
       selections: [...selections.values()],
       candidateSets,
       actorOpenId,
@@ -1702,6 +1711,12 @@ export class LeaveWorkflowService {
     if (!groups.length) return;
     await this.detailGateway.ensurePendingRows(application.recordId, groups);
     const assignments = application.snapshot.shiftAssignments || [];
+    const cleared = application.status === 'approved' && revision > 0
+      ? groups.filter(group => !assignments.some(row => row.shiftKey === group.shiftKey)) : [];
+    if (cleared.length) {
+      await this.detailGateway.upsertCurrentAssignments(application.recordId, revision, assignments, cleared);
+      return;
+    }
     if (!assignments.length) return;
     await this.detailGateway.upsertCurrentAssignments(
       application.recordId,
@@ -1942,9 +1957,12 @@ export class LeaveWorkflowService {
       const scheduleRecordIds = backup.group.scheduleRecordIds.filter((id) => !activeIds.has(id));
       return scheduleRecordIds.length ? [{ scheduleRecordIds, previousPrimaryName: row.substituteName, previousBackupName: backup.substituteName }] : [];
     })).map((row) => [JSON.stringify(row), row])).values()];
-    if (assignments.some((assignment) => assignment.originalPostBackfills?.length) || releasedOriginalPosts.length) {
+    const cleared = revision > 0 ? (application.snapshot.shiftGroups || [])
+      .filter(group => !assignments.some(row => row.shiftKey === group.shiftKey)) : [];
+    if (cleared.length || assignments.some((assignment) => assignment.originalPostBackfills?.length) || releasedOriginalPosts.length) {
       if (!this.detailGateway) throw new ServiceUnavailableException('原岗补位明细同步尚未就绪');
-      await this.detailGateway.upsertCurrentAssignments(application.recordId, revision, assignments);
+      if (cleared.length) await this.detailGateway.upsertCurrentAssignments(application.recordId, revision, assignments, cleared);
+      else await this.detailGateway.upsertCurrentAssignments(application.recordId, revision, assignments);
     }
     await this.bitableSyncService.syncApprovedLeaveScheduleSnapshot(
       assignments.map((assignment) => ({
@@ -2074,11 +2092,11 @@ export class LeaveWorkflowService {
       application.snapshot.assignmentRevision ?? application.snapshot.substituteRevision ?? 0
     )) return;
     await this.gateway.updateLeaveRecord(application.recordId, {
-      '是否需要替班（替班打√）': true,
+      '是否需要替班（替班打√）': Boolean(update.shiftAssignments.length || update.substituteName),
       '替班人员（填姓名）': update.shiftAssignments.length
         ? buildShiftSubstituteNames(update.shiftAssignments)
         : update.substituteName,
-      ...(update.shiftAssignments.length
+      ...(application.snapshot.shiftGroups?.length
         ? { 替班安排: buildShiftAssignmentSummary(update.shiftAssignments) }
         : {}),
       替班调整版本: update.revision,
@@ -2100,12 +2118,7 @@ export class LeaveWorkflowService {
       application.recordId,
       application.snapshot,
     );
-    if (update.shiftAssignments.length || update.substituteName) {
-      await this.enqueueApprovedLeaveScheduleSync(
-        application.recordId,
-        update.revision,
-      );
-    }
+    await this.enqueueApprovedLeaveScheduleSync(application.recordId, update.revision);
     const terminalCard = buildLeaveSubstituteAdjustmentTerminalCard(
       toCardContext(application, 'manager', 1),
       update.actorName || '审批人',
