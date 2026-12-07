@@ -388,9 +388,11 @@ function recordFields(
     // These facts are matched against the original request when a linked inbound or borrow is recovered.
     const linked = ['入库创建标识', '入库请求指纹', '采购入库准备参数'].some(key => text(record, key));
     const fields = inventoryLedgerEditFields(record, schemas);
-    if (!linked) return fields;
+    const editableFields = linked
+      ? fields.filter(field => field.directory === 'storage-location' || field.key === INVENTORY_LEDGER_ZONE_FIELD)
+      : fields;
     return [
-      ...fields.filter(field => field.directory === 'storage-location' || field.key === INVENTORY_LEDGER_ZONE_FIELD),
+      ...editableFields,
       ...inventoryManagementNoteFields(record, schemas),
     ];
   }

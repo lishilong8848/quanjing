@@ -997,14 +997,14 @@ function InventoryTable({
               <th className="px-4 py-3 text-right">年度频次</th>
               <th className="px-4 py-3 text-right">库存价值</th>
               <th className="px-5 py-3">状态</th>
-              <th scope="col" className="px-4 py-3">操作</th>
+              <th scope="col" className="sticky right-0 z-10 border-l border-slate-200 bg-slate-50 px-4 py-3">操作</th>
             </tr>
           </thead>
           <tbody>
             {visibleItems.map((item) => (
               <tr
                 key={item.recordId}
-                className="border-t border-slate-100 transition hover:bg-blue-50/40"
+                className="group border-t border-slate-100 transition hover:bg-blue-50/40"
               >
                 <td className="max-w-72 px-5 py-3.5">
                   <div className="flex min-w-0 items-center gap-2.5">
@@ -1055,7 +1055,7 @@ function InventoryTable({
                 <td className="px-5 py-3.5">
                   <InventoryRiskBadges item={item} />
                 </td>
-                <td className="px-4 py-3.5 whitespace-nowrap">
+                <td className="sticky right-0 z-10 whitespace-nowrap border-l border-slate-100 bg-white px-4 py-3.5 group-hover:bg-blue-50">
                   <div className="flex items-center gap-2">
                     {canEditRecord(item) && <InventoryRecordEditButton name={item.name} onEdit={() => onEditRecord(item)} />}
                     <InventoryLedgerDeleteAction item={item} onDeleted={onDeleted} />

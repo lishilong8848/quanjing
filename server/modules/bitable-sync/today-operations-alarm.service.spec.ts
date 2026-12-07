@@ -609,6 +609,41 @@ describe('TodayOperationsAlarmService', () => {
     expect(mockedFetch).toHaveBeenCalledTimes(1);
   });
 
+  it('returns filters from the full KPI list and paginates the combined filters', async () => {
+    const warning = '新告警等级';
+    const unexpected = { '预期外/预期内': '预期外', 处理状态: '未处理', 等级: warning };
+    mockedFetch.mockResolvedValue([
+      alarmRecord('expected', '2026-07-19T15:00:00', { 楼栋: 'A楼', 等级: '重要', '预期外/预期内': '预期内' }),
+      alarmRecord('newest', '2026-07-19T14:00:00', { ...unexpected, 楼栋: 'H楼' }),
+      alarmRecord('station', '2026-07-18T15:00:00', { ...unexpected, 楼栋: '110站' }),
+      alarmRecord('older', '2026-07-18T14:00:00', { ...unexpected, 楼栋: 'H楼' }),
+      alarmRecord('uncategorized', '2026-07-18T13:00:00', { 楼栋: 'F楼', 等级: '严重', '预期外/预期内': '待核验' }),
+    ]);
+    const service = new TodayOperationsAlarmService(httpService);
+    const scopes = [
+      { metric: 'all', buildings: ['A楼', 'F楼', 'H楼', '110站'], levels: ['严重', '重要', warning] },
+      { metric: 'expected', buildings: ['A楼'], levels: ['重要'] },
+      { metric: 'unexpected', buildings: ['H楼', '110站'], levels: [warning] },
+      { metric: 'pending', buildings: ['H楼', '110站'], levels: [warning] },
+      { metric: 'yesterday', buildings: ['A楼', 'H楼'], levels: ['重要', warning] },
+    ];
+    for (const { metric, buildings, levels } of scopes) {
+      const { options } = await service.getDashboard({ metric, pageSize: '1' });
+      expect([...options.buildings].sort()).toEqual(buildings.sort());
+      expect(options.levels).toEqual(levels);
+    }
+
+    const query = { metric: 'all', building: 'H楼', level: warning, pageSize: '1', drilldown: '1' };
+    const first = await service.getDashboard(query);
+    const second = await service.getDashboard({ ...query, page: '2' });
+    const empty = await service.getDashboard({ ...query, building: 'A楼' });
+    expect(first.page).toMatchObject({ total: 2, totalPages: 2, page: 1, items: [{ id: 'newest' }] });
+    expect(second.page).toMatchObject({ total: 2, totalPages: 2, page: 2, items: [{ id: 'older' }] });
+    expect(empty.page).toMatchObject({ total: 0, totalPages: 0, page: 1, items: [] });
+    expect(empty.options.buildings).toEqual(first.options.buildings);
+    expect(empty.options.levels).toEqual(first.options.levels);
+  });
+
   it('maps alarm KPI metrics to cached detail lists without refetching Feishu', async () => {
     const service = new TodayOperationsAlarmService(httpService);
 

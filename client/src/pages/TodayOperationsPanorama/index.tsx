@@ -170,17 +170,17 @@ const SEALING_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const ALARM_REFRESH_INTERVAL_MS = 10 * 60 * 1000;
 const ALARM_DETAIL_CONFIG: Record<
   string,
-  { metric: TodayOperationsAlarmMetric; title: string; drilldown?: boolean }
+  { metric: TodayOperationsAlarmMetric; title: string; showFilters?: boolean }
 > = {
-  'alarms-seven-days': { metric: 'all', title: '近7天告警清单', drilldown: true },
-  'alarms-expected': { metric: 'expected', title: '预期内告警清单', drilldown: true },
-  'alarms-unexpected': { metric: 'unexpected', title: '预期外告警清单', drilldown: true },
-  'alarms-yesterday': { metric: 'yesterday', title: '昨日告警清单', drilldown: true },
+  'alarms-seven-days': { metric: 'all', title: '近7天告警清单', showFilters: true },
+  'alarms-expected': { metric: 'expected', title: '预期内告警清单', showFilters: true },
+  'alarms-unexpected': { metric: 'unexpected', title: '预期外告警清单', showFilters: true },
+  'alarms-yesterday': { metric: 'yesterday', title: '昨日告警清单', showFilters: true },
   'alarms-double-unhandled': {
     metric: 'doubleUnhandled',
     title: '双未告警清单',
   },
-  'alarms-pending': { metric: 'pending', title: '待处理告警清单' },
+  'alarms-pending': { metric: 'pending', title: '待处理告警清单', showFilters: true },
 };
 
 function formatShanghaiClock(date: Date) {
@@ -1130,7 +1130,7 @@ function AlarmOverview({
     metric: TodayOperationsAlarmMetric;
     title: string;
     building?: string;
-    drilldown?: boolean;
+    showFilters?: boolean;
   } | null>(null);
   const [tagAnomalyDialogOpen, setTagAnomalyDialogOpen] = useState(false);
   const handledRefreshToken = useRef(0);
@@ -1414,8 +1414,8 @@ function AlarmOverview({
         />
       )}
       <AlarmDetailDialog
-        key={alarmDetail ? JSON.stringify([alarmDetail.metric, alarmDetail.building, alarmDetail.drilldown]) : 'closed'}
-        drilldown={alarmDetail?.drilldown}
+        key={alarmDetail ? JSON.stringify([alarmDetail.metric, alarmDetail.building, alarmDetail.showFilters]) : 'closed'}
+        showFilters={alarmDetail?.showFilters}
         open={alarmDetail !== null}
         onOpenChange={(open) => {
           if (!open) setAlarmDetail(null);

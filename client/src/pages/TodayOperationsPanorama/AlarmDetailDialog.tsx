@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellRing,
-  ChevronDown,
   ChevronLeft,
   ChevronRight,
   LoaderCircle,
@@ -16,14 +15,10 @@ import type {
   TodayOperationsAlarmItem,
   TodayOperationsAlarmMetric,
 } from '@shared/today-operations-alarm.interface';
-import {
-  alarmFollowUpGroup,
-  alarmFollowUpRank,
-} from '@shared/today-operations-alarm.interface';
+import { alarmFollowUpRank } from '@shared/today-operations-alarm.interface';
 import { getTodayOperationsAlarmDashboard } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card } from '@/components/ui/card';
 import {
   Dialog,
   DialogClose,
@@ -32,6 +27,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
 
 interface AlarmDetailDialogProps {
   open: boolean;
@@ -39,7 +41,7 @@ interface AlarmDetailDialogProps {
   metric: TodayOperationsAlarmMetric;
   title: string;
   building?: string;
-  drilldown?: boolean;
+  showFilters?: boolean;
 }
 
 const PAGE_SIZE = 20;
@@ -109,12 +111,12 @@ function getRecoveryBadgeClass(
 
 function AlarmDetailRow({
   item,
-  drilldown,
+  highlightFollowUp,
 }: {
   item: TodayOperationsAlarmItem;
-  drilldown: boolean;
+  highlightFollowUp: boolean;
 }) {
-  const rank = drilldown ? alarmFollowUpRank(item) : 4;
+  const rank = highlightFollowUp ? alarmFollowUpRank(item) : 4;
   const highlight =
     rank === 0
       ? 'border-red-200 border-l-4 border-l-red-600 bg-red-50'
@@ -127,7 +129,7 @@ function AlarmDetailRow({
     <Badge
       variant="outline"
       className={
-        drilldown && item.processingStatus.trim() === '未处理'
+        highlightFollowUp && item.processingStatus.trim() === '未处理'
           ? 'border-red-200 bg-red-50 text-red-700'
           : getProcessingBadgeClass(item.processingStatus)
       }
@@ -169,17 +171,8 @@ function AlarmDetailRow({
                   ? '预期内'
                   : '未分类'}
             </Badge>
-            {drilldown ? (
-              <>
-                {recoveryBadge}
-                {processingBadge}
-              </>
-            ) : (
-              <>
-                {processingBadge}
-                {recoveryBadge}
-              </>
-            )}
+            {processingBadge}
+            {recoveryBadge}
             <span className="text-xs text-slate-500">
               {formatDateTime(item.occurredAt)}
             </span>
@@ -226,27 +219,55 @@ function AlarmDetailRow({
   );
 }
 
+function AlarmDetailFilter({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: string[];
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger
+        aria-label={label}
+        size="sm"
+        className="min-w-0 max-w-full border-slate-300 bg-white text-slate-800"
+      >
+        <SelectValue>{value || label}</SelectValue>
+      </SelectTrigger>
+      <SelectContent align="end" className="z-[90] border-slate-200 bg-white text-slate-800">
+        <SelectItem value="" className="data-[state=checked]:bg-blue-50">
+          全部
+        </SelectItem>
+        {options.map((option) => (
+          <SelectItem key={option} value={option} className="data-[state=checked]:bg-blue-50">
+            {option}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
 export function AlarmDetailDialog({
   open,
   onOpenChange,
   metric,
   title,
   building,
-  drilldown = false,
+  showFilters = false,
 }: AlarmDetailDialogProps) {
-  const [selection, setSelection] = useState<{
-    building?: string;
-    level?: string;
-    type?: string;
-  }>({});
-  const selectedLevel = drilldown ? selection.level : undefined;
-  const alarmType = selectedLevel ? selection.type : undefined;
-  const requestedBuilding = selectedLevel ? selection.building : building;
+  const [selectedBuilding, setSelectedBuilding] = useState('');
+  const [selectedLevel, setSelectedLevel] = useState('');
+  const requestedBuilding = showFilters ? selectedBuilding || undefined : building;
   const scopeKey = JSON.stringify([
     metric,
     requestedBuilding,
     selectedLevel,
-    alarmType,
   ]);
   const [pagination, setPagination] = useState({
     scopeKey,
@@ -262,11 +283,8 @@ export function AlarmDetailDialog({
   const requestKey = JSON.stringify([scopeKey, page, reloadToken]);
   const loading = open && completedRequest !== requestKey;
 
-  const updatePage = (updater: (current: number) => number) => {
-    setPagination((current) => ({
-      scopeKey,
-      page: updater(current.scopeKey === scopeKey ? current.page : 1),
-    }));
+  const updatePage = (nextPage: number) => {
+    setPagination({ scopeKey, page: nextPage });
   };
 
   useEffect(() => {
@@ -275,16 +293,13 @@ export function AlarmDetailDialog({
     const requestId = requestIdRef.current + 1;
     requestIdRef.current = requestId;
     setError(null);
-    if (!drilldown) setDashboard(null);
-
     void getTodayOperationsAlarmDashboard({
       page,
       pageSize: PAGE_SIZE,
       metric,
       building: requestedBuilding,
-      level: selectedLevel,
-      alarmType,
-      drilldown,
+      level: selectedLevel || undefined,
+      drilldown: showFilters,
     })
       .then((response) => {
         if (requestIdRef.current !== requestId) return;
@@ -311,32 +326,19 @@ export function AlarmDetailDialog({
     page,
     reloadToken,
     selectedLevel,
-    alarmType,
-    drilldown,
+    showFilters,
     requestKey,
   ]);
 
-  const pageData = dashboard?.page;
-  const breakdown = dashboard?.drilldown;
-  const buildings = breakdown?.buildings ?? [];
-  const currentBuilding =
-    buildings.find((row) => row.building === selection.building) ??
-    buildings[0];
-  const currentLevel = currentBuilding?.levels.find(
-    (row) => row.level === selectedLevel,
-  );
-  const drilldownTotal = buildings.reduce((total, row) => total + row.total, 0);
-  const changeSelection = (next: typeof selection) => {
-    setSelection(next);
-    setPagination({ scopeKey: '', page: 1 });
-  };
+  const pageData = loading || error ? undefined : dashboard?.page;
   const totalPages = Math.max(1, pageData?.totalPages ?? 1);
+  const currentPage = pageData?.page ?? page;
   const visibleItems = pageData?.items ?? [];
   const pageNumbers = useMemo(() => {
-    const start = Math.max(1, Math.min(page - 1, totalPages - 2));
+    const start = Math.max(1, Math.min(currentPage - 1, totalPages - 2));
     const end = Math.min(totalPages, start + 2);
     return Array.from({ length: end - start + 1 }, (_, index) => start + index);
-  }, [page, totalPages]);
+  }, [currentPage, totalPages]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -344,7 +346,7 @@ export function AlarmDetailDialog({
         className="today-panorama-detail-dialog today-alarm-dialog flex max-h-[min(86vh,820px)] w-[min(1220px,calc(100vw-2rem))] max-w-none flex-col gap-0 overflow-hidden border-slate-200 p-0"
         showCloseButton={false}
       >
-        <DialogHeader className="flex-row items-start gap-3 border-b border-slate-200 bg-slate-50/80 px-5 py-4 text-left sm:px-6">
+        <DialogHeader className="relative grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 border-b border-slate-200 bg-slate-50/80 py-4 pr-14 pl-5 text-left sm:grid-cols-[auto_minmax(0,1fr)_auto] sm:pl-6">
           <span
             className="mt-0.5 inline-flex size-10 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600"
             aria-hidden="true"
@@ -359,18 +361,38 @@ export function AlarmDetailDialog({
               className={pageData ? 'mt-1 text-sm text-slate-500' : 'sr-only'}
             >
               {pageData
-                ? drilldown
-                  ? `共 ${drilldownTotal} 条`
-                  : `共 ${pageData.total} 条 · 每页 ${PAGE_SIZE} 条`
+                ? `共 ${pageData.total} 条 · 每页 ${PAGE_SIZE} 条`
                 : `${title}正在加载`}
             </DialogDescription>
           </div>
+          {showFilters ? (
+            <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-span-1 sm:self-end">
+              <AlarmDetailFilter
+                label="按楼栋筛选"
+                options={dashboard?.options.buildings ?? []}
+                value={selectedBuilding}
+                onChange={(value) => {
+                  setSelectedBuilding(value);
+                  updatePage(1);
+                }}
+              />
+              <AlarmDetailFilter
+                label="按告警类型筛选"
+                options={dashboard?.options.levels ?? []}
+                value={selectedLevel}
+                onChange={(value) => {
+                  setSelectedLevel(value);
+                  updatePage(1);
+                }}
+              />
+            </div>
+          ) : null}
           <DialogClose asChild>
             <Button
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="shrink-0 text-slate-500"
+              className="absolute top-3 right-3 text-slate-500"
               aria-label={`关闭${title}`}
             >
               <X aria-hidden="true" />
@@ -382,277 +404,76 @@ export function AlarmDetailDialog({
           className="min-h-0 flex-1 overflow-y-auto bg-slate-50/40"
           aria-live="polite"
         >
-          <div
-            className={
-              drilldown && currentBuilding
-                ? 'grid gap-3 p-3 md:grid-cols-[minmax(152px,21%)_minmax(0,1fr)]'
-                : ''
-            }
-          >
-            {drilldown && currentBuilding ? (
-              <aside
-                className="self-start rounded-lg border border-slate-200 bg-white p-3 md:sticky md:top-0"
-                aria-label="按楼栋查看"
-              >
-                <h3 className="mb-2 text-sm font-semibold text-slate-900">
-                  按楼栋查看
-                </h3>
-                <div
-                  aria-hidden
-                  className="mb-2 hidden justify-between px-3 text-xs text-slate-500 md:flex"
-                >
-                  <span>楼栋</span>
-                  <span>总数</span>
-                </div>
-                <div className="flex flex-wrap gap-2 md:flex-col">
-                  {buildings.map((row) => (
-                    <Button
-                      key={row.building}
-                      variant="outline"
-                      size="sm"
-                      aria-pressed={currentBuilding.building === row.building}
-                      className="justify-between gap-3 whitespace-normal text-left aria-pressed:border-blue-500 aria-pressed:bg-blue-50 aria-pressed:text-blue-800"
-                      onClick={() =>
-                        changeSelection({ building: row.building })
-                      }
-                    >
-                      <span>{row.building}</span>
-                      <span className="tabular-nums">{row.total}</span>
-                    </Button>
-                  ))}
-                </div>
-              </aside>
-            ) : null}
-            <div
-              className={
-                drilldown && currentBuilding
-                  ? 'min-w-0 rounded-lg border border-slate-200 bg-white'
-                  : ''
-              }
-            >
-              {drilldown && currentBuilding ? (
-                <div className="space-y-3 border-b border-slate-200 p-3">
-                  <div
-                    className="grid grid-cols-2 gap-2 lg:grid-cols-4"
-                    role="group"
-                    aria-label="告警等级"
-                  >
-                    {currentBuilding.levels.map((row) => (
-                      <Card
-                        key={row.level}
-                        className={`gap-0 py-0 shadow-none ${currentLevel?.level === row.level ? 'border-blue-500 bg-blue-50' : 'border-slate-200 bg-slate-50/60'}`}
-                      >
-                        <Button
-                          variant="ghost"
-                          className="h-auto min-w-0 flex-col items-stretch gap-2 whitespace-normal p-3 text-left"
-                          aria-expanded={currentLevel?.level === row.level}
-                          onClick={() =>
-                            changeSelection({
-                              building: currentBuilding.building,
-                              level:
-                                currentLevel?.level === row.level
-                                  ? undefined
-                                  : row.level,
-                            })
-                          }
-                        >
-                          <span className="flex items-start justify-between gap-1">
-                            <Badge
-                              variant="outline"
-                              className={getLevelBadgeClass(row.level)}
-                            >
-                              {row.level}
-                            </Badge>
-                            <ChevronDown
-                              className={
-                                currentLevel?.level === row.level
-                                  ? 'rotate-180'
-                                  : ''
-                              }
-                              aria-hidden
-                            />
-                          </span>
-                          <strong className="text-base tabular-nums">
-                            {row.total} 条
-                          </strong>
-                        </Button>
-                      </Card>
-                    ))}
-                  </div>
-                  {currentLevel ? (
-                    <>
-                      <div
-                        className="flex flex-wrap gap-2 border-t border-slate-200 pt-3"
-                        role="group"
-                        aria-label="告警类型"
-                      >
-                        <Button
-                          size="sm"
-                          variant={
-                            alarmType === undefined ? 'default' : 'outline'
-                          }
-                          aria-pressed={alarmType === undefined}
-                          onClick={() =>
-                            changeSelection({
-                              building: currentBuilding.building,
-                              level: currentLevel.level,
-                            })
-                          }
-                        >
-                          全部 {currentLevel.total}
-                        </Button>
-                        {currentLevel.types.map((row) => (
-                          <Button
-                            key={row.type}
-                            size="sm"
-                            variant={
-                              alarmType === row.type ? 'default' : 'outline'
-                            }
-                            className="h-auto max-w-full whitespace-normal text-left [overflow-wrap:anywhere]"
-                            aria-pressed={alarmType === row.type}
-                            onClick={() =>
-                              changeSelection({
-                                building: currentBuilding.building,
-                                level: currentLevel.level,
-                                type: row.type,
-                              })
-                            }
-                          >
-                            {row.type} {row.total}
-                          </Button>
-                        ))}
-                      </div>
-                      <h3 className="break-words text-sm font-semibold text-slate-950">
-                        {[
-                          currentBuilding.building,
-                          currentLevel.level + '告警',
-                          alarmType,
-                        ]
-                          .filter(Boolean)
-                          .join(' / ')}
-                      </h3>
-                    </>
-                  ) : null}
-                </div>
-              ) : null}
-              {loading ? (
-                <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
-                  <LoaderCircle
-                    className="size-7 animate-spin text-blue-600"
-                    aria-hidden="true"
-                  />
-                  <strong className="mt-4 text-sm text-slate-900">
-                    正在加载告警清单
-                  </strong>
-                  <span className="mt-1 text-xs text-slate-500">
-                    正在读取本地或服务端快照
-                  </span>
-                </div>
-              ) : error ? (
-                <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
-                  <span
-                    className="inline-flex size-12 items-center justify-center rounded-full bg-red-50 text-red-600"
-                    aria-hidden="true"
-                  >
-                    <AlertTriangle className="size-5" />
-                  </span>
-                  <strong className="mt-4 text-sm text-slate-900">
-                    告警清单加载失败
-                  </strong>
-                  <p className="mt-1 max-w-lg text-xs leading-5 text-slate-500">
-                    {error}
-                  </p>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="mt-4"
-                    onClick={() => setReloadToken((current) => current + 1)}
-                  >
-                    <RefreshCw aria-hidden="true" />
-                    重新加载
-                  </Button>
-                </div>
-              ) : drilldown &&
-                currentBuilding &&
-                !currentLevel ? null : visibleItems.length > 0 ? (
-                drilldown ? (
-                  <div
-                    className="space-y-4 p-3"
-                    aria-label={`${title}，第${page}页`}
-                  >
-                    {(['pending', 'unknown', 'closed'] as const).map(
-                      (group) => {
-                        const items = visibleItems.filter(
-                          (item) => alarmFollowUpGroup(item) === group,
-                        );
-                        if (items.length === 0) return null;
-                        const label = {
-                          pending: '待跟进',
-                          unknown: '其他状态',
-                          closed: '已处理且已恢复',
-                        }[group];
-                        return (
-                          <section key={group} aria-label={label}>
-                            <h4
-                              className={`mb-2 border-b border-slate-200 pb-2 text-sm font-semibold ${group === 'pending' ? 'text-red-700' : 'text-slate-900'}`}
-                            >
-                              {label} {breakdown?.groups[group] ?? items.length}{' '}
-                              条
-                            </h4>
-                            <ul className="space-y-2">
-                              {items.map((item) => (
-                                <AlarmDetailRow
-                                  key={item.id}
-                                  item={item}
-                                  drilldown
-                                />
-                              ))}
-                            </ul>
-                          </section>
-                        );
-                      },
-                    )}
-                  </div>
-                ) : (
-                  <ol
-                    className="space-y-3 p-4 sm:p-5"
-                    aria-label={`${title}，第${page}页`}
-                  >
-                    {visibleItems.map((item) => (
-                      <AlarmDetailRow
-                        key={item.id}
-                        item={item}
-                        drilldown={false}
-                      />
-                    ))}
-                  </ol>
-                )
-              ) : (
-                <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
-                  <span
-                    className="inline-flex size-12 items-center justify-center rounded-full bg-blue-50 text-blue-500"
-                    aria-hidden="true"
-                  >
-                    <BellRing className="size-5" />
-                  </span>
-                  <strong className="mt-4 text-sm text-slate-900">
-                    当前口径暂无告警
-                  </strong>
-                  <p className="mt-1 text-xs text-slate-500">
-                    数据同步后，符合该统计口径的记录将在此显示。
-                  </p>
-                </div>
-              )}
+          {loading ? (
+            <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
+              <LoaderCircle
+                className="size-7 animate-spin text-blue-600"
+                aria-hidden="true"
+              />
+              <strong className="mt-4 text-sm text-slate-900">
+                正在加载告警清单
+              </strong>
+              <span className="mt-1 text-xs text-slate-500">
+                正在读取本地或服务端快照
+              </span>
             </div>
-          </div>
+          ) : error ? (
+            <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
+              <span
+                className="inline-flex size-12 items-center justify-center rounded-full bg-red-50 text-red-600"
+                aria-hidden="true"
+              >
+                <AlertTriangle className="size-5" />
+              </span>
+              <strong className="mt-4 text-sm text-slate-900">
+                告警清单加载失败
+              </strong>
+              <p className="mt-1 max-w-lg text-xs leading-5 text-slate-500">
+                {error}
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-4"
+                onClick={() => setReloadToken((current) => current + 1)}
+              >
+                <RefreshCw aria-hidden="true" />
+                重新加载
+              </Button>
+            </div>
+          ) : visibleItems.length > 0 ? (
+            <ol
+              className="space-y-3 p-4 sm:p-5"
+              aria-label={`${title}，第${currentPage}页`}
+            >
+              {visibleItems.map((item) => (
+                <AlarmDetailRow
+                  key={item.id}
+                  item={item}
+                  highlightFollowUp={showFilters}
+                />
+              ))}
+            </ol>
+          ) : (
+            <div className="flex min-h-72 flex-col items-center justify-center px-6 text-center">
+              <span
+                className="inline-flex size-12 items-center justify-center rounded-full bg-blue-50 text-blue-500"
+                aria-hidden="true"
+              >
+                <BellRing className="size-5" />
+              </span>
+              <strong className="mt-4 text-sm text-slate-900">
+                {selectedBuilding || selectedLevel ? '当前筛选暂无告警' : '当前口径暂无告警'}
+              </strong>
+              <p className="mt-1 text-xs text-slate-500">
+                {selectedBuilding || selectedLevel ? '可以调整楼栋或告警类型重新筛选。' : '数据同步后，符合该统计口径的记录将在此显示。'}
+              </p>
+            </div>
+          )}
         </div>
 
-        {!loading &&
-        !error &&
-        pageData &&
-        pageData.total > 0 &&
-        (!drilldown || currentLevel) ? (
+        {pageData && pageData.total > 0 ? (
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-white px-5 py-3">
             <span className="text-xs text-slate-500">
               第 {pageData.page} / {totalPages} 页 · 共 {pageData.total} 条
@@ -663,10 +484,8 @@ export function AlarmDetailDialog({
                 variant="outline"
                 size="icon-xs"
                 aria-label="上一页"
-                disabled={page <= 1}
-                onClick={() =>
-                  updatePage((current) => Math.max(1, current - 1))
-                }
+                disabled={currentPage <= 1}
+                onClick={() => updatePage(Math.max(1, currentPage - 1))}
               >
                 <ChevronLeft aria-hidden="true" />
               </Button>
@@ -674,11 +493,11 @@ export function AlarmDetailDialog({
                 <Button
                   type="button"
                   key={pageNumber}
-                  variant={pageNumber === page ? 'default' : 'ghost'}
+                  variant={pageNumber === currentPage ? 'default' : 'ghost'}
                   size="icon-xs"
                   aria-label={`第 ${pageNumber} 页`}
-                  aria-current={pageNumber === page ? 'page' : undefined}
-                  onClick={() => updatePage(() => pageNumber)}
+                  aria-current={pageNumber === currentPage ? 'page' : undefined}
+                  onClick={() => updatePage(pageNumber)}
                 >
                   {pageNumber}
                 </Button>
@@ -688,10 +507,8 @@ export function AlarmDetailDialog({
                 variant="outline"
                 size="icon-xs"
                 aria-label="下一页"
-                disabled={page >= totalPages}
-                onClick={() =>
-                  updatePage((current) => Math.min(totalPages, current + 1))
-                }
+                disabled={currentPage >= totalPages}
+                onClick={() => updatePage(Math.min(totalPages, currentPage + 1))}
               >
                 <ChevronRight aria-hidden="true" />
               </Button>

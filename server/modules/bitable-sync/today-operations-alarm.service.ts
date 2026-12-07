@@ -457,9 +457,9 @@ function mapDashboard(
     sevenDayByBuilding: buildBuildingSeries(alarms),
     yesterdayByBuilding: buildBuildingSeries(yesterdayAlarms),
     options: {
-      buildings: buildBuildingOptions(alarms),
+      buildings: buildBuildingOptions(metricAlarms),
       levels: buildSortedOptions(
-        alarms.map((alarm) => alarm.level),
+        metricAlarms.map((alarm) => alarm.level),
         ALARM_LEVEL_ORDER,
       ),
       statuses: ALARM_STATUSES,

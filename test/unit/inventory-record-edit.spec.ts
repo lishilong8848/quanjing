@@ -284,6 +284,21 @@ describe('stockroom record edits', () => {
     expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
   });
 
+  it('saves a normal ledger note and material fields back to the same Feishu ledger record', async () => {
+    const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', 品牌: '原品牌', 剩余库存: 6 };
+    const { service, gateway, management } = fixture(saved, [{ fieldName: '品牌', type: 1 }]);
+    const { revision, fields } = await service.getForm(adminA, 'ledger', id);
+    expect(fields.map(field => field.key)).toEqual(['品牌', '管理备注']);
+
+    const values = { 品牌: '更新品牌', 管理备注: '仓储现场复核\n标签已更换' };
+    await expect(service.updateRecord(adminA, 'ledger', id, { revision, values })).resolves.toEqual({ updated: true });
+
+    expect(gateway.ensureTextField).toHaveBeenCalledWith('fixture', 'ledger', '管理备注', 'ledger');
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', 'ledger', id, values, 'ledger');
+    expect(saved).toMatchObject({ ...values, 剩余库存: 6 });
+    expect(management.invalidateCache).toHaveBeenCalled();
+  });
+
   it('validates the ledger location against its own building and synchronizes the zone', async () => {
     const key = '存放位置（程序）';
     const saved = { 楼栋: 'A楼', 物品类别号: 'A2301', [key]: 'A-旧库位', 库内外: ['库外'] };
