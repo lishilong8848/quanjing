@@ -156,6 +156,15 @@ describe('paged leave adjustment admission', () => {
     }));
   });
 
+  it('verifies multi-person card writeback without merging separate substitute names', async () => {
+    const fields = { '替班人员（填姓名）': [{ text: '保留丙、替班乙' }], 替班安排: [{ text: '白班：替班乙\n夜班：保留丙' }] };
+    const worker = new LeaveWorkflowService(store, { readLeaveRecord: jest.fn().mockResolvedValue({ fields }) } as never,
+      sync, undefined, { canUseFeishuBusinessIdentity: () => true } as never);
+    const verify = (expected: Record<string, string>) => worker['assertBitableState'](recordId, expected);
+    await expect(verify({ '替班人员（填姓名）': '替班乙、保留丙', 替班安排: '白班：替班乙\n夜班：保留丙' })).resolves.toBeUndefined();
+    await expect(verify({ '替班人员（填姓名）': '保留丙替班乙' })).rejects.toThrow('替班人员（填姓名）');
+  });
+
   it('keeps the previous schedule and restores the same card if a paged selection fails validation', async () => {
     const payload = pagedSubmission('rec_missing_candidate');
     await expect(router.handle(payload)).resolves.toMatchObject({ toast: { type: 'info' } });

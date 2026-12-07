@@ -2420,13 +2420,13 @@ export class LeaveWorkflowService {
     const record = await this.gateway.readLeaveRecord(recordId);
     for (const [field, value] of Object.entries(expected)) {
       const actualValues = extractDisplayValues(record.fields[field]);
-      const actual = Array.isArray(value)
-        ? [...new Set(actualValues.flatMap((item) => item.split(/[\s、,，;；/]+/u)).filter(Boolean))].sort().join(',')
-        : actualValues.join(' ').replace(/\s+/gu, '');
-      const normalizedExpected = Array.isArray(value)
-        ? [...value].sort().join(',')
-        : String(value).replace(/\s+/gu, '');
-      if (actual !== normalizedExpected) {
+      const expectedNames = field === '替班人员（填姓名）' ? extractDisplayValues(value) : undefined;
+      const expectedItems = Array.isArray(value) ? value : expectedNames;
+      const normalizeList = (items: string[]) => [...new Set(items.flatMap(item => item.split(/[\s、,，;；/]+/u)).filter(Boolean))].sort();
+      const normalizeText = (parts: string[]) => parts.map(part => part.replace(/\s+/gu, ''));
+      const actual = expectedItems ? normalizeList(actualValues) : normalizeText(actualValues);
+      const normalizedExpected = expectedItems ? normalizeList(expectedItems) : normalizeText(extractDisplayValues(value));
+      if (actual.length !== normalizedExpected.length || actual.some((part, index) => part !== normalizedExpected[index])) {
         throw new ServiceUnavailableException(
           `请休假多维字段“${field}”回读校验未通过`,
         );
