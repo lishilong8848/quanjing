@@ -113,6 +113,7 @@ function movementCorrectionFixture(kind: InventoryMovementType) {
       {fieldName: date, type: 5, writable: true},
     ]),
     ensureTextField: jest.fn(async () => undefined),
+    ensurePersonField: jest.fn(async () => undefined),
     updateRecord: jest.fn(async (_app, _table, _id, patch: Record<string, unknown>) => {
       if (typeof patch[quantity] === 'number') {
         const difference = (patch[quantity] as number) - Number(record.fields?.[quantity]);
@@ -158,6 +159,24 @@ describe('stockroom record edits', () => {
     expect(record.fields).toMatchObject({ [quantity]: originalQuantity, [date]: originalTime });
     await expect(service.updateRecord(allBuildings, kind, id, request)).resolves.toEqual({ updated: false });
     expect(gateway.updateRecord).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['inbound', 'outbound'] as const)('uses a writable responsibility override for the live %s lookup schema', async kind => {
+    const { service, gateway, record } = movementCorrectionFixture(kind);
+    const lookup = kind === 'inbound' ? '入库责任人' : '经办人';
+    const lookupValue = [{ id: 'ou_original', name: '引用责任人' }];
+    record.fields![lookup] = lookupValue;
+    const schemas = await gateway.getFieldSchemas();
+    gateway.getFieldSchemas.mockResolvedValue([...schemas, {fieldName: lookup, type: 19, writable: false}]);
+    const form = await service.getForm(allBuildings, kind, id);
+    expect(form.fields).toContainEqual({
+      key: '程序责任人', label: '责任人', input: 'person', value: null, displayName: '引用责任人', required: true,
+    });
+    await expect(service.updateRecord(allBuildings, kind, id, {revision: form.revision, values: {程序责任人: 'ou_newmanager'}}))
+      .resolves.toEqual({updated: true});
+    expect(gateway.ensurePersonField).toHaveBeenCalledWith('fixture', kind, '程序责任人', kind);
+    expect(gateway.updateRecord).toHaveBeenCalledWith('fixture', kind, id, {程序责任人: [{ id: 'ou_newmanager' }]}, kind);
+    expect(record.fields![lookup]).toEqual(lookupValue);
   });
 
   it.each(['inbound', 'outbound', 'borrow'] as const)('corrects the %s quantity and time on the same row and retains its original workflow facts', async (kind) => {

@@ -11,7 +11,8 @@ export function canEditInventoryLedger(
   principal: AccessPrincipal,
   record: { building: string; specialty?: string },
 ): boolean {
-  if (principal.requiresPasswordChange || !canAccessBuilding(principal, record.building)) return false;
+  const purchaseBuilding = principal.purchaseBuilding ?? principal.buildings?.[0] ?? null;
+  if (principal.requiresPasswordChange || !canAccessBuilding({ ...principal, purchaseBuilding }, record.building)) return false;
   return decideBusinessPermission(principal, {
     module: 'inventory', action: 'update', building: record.building, specialty: record.specialty,
   }).allowed;

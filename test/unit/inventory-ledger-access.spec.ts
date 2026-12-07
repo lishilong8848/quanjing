@@ -31,6 +31,20 @@ describe('multi-building principals (purchaseBuilding A, buildings [A, C])', () 
     expect(canEditInventoryLedger(actor, { building: C })).toBe(true);
     expect(canEditInventoryLedger(actor, { building: B })).toBe(false);
   });
+
+  it('honors the authorized buildings when the session omits the legacy primary building', () => {
+    const actor = {
+      role: 'inventory_admin', purchaseBuilding: null, buildings: [A, C],
+      effectiveAuthorization: {
+        mode: 'follow',
+        baseline: { nativeRole: 'inventory_admin', pages: ['/inventory-management'], rules: [] },
+        overrides: { rules: [], allowPages: [], denyPages: [] },
+      },
+    } as const satisfies AccessPrincipal;
+    expect(canEditInventoryLedger(actor, { building: A })).toBe(true);
+    expect(canEditInventoryLedger(actor, { building: C })).toBe(true);
+    expect(canEditInventoryLedger(actor, { building: B })).toBe(false);
+  });
 });
 
 describe('canEditInventoryRecord — movement policy unchanged', () => {

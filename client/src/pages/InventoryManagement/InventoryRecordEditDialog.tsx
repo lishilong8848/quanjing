@@ -466,10 +466,10 @@ export function InventoryRecordEditDialog({
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>{pendingRequest ? '关闭' : closeLabel}</Button>
             {(readError || saveError) && !pendingRequest && (
               <Button type="button" variant="outline" disabled={busy} onClick={() => {
-                if (kind === 'ledger' && saveError) resetDraft();
+                if (saveError) resetDraft();
                 setReadVersion((value) => value + 1);
               }}>
-                {kind === 'ledger' && saveError ? '重读并清空草稿' : '重新读取'}
+                {saveError ? '重读并清空草稿' : '重新读取'}
               </Button>
             )}
             <Button type="submit" disabled={busy || (!pendingRequest && !hasChanges)}>

@@ -209,6 +209,9 @@ export class InventoryRecordEditService {
         if (typeof value !== 'string' || !(await this.people?.resolveActiveApplicantByOpenId(value))) {
           throw new BadRequestException('请选择在职人员作为责任人');
         }
+        if (!schemas.some(schema => schema.fieldName === key)) {
+          await this.gateway.ensurePersonField(source.appToken, source.tableId, key, source.tableName);
+        }
       }
       let correction: string | undefined;
       let stockChecks: { ledger: MovementLedger; expected: number }[] = [];

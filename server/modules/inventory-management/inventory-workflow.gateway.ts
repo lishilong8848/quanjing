@@ -147,8 +147,8 @@ export class InventoryWorkflowGateway {
   private readonly ensuredTextFields = new Set<string>();
   private readonly ensuringTextFields = new Map<string, Promise<void>>();
   private readonly checkingTextFieldFilters = new Map<string, Promise<void>>();
-  private readonly ensuredNumberFields = new Set<string>();
-  private readonly ensuringNumberFields = new Map<string, Promise<void>>();
+  private readonly ensuredTypedFields = new Set<string>();
+  private readonly ensuringTypedFields = new Map<string, Promise<void>>();
   private readonly fieldsPendingFilterReadiness = new Set<string>();
 
   constructor(private readonly httpService: HttpService) {}
@@ -702,12 +702,22 @@ export class InventoryWorkflowGateway {
     fieldName: string,
     tableName: string,
   ): Promise<void> {
+    return this.ensureTypedField(appToken, tableId, fieldName, tableName, 2);
+  }
+
+  async ensurePersonField(appToken: string, tableId: string, fieldName: string, tableName: string): Promise<void> {
+    return this.ensureTypedField(appToken, tableId, fieldName, tableName, 11);
+  }
+
+  private async ensureTypedField(
+    appToken: string, tableId: string, fieldName: string, tableName: string, type: 2 | 11,
+  ): Promise<void> {
     assertTableConfig(tableName, appToken, tableId);
     const normalizedFieldName = fieldName.trim();
     if (!normalizedFieldName) throw new Error(`${tableName}字段名不能为空`);
-    const cacheKey = `${appToken}:${tableId}:${normalizedFieldName}`;
-    if (this.ensuredNumberFields.has(cacheKey)) return;
-    const active = this.ensuringNumberFields.get(cacheKey);
+    const cacheKey = `${appToken}:${tableId}:${type}:${normalizedFieldName}`;
+    if (this.ensuredTypedFields.has(cacheKey)) return;
+    const active = this.ensuringTypedFields.get(cacheKey);
     if (active) return active;
 
     const operation = (async () => {
@@ -717,18 +727,18 @@ export class InventoryWorkflowGateway {
         (field) => clean(field?.field_name) === normalizedFieldName,
       );
       if (existing) {
-        if (Number(existing.type) !== 2) {
+        if (Number(existing.type) !== type) {
           throw new Error(
-            `${tableName}字段“${normalizedFieldName}”必须是数字类型`,
+            `${tableName}字段“${normalizedFieldName}”必须是${type === 2 ? '数字' : '人员'}类型`,
           );
         }
-        this.ensuredNumberFields.add(cacheKey);
+        this.ensuredTypedFields.add(cacheKey);
         return;
       }
 
       const response = await this.httpService.axiosRef.post(
         fieldCollectionUrl(appToken, tableId),
-        { field_name: normalizedFieldName, type: 2 },
+        { field_name: normalizedFieldName, type, ...(type === 11 ? { property: { multiple: false } } : {}) },
         {
           headers: authorizationHeader(token),
           timeout: 30_000,
@@ -736,14 +746,14 @@ export class InventoryWorkflowGateway {
       );
       assertFeishuSuccess(response.data, `新增${tableName}字段失败`);
       invalidateBitableRecordCache({ appToken, tableId, deletePersisted: true });
-      this.ensuredNumberFields.add(cacheKey);
+      this.ensuredTypedFields.add(cacheKey);
     })();
-    this.ensuringNumberFields.set(cacheKey, operation);
+    this.ensuringTypedFields.set(cacheKey, operation);
     try {
       await operation;
     } finally {
-      if (this.ensuringNumberFields.get(cacheKey) === operation) {
-        this.ensuringNumberFields.delete(cacheKey);
+      if (this.ensuringTypedFields.get(cacheKey) === operation) {
+        this.ensuringTypedFields.delete(cacheKey);
       }
     }
   }

@@ -4,7 +4,7 @@ import {
   type InventoryRecordEditField,
 } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS } from '../../../shared/inventory-borrow-schema';
-import { INVENTORY_INBOUND_RESPONSIBLE_FIELDS } from '../../../shared/inventory-movement-metadata';
+import { INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_RESPONSIBLE_OVERRIDE_FIELD } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, hasBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import { extractDisplayText, extractNumberValue, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
@@ -40,14 +40,21 @@ export function inventoryMovementEditFields(
   const result = inventoryManagementNoteFields(record, schemas);
   if (editResponsible) {
     const personFields = type === 'inbound' ? INVENTORY_INBOUND_RESPONSIBLE_FIELDS : ['经办人'];
-    const key = personFields.find(name => {
+    const isWritablePerson = (name: string) => {
       const field = schemaByName.get(name);
       return field?.type === 11 && field.writable;
-    });
+    };
+    const override = INVENTORY_RESPONSIBLE_OVERRIDE_FIELD;
+    const useOverride = isWritablePerson(override) && extractOpenIds(fields[override]).length > 0;
+    const hasLookup = personFields.some(name => schemaByName.get(name)?.type === 19);
+    // A lookup field can display the default assignee but cannot store a per-record change.
+    const key = useOverride ? override : personFields.find(isWritablePerson) ||
+      ((isWritablePerson(override) || (hasLookup && !schemaByName.has(override))) ? override : undefined);
     if (key) {
       const people = extractOpenIds(fields[key]);
       const value = people.length === 1 ? people[0] : null;
-      const name = extractDisplayText(fields[key]).trim() || (type === 'inbound' ? inventoryInboundResponsibleDisplay(fields) : '');
+      const name = extractDisplayText(fields[key]).trim() ||
+        (type === 'inbound' ? inventoryInboundResponsibleDisplay(fields) : extractDisplayText(fields.经办人).trim());
       result.push({
         key, label: '责任人', input: 'person', value, required: true,
         ...(name && name !== value ? { displayName: name } : {}),

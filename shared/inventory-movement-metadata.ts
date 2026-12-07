@@ -1,6 +1,7 @@
 export const INVENTORY_MOVEMENT_NATIVE_SKU_FIELD = '物品类别号（程序）';
 
 export const INVENTORY_INBOUND_RESPONSIBLE_FIELDS = ['责任人', '入库责任人', '经办人'] as const;
+export const INVENTORY_RESPONSIBLE_OVERRIDE_FIELD = '程序责任人';
 
 export const INVENTORY_MOVEMENT_ITEM_FIELDS = [
   '一级分类',

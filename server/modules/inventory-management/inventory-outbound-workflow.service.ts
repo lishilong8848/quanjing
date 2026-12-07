@@ -64,6 +64,7 @@ import type {
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
 import { InventoryMovementOperationCoordinator, inventoryStockResource } from './inventory-movement-operation-coordinator';
 import { readMovementCorrection } from './inventory-movement-correction';
+import { inventoryMovementResponsibleDisplay } from './inventory-management.mapper';
 import { InventoryBorrowStore } from './inventory-borrow.store';
 import {
   buildInventoryMovementMaterialFields,
@@ -2253,12 +2254,7 @@ function mapOutboundMovement(
     location: fieldText(fields, [INVENTORY_MOVEMENT_LOCATION_FIELD]) || option.location,
     reason: fieldText(fields, ['出库原因/出库后使用地点']),
     approvalRejectionReason: fieldText(fields, ['出库驳回原因']),
-    operator: fieldText(
-      fields,
-      status === APPROVAL_PENDING_STATUS
-        ? ['经办人', '出库当前审批人']
-        : ['经办人'],
-    ),
+    operator: inventoryMovementResponsibleDisplay('outbound', fields, status === APPROVAL_PENDING_STATUS),
     applicant: fieldText(fields, ['物品申请人']),
     status,
     occurredAt,

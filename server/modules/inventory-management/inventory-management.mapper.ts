@@ -23,7 +23,9 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
-import { INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
+import {
+  INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_RESPONSIBLE_OVERRIDE_FIELD,
+} from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
 import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
@@ -793,8 +795,7 @@ function buildMovements(
               approvalRejectionReason: text(fields, ['出库驳回原因']),
             }
           : {}),
-        operator: inbound ? inventoryInboundResponsibleDisplay(fields)
-          : text(fields, outbound && status === '待审批' ? ['经办人', '出库当前审批人'] : ['经办人']),
+        operator: inventoryMovementResponsibleDisplay(type, fields, status === '待审批'),
         applicant: text(fields, ['物品申请人']),
         status,
         occurredAt,
@@ -818,8 +819,15 @@ function buildMovements(
 }
 
 export function inventoryInboundResponsibleDisplay(fields: RecordFields): string {
+  const manual = text(fields, [INVENTORY_RESPONSIBLE_OVERRIDE_FIELD]);
+  if (manual) return manual;
   const assigned = INVENTORY_INBOUND_RESPONSIBLE_FIELDS.find(name => extractOpenIds(fields[name]).length > 0);
   return text(fields, assigned ? [assigned, ...INVENTORY_INBOUND_RESPONSIBLE_FIELDS] : [...INVENTORY_INBOUND_RESPONSIBLE_FIELDS]);
+}
+
+export function inventoryMovementResponsibleDisplay(type: InventoryMovementType, fields: RecordFields, approvalPending = false): string {
+  return type === 'inbound' ? inventoryInboundResponsibleDisplay(fields)
+    : text(fields, [INVENTORY_RESPONSIBLE_OVERRIDE_FIELD, '经办人', ...(type === 'outbound' && approvalPending ? ['出库当前审批人'] : [])]);
 }
 
 export function inventoryMovementSku(fields: RecordFields): string {
