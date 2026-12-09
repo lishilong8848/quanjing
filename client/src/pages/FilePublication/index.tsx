@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowDown, Check, CheckCircle2, Clock3, CloudUpload, Download, FileText, History, Link2,
+  ArrowDown, Bookmark, Check, CheckCircle2, Clock3, CloudUpload, Download, FileText, History, Link2,
   Loader2, Megaphone, Pencil, Search, Send, ShieldCheck, Table2, Upload, X,
 } from 'lucide-react';
 import { useAccess } from '@/access/AccessProvider';
@@ -16,8 +16,9 @@ import {
   lookupPublicationSubmission, parsePublication, publicationError, publicationResultUncertain, publicationSchemaChanged,
   publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
   type PublicationBatch, type PublicationDelivery, type PublicationFile, type PublicationGroup, type PublicationPreview,
-  type PublicationSubmissionMode,
+  type PublicationOptions, type PublicationSubmissionMode,
 } from './api';
+import PresetManager from './PresetManager';
 import RecordManager from './RecordManager';
 import { readPublicationDraft, updatePublicationDraft, type PublicationDraft } from './publication-draft';
 import './styles.css';
@@ -83,6 +84,20 @@ function isFeishuLink(value: string) {
   }
 }
 
+function publicationFavoritesKey(account: string) {
+  return `file-publication:favorite-tables:${account}`;
+}
+
+function readPublicationFavorites(account: string | null): string[] {
+  if (!account) return [];
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(publicationFavoritesKey(account)) ?? '[]');
+    return Array.isArray(value) ? value.filter((url): url is string => typeof url === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 function recipientLabel(recipient: PublicationGroup) {
   return recipient.kind && recipient.name !== recipient.id ? `${recipient.name}（${recipient.id}）` : recipient.name;
 }
@@ -108,12 +123,17 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const requestedBatchId = searchParams.get('batch');
   const focusBatchId = requestedBatchId && PUBLICATION_UUID.test(requestedBatchId) ? requestedBatchId.toLowerCase() : null;
   const historyKey = ['file-publication', 'batches', scope];
+  const optionsKey = ['file-publication', 'options', scope];
   const options = useQuery({
-    queryKey: ['file-publication', 'options', scope],
+    queryKey: optionsKey,
     queryFn: ({ signal }) => loadPublicationOptions(signal),
     retry: false,
+    refetchOnMount: 'always',
+    refetchOnWindowFocus: 'always',
   });
   const canReadPublication = options.data?.canReadPublication !== false;
+  const canPublish = options.data?.canPublish === true;
+  const canUsePublication = canReadPublication || canPublish;
   const canManageRecords = options.data?.canManageRecords === true;
   const picker = useRef<HTMLInputElement>(null);
   const parseRequest = useRef<AbortController>(null);
@@ -121,6 +141,8 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const hadVisibleDraft = useRef(false);
   const requestId = useRef<string>(null);
   const [link, setLink] = useState('');
+  const [favoriteUrls, setFavoriteUrls] = useState(() => readPublicationFavorites(draftAccount));
+  const [favoriteFeedback, setFavoriteFeedback] = useState('');
   const [files, setFiles] = useState<File[]>([]);
   const [groupIds, setGroupIds] = useState<string[]>([]);
   const [recipientText, setRecipientText] = useState('');
@@ -147,7 +169,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const [historyPage, setHistoryPage] = useState<number | null>(null);
   const [detail, setDetail] = useState<{ batch: PublicationBatch; mode: BatchMode } | null>(null);
   const [tab, setTab] = useState('publication');
-  const visibleTab = !canReadPublication ? 'records' : canManageRecords ? tab : 'publication';
+  const visibleTab = !canUsePublication ? 'records' : canManageRecords ? tab : 'publication';
   const rangeInvalid = !!dates.from && !!dates.to && dates.from > dates.to;
   const hasHistoryFilters = !!(search.trim() || statusFilter || dates.from || dates.to);
   const searchPending = search.trim() !== searchQuery;
@@ -163,12 +185,11 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const history = useQuery({
     queryKey: [...historyKey, historyParams],
     queryFn: ({ signal }) => loadPublicationHistory(historyParams, signal),
-    enabled: options.isSuccess && visibleTab === 'publication' && !rangeInvalid && !searchPending,
+    enabled: options.isSuccess && canReadPublication && visibleTab === 'publication' && !rangeInvalid && !searchPending,
     retry: false,
     refetchInterval: query => query.state.data?.batches.some(batchIsActive) ? 4_000 : false,
   });
 
-  const canPublish = options.data?.canPublish === true;
   const canArchive = options.data?.canArchive === true;
   const draftReady = !draftAccount || draftLoaded;
   const submitting = sendingMode !== null;
@@ -183,6 +204,12 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   });
   const groups = options.data?.groups || [];
   const sources = options.data?.sources || [];
+  const recordSources = options.data?.recordSources ?? sources;
+  const favoriteSources = sources.filter(source => favoriteUrls.includes(source.url));
+  const otherSources = sources.filter(source => !favoriteUrls.includes(source.url));
+  const selectedSource = preview && !schemaStale ? sources.find(source => source.url === preview.sourceUrl) : undefined;
+  const sourceUnavailable = options.isSuccess && !!preview?.sourceUrl &&
+    !sources.some(source => source.url === preview.sourceUrl);
   const limits = options.data?.limits || DEFAULT_LIMITS;
   const totalSize = files.reduce((sum, file) => sum + file.size, 0);
   const chosenGroups = groups.filter(group => groupIds.includes(group.id));
@@ -199,7 +226,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     : [];
   const missingTitle = preview?.fields.some(field => field.required && !metadata[field.key]?.trim()) ?? false;
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
-    parsing || schemaStale || !preview || !files.length || missingTitle;
+    parsing || schemaStale || sourceUnavailable || !preview || !files.length || missingTitle;
   const visible = !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
   const total = history.data?.total ?? 0;
   const page = history.data?.page ?? 1;
@@ -292,11 +319,11 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     setStatusFilter('');
     setDates({ from: '', to: '' });
     setHistoryPage(1);
-    setFeedback(reconciled ? '已核对原批次，服务器已受理。请在发布历史查看。' : mode === 'archive'
-      ? '台账存入已受理，请在历史记录查看写入进度。'
-      : '批次已提交，请在历史记录查看台账写入和审核进度。');
-    await queryClient.invalidateQueries({ queryKey: ['file-publication', 'batches', scope] });
-  }, [clearDraftState, draftAccount, queryClient, scope]);
+    const accepted = reconciled ? '已核对原批次，服务器已受理。'
+      : mode === 'archive' ? '台账存入已受理。' : '批次已提交，服务器已受理。';
+    setFeedback(canReadPublication ? accepted + '可在发布历史查看进度。' : accepted);
+    if (canReadPublication) await queryClient.invalidateQueries({ queryKey: ['file-publication', 'batches', scope] });
+  }, [canReadPublication, clearDraftState, draftAccount, queryClient, scope]);
 
   useEffect(() => {
     if (pendingRequestId && original.data) void acceptSubmission(pendingRequestId, pendingMode, true);
@@ -307,7 +334,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     const timer = window.setTimeout(() => setSearchQuery(search.trim()), 300);
     return () => window.clearTimeout(timer);
   }, [search]);
-  useEffect(() => { if (focusBatchId) setTab('publication'); }, [focusBatchId]);
+  useEffect(() => { if (canReadPublication && focusBatchId) setTab('publication'); }, [canReadPublication, focusBatchId]);
   useEffect(() => {
     if (visibleTab === 'publication' && hasFocusedBatch && historyPage == null && focusBatchId) {
       document.getElementById(`file-publication-${focusBatchId}`)?.scrollIntoView({ block: 'nearest' });
@@ -328,8 +355,24 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     requestId.current = null;
     setFormError('');
     setFeedback('');
+    setFavoriteFeedback('');
     setFieldEdits({});
     resetPreview();
+  }
+
+  function toggleFavorite() {
+    if (!draftAccount || locked || parsing || !selectedSource) return;
+    const url = selectedSource.url;
+    const saved = readPublicationFavorites(draftAccount).filter(value => sources.some(source => source.url === value));
+    const removing = saved.includes(url);
+    const next = removing ? saved.filter(value => value !== url) : [...saved, url];
+    try {
+      localStorage.setItem(publicationFavoritesKey(draftAccount), JSON.stringify(next));
+      setFavoriteUrls(next);
+      setFavoriteFeedback(removing ? '已移出常用台账。' : '已加入常用台账，保存在此浏览器。');
+    } catch {
+      setFavoriteFeedback('无法保存常用台账，请检查浏览器存储设置。');
+    }
   }
 
   async function parse(nextLink = link, nextFiles = files) {
@@ -425,7 +468,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   async function submit(mode: PublicationSubmissionMode) {
     if (!canPublish || (mode === 'archive' && !canArchive) ||
         (submitUncertain && mode !== pendingMode) || !draftReady || draftResetting || !preview || !files.length ||
-        parsing || schemaStale || missingTitle || (mode === 'release' && recipientError) ||
+        parsing || schemaStale || sourceUnavailable || missingTitle || (mode === 'release' && recipientError) ||
         submitInFlight.current || original.isFetching || original.data) return;
     submitInFlight.current = true;
     setSendingMode(mode);
@@ -490,22 +533,34 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
       <Tabs value={visibleTab} onValueChange={setTab}>
       <header className="file-publication__command">
         <h1><Upload aria-hidden="true" />文件发布</h1>
-        {canManageRecords && canReadPublication && (
+        {canManageRecords && canUsePublication && (
           <TabsList className="file-publication__tablist" aria-label="文件发布操作">
-            <TabsTrigger value="publication">提交与历史</TabsTrigger>
+            <TabsTrigger value="publication">{canReadPublication ? '提交与历史' : '新建发布'}</TabsTrigger>
             <TabsTrigger value="records"><Table2 aria-hidden="true" />多维表记录</TabsTrigger>
           </TabsList>
         )}
-        {canReadPublication && visibleTab === 'publication' && options.isSuccess && (
-          <Button asChild variant="outline" size="sm" className="file-publication__history-link">
-            <a href="#publication-history-title" aria-label="查看发布历史"><ArrowDown aria-hidden="true" />发布历史</a>
-          </Button>
+        {(options.data?.presetRevision !== undefined || canReadPublication && visibleTab === 'publication' && options.isSuccess) && (
+          <div className="file-publication__command-actions">
+            {canReadPublication && visibleTab === 'publication' && options.isSuccess && (
+              <Button asChild variant="outline" size="sm" className="file-publication__history-link">
+                <a href="#publication-history-title" aria-label="查看发布历史"><ArrowDown aria-hidden="true" />发布历史</a>
+              </Button>
+            )}
+            {options.data?.presetRevision !== undefined && (
+              <PresetManager revision={options.data.presetRevision} sources={sources} checkLink={isFeishuLink}
+                reload={async () => { await options.refetch({ throwOnError: true }); }}
+                onSaved={async result => {
+                  await queryClient.cancelQueries({ queryKey: optionsKey, exact: true });
+                  queryClient.setQueryData<PublicationOptions>(optionsKey, current => current && { ...current, ...result });
+                }} />
+            )}
+          </div>
         )}
       </header>
-      {options.isSuccess && sources.length === 0 && (
+      {options.isSuccess && canPublish && sources.length === 0 && (
         <p className="file-publication__notice" role="status">尚未配置发布台账，请联系管理员登记多维表链接。</p>
       )}
-      {canReadPublication && <TabsContent value="publication" forceMount className="file-publication__tab-content">
+      {canUsePublication && <TabsContent value="publication" forceMount className="file-publication__tab-content">
       <div className="file-publication__layout">
         <div className="file-publication__workspace" data-preview={canPublish}>
         {(canPublish || !options.isSuccess) && <section className="file-publication__panel">
@@ -561,6 +616,31 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
 
               <fieldset disabled={locked} className="file-publication__source">
                 <label className="file-publication__label" htmlFor="publication-bitable">台账多维表 <span>用于保存发布记录</span></label>
+                {sources.length > 0 && (
+                  <div className="file-publication__source-presets">
+                    <select className="file-publication__select" aria-label="选择预存台账" value={selectedSource?.url ?? ''}
+                      onChange={event => {
+                        const url = event.currentTarget.value;
+                        if (!url) return;
+                        if (url !== link) changeLink(url);
+                        void parse(url);
+                      }}>
+                      <option value="" disabled>选择预存台账</option>
+                      {favoriteSources.length > 0 && <optgroup label="我的常用台账">
+                        {favoriteSources.map(source => <option key={source.url} value={source.url}>{source.label}</option>)}
+                      </optgroup>}
+                      {otherSources.length > 0 && <optgroup label="共享预存台账">
+                        {otherSources.map(source => <option key={source.url} value={source.url}>{source.label}</option>)}
+                      </optgroup>}
+                    </select>
+                    {draftAccount && selectedSource && (
+                      <Button type="button" variant="outline" disabled={parsing} onClick={toggleFavorite}>
+                        <Bookmark aria-hidden="true" fill={favoriteUrls.includes(selectedSource.url) ? 'currentColor' : 'none'} />
+                        {favoriteUrls.includes(selectedSource.url) ? '移出常用' : '加入常用'}
+                      </Button>
+                    )}
+                  </div>
+                )}
                 <div className="file-publication__source-input">
                   <Input
                      id="publication-bitable" type="url" value={link}
@@ -585,36 +665,22 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
                     {parsing ? '解析中' : schemaStale ? '重新解析' : '解析链接'}
                   </Button>
                 </div>
-                 {sources.length === 1 && !link && <Button type="button" variant="link" className="file-publication__source-shortcut"
-                  onClick={() => {
-                    changeLink(sources[0].url);
-                    void parse(sources[0].url);
-                  }}>
-                  使用{sources[0].label}
-                </Button>}
-                 {sources.length > 1 && <select className="file-publication__select file-publication__source-select"
-                   aria-label="选择已登记台账" value={sources.some(source => source.url === link) ? link : ''}
-                   onChange={event => {
-                     const url = event.target.value;
-                     if (!url || url === link) return;
-                     changeLink(url);
-                     void parse(url);
-                   }}>
-                   <option value="" disabled>选择已登记台账</option>
-                   {sources.map(source => <option key={source.url} value={source.url}>{source.label}</option>)}
-                 </select>}
                 <div role="status">
-                  {parsing ? <p className="file-publication__state">正在核对台账字段…</p> : preview && !schemaStale && (
+                  {favoriteFeedback && <p className="file-publication__state">{favoriteFeedback}</p>}
+                  {parsing ? <p className="file-publication__state">正在核对台账字段…</p> : preview && !schemaStale && !sourceUnavailable && (
                     <p className="file-publication__source-ready">
                       <CheckCircle2 aria-hidden="true" /><span>已解析 {preview.tableName}</span>
                       {isFeishuLink(preview.sourceUrl) && <a href={preview.sourceUrl} target="_blank" rel="noreferrer">打开飞书台账</a>}
                     </p>
                   )}
                 </div>
+                {sourceUnavailable && <p className="file-publication__alert" role="alert">
+                  当前台账已从共享预存列表移除。链接和附件仍保留，请选择或粘贴其他已获准的台账。
+                </p>}
                 {schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
               </fieldset>
 
-              {preview && !parsing && (
+              {preview && !parsing && !sourceUnavailable && (
                 <fieldset disabled={locked}>
                   <legend className="sr-only">台账写入预览</legend>
                   <div className="file-publication__metadata-heading">
@@ -734,11 +800,11 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
             <div className="file-publication__preview">
               <h3><Megaphone aria-hidden="true" />文件发布通知</h3>
               <dl>
-                {!parsing && !schemaStale && preview?.fields.length ? preview.fields.map(field => (
+                {!parsing && !schemaStale && !sourceUnavailable && preview?.fields.length ? preview.fields.map(field => (
                   <div key={field.key}><dt>{field.name}</dt><dd>{metadata[field.key] || '—'}</dd></div>
-                )) : <div><dt>资料信息</dt><dd>{parsing ? '解析中' : schemaStale ? '待重新解析' : '待解析'}</dd></div>}
+                )) : <div><dt>资料信息</dt><dd>{sourceUnavailable ? '台账已移除' : parsing ? '解析中' : schemaStale ? '待重新解析' : '待解析'}</dd></div>}
                 <div><dt>通知对象</dt><dd>{hasRecipients ? [...chosenGroups.map(group => group.name), ...recipientInputs].join('、') : '未选择，不发送通知'}</dd></div>
-                {!parsing && !schemaStale && preview?.attachmentField && <div><dt>附件写入字段</dt><dd>{preview.attachmentField.name}</dd></div>}
+                {!parsing && !schemaStale && !sourceUnavailable && preview?.attachmentField && <div><dt>附件写入字段</dt><dd>{preview.attachmentField.name}</dd></div>}
                 <div><dt>附件</dt><dd>{files.length ? `${files.length} 个 · ${formatSize(totalSize)}` : '未选文件'}</dd></div>
               </dl>
               {files.length > 0 && <ul aria-label="通知所含文件">{files.map(file => <li key={fileKey(file)}>{file.name}</li>)}</ul>}
@@ -748,7 +814,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
         )}
         </div>
 
-        <section className="file-publication__panel" aria-labelledby="publication-history-title">
+        {canReadPublication && <section className="file-publication__panel" aria-labelledby="publication-history-title">
           <div className="file-publication__history-heading">
             <h2 id="publication-history-title" className="file-publication__heading"><History aria-hidden="true" />发布历史记录</h2>
             <div className="file-publication__history-filters">
@@ -840,15 +906,16 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
               </nav>
             </div>
           )}
-        </section>
+        </section>}
       </div>
-      {detail && (
+      {canReadPublication && detail && (
         <BatchDialog key={`${detail.batch.id}:${detail.mode}`} initialBatch={detail.batch} mode={detail.mode} scope={scope}
           close={() => setDetail(null)} reload={() => queryClient.invalidateQueries({ queryKey: historyKey })} />
       )}
       </TabsContent>}
       {canManageRecords && <TabsContent value="records" forceMount className="file-publication__tab-content">
-        <RecordManager defaultLink={link} sources={sources} />
+        <RecordManager defaultLink={!preview || recordSources.some(source => source.url === preview.sourceUrl) ? link : ''}
+          sources={recordSources} />
       </TabsContent>}
       </Tabs>
     </main>

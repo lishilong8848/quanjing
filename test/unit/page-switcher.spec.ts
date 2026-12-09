@@ -46,6 +46,7 @@ const EXPECTED_ADMIN_PATHS = [
   '/monthly-operations',
   '/campus-operations-dashboard',
   '/monthly-schedule',
+  '/attendance-corrections',
   '/organization',
   '/training-certification-management',
   '/construction-management',
@@ -73,6 +74,7 @@ const EXPECTED_ADMIN_PATHS = [
 const EXPECTED_ADMIN_SWITCHER_PATHS = EXPECTED_ADMIN_PATHS.filter(
   (path) =>
     path !== '/today-focus-checklist' &&
+    path !== '/attendance-corrections' &&
     path !== '/risk-inspection-dashboard/cross' &&
     path !== '/equipment-lifecycle-dashboard',
 );
@@ -173,6 +175,10 @@ describe('global page navigation directory', () => {
       getAccessibleSwitcherPages('site_member').find((page) => page.path === '/today-operations-panorama')?.label,
     ).toBe('今日航图');
     expect(getAccessibleSwitcherPages('site_member').map((page) => page.path)).toContain('/risk-inspection-dashboard/cross');
+    expect(getAccessibleSwitcherPages('site_member', ['/attendance-corrections']).map((page) => page.path)).toContain('/attendance-corrections');
+    expect(getAccessibleSwitcherPages('site_member', ['/monthly-schedule']).map((page) => page.path)).not.toContain('/attendance-corrections');
+    expect(getAccessibleSwitcherPages('site_member', ['/monthly-schedule', '/attendance-corrections']).map((page) => page.path)).toEqual(['/monthly-schedule']);
+    expect(findNavigationPage('/attendance-corrections?requestId=fixture')?.label).toBe('考勤补卡');
     expect(getAccessibleSwitcherPages('site_member').map((page) => page.path)).not.toContain('/risk-inspection-dashboard');
     expect(findNavigationPage('/risk-inspection-dashboard/cross')?.label).toBe('交叉互查互纠');
     expect(

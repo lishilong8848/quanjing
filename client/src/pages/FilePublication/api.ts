@@ -10,9 +10,27 @@ export interface PublicationGroup {
   kind?: 'person' | 'group';
 }
 
+export interface PublicationSource {
+  label: string;
+  url: string;
+}
+
+export interface PublicationPresetList {
+  presetRevision: string;
+  sources: PublicationSource[];
+}
+
+export type PublicationPresetChange = { revision: string } & (
+  | { action: 'add'; label: string; url: string }
+  | { action: 'update'; currentUrl: string; label: string; url: string }
+  | { action: 'delete'; currentUrl: string }
+);
+
 export interface PublicationOptions {
   groups: PublicationGroup[];
-  sources: Array<{ label: string; url: string }>;
+  sources: PublicationSource[];
+  presetRevision?: string;
+  recordSources?: PublicationSource[];
   canPublish: boolean;
   canArchive?: boolean;
   canReview: boolean;
@@ -129,6 +147,17 @@ function csrfHeaders() {
 
 export async function loadPublicationOptions(signal?: AbortSignal) {
   const { data } = await axiosForBackend<PublicationOptions>({ url: `${ROOT}/options`, timeout: 15_000, signal });
+  return data;
+}
+
+export async function changePublicationPreset(change: PublicationPresetChange) {
+  const { data } = await axiosForBackend<PublicationPresetList>({
+    url: `${ROOT}/presets`, method: 'POST', headers: csrfHeaders(), data: change, timeout: 45_000,
+  });
+  if (typeof data?.presetRevision !== 'string' || !data.presetRevision || !Array.isArray(data.sources) ||
+      data.sources.some(source => typeof source?.label !== 'string' || typeof source?.url !== 'string')) {
+    throw new Error('Invalid publication presets response');
+  }
   return data;
 }
 

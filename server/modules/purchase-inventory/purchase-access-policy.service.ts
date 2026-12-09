@@ -18,6 +18,7 @@ import type {
 } from '../../../shared/purchase-inventory.interface';
 import { PurchaseInventoryService } from './purchase-inventory.service';
 import { canManageProfessionalRecord } from '../../../shared/professional-access';
+import { canDeletePurchaseItem, usesConfiguredPurchaseDeleteScope } from '../../../shared/purchase-record-delete-policy';
 
 const FULL_DASHBOARD_ROLES = new Set([
   'admin',
@@ -215,68 +216,31 @@ export class PurchaseAccessPolicyService {
     ) {
       denyAccess();
     }
-    if (FULL_DELETE_ROLES.has(principal.role) && !isProfessionalBusinessPrincipal(principal)) return request;
-    if (isProfessionalBusinessPrincipal(principal)) {
-      const dashboard = await this.inventoryService.getFreshOrderDashboard();
-      this.assertFreshProfessionalDashboard(principal, dashboard);
-      const indexes = buildTypedItemIndexes(dashboard.requests);
-      for (const target of request.records) {
-        if (!target || typeof target !== 'object' || Array.isArray(target)) denyAccess();
-        const item = resolveDeleteTarget(indexes, target.submissionRecordId, target.executionRecordId);
-        if (!item) denyAccess();
-        if (!canPerformBusinessAction(principal, { module: 'purchase', action: 'delete', specialty: item.specialty, building: item.building }) ||
-          (principal.role === 'editor' && item.stage !== 'stocked') ||
-          (principal.role === 'purchase_applicant' && !applicantStageAllowsMutation(item))) denyAccess();
-      }
-      return request;
+    const configuredScope = usesConfiguredPurchaseDeleteScope(principal);
+    if (principal.role === 'admin' || (FULL_DELETE_ROLES.has(principal.role) && !configuredScope)) return request;
+    if (!configuredScope && !['building_admin', 'editor', 'purchase_applicant'].includes(principal.role)) denyAccess();
+    if (!configuredScope && (principal.role === 'building_admin' || principal.role === 'purchase_applicant')) {
+      this.requireApplicantBuilding(principal);
     }
-    if (principal.role === 'building_admin') {
-      const building = this.requireApplicantBuilding(principal);
-      const dashboard = await this.inventoryService.getFreshOrderDashboard();
-      this.assertFreshProfessionalDashboard(principal, dashboard);
-      const indexes = buildTypedItemIndexes(dashboard.requests);
-      for (const target of request.records) {
-        if (!target || typeof target !== 'object' || Array.isArray(target)) denyAccess();
-        const item = resolveDeleteTarget(indexes, target.submissionRecordId, target.executionRecordId);
-        if (!item || !canAccessBuilding(principal, item.building)) denyAccess();
-      }
-      return request;
-    }
-    if (
-      principal.role !== 'editor' &&
-      principal.role !== 'purchase_applicant'
-    ) {
-      denyAccess();
-    }
-    const dashboard = await this.inventoryService.getFreshOrderDashboard();
-    const typedItemIndexes = buildTypedItemIndexes(dashboard.requests);
-    if (principal.role === 'editor') {
-      for (const target of request.records) {
-        if (!target || typeof target !== 'object' || Array.isArray(target)) {
-          denyAccess();
-        }
-        const item = resolveDeleteTarget(
-          typedItemIndexes,
-          target.submissionRecordId,
-          target.executionRecordId,
-        );
-        if (!item || item.stage !== 'stocked') denyAccess();
-      }
-      return request;
-    }
-    if (principal.role !== 'purchase_applicant') denyAccess();
+    if (request.records.some(target => !target || typeof target !== 'object' || Array.isArray(target))) denyAccess();
 
-    const building = this.requireApplicantBuilding(principal);
+    let items: PurchaseInventoryRequestItem[];
+    if (request.records.every(target => !clean(target.submissionRecordId) && /^rec[A-Za-z0-9_-]+$/.test(clean(target.executionRecordId)))) {
+      items = await this.inventoryService.getFreshExecutionDeleteRows(request.records.map(target => clean(target.executionRecordId)));
+    } else {
+      // Do not infer a legacy submission/execution pair from separately read rows.
+      const dashboard = await this.inventoryService.getFreshOrderDashboard();
+      this.assertFreshProfessionalDashboard(principal, dashboard);
+      items = dashboard.requests;
+    }
+    const typedItemIndexes = buildTypedItemIndexes(items);
     for (const target of request.records) {
-      if (!target || typeof target !== 'object' || Array.isArray(target)) {
-        denyAccess();
-      }
       const item = resolveDeleteTarget(
         typedItemIndexes,
         target.submissionRecordId,
         target.executionRecordId,
       );
-      if (!item || !canApplicantMutate(item, principal)) denyAccess();
+      if (!item || !canDeletePurchaseItem(principal, item)) denyAccess();
     }
     return request;
   }

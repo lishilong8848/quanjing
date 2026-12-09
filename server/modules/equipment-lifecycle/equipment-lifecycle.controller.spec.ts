@@ -47,6 +47,7 @@ describe('EquipmentLifecycleController', () => {
       'EquipmentHistoryService',
       'EquipmentLedgerService',
       'EquipmentLifecycleService',
+      'EquipmentRepairAssetBindingService',
       'EquipmentRepairLinkGateway',
       'EquipmentRepairLinkService',
       'EquipmentRepairSourceService',

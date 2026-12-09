@@ -30,6 +30,7 @@ import type { AccessRole } from '@shared/access-control.interface';
 import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 
 import { canAccessPage } from '../access/access-policy';
+import { ATTENDANCE_CORRECTION_PATH } from './attendance-correction-route';
 
 export interface SwitcherPage {
   key: string;
@@ -148,6 +149,14 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     icon: Calendar,
     domainKey: 'people',
     description: '查看和管理楼栋值班安排',
+  },
+  {
+    key: 'attendance-correction',
+    label: '考勤补卡',
+    path: ATTENDANCE_CORRECTION_PATH,
+    icon: ClipboardCheck,
+    domainKey: 'people',
+    description: '申请补卡、审批和查看处理结果',
   },
   {
     key: 'organization',
@@ -334,9 +343,11 @@ export function getAccessibleSwitcherPages(
   pagePaths?: readonly string[],
 ): readonly SwitcherPage[] {
   const hasRiskDashboard = canAccessPage(role, '/risk-inspection-dashboard', pagePaths);
+  const hasScheduleCenter = canAccessPage(role, '/monthly-schedule', pagePaths);
   return PAGE_REGISTRY.filter(
     (page) => !page.hiddenFromSwitcher &&
       !(page.path === CROSS_INSPECTION_PAGE && hasRiskDashboard) &&
+      !(page.path === ATTENDANCE_CORRECTION_PATH && hasScheduleCenter) &&
       canAccessPage(role, page.path, pagePaths),
   );
 }

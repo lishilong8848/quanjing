@@ -5,6 +5,15 @@ export function historyCacheKey(assetId: string, snapshotId: string): string {
   return `history:${snapshotId}:${assetId}`;
 }
 
+export function invalidateCachedHistory(cache: LedgerCache | undefined, assetIds?: string | readonly string[]): void {
+  if (!cache) return;
+  const targets = typeof assetIds === 'string' ? new Set([assetIds]) : assetIds && new Set(assetIds);
+  for (const [key, entry] of cache) {
+    if (key.startsWith('history:') && (!targets || targets.has((entry.value as EquipmentHistoryState)?.assetId)))
+      cache.delete(key);
+  }
+}
+
 export function cachedHistory(
   cache: LedgerCache | undefined,
   key: string,

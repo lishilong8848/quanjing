@@ -1,5 +1,12 @@
 import type { LedgerAsset } from './equipment-ledger.interface';
 
+export interface EquipmentRepairInspection {
+  id: string;
+  title: string;
+  startedAt: string;
+  endedAt: string;
+}
+
 export interface EquipmentRepairHistory {
   id: string;
   repairNumber: string;
@@ -13,15 +20,12 @@ export interface EquipmentRepairHistory {
   parts: string;
   actions: string;
   inspectionIds?: string[];
+  inspections?: EquipmentRepairInspection[];
 }
 
-export interface EquipmentRepairInspectionCandidate {
-  id: string;
-  title: string;
+export interface EquipmentRepairInspectionCandidate extends EquipmentRepairInspection {
   building: string;
   equipment?: string;
-  startedAt: string;
-  endedAt: string;
   cause: string;
   result: string;
   linked: boolean;
@@ -43,6 +47,54 @@ export interface EquipmentRepairInspectionResult {
   fieldsWritten: string[];
 }
 
+export interface EquipmentUnboundRepair {
+  id: string;
+  repairNumber: string;
+  status: string;
+  faultAt: string | null;
+  deviceName: string;
+  deviceCode: string;
+  building: string;
+  fault: string;
+}
+
+export interface EquipmentUnboundRepairPage {
+  items: EquipmentUnboundRepair[];
+  page: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface EquipmentRepairAssetCandidate {
+  id: string;
+  building: string;
+  name: string;
+  code: string;
+  model: string;
+  location?: string;
+  serial?: string;
+  suggested: boolean;
+}
+
+export interface EquipmentRepairAssetCandidatePage {
+  items: EquipmentRepairAssetCandidate[];
+  page: number;
+  total: number;
+  totalPages: number;
+}
+
+export const EQUIPMENT_REPAIR_ASSET_BINDING_LIMIT = 50;
+
+export type EquipmentRepairAssetBindingRequest = { repairId: string } & (
+  { assetId: string; assetIds?: never } | { assetIds: string[]; assetId?: never }
+);
+
+export interface EquipmentRepairAssetBindingResult {
+  repair: EquipmentRepairHistory;
+  alreadyLinked: boolean;
+  assetIds?: string[];
+}
+
 export interface EquipmentHistoryDevice {
   asset: LedgerAsset;
   count: number;
@@ -58,6 +110,10 @@ export interface EquipmentHistoryDevicesState {
   stale: boolean;
   updatedAt: string | null;
   devices: EquipmentHistoryDevice[];
+  repairCounts?: {
+    all: { completed: number; pending: number };
+    byBuilding: Record<string, { completed: number; pending: number }>;
+  };
   error: string;
 }
 

@@ -76,6 +76,12 @@ import type {
   TodayAttendanceManualSyncResponse,
 } from '@shared/today-attendance.interface';
 import { getShanghaiDateKey } from './today-attendance.tasks';
+import { AttendanceCorrectionService } from '../attendance-correction/attendance-correction.service';
+import {
+  attendanceCorrectionReminderFingerprint,
+  buildAttendanceCorrectionReminderValue,
+} from '../attendance-correction/attendance-correction.cards';
+import { selectAttendanceCorrectionReminderTargets } from './attendance-correction-reminder-targets';
 
 export type AttendanceAutomationRunState = 'running' | 'failed' | 'completed';
 
@@ -245,6 +251,7 @@ export class AttendanceAutomationCoordinatorService {
     private readonly alarmService?: TodayOperationsAlarmService,
     private readonly monthlyAssessment?: MonthlyOperationsAssessmentService,
     private readonly monthlyMaintenance?: MonthlyOperationsMaintenanceService,
+    @Optional() private readonly attendanceCorrection?: AttendanceCorrectionService,
   ) {}
 
   run(run: AttendanceAutomationRun): Promise<unknown> {
@@ -1155,11 +1162,29 @@ export class AttendanceAutomationCoordinatorService {
       '/monthly-schedule/apply/leave',
     );
     const dingTalkCorrectionUrl = buildDingTalkCorrectionUrl();
+    const reminderTargets = this.attendanceCorrection && personalRecipients.length > 0
+      ? selectAttendanceCorrectionReminderTargets({
+          anomalies: all.anomalies,
+          matched,
+          users: snapshot.users,
+          correctionApprovals: discoveredCorrections ?? existingCorrectionJob?.corrections,
+          capturedAt: snapshot.capturedAt,
+        })
+      : undefined;
+    const openIdsByName = new Map<string, Set<string>>();
+    for (const recipient of personalRecipients) {
+      const key = normalizeName(recipient.name);
+      const ids = openIdsByName.get(key) ?? new Set<string>();
+      ids.add(recipient.openId);
+      openIdsByName.set(key, ids);
+    }
 
     for (const recipient of personalRecipients) {
+      const name = normalizeName(recipient.name);
+      // A name shared by two Feishu recipients cannot authorize forwarding either person's details.
+      if ((openIdsByName.get(name)?.size ?? 0) > 1) continue;
       const personalAnomalies = all.anomalies.filter(
-        (anomaly) =>
-          normalizeName(anomaly.name) === normalizeName(recipient.name),
+        (anomaly) => normalizeName(anomaly.name) === name,
       );
       if (personalAnomalies.length === 0) continue;
       const idempotencyKey = buildAttendanceAutomationIdempotencyKey(
@@ -1174,6 +1199,26 @@ export class AttendanceAutomationCoordinatorService {
         );
         continue;
       }
+      const correctionActions: { label: string; value: Record<string, unknown> }[] = [];
+      const included = new Set<string>();
+      for (const anomaly of personalAnomalies) {
+        const target = reminderTargets?.get(anomaly.key);
+        if (!target || !this.attendanceCorrection?.canOfferAttendanceReminder(recipient.openId, target.dingId)) continue;
+        const logicalPoint = JSON.stringify([target.dingId, target.workDate, target.expectedAt, target.direction]);
+        if (included.has(logicalPoint)) continue;
+        included.add(logicalPoint);
+        const punchLabel = target.direction === 'OnDuty' ? '上班卡' : '下班卡';
+        correctionActions.push({
+          label: [target.expectedAt.slice(5, 10), target.expectedAt.slice(11, 16), punchLabel, '· 办理补卡'].join(' '),
+          value: buildAttendanceCorrectionReminderValue({
+            workDate: target.workDate,
+            expectedAt: target.expectedAt,
+            direction: target.direction,
+            recipientFingerprint: attendanceCorrectionReminderFingerprint(recipient.openId, target.dingId),
+          }),
+        });
+        if (correctionActions.length >= 6) break;
+      }
       const card = buildPersonalAttendanceAnomalyCard({
         date,
         fetchedAt,
@@ -1183,6 +1228,7 @@ export class AttendanceAutomationCoordinatorService {
         dingTalkCorrectionUrl,
         leaveRequestUrl,
         scheduleUrl,
+        correctionActions,
       });
       let messageId = '';
       try {

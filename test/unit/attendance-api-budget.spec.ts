@@ -387,6 +387,70 @@ describe('DingTalk attendance daily API budget', () => {
     expect(patrol.sendMorningBriefCard).toHaveBeenCalledTimes(1);
   });
 
+  it('automatically adds the exact card-point action for the verified recipient without more DingTalk reads or duplicate personal delivery', async () => {
+    jest.useFakeTimers({ doNotFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate'] });
+    jest.setSystemTime(new Date('2026-09-03T01:30:50.000Z'));
+    const recipients = [{ openId: 'ou_fixture_lin', name: '样例林' }, { openId: 'ou_fixture_other', name: '样例赵' }];
+    const users = [{ userId: 'ding-fixture-lin', name: '样例林' }, { userId: 'ding-fixture-zhao', name: '样例赵' }];
+    const ding = {
+      listAllUsers: jest.fn().mockResolvedValue(users),
+      listAttendanceDetails: jest.fn().mockResolvedValue([]),
+      listAttendanceResults: jest.fn(),
+      listCorrectionApprovals: jest.fn().mockResolvedValue([]),
+    };
+    const schedules = {
+      getDutySchedules: jest.fn().mockResolvedValue([
+        buildSchedule({ dutyStaffActual: ['样例林', '样例赵'], dutyStaffReference: ['样例林', '样例赵'] }),
+        buildSchedule({ recordId: 'fixture-night', scheduleDate: '2026-09-02', shift: 'night', dutyStaffActual: ['样例林'], dutyStaffReference: ['样例林'] }),
+      ]),
+      getLongWhiteDutyStaff: jest.fn().mockResolvedValue({ buildings: [] }),
+    };
+    const feishu = {
+      readApprovedAttendanceLeave: jest.fn().mockResolvedValue([]),
+      readAttendanceOvertimeRecords: jest.fn().mockResolvedValue([]),
+      readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
+        archiveRecordCount: 1, businessDate: '2026-09-02', fetchedAt: '2026-09-03 00:31',
+        anomalies: [], normal: [], normalByBuilding: {}, checkedTasks: [],
+      }),
+      resolvePersonalRecipients: jest.fn().mockResolvedValue(recipients),
+      sendCard: jest.fn().mockResolvedValue('om_fixture_correction_reminder'),
+    };
+    const correction = {
+      canOfferAttendanceReminder: jest.fn((openId: string, dingId: string) => openId === 'ou_fixture_lin' && dingId === 'ding-fixture-lin'),
+    };
+    const service = new AttendanceAutomationCoordinatorService(
+      ding as any, schedules as any, feishu as any, { mergeLiveCheck: jest.fn() } as any,
+      buildUnifiedPatrol() as any, undefined, undefined, undefined, undefined, correction as any,
+    );
+    const run = { task: 'morning-off-duty-check' as const, date: '2026-09-03', scheduledAt: new Date('2026-09-03T01:30:00.000Z') };
+    try {
+      await service.run(run);
+      await service.run(run);
+      expect(feishu.sendCard).toHaveBeenCalledTimes(2);
+      const cardForLin = feishu.sendCard.mock.calls.find(([id]) => id === 'ou_fixture_lin')?.[1];
+      const cardForZhao = feishu.sendCard.mock.calls.find(([id]) => id === 'ou_fixture_other')?.[1];
+      const values = cardForLin.body.elements.flatMap((element: any) => (element.columns ?? [])
+        .flatMap((column: any) => column.elements.flatMap((item: any) => item.behaviors ?? [])))
+        .filter((behavior: any) => behavior.type === 'callback').map((behavior: any) => behavior.value);
+      expect(values).toHaveLength(2);
+      expect(values.every((value: any) => value.action === 'attendance_correction_reminder_open')).toBe(true);
+      expect(values.map((value: any) => value.hint)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ workDate: '2026-09-02', expectedAt: '2026-09-03T09:00:00+08:00', direction: 'OffDuty' }),
+        expect.objectContaining({ workDate: '2026-09-03', expectedAt: '2026-09-03T09:00:00+08:00', direction: 'OnDuty' }),
+      ]));
+      expect(JSON.stringify(cardForLin)).not.toContain('ding-fixture-lin');
+      expect(JSON.stringify(cardForLin)).not.toContain('样例赵');
+      expect(JSON.stringify(cardForZhao)).not.toContain('attendance_correction_reminder_open');
+      expect(JSON.stringify(cardForZhao)).toContain('前往钉钉补卡');
+      expect(ding.listAllUsers).toHaveBeenCalledTimes(1);
+      expect(ding.listAttendanceDetails).toHaveBeenCalledTimes(1);
+      expect(ding.listAttendanceResults).not.toHaveBeenCalled();
+      expect(ding.listCorrectionApprovals).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('reuses the persisted DingTalk snapshot when Feishu delivery is retried', async () => {
     const dingTalkClient = {
       listAllUsers: jest

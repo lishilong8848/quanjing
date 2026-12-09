@@ -20,6 +20,7 @@ import { ACCESS_SESSION_TTL_MS } from '../../server/common/access/unified-access
 import {
   AdminOnly,
   GuestReadable,
+  ProfessionalScoped,
   PublicAccess,
 } from '../../server/common/access/unified-access.decorators';
 import {
@@ -889,6 +890,35 @@ describe('UnifiedAccessGuard', () => {
     ] as const) {
       expect(guard.canActivate(makeContext(path, { method, cookie: `${COOKIE_NAME}=building-token`, ...(path.endsWith('/self-test') || path.endsWith('/approval') ? adminOnlyTarget() : {}) }).context)).toBe(false);
     }
+  });
+
+  it('passes a supervisor with configured purchase delete to the record policy only on the scoped handler', () => {
+    class ScopedController {
+      @ProfessionalScoped()
+      drop() {}
+
+      notScoped() {}
+    }
+    const principal: AccessPrincipal = {
+      accountId: 'fixture-purchase-supervisor', role: 'building_admin', purchaseBuilding: 'A楼',
+      effectiveAuthorization: {
+        mode: 'independent',
+        baseline: { nativeRole: null, pages: ['/purchase-inventory-management'], rules: [] },
+        overrides: { allowPages: [], denyPages: [], rules: [
+          { id: 'purchase-a-delete', module: 'purchase', actions: ['delete'], buildings: ['A楼'], specialties: null, effect: 'allow' },
+        ] },
+      },
+    };
+    renew.mockReturnValue({ principal, expiresAt: NOW + ACCESS_SESSION_TTL_MS });
+    const context = (handler: () => void) => makeContext('/api/purchase-inventory/records/batch-delete', {
+      method: 'POST', controller: ScopedController, handler, cookie: COOKIE_NAME + '=supervisor-token',
+    });
+    const scoped = context(ScopedController.prototype.drop);
+    expect(guard.canActivate(scoped.context)).toBe(true);
+    expect(scoped.request.accessPrincipal?.permissionContext).toEqual({ module: 'purchase', action: 'delete' });
+    expect(guard.canActivate(context(ScopedController.prototype.notScoped).context)).toBe(false);
+    principal.effectiveAuthorization!.overrides.rules[0].effect = 'deny';
+    expect(guard.canActivate(context(ScopedController.prototype.drop).context)).toBe(false);
   });
 
   it('allows an inventory administrator to search the shared applicant directory without widening purchase access', () => {

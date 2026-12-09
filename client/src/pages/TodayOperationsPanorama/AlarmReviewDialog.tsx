@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useAccess } from '@/access/AccessProvider';
-import { canUsePageAction } from '../business-action-access';
+import type { AccessPrincipal } from '@shared/access-control.interface';
+import { decideBusinessPermission, isSignedInBusinessPrincipal } from '@shared/business-permissions';
 import { X } from 'lucide-react';
 import './alarm-review.css';
 import { ALARM_REVIEW_CUSTOM_OUTCOME, ALARM_REVIEW_REPLY_MAX_LENGTH, ALARM_REVIEW_OUTCOMES, type AlarmReviewOutcome, type AlarmReviewPerson, type AlarmReviewRequest, type AlarmReviewTask } from '@shared/today-operations-alarm-review.interface';
@@ -21,6 +22,11 @@ interface Props {
 }
 const STORAGE_KEY = 'alarm-human-review-active-task';
 const DRAFT_KEY = 'alarm-human-review-pending-request';
+export function canUseAlarmReviewAction(access: AccessPrincipal, action: 'read' | 'confirm' | 'update'): boolean {
+  if (!isSignedInBusinessPrincipal(access)) return false;
+  const decision = decideBusinessPermission(access, { module: 'alarm_review', action });
+  return decision.allowed && Boolean(access.effectiveAuthorization || decision.source === 'allow' || access.role === 'admin' || access.role === 'editor');
+}
 function saveDraft(request: AlarmReviewRequest | null): void {
   try { if (request) sessionStorage.setItem(DRAFT_KEY, JSON.stringify(request)); else sessionStorage.removeItem(DRAFT_KEY); } catch { /* 保留当前会话内提交标识 */ }
 }
@@ -29,8 +35,8 @@ function saveTaskId(id: string | null): void {
 }
 export function AlarmReviewDialog({ open, onOpenChange, items, allowed, sessionReady, onTask }: Props) {
   const access = useAccess();
-  const canConfirm = allowed && canUsePageAction(access, 'alarm_review', 'confirm', allowed);
-  const canRetry = allowed && canUsePageAction(access, 'alarm_review', 'update', allowed);
+  const canConfirm = allowed && canUseAlarmReviewAction(access, 'confirm');
+  const canRetry = allowed && canUseAlarmReviewAction(access, 'update');
   const [people, setPeople] = useState<AlarmReviewPerson[]>([]);
   const [peopleState, setPeopleState] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
   const [peopleError, setPeopleError] = useState('');
@@ -174,11 +180,11 @@ export function AlarmReviewDialog({ open, onOpenChange, items, allowed, sessionR
         {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
         {mismatchedDraft ? <p role="alert" className="text-sm text-destructive">上次提交尚未确认，重试仅处理原条目：{mutation.current!.recordIds.join('、')}。当前新选择尚未提交。</p> : null}
         {task && task.items.map((item) => item.recordId).sort().join(':') !== selectionKey ? <p role="status" className="text-sm text-muted-foreground">当前显示上次复核任务，新选择尚未提交。</p> : null}
-        {!allowed ? <p role="alert">请使用管理员或子管理员身份进行复核</p> : null}
+        {!allowed ? <p role="alert">需要告警人工核对的读取和确认权限</p> : null}
       </div>
       <DialogFooter className="alarm-review-footer gap-2">
         <Button variant="outline" onClick={() => { if (phase === 'success') saveTaskId(null); onOpenChange(false); }}>{phase === 'success' ? '完成' : '关闭'}</Button>
-        {task ? task.items.some((item) => item.state === 'error') ? <Button onClick={retry} disabled={busy || !canRetry}>重试失败项</Button> : phase === 'accepted' ? <Button variant="outline" onClick={() => { setError(''); setPollKey((key) => key + 1); }}>重新核对</Button> : null
+        {task ? task.items.some((item) => item.state === 'error') ? canRetry && <Button onClick={retry} disabled={busy}>重试失败项</Button> : phase === 'accepted' ? <Button variant="outline" onClick={() => { setError(''); setPollKey((key) => key + 1); }}>重新核对</Button> : null
           : <Button onClick={submit} disabled={busy || !personId || peopleState !== 'ready' || (!items.length && !mutation.current) || !canConfirm || (outcome === ALARM_REVIEW_CUSTOM_OUTCOME && !customReply.trim())}>{phase === 'submitting' ? '正在受理…' : mismatchedDraft ? '重试上次提交' : lockedDraft ? '重试本次提交' : '提交复核'}</Button>}
       </DialogFooter>
     </DialogContent>

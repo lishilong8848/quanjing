@@ -99,7 +99,7 @@ describe('real access module × alarm review HTTP ownership', () => {
     const setCookie = response.headers.getSetCookie().find(value => value.startsWith(access.cookieName + '='));
     const result = await response.json();
     expect(Boolean(setCookie)).toBe(true);
-    return { cookie: setCookie!.split(';')[0], fingerprint: result.principalFingerprint as string };
+    return { cookie: setCookie!.split(';')[0], fingerprint: result.principalFingerprint as string, role: result.role as AccessRole };
   }
   beforeEach(async () => {
     savedEnvironment = { ...process.env };
@@ -145,7 +145,7 @@ describe('real access module × alarm review HTTP ownership', () => {
       const tempRoot = realpathSync(tmpdir());
       if (dirname(realpathSync(ownedDirectory)) !== tempRoot || !basename(ownedDirectory).startsWith('alarm-review-cross-auth-') || lstatSync(ownedDirectory).isSymbolicLink()) throw new Error('Cleanup ownership rejected');
       const entries = readdirSync(ownedDirectory);
-      if (entries.some(name => !['configuration.json', 'ledger.json'].includes(name))) throw new Error('Cleanup rejected unknown file or lock residue');
+      if (entries.some(name => !/^(?:configuration|ledger)\.json$|^configuration\.json\.v1-backup\.[a-f0-9]{64}\.json$/.test(name))) throw new Error('Cleanup rejected unknown file or lock residue');
       for (const name of entries) {
         const file = join(ownedDirectory, name), stat = lstatSync(file);
         if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Cleanup rejected non-ordinary file');
@@ -191,10 +191,30 @@ describe('real access module × alarm review HTTP ownership', () => {
     await deniedEndpoints(loginCookie, task);
     expect(JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8')).tasks.length).toBe(1);
   });
+  it('honors actions saved to an independent account while preserving task ownership', async () => {
+    await accountChange({
+      authorizationBinding: { mode: 'independent', policy: {
+        nativeRole: null, pages: [], rules: [{
+          id: 'synthetic-alarm-review', module: 'alarm_review', effect: 'allow',
+          actions: ['read', 'confirm'], buildings: null, specialties: null,
+        }],
+      } },
+    });
+    const actor = await passwordLogin(testPassword.editor);
+    expect(actor.role).toBe('guest');
+    expect((await request(`${base}/people`, actor.cookie)).status).toBe(200);
+    const task = await accepted(actor.cookie);
+    expect((await request(`${base}/${task.id}`, actor.cookie)).status).toBe(200);
+    expect((await request(`${base}/mutation/${task.clientMutationId}`, actor.cookie)).body.id).toBe(task.id);
+    expect((await request(`${base}/${task.id}/retry`, actor.cookie, {})).status).toBe(403);
+    expect((await request(`${base}/${task.id}`, adminCookie)).status).toBe(403);
+    expect((await request(`${base}/people`)).status).toBe(403);
+    expect(JSON.parse(readFileSync(join(directory, 'ledger.json'), 'utf8')).tasks.map((entry: { principal: string }) => entry.principal)).toEqual([actor.fingerprint]);
+  });
   it('renew preserves recover/status/retry ownership after a synthetic sync failure', async () => {
     const session = owner('editor'), task = await accepted(cookie(session.token));
     failSync = true; await reviews.processReady();
-    expect(reviews.status(task.id, 'editor', session.principalFingerprint).items[0].state).toBe('error');
+    expect((await request(`${base}/${task.id}`, cookie(session.token))).body.items[0].state).toBe('error');
     const renewed = access.renew(session.token, Date.now() + 1)!;
     expect(renewed.principalFingerprint === session.principalFingerprint).toBe(true);
     await ownedEndpoints(cookie(renewed.token), task);

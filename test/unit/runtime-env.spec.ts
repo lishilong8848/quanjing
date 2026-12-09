@@ -111,6 +111,19 @@ describe('runtime environment defaults', () => {
     expect(process.env.FEISHU_CARD_READONLY_COPY_ENABLED).toBe('false');
   });
 
+  it('disables live correction flows in smoke mode even when loaded from dotenv', () => {
+    const switches = ['ENABLED', 'FEISHU_CARDS', 'WRITE_ATTENDANCE', 'DINGTALK_TODO', 'NATIVE_READ', 'NATIVE_APPROVAL']
+      .map(flag => 'ATTENDANCE_CORRECTION_' + flag);
+    process.env.NANTONG_HOTFIX_SMOKE_MODE = 'true';
+    jest.doMock('dotenv', () => ({ config: jest.fn(() => {
+      for (const key of switches) process.env[key] = 'true';
+    }) }));
+
+    jest.isolateModules(() => { require('../../server/runtime-env'); });
+
+    for (const key of switches) expect(process.env[key]).toBe('false');
+  });
+
   it('preserves an explicitly empty extra-recipient list over dotenv', () => {
     process.env.FEISHU_CARD_READONLY_COPY_ADDITIONAL_RECIPIENTS = '[]';
     jest.doMock('dotenv', () => ({ config: jest.fn(() => { process.env.FEISHU_CARD_READONLY_COPY_ADDITIONAL_RECIPIENTS='[{"name":"synthetic","openId":"ou_other"}]'; }) }));

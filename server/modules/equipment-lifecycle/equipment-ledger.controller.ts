@@ -22,6 +22,7 @@ import {
 import { EquipmentLedgerService } from './equipment-ledger.service';
 import { EquipmentHistoryService } from './equipment-history.service';
 import { EquipmentRepairLinkService } from './equipment-repair-link.service';
+import { EquipmentRepairAssetBindingService } from './equipment-repair-asset-binding.service';
 import {
   LEDGER_SYSTEMS,
   LEDGER_MANAGEMENTS,
@@ -35,7 +36,26 @@ export class EquipmentLedgerController {
     private readonly service: EquipmentLedgerService,
     private readonly history: EquipmentHistoryService,
     private readonly repairLinks: EquipmentRepairLinkService,
+    private readonly repairAssetBindings: EquipmentRepairAssetBindingService,
   ) {}
+  @ProfessionalScoped()
+  @Get('unbound-repairs')
+  @Header('Cache-Control', 'no-store')
+  getUnboundRepairs(@Req() request: LedgerRequest, @Query() query: Record<string, unknown>) {
+    return this.repairAssetBindings.list(request.accessPrincipal, query);
+  }
+  @ProfessionalScoped()
+  @Get('repair-asset-candidates')
+  @Header('Cache-Control', 'no-store')
+  getRepairAssetCandidates(@Req() request: LedgerRequest, @Query() query: Record<string, unknown>) {
+    return this.repairAssetBindings.candidates(request.accessPrincipal, query);
+  }
+  @ProfessionalScoped()
+  @Post('repair-asset')
+  @Header('Cache-Control', 'no-store')
+  bindRepairAsset(@Req() request: LedgerRequest, @Body() body: Record<string, unknown>) {
+    return this.repairAssetBindings.bind(request.accessPrincipal, body);
+  }
   @ProfessionalScoped()
   @Get('repair-inspections')
   @Header('Cache-Control', 'no-store')

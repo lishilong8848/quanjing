@@ -334,6 +334,12 @@ export function canPerformBusinessAction(principal: PolicyPrincipal, target: Bus
 export function hasBusinessPermissionSomewhere(principal: PolicyPrincipal, context: BusinessPermissionContext): boolean {
   return hasPermissionSomewhere(createBusinessPermissionEvaluator(principal),context);
 }
+
+/** An independent authorization profile can represent a signed-in account with no built-in role. */
+export function isSignedInBusinessPrincipal(principal: AccessPrincipal | undefined): principal is AccessPrincipal {
+  return !!principal && !principal.requiresPasswordChange &&
+    (principal.role !== 'guest' || !!(principal.accountId && principal.effectiveAuthorization));
+}
 function hasPermissionSomewhere(decide:(target:BusinessPermissionTarget)=>BusinessPermissionDecision, context:BusinessPermissionContext):boolean {
   if (!businessModuleDefinition(context.module)) return false;
   if (!businessModuleDefinition(context.module).scoped) return decide(context).allowed;
@@ -370,6 +376,7 @@ export function personalPermissionPagePaths(principal: AccessPrincipal, inherite
       if (personalMember) result.add(CROSS_INSPECTION_PAGE);
       else result.delete(CROSS_INSPECTION_PAGE);
     }
+    if (hasPermissionSomewhere(decide, { module: 'file_publication', action: 'create' })) result.add('/file-publication');
     for(const page of profile.overrides.denyPages)result.delete(page);
     result.delete('/system-configuration');
     result.delete(RETIRED_EXHAUST_VALVE_PAGE);
@@ -384,6 +391,7 @@ export function personalPermissionPagePaths(principal: AccessPrincipal, inherite
     if (definitions.some(item => hasPermissionSomewhere(decide, { module: item.id, action: 'read' }))) result.add(page);
     else result.delete(page);
   }
+  if (hasPermissionSomewhere(decide, { module: 'file_publication', action: 'create' })) result.add('/file-publication');
   result.delete(RETIRED_EXHAUST_VALVE_PAGE);
   return [...result];
 }

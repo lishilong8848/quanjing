@@ -248,7 +248,11 @@ export class UnifiedAccessGuard implements CanActivate {
     }
     const classification = classifyBusinessRequest(permissionPath, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
     const business = classification.permission;
-    if (business) principal.permissionContext = business;
+    const legacySelector = !principal.effectiveAuthorization && classification.route?.selectorPermissions && principal.personalRules?.length
+      ? classification.candidatePermissions?.find(permission => hasBusinessPermissionSomewhere(principal, permission) &&
+        principal.personalRules?.some(rule => rule.module === permission.module && rule.actions.includes(permission.action)))
+      : undefined;
+    if (business) principal.permissionContext = legacySelector || business;
     if (principal.role === 'site_member' && classification.route?.protection === 'cross-issue-member-building-scope') {
       if (!renewed || !hasPersonalCrossInspectionPage(principal) ||
         this.hasHandlerMetadata(AdminOnlyMetadataKey, context) || hasPageReadSideEffect(request)) return false;
@@ -302,7 +306,19 @@ export class UnifiedAccessGuard implements CanActivate {
     const binding = pageApiBinding(path);
     const pageAllowed = binding?.pages.some(page => permissions.paths.includes(page));
     const isRead = String(request.method || '').toUpperCase() === 'GET';
+    // These literal routes also require a verified identity binding, ownership
+    // or a current assigned task in the correction service itself.
+    if (classification.route?.protection === 'attendance-correction-verified-participant') {
+      return Boolean(renewed && principal.accountId && principal.role !== 'guest' &&
+        !principal.impersonation && (principal.role === 'admin' || pageAllowed || !permissions.configured));
+    }
     if (principal.role !== 'admin' && binding && (permissions.configured || principal.role === 'guest') && !pageAllowed) return false;
+    if (renewed && !principal.effectiveAuthorization && classification.kind === 'business' && scopedBusiness &&
+        (business?.module === 'file_publication' || business?.module === 'file_publication_table') &&
+        !this.hasMetadata(AdminOnlyMetadataKey, context)) {
+      if (isRead) request.accessPageRead = true;
+      return true;
+    }
     if (principal.role === 'guest' && (/^\/api\/attendance(?:\/|$)/.test(path) || ['/api/duty-schedules/long-white-duty-staff', '/api/duty-schedules', '/api/bitable/non-duty-schedules'].includes(path))) return false;
     if (principal.role === 'site_member' && !(scopedBusiness && business)) {
       if (!renewed || !isSiteMemberSessionAccountId(principal.accountId) ||
@@ -396,8 +412,8 @@ export class UnifiedAccessGuard implements CanActivate {
       }
       return (
         (method === 'GET' && /^\/api\/equipment-ledger\/(dashboard|items|lifecycle|lifecycle-dashboard|history|history-devices)$/.test(path)) ||
-        (method === 'GET' && path === '/api/equipment-ledger/repair-inspections') ||
-        (method === 'POST' && path === '/api/equipment-ledger/repair-inspection') ||
+        (method === 'GET' && (path === '/api/equipment-ledger/repair-inspections' || path === '/api/equipment-ledger/unbound-repairs' || path === '/api/equipment-ledger/repair-asset-candidates')) ||
+        (method === 'POST' && (path === '/api/equipment-ledger/repair-inspection' || path === '/api/equipment-ledger/repair-asset')) ||
         canInventoryAdministratorAccess(method, path) ||
         isPurchaseInventoryPath(path) ||
         (method === 'GET' &&

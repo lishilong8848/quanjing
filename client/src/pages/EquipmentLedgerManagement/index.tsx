@@ -10,7 +10,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { LayoutDashboard, PanelsTopLeft, RefreshCw } from 'lucide-react';
+import { LayoutDashboard, Link2, PanelsTopLeft, RefreshCw } from 'lucide-react';
 import { useSearchParams } from 'react-router-dom';
 import { canAccessPage } from '@/access/access-policy';
 import { useAccess } from '@/access/AccessProvider';
@@ -43,6 +43,8 @@ import { LedgerCharts } from './LedgerCharts';
 import { LedgerList } from './LedgerList';
 import { AssetDetail, LedgerDrilldown } from './LedgerDialogs';
 import { RepairDevicesCard } from './RepairDevicesCard';
+import { RepairAssetBindingDialog } from './RepairAssetBindingDialog';
+import { invalidateCachedHistory } from './history-cache';
 import './styles.css';
 import './charts.css';
 
@@ -61,6 +63,8 @@ export default function EquipmentLedgerManagement() {
   const scope = access.effectiveAuthorization ? businessBuildingsForAction(access, { module: 'equipment_ledger', action: 'read' }) : accessBuildings(access);
   const allowedBuildings = BUILDINGS.filter(value => !scope || scope.includes(value as never));
   const scopedBuilding = role === 'building_admin' && allowedBuildings.length === 1 ? allowedBuildings[0] : null;
+  const canBindRepair = businessBuildingsForAction(access, { module: 'equipment_ledger', action: 'update' })
+    .some((value) => allowedBuildings.includes(value));
   if (
     !canAccessPage(role, '/equipment-ledger-management', pagePaths) ||
     (role === 'building_admin' &&
@@ -75,6 +79,7 @@ export default function EquipmentLedgerManagement() {
     <LedgerPage
       key={`${principalFingerprint || 'guest'}:${role}:${scopedBuilding || 'global'}`}
       canForceRefresh={canForceRefresh}
+      canBindRepair={canBindRepair}
       allowedBuildings={allowedBuildings}
       scopedBuilding={scopedBuilding || undefined}
       canLinkInspection={(asset) => canPerformBusinessAction(access, {
@@ -91,12 +96,14 @@ export function LedgerPage({
   canForceRefresh,
   readTiming,
   scopedBuilding, allowedBuildings = BUILDINGS,
+  canBindRepair = false,
   canLinkInspection,
 }: {
   canForceRefresh: boolean;
   readTiming?: LedgerReadTiming;
   scopedBuilding?: string;
   allowedBuildings?: string[];
+  canBindRepair?: boolean;
   canLinkInspection?: (asset: LedgerAsset) => boolean;
 }) {
   const [params, setParams] = useSearchParams();
@@ -132,6 +139,9 @@ export function LedgerPage({
   const [selection, setSelection] = useState<LedgerSelection | null>(null);
   const [asset, setAsset] = useState<LedgerAsset | null>(null);
   const [repairRevision, setRepairRevision] = useState(0);
+  const [bindingOpen, setBindingOpen] = useState(false);
+  const [lastBinding, setLastBinding] = useState<{ assetIds: readonly string[]; revision: number }>({ assetIds: [], revision: 0 });
+  const bindingTrigger = useRef<HTMLButtonElement>(null);
   const assetSnapshot = useRef('');
   const selectionFocus = useRef<HTMLElement | SVGElement | null>(null);
   const assetFocus = useRef<HTMLElement | null>(null);
@@ -201,6 +211,10 @@ export function LedgerPage({
       page: 1,
     }));
   const currentAsset = refreshedAsset.data?.items[0] || asset;
+  const refreshRepairDevices = () => {
+    cache.delete('repair-devices');
+    setRepairRevision((n) => n + 1);
+  };
 
   return (
     <main className="equipment-ledger-page min-h-screen bg-slate-50 font-sans text-slate-800 [--el-bg:hsl(216_45%_97%)] [--el-surface:hsl(216_38%_99%)] [--el-text:hsl(222_47%_15%)] [--el-muted:hsl(220_12%_43%)] [--el-border:hsl(214_25%_88%)] [--el-blue:hsl(211_52%_48%)] [--el-success:hsl(162_43%_42%)] [--el-warning:hsl(35_65%_35%)] [--el-error:hsl(354_50%_43%)] [--el-radius:0.5rem] [--el-space:1rem]">
@@ -210,6 +224,13 @@ export function LedgerPage({
         subtitle=""
         toolbarLabel="设备台账工具栏"
         showSearch={!lifecycleActive}
+        actions={canBindRepair && !lifecycleActive ? (
+          <Button ref={bindingTrigger} type="button" variant="outline" aria-haspopup="dialog"
+            className="equipment-ledger-repair-action h-11 shrink-0 bg-white text-blue-800 hover:bg-blue-50"
+            onClick={() => setBindingOpen(true)}>
+            <Link2 aria-hidden="true" /> 未关联维修单
+          </Button>
+        ) : null}
         searchValue={search}
         searchPlaceholder="搜索设备、编号、品牌、型号或位置"
         onSearchChange={(value) => {
@@ -485,10 +506,25 @@ export function LedgerPage({
           </Suspense>
         )}
       </div>
+      {canBindRepair && bindingOpen && !lifecycleActive ? (
+        <RepairAssetBindingDialog
+          open
+          onOpenChange={(open) => {
+            setBindingOpen(open);
+            if (!open) requestAnimationFrame(() => bindingTrigger.current?.focus({ preventScroll: true }));
+          }}
+          onBound={(_repair, assetIds) => {
+            invalidateCachedHistory(cache, assetIds);
+            setLastBinding((previous) => ({ assetIds, revision: previous.revision + 1 }));
+            refreshRepairDevices();
+          }}
+        />
+      ) : null}
       <AssetDetail
         historyCache={cache}
         historySnapshotId={
-          data ? `${data.snapshotId}:${data.stale ? 'stale' : 'fresh'}` : ''
+          `${data ? `${data.snapshotId}:${data.stale ? 'stale' : 'fresh'}` : ''}${
+            currentAsset && lastBinding.assetIds.includes(currentAsset.id) ? `:binding-${lastBinding.revision}` : ''}`
         }
         asset={currentAsset}
         canLinkInspection={Boolean(
@@ -496,10 +532,7 @@ export function LedgerPage({
           (!refreshedAsset.data || refreshedAsset.data.items.length > 0) &&
           canLinkInspection?.(currentAsset),
         )}
-        onInspectionLinked={() => {
-          cache.delete('repair-devices');
-          setRepairRevision((n) => n + 1);
-        }}
+        onInspectionLinked={refreshRepairDevices}
         detailLoading={refreshedAsset.loading}
         detailError={
           refreshedAsset.error ||

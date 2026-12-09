@@ -19,6 +19,7 @@ const {
   extractDisplayText,
 } = require('../server/common/feishu/bitable-direct-read');
 const {
+  equipmentRepairAssetIds,
   matchEquipmentRepair,
 } = require('../server/modules/equipment-lifecycle/equipment-history.model');
 const {
@@ -140,6 +141,12 @@ async function schema() {
 }
 const metadata = async (token) => (await call('+table-list', [], token)).tables;
 const metadataFields = ['台账关联状态', '台账关联说明', '关联台账记录ID'];
+function assertNoInteractiveBindings(records) {
+  if (records.some(row => extractDisplayText(row.fields['台账关联说明']).trim() === '设备台账前端人工确认' ||
+    (equipmentRepairAssetIds(row.fields['关联台账记录ID'])?.length || 0) > 1)) {
+    throw new Error('已有平台人工关联记录，不允许使用旧版全量单设备迁移覆盖');
+  }
+}
 const business = (records) =>
   records.map((r) => ({
     id: r.id,
@@ -225,6 +232,7 @@ async function main() {
     `PREFLIGHT rows=${current.length} linked=${accepted.length} devices=${new Set(accepted.map((r) => r.assetId)).size}`,
   );
   if (!process.argv.includes('--apply')) return;
+  assertNoInteractiveBindings(current);
   const definitions = [
     {
       name: '台账关联状态',
@@ -264,6 +272,7 @@ async function main() {
   )
     throw new Error('Association options conflict');
   current = await all(fields);
+  assertNoInteractiveBindings(current);
   const beforeBusiness = sha(business(current));
   const freshMatches = matchEquipmentRepair(assets, current, false);
   if (

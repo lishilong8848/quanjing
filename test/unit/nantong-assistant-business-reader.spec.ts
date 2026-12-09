@@ -6,6 +6,8 @@ import { type AddressInfo, Socket } from 'node:net';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES as sources } from '../../shared/nantong-assistant-business-sources';
 import type { NantongAssistantBusinessQuery } from '../../shared/nantong-assistant.interface';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { canPerformBusinessAction } from '../../shared/business-permissions';
+import { ProfessionalScoped } from '../../server/common/access/unified-access.decorators';
 import { UnifiedAccessGuard } from '../../server/common/access/unified-access.guard';
 import type { UnifiedAccessService } from '../../server/common/access/unified-access.service';
 import { readAssistantBusinessSource } from '../../server/modules/bitable-sync/nantong-assistant-business-reader';
@@ -13,17 +15,30 @@ import { readAssistantBusinessSource } from '../../server/modules/bitable-sync/n
 type Guarded = Request & {accessPrincipal: AccessPrincipal; accessPrincipalFingerprint: string};
 const principal: AccessPrincipal = {role:'building_admin', purchaseBuilding:'A楼', buildings:['A楼']};
 const administrator: AccessPrincipal = {role:'admin', purchaseBuilding:null};
-const caller = (p = principal) => p.role === 'admin' ? 'admin' : 'scoped';
+const custom: AccessPrincipal = {
+  role:'guest', accountId:'local-custom-reader', authorizationVersion:1, purchaseBuilding:null,
+  effectiveAuthorization: {
+    mode:'independent',
+    baseline:{nativeRole:null, pages:[], rules:[{
+      id:'inventory-a-reader', module:'inventory', effect:'allow', actions:['read'], buildings:['A楼'], specialties:['电气'],
+    }]},
+    overrides:{allowPages:[], denyPages:[], rules:[]},
+  },
+};
+const caller = (p = principal) => p.role === 'admin' ? 'admin' : p.role === 'guest' ? 'custom' : 'scoped';
 const identity = (p: AccessPrincipal) => ({principal:p, principalFingerprint:'session-' + caller(p)});
 const token = (p: AccessPrincipal) => 'fixture-' + caller(p);
+const principals = [principal, administrator, custom];
+const findIdentity = (cookie: string) => {
+  const p = principals.find(item => cookie === token(item));
+  return p ? identity(p) : null;
+};
 const access = {
   cookieName: 'vnet_access_session',
   isAccessControlEnabled: jest.fn(() => true),
   getUnrestrictedPrincipalFingerprint: () => 'unrestricted',
-  readSessionIdentity: jest.fn((cookie: string) => cookie === token(principal) ? identity(principal) :
-    cookie === token(administrator) ? identity(administrator) : {principal:{role:'guest'}, principalFingerprint:null}),
-  renew: jest.fn((cookie: string) => cookie === token(principal) ? identity(principal) :
-    cookie === token(administrator) ? identity(administrator) : null),
+  readSessionIdentity: jest.fn((cookie: string) => findIdentity(cookie) || {principal:{role:'guest'}, principalFingerprint:null}),
+  renew: jest.fn(findIdentity),
 } as const;
 const accessSvc = access as unknown as UnifiedAccessService;
 const fixtureRows = [
@@ -47,11 +62,15 @@ let thresholds: unknown;
 let detailCalled: string[];
 @Controller('api')
 class Fixture {
+  @ProfessionalScoped()
   @Get('inventory-management/items')
   inventory(@Req() req: Guarded, @Res() res: Response) {
     observed = req;
     if (inventoryResult) { inventoryResult(req,res); return; }
-    const rows = fixtureRows.filter(r => req.accessPrincipal.role === 'admin' || req.accessPrincipal.buildings?.includes(r.building as 'A楼'));
+    const p = req.accessPrincipal;
+    const rows = fixtureRows.filter(r => p.effectiveAuthorization
+      ? canPerformBusinessAction(p, {module:'inventory', action:'read', building:r.building, specialty:'电气'})
+      : p.role === 'admin' || p.buildings?.includes(r.building as 'A楼'));
     const filtered = rows.filter(r => !req.query.building || r.building === req.query.building)
       .filter(r => !req.query.search || r.sku.includes(String(req.query.search)));
     res.json({items:filtered, total:filtered.length});
@@ -122,6 +141,24 @@ describe('in-process assistant reads through the application guard', () => {
     expect((await read('inventory-ledger',{building:'B楼'})).source.status).toBe('denied');
     expect((await read('inventory-ledger',{building:'B楼'},outer(administrator))).text).toContain('隔离楼栋物品');
     expect((await read('schedule-month')).source.status).toBe('denied');
+  });
+  it('uses the original read permission and row scope for a verified role-less session', async () => {
+    const selected = outer(custom);
+    const result = await read('inventory-ledger',{keyword:'C4019'},selected);
+    expect(result.source.status).toBe('ok');
+    expect(result.text).toContain('瓶装水');
+    expect(result.text).not.toMatch(/隔离楼栋|private-secret|其他测试物品/);
+    expect(observed?.accessPrincipal.accountId).toBe(custom.accountId);
+    expect(access.renew).toHaveBeenCalledWith(token(custom), expect.any(Number));
+    expect((await read('inventory-ledger',{building:'B楼',keyword:'C4019'},selected)).text).not.toContain('隔离楼栋物品');
+    expect((await read('purchase-orders',{},selected)).source.status).toBe('denied');
+
+    const previousRenewCount = access.renew.mock.calls.length;
+    const stale = outer({...custom, authorizationVersion:2});
+    expect((await read('inventory-ledger',{},stale)).source.status).toBe('denied');
+    selected.headers.cookie = 'vnet_access_session=invalid';
+    expect((await read('inventory-ledger',{},selected)).source.status).toBe('denied');
+    expect(access.renew).toHaveBeenCalledTimes(previousRenewCount);
   });
   it('hides counts and checks the returned row buildings if the upstream maps the selected building to a different one',async () => {
     inventoryResult=(_req,res)=>res.json({items:[{name:'异楼物品',building:'A楼',quantity:600}],total:456});

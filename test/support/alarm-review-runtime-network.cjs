@@ -114,7 +114,7 @@ function writable(file) {
   const cacheRelative = path.relative(toolCacheRoot, target);
   if (!path.isAbsolute(cacheRelative) && cacheRelative !== '..' && !cacheRelative.startsWith('..' + path.sep)) return;
   if (ownedDirectories.has(target)) return;
-  if (!ownedDirectories.has(path.dirname(target)) || !/^(configuration|ledger)\.json(?:\.[A-Za-z0-9_-]+\.tmp|\.lock(?:\.recovery)?)?$/.test(path.basename(target))) rejectWrite();
+  if (!ownedDirectories.has(path.dirname(target)) || !/^(?:(configuration|ledger)\.json(?:\.[A-Za-z0-9_-]+\.tmp|\.lock(?:\.recovery)?)?|configuration\.json\.v1-backup\.[a-f0-9]{64}\.json)$/.test(path.basename(target))) rejectWrite();
 }
 const mkdtemp = fs.mkdtempSync;
 fs.mkdtempSync = function (prefix, options) {

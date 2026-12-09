@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { AccessConfigurationService } from './access-configuration.service';
 import { UnifiedAccessService, hashAccessPassword } from './unified-access.service';
+import { feishuIdentityFingerprint } from './feishu-access-approved-grants';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import type { AccountMutation } from '../../../shared/access-configuration.interface';
 
@@ -30,6 +31,38 @@ describe('managed access authorization', () => {
     const session = await access.login({ password: 'editor-test-only-123' }, 'test');
     expect(session.principal).toMatchObject({ role: 'editor', accountId: 'local-editor-all', authorizationVersion: 1 });
     expect(access.readSession(session.token).principal).toEqual(session.principal);
+  });
+
+  it('only bridges a live personal login to the unique same-person Feishu identity for this app', async () => {
+    const appId = process.env.FEISHU_APP_ID!;
+    const password = 'fixture-personnel-password-123';
+    const openId = 'ou_fixture_same_employee';
+    const name = '隔离同名员工';
+    const id = 'local-external-' + 'f'.repeat(64);
+    const otherId = 'local-external-' + 'a'.repeat(64);
+    const person = { name, passwordAccountId: id, openId };
+    const externalEmployees = [
+      { id, name, active: true, passwordHash: hashAccessPassword(password) },
+      { id: otherId, name, active: true, passwordHash: hashAccessPassword('fixture-other-password-123') },
+    ];
+    const second = { name, passwordAccountId: otherId };
+    const sync = (keepLinked: boolean) => configuration.synchronizePersonnel({
+      appId, people: [], employees: [], snapshotAt: Date.now(), personnelComplete: true,
+      externalEmployees, activeMembers: [keepLinked ? person : { ...person, openId: undefined }, second],
+    });
+    await sync(true);
+    const stored = configuration.getPersonnelCredentialAccount(id)!;
+    const principal = configuration.currentPrincipal(id, stored.version)!;
+    const feishuAccountId = 'feishu-' + feishuIdentityFingerprint(appId, openId);
+    expect(configuration.verifiedPersonnelFeishuAccountId(principal)).toBe(feishuAccountId);
+    expect(configuration.verifiedPersonnelFeishuAccountId({
+      ...principal, authorizationVersion: stored.version + 1,
+    })).toBeUndefined();
+    const other = configuration.getPersonnelCredentialAccount(otherId)!;
+    expect(configuration.verifiedPersonnelFeishuAccountId(configuration.currentPrincipal(otherId, other.version)!)).toBeUndefined();
+    expect(configuration.verifiedPersonnelFeishuAccountId({ ...principal, requiresPasswordChange: true })).toBeUndefined();
+    await sync(false);
+    expect(configuration.verifiedPersonnelFeishuAccountId(principal)).toBeUndefined();
   });
   it('displays directory names for configured Feishu identities without changing authorization', async () => {
     await configuration.saveAccount(update({ id: undefined, kind: 'feishu', openId: 'ou_example', name: '旧姓名', role: 'editor' }), actor);

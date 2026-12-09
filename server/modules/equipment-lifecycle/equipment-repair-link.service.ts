@@ -10,12 +10,12 @@ import type {
 import type { LedgerAsset } from '../../../shared/equipment-ledger.interface';
 import { assertBusinessOperation } from '../../common/access/assert-business-operation';
 import {
-  extractDateTimeIso, extractDisplayText, extractDisplayValues, getRecordId, type BitableRecordItem,
+  extractDateTimeIso, extractDisplayText, getRecordId, type BitableRecordItem,
 } from '../../common/feishu/bitable-direct-read';
 import {
-  EQUIPMENT_HISTORY_RECORD_ID, equipmentRepairInspectionIds, mapEquipmentRepair, matchEquipmentRepair,
+  EQUIPMENT_HISTORY_RECORD_ID, equipmentRepairAssetIds, equipmentRepairInspectionIds, mapEquipmentRepair, matchEquipmentRepair,
+  readCompletedEquipmentInspection, withCompletedEquipmentInspections,
 } from './equipment-history.model';
-import { normalizeLedgerBuilding } from './equipment-ledger.model';
 import { EquipmentLedgerService } from './equipment-ledger.service';
 import { EquipmentRepairLinkGateway, EQUIPMENT_REPAIR_TABLE } from './equipment-repair-link.gateway';
 import { EquipmentRepairSourceService } from './equipment-repair-source.service';
@@ -82,16 +82,10 @@ function toCandidate(
   legacyTitle: string,
 ): EquipmentRepairInspectionCandidate | null {
   const fields = row.fields || {};
-  const id = getRecordId(row);
-  const buildings = [...new Set(extractDisplayValues(fields['楼栋']).map(normalizeLedgerBuilding))];
-  const specialty = extractDisplayValues(fields['专业']);
-  const startedAt = extractDateTimeIso(fields['实际开始时间']);
-  const endedAt = extractDateTimeIso(fields['实际结束时间']);
-  const title = plainText(fields['名称（标题）']).trim() || plainText(fields['检修概述']).trim();
-  if (!EQUIPMENT_HISTORY_RECORD_ID.test(id) || !title || display(fields['检修状态']) !== '结束' ||
-      !startedAt || !endedAt || Date.parse(startedAt) <= 0 || Date.parse(endedAt) < Date.parse(startedAt) ||
-      !buildings.includes(asset.building) || buildings.some(building => !/^[A-E]楼$/u.test(building)) ||
-      !allowed({ ...permission, building: buildings, specialty })) return null;
+  const detail = readCompletedEquipmentInspection(row);
+  if (!detail || !detail.buildings.includes(asset.building) ||
+      !allowed({ ...permission, building: detail.buildings, specialty: detail.specialty })) return null;
+  const { id, title, startedAt, endedAt, buildings } = detail;
   const equipment = display(fields['维修设备']);
   const code = searchText(asset.sourceCode || '');
   const progress = plainText(fields['进度（完成情况）']).trim();
@@ -125,7 +119,7 @@ export class EquipmentRepairLinkService {
     }
     const id = recordId(query.repairId);
     const { actor, asset } = await this.authorize(principal, recordId(query.assetId));
-    const repair = await this.targetRepair(id, asset);
+    const repair = await this.targetRepair(id, asset, actor);
     const links = inspectionIds(repair);
     const legacyTitle = plainText(repair.fields?.['设备检修关联-L']).trim();
     const search = searchText((query.search as string | undefined) || '');
@@ -172,7 +166,7 @@ export class EquipmentRepairLinkService {
     return { actor: principal, asset };
   }
 
-  private async targetRepair(repairId: string, asset: LedgerAsset): Promise<BitableRecordItem> {
+  private async targetRepair(repairId: string, asset: LedgerAsset, actor: AccessPrincipal): Promise<BitableRecordItem> {
     const repair = await this.gateway.readRepair(repairId);
     if (getRecordId(repair) !== repairId || !matchEquipmentRepair([asset], [repair]).get(repairId)?.assetId) {
       throw new NotFoundException('维修单不属于当前设备或台账关联已变化');
@@ -180,6 +174,20 @@ export class EquipmentRepairLinkService {
     const status = display(repair.fields?.['流程']);
     if (!['未开始', '维修中', '维修完成'].includes(status)) {
       throw new ConflictException('维修单已终止或流程无法确认，请先核对原记录');
+    }
+    const ids = equipmentRepairAssetIds(repair.fields?.['关联台账记录ID']);
+    if (ids && ids.length > 1) {
+      const snapshot = await this.ledger.getHistoryAssets(actor);
+      if (snapshot.stale) throw new ServiceUnavailableException('设备身份暂时无法确认，请刷新后重试');
+      const linked = new Set(ids);
+      const members = snapshot.assets.filter(row => linked.has(row.id));
+      const matched = matchEquipmentRepair(members, [repair]).get(repairId)?.assetIds;
+      const decide = createBusinessPermissionEvaluator(actor);
+      // An inspection edits the shared repair record, so each linked device must be writable.
+      if (matched?.length !== ids.length || members.some(row => row.building !== asset.building ||
+        !decide({ ...permission, building: row.building, specialty: row.specialty }).allowed)) {
+        throw new ForbiddenException('当前账号无权修改此多设备维修单的检修关联');
+      }
     }
     return repair;
   }
@@ -190,7 +198,7 @@ export class EquipmentRepairLinkService {
     repairId: string,
     inspectionId: string,
   ): Promise<EquipmentRepairInspectionResult> {
-    const repair = await this.targetRepair(repairId, asset);
+    const repair = await this.targetRepair(repairId, asset, actor);
     const existing = inspectionIds(repair);
     const inspection = await this.gateway.readInspection(inspectionId);
     const decide = createBusinessPermissionEvaluator(actor);
@@ -199,11 +207,16 @@ export class EquipmentRepairLinkService {
 
     const requiredLinks = item.linked ? existing : [...existing, inspectionId];
     const fields: Record<string, string | number | string[]> = item.linked ? {} : { [LINK_FIELD]: requiredLinks };
-    for (const [name, related, value] of fieldsToFill) {
+    // A later visit must not donate dates or conclusions to the earlier visit's repair order.
+    for (const [name, related, value] of requiredLinks.length === 1 ? fieldsToFill : []) {
       if (!blank(repair.fields?.[name]) || related.some(field => !blank(repair.fields?.[field]))) continue;
       const next = value(item);
       if (next !== '') fields[name] = next;
     }
+    const previousNotices = requiredLinks.length > 1 ? (await this.gateway.listInspections().catch(() => []))
+      .filter(row => existing.includes(getRecordId(row)) && getRecordId(row) !== inspectionId)
+      .map(row => toCandidate(row, asset, target => decide(target).allowed, requiredLinks, ''))
+      .filter((row): row is EquipmentRepairInspectionCandidate => row !== null) : [];
 
     let confirmed = repair;
     const fieldsWritten = Object.keys(fields);
@@ -216,10 +229,10 @@ export class EquipmentRepairLinkService {
         writeFailed = true;
       }
       try {
-        confirmed = await this.targetRepair(repairId, asset);
+        confirmed = await this.targetRepair(repairId, asset, actor);
         if (!repairWriteConfirmed(confirmed, requiredLinks, fields)) {
           // Re-read once before inviting the user to retry a potentially successful write.
-          confirmed = await this.targetRepair(repairId, asset);
+          confirmed = await this.targetRepair(repairId, asset, actor);
         }
         if (!repairWriteConfirmed(confirmed, requiredLinks, fields)) {
           throw new ServiceUnavailableException(writeFailed
@@ -233,7 +246,7 @@ export class EquipmentRepairLinkService {
     }
     this.source.applyConfirmedRepair(confirmed, [LINK_FIELD, ...fieldsWritten.filter(name => name !== LINK_FIELD)]);
     return {
-      repair: mapEquipmentRepair(confirmed), repairUrl: repairUrl(repairId),
+      repair: withCompletedEquipmentInspections(mapEquipmentRepair(confirmed), [...previousNotices, item]), repairUrl: repairUrl(repairId),
       alreadyLinked: item.linked, fieldsWritten,
     };
   }

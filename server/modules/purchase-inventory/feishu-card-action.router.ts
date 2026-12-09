@@ -40,6 +40,7 @@ import { cardActionDiagnosticName } from '../../common/feishu-card-action-diagno
 import { FeishuCardCallbackFeedbackService } from '../../common/feishu-card-callback-feedback.service';
 import { PurchaseLifecycleReceiptImageRuntime } from './purchase-lifecycle-receipt-image-runtime';
 import { parsePurchaseReceiptImageMessage } from './purchase-receipt-image-message';
+import { AttendanceCorrectionCardActions } from '../attendance-correction/attendance-correction.card-actions';
 
 const ACCEPTED_RESPONSE: FeishuCardActionResponse = {
   toast: { type: 'info', content: '审批操作已受理' },
@@ -52,6 +53,7 @@ const ERROR_RESPONSE: FeishuCardActionResponse = {
 };
 
 type CardActionKind =
+  | 'attendance_correction'
   | 'profile_change'
   | 'leave'
   | 'overtime'
@@ -86,11 +88,13 @@ export class FeishuCardActionRouter {
     @Optional() private readonly callbackFeedback?: FeishuCardCallbackFeedbackService,
     @Optional() private readonly lifecycleReceiptImages?: PurchaseLifecycleReceiptImageRuntime,
     @Optional() private readonly profileReviews?: PersonnelProfileCardActionService,
+    @Optional() private readonly attendanceCorrections?: AttendanceCorrectionCardActions,
   ) {}
 
   isAnyEnabled(): boolean {
     return (
       Boolean(this.profileReviews?.isEnabled()) ||
+      Boolean(this.attendanceCorrections?.isEnabled()) ||
       this.overtimeWorkflowService.isEnabled() ||
       this.leaveWorkflowService.isEnabled() ||
       this.purchaseWorkflowService.isEnabled() ||
@@ -124,7 +128,7 @@ export class FeishuCardActionRouter {
         phases.toast = result.toast.type;
         const source = kind === 'inventory_outbound' || kind === 'threshold_adjustment' ? 'inventory-outbound'
           : kind === 'today_operations_followup' || kind === 'today_operations_anomaly' ? 'today-operations' : kind;
-        void observeCardCallbackResult(source, payload, result);
+        if (source !== 'attendance_correction') void observeCardCallbackResult(source, payload, result);
         return result;
       }, {
         receivedAt,
@@ -150,6 +154,10 @@ export class FeishuCardActionRouter {
   }
 
   private async dispatch(payload: unknown, kind: CardActionKind): Promise<FeishuCardActionResponse> {
+      if (kind === 'attendance_correction') {
+        if (!this.attendanceCorrections?.isEnabled()) throw new ServiceUnavailableException('飞书补卡未启用');
+        return this.attendanceCorrections.handle(payload);
+      }
       if(kind==='profile_change'){if(!this.profileReviews?.isEnabled())throw new ServiceUnavailableException('资料审批服务未启用');return this.profileReviews.handle(payload);}
       if (kind === 'today_operations_followup') {
         if (!this.followUpCards?.isEnabled()) throw new ServiceUnavailableException('异常跟进卡片服务未启用');
@@ -188,6 +196,9 @@ export class FeishuCardActionRouter {
       throw new ServiceUnavailableException('系统更新中，本次消息未受理，请稍后重试');
     }
     try {
+      // Explicit replies to a correction draft must win over legacy image
+      // intent matching, which may be broad for the same sender.
+      if (await this.attendanceCorrections?.handleMessage(payload)) return;
       const image=parsePurchaseReceiptImageMessage(payload);
       if(image && this.lifecycleReceiptImages && await this.purchaseWorkflowStore.ownsLifecycleReceiptImageMessage(readEnv('FEISHU_APP_ID'),image.actorOpenId,image.eventId,image.messageId)) {
         // Ownership is only a route hint. The runtime must still authenticate
@@ -210,7 +221,7 @@ export class FeishuCardActionRouter {
           });
       }
     } catch (error) {
-      this.logger.warn(`飞书签收图片消息处理失败：${safeErrorMessage(error)}`);
+      this.logger.warn(`飞书图片消息处理失败：${safeErrorMessage(error)}`);
       throw error;
     }
   }
@@ -615,8 +626,10 @@ function classifyCardAction(payload: unknown): CardActionKind {
     throw new Error('飞书卡片回调事件类型无效');
   }
   const action = requireObject(event.action);
+  if (typeof action.name === 'string' && /^attendance_correction_(?:pick_date|pick_point|submit|reject):/u.test(action.name)) return 'attendance_correction';
   if (action.value && typeof action.value === 'object' && !Array.isArray(action.value)) {
     const value = action.value as Record<string, unknown>;
+    if (value.module === 'attendance_correction') return 'attendance_correction';
     if (value.workflowType === 'profile_change') return 'profile_change';
     if (value.workflowType === 'leave') return 'leave';
   }

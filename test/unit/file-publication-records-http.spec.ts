@@ -42,7 +42,8 @@ describe('file publication source record HTTP flow', () => {
       };
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
-          tables: () => [], groups: () => [{ id: 'oc_private', name: '发布通知群' }],
+          tables: () => [], recordSources: () => [{ url: link, label: '台账演练' }],
+          groups: () => [{ id: 'oc_private', name: '发布通知群' }],
           getRecordSchema: async () => schema, listTableRecords: async () => ({ records: [...rows.values()] }),
           getTableRecord: async (_link: string, id: string) => rows.get(id) || null,
           createTableRecord: writes.create, updateTableRecord: writes.update, deleteTableRecord: writes.delete,

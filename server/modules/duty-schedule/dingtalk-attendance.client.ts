@@ -6,13 +6,13 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
-  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { readEnv } from '@server/common/config/external-services.config';
 import { resolveDutyDailyReportStateFilePath } from './duty-daily-report-state-path';
+import { acquireDingTalkBudgetLock, reserveDingTalkApiCalls, resolveDingTalkApiBudgetPath, writeDingTalkJsonAtomically } from './dingtalk-api-budget';
 
 const TOKEN_URL = 'https://api.dingtalk.com/v1.0/oauth2/accessToken';
 const DEPARTMENT_URL = 'https://oapi.dingtalk.com/topapi/v2/department/listsub';
@@ -31,12 +31,7 @@ const APPROVAL_BATCH_SIZE = 20;
 const MAX_CORRECTION_DETAILS_PER_DAY = 20;
 const MAX_RESULT_PAGES_PER_BATCH = 4;
 const DEFAULT_DIRECTORY_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
-const SEPTEMBER_ATTENDANCE_API_DAILY_LIMIT = 70;
-const OCTOBER_ATTENDANCE_API_DAILY_LIMIT = 150;
-const PRE_SEPTEMBER_ATTENDANCE_API_DAILY_LIMIT = 40;
-const EVENING_ATTENDANCE_API_RESERVE = 8;
 const CORRECTION_CACHE_TTL_MS = 45 * 24 * 60 * 60 * 1000;
-const API_BUDGET_LOCK_STALE_MS = 60_000;
 
 export interface DingTalkDirectoryUser {
   userId: string;
@@ -117,14 +112,6 @@ interface DirectoryCacheFile {
   appFingerprint: string;
   refreshedAt: string;
   users: DingTalkDirectoryUser[];
-}
-
-interface ApiBudgetFile {
-  version: 1;
-  date: string;
-  attendanceCalls: number;
-  correctionCalls: number;
-  updatedAt: string;
 }
 
 interface CorrectionApprovalCacheFile {
@@ -357,12 +344,22 @@ export class DingTalkAttendanceClient {
         },
         options?.budgetPriority,
       );
+      const nested = asObject(response.result);
       const items = Array.isArray(response.recordresult)
         ? response.recordresult
         : Array.isArray(response.result)
           ? response.result
-          : [];
-      items.forEach((item) => records.push(mapAttendanceDetail(item)));
+          : nested.recordresult;
+      if (!Array.isArray(items)) throw new Error('钉钉考勤明细缺少记录列表，不能确认缺卡');
+      if ([response.hasMore, response.has_more, nested.hasMore, nested.has_more]
+        .some(value => value === true || value === 1 || value === 'true' || value === '1')) {
+        throw new Error('钉钉考勤明细未完整返回，不能确认缺卡');
+      }
+      for (const item of items) {
+        const detail = mapAttendanceDetail(item);
+        if (!detail.userId) throw new Error('钉钉考勤明细缺少人员标识，不能确认缺卡');
+        records.push(detail);
+      }
     }
     return records;
   }
@@ -496,7 +493,7 @@ export class DingTalkAttendanceClient {
 
   private correctionCachePath(): string {
     return join(
-      dirname(this.apiBudgetPath()),
+      dirname(resolveDingTalkApiBudgetPath()),
       'dingtalk-attendance-correction-approval-cache.json',
     );
   }
@@ -507,7 +504,7 @@ export class DingTalkAttendanceClient {
     const cachePath = this.correctionCachePath();
     const lockPath = `${cachePath}.lock`;
     mkdirSync(dirname(cachePath), { recursive: true });
-    acquireBudgetLock(lockPath);
+    acquireDingTalkBudgetLock(lockPath);
     try {
       const cache = readCorrectionApprovalCacheFile(cachePath);
       const now = Date.now();
@@ -520,7 +517,7 @@ export class DingTalkAttendanceClient {
         capturedAt: new Date(now).toISOString(),
         instance: approval.original,
       };
-      writeJsonAtomically(cachePath, cache);
+      writeDingTalkJsonAtomically(cachePath, cache);
     } finally {
       if (existsSync(lockPath)) unlinkSync(lockPath);
     }
@@ -573,7 +570,7 @@ export class DingTalkAttendanceClient {
     body: Record<string, unknown>,
     budgetPriority?: 'evening-final',
   ): Promise<Record<string, unknown>> {
-    this.reserveMeteredCall(url, budgetPriority);
+    await reserveDingTalkApiCalls(meteredCategory(url) ?? 'legacyOther', 1, budgetPriority);
     const response = await this.httpService.axiosRef.post(url, body, {
       params: { access_token: token },
       timeout: REQUEST_TIMEOUT_MS,
@@ -588,89 +585,6 @@ export class DingTalkAttendanceClient {
     return data;
   }
 
-  private reserveMeteredCall(
-    url: string,
-    budgetPriority?: 'evening-final',
-  ): void {
-    const category = meteredCategory(url);
-    if (!category) return;
-    const budgetPath = this.apiBudgetPath();
-    const lockPath = `${budgetPath}.lock`;
-    mkdirSync(dirname(budgetPath), { recursive: true });
-    acquireBudgetLock(lockPath);
-    try {
-      const now = new Date();
-      const date = shanghaiDateKey(now);
-      const totalLimit =
-        date >= '2026-10-01'
-          ? OCTOBER_ATTENDANCE_API_DAILY_LIMIT
-          : date >= '2026-09-01'
-            ? SEPTEMBER_ATTENDANCE_API_DAILY_LIMIT
-            : PRE_SEPTEMBER_ATTENDANCE_API_DAILY_LIMIT;
-      const current = readApiBudgetFile(budgetPath, date);
-      const limit =
-        category === 'attendance'
-          ? readPositiveLimit(
-              process.env.DINGTALK_ATTENDANCE_API_DAILY_LIMIT,
-              totalLimit,
-            )
-          : readPositiveLimit(
-              process.env.DINGTALK_CORRECTION_API_DAILY_LIMIT,
-              totalLimit,
-            );
-      const next =
-        category === 'attendance'
-          ? current.attendanceCalls + 1
-          : current.correctionCalls + 1;
-      if (
-        current.attendanceCalls + current.correctionCalls + 1 >
-        totalLimit
-      ) {
-        throw new Error(
-          `钉钉考勤与补卡审批接口合计已达到当日调用上限 ${totalLimit}，已停止继续请求`,
-        );
-      }
-      if (
-        budgetPriority !== 'evening-final' &&
-        new Date(now.getTime() + 8 * 60 * 60 * 1000)
-          .toISOString()
-          .slice(11, 16) < '18:35' &&
-        current.attendanceCalls + current.correctionCalls + 1 >
-          totalLimit - EVENING_ATTENDANCE_API_RESERVE
-      ) {
-        throw new Error(
-          `钉钉考勤接口已为18:35核验预留 ${EVENING_ATTENDANCE_API_RESERVE} 次调用，已停止其他请求`,
-        );
-      }
-      if (next > limit) {
-        throw new Error(
-          `钉钉${category === 'attendance' ? '考勤' : '补卡审批'}接口已达到当日调用上限 ${limit}，已停止继续请求`,
-        );
-      }
-      const updated: ApiBudgetFile = {
-        ...current,
-        attendanceCalls:
-          category === 'attendance' ? next : current.attendanceCalls,
-        correctionCalls:
-          category === 'correction' ? next : current.correctionCalls,
-        updatedAt: new Date().toISOString(),
-      };
-      writeJsonAtomically(budgetPath, updated);
-    } finally {
-      if (existsSync(lockPath)) unlinkSync(lockPath);
-    }
-  }
-
-  private apiBudgetPath(): string {
-    return resolveDutyDailyReportStateFilePath({
-      fileName: 'dingtalk-attendance-api-budget.json',
-      explicitPath: process.env.DINGTALK_ATTENDANCE_API_BUDGET_PATH,
-      configuredDirectory:
-        process.env.DINGTALK_ATTENDANCE_API_BUDGET_DIR ||
-        process.env.ATTENDANCE_AUTOMATION_STATE_DIR ||
-        process.env.DUTY_DAILY_REPORT_STATE_DIR,
-    });
-  }
 }
 
 function meteredCategory(url: string): 'attendance' | 'correction' | null {
@@ -682,88 +596,6 @@ function meteredCategory(url: string): 'attendance' | 'correction' | null {
     return 'correction';
   }
   return null;
-}
-
-function acquireBudgetLock(lockPath: string): void {
-  const acquire = () =>
-    writeFileSync(
-      lockPath,
-      `${JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() })}\n`,
-      { encoding: 'utf8', flag: 'wx' },
-    );
-  try {
-    acquire();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    let age: number;
-    try {
-      age = Date.now() - statSync(lockPath).mtimeMs;
-    } catch (statError) {
-      if ((statError as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw statError;
-      }
-      try {
-        acquire();
-        return;
-      } catch (retryError) {
-        if ((retryError as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw retryError;
-        }
-        throw new Error('钉钉接口调用预算台账正在更新，已停止本次请求');
-      }
-    }
-    if (age <= API_BUDGET_LOCK_STALE_MS) {
-      throw new Error('钉钉接口调用预算台账正在更新，已停止本次请求');
-    }
-    try {
-      unlinkSync(lockPath);
-    } catch (unlinkError) {
-      if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') {
-        throw unlinkError;
-      }
-    }
-    try {
-      acquire();
-    } catch (retryError) {
-      if ((retryError as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw retryError;
-      }
-      throw new Error('钉钉接口调用预算台账正在更新，已停止本次请求');
-    }
-  }
-}
-
-function readApiBudgetFile(path: string, date: string): ApiBudgetFile {
-  if (existsSync(path)) {
-    try {
-      const parsed = JSON.parse(
-        readFileSync(path, 'utf8'),
-      ) as Partial<ApiBudgetFile>;
-      const isValid =
-        parsed.version === 1 &&
-        typeof parsed.date === 'string' &&
-        Number.isInteger(parsed.attendanceCalls) &&
-        Number(parsed.attendanceCalls) >= 0 &&
-        Number.isInteger(parsed.correctionCalls) &&
-        Number(parsed.correctionCalls) >= 0 &&
-        typeof parsed.updatedAt === 'string';
-      if (!isValid) {
-        throw new Error('invalid budget ledger');
-      }
-      if (parsed.date === date) {
-        return parsed as ApiBudgetFile;
-      }
-    } catch {
-      throw new Error('钉钉接口调用预算台账损坏，已停止请求以避免超额');
-    }
-  }
-  return {
-    version: 1,
-    date,
-    attendanceCalls: 0,
-    correctionCalls: 0,
-    updatedAt: new Date().toISOString(),
-  };
 }
 
 function readCorrectionApprovalCacheFile(
@@ -808,33 +640,6 @@ function isCacheableCorrection(approval: DingTalkCorrectionApproval): boolean {
     Number.isFinite(approval.workDate) &&
     Number(approval.workDate) > 0
   );
-}
-
-function writeJsonAtomically(path: string, value: unknown): void {
-  const tempPath = `${path}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-    renameSync(tempPath, path);
-  } finally {
-    if (existsSync(tempPath)) unlinkSync(tempPath);
-  }
-}
-
-function readPositiveLimit(
-  value: string | undefined,
-  hardMaximum: number,
-  defaultLimit = hardMaximum,
-): number {
-  const parsed = Number.parseInt(String(value || ''), 10);
-  return Number.isInteger(parsed) && parsed > 0
-    ? Math.min(parsed, hardMaximum)
-    : defaultLimit;
-}
-
-function shanghaiDateKey(value: Date): string {
-  return new Date(value.getTime() + 8 * 60 * 60 * 1000)
-    .toISOString()
-    .slice(0, 10);
 }
 
 function mapAttendanceResult(value: unknown): DingTalkAttendanceRawResult {

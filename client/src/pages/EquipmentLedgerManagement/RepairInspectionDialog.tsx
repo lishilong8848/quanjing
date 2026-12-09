@@ -27,8 +27,9 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   hourCycle: 'h23',
 });
 
-function time(value: string): string {
-  return Number.isFinite(Date.parse(value)) ? dateFormat.format(new Date(value)) : '';
+function time(value: string | null): string {
+  const instant = Date.parse(value || '');
+  return Number.isFinite(instant) ? dateFormat.format(instant) : '';
 }
 
 function feishuUrl(value: string): string {
@@ -61,12 +62,14 @@ function requestError(error: unknown, fallback: string): string {
 
 export function RepairInspectionDialog({
   assetId,
+  assetLabel,
   repair,
   onClose,
   onLinked,
   onRestoreFocus,
 }: {
   assetId: string;
+  assetLabel?: string;
   repair: EquipmentRepairHistory;
   onClose: () => void;
   onLinked: (repair: EquipmentRepairHistory) => void;
@@ -134,11 +137,11 @@ export function RepairInspectionDialog({
   };
 
   const repairLink = feishuUrl(receipt?.repairUrl || data?.repairUrl || '');
-  const preview = selection
+  const linkedNotice = receipt?.repair.inspections?.find((item) => item.id === selection?.id) || selection;
+  const faultAt = time(repair.faultAt);
+  const canFillEmptyFields = selection && (!repair.inspectionIds?.length || (repair.inspectionIds.length === 1 && selection.linked));
+  const supplementalPreview = canFillEmptyFields
     ? [
-        { label: '关联检修', value: selection.title },
-        { label: '维修开始时间', value: !repair.startedAt && time(selection.startedAt) },
-        { label: '维修结束时间', value: !repair.endedAt && time(selection.endedAt) },
         { label: '故障维修原因', value: !repair.cause && selection.cause },
         { label: '维修进展描述', value: !repair.result && selection.result },
       ].filter((item): item is { label: string; value: string } => Boolean(item.value))
@@ -148,27 +151,49 @@ export function RepairInspectionDialog({
     <Dialog open onOpenChange={(open) => { if (!open && !inFlight.current) onClose(); }}>
       <DialogContent
         showCloseButton={false}
-        className="equipment-ledger-dialog sm:max-w-2xl"
+        className="equipment-ledger-dialog equipment-repair-binding-dialog"
+        data-browsing={receipt ? undefined : true}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           onRestoreFocus();
         }}
       >
         <DialogHeader>
-          <DialogTitle>关联检修</DialogTitle>
-          <DialogDescription>
-            {repair.repairNumber ? `维修单 ${repair.repairNumber} · ` : ''}
-            选择本楼已完成的检修记录
-          </DialogDescription>
+          <DialogTitle>{repair.inspectionIds?.length ? '继续关联检修' : '关联检修'}</DialogTitle>
+          <DialogDescription>选择本楼已结束的检修通告，保留已有的关联</DialogDescription>
         </DialogHeader>
+        <div className="equipment-inspection-link-context">
+          <section className="equipment-inspection-preview equipment-repair-binding-context" aria-label="所选维修单">
+            <h3>已选维修单 · {repair.repairNumber || '单号未填写'}</h3>
+            {assetLabel ? <p>{assetLabel}</p> : null}
+            <p>{[receipt?.repair.status || repair.status, faultAt && `故障时间 ${faultAt}`].filter(Boolean).join(' · ')}</p>
+            {repair.fault ? <p><strong>故障描述</strong> {repair.fault}</p> : null}
+          </section>
+          {selection && !receipt ? (
+            <section className="equipment-inspection-preview equipment-inspection-selected" aria-label="检修通告预览">
+              <h3>已选检修通告 · {selection.title}</h3>
+              <p>{[selection.building, selection.equipment, selection.linked ? '已关联' : '待关联'].filter(Boolean).join(' · ')}</p>
+              <p>实际检修 {time(selection.startedAt)} 至 {time(selection.endedAt)}</p>
+              {supplementalPreview.length ? (
+                <details key={selection.id}>
+                  <summary>可补填内容</summary>
+                  <dl>{supplementalPreview.map(({ label, value }) => (
+                    <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
+                  ))}</dl>
+                </details>
+              ) : null}
+            </section>
+          ) : null}
+        </div>
         <div className="equipment-ledger-detail-body equipment-inspection-body" aria-busy={loading || saving}>
           {receipt ? (
             <div className="equipment-inspection-success" role="status">
               <strong>{receipt.alreadyLinked ? '已核对检修关联' : '已关联检修并核对飞书写入'}</strong>
-              <p>{selection?.title}</p>
+              <p>{linkedNotice?.title}</p>
+              <p>检修开始 {time(linkedNotice?.startedAt || '') || '未填写'}</p>
+              <p>检修结束 {time(linkedNotice?.endedAt || '') || '未填写'}</p>
               {receipt.fieldsWritten.length > 0 ? <p>已写入 {receipt.fieldsWritten.join('、')}</p> : null}
               <p>维修流程状态 {receipt.repair.status}</p>
-              {receipt.repair.status !== '维修完成' && repairLink ? <p>维修流程请在飞书原记录确认</p> : null}
             </div>
           ) : (
             <>
@@ -247,17 +272,6 @@ export function RepairInspectionDialog({
                   {query.search ? '未找到符合搜索条件的已完成检修' : '本楼暂无可关联的已完成检修'}
                 </p>
               )}
-              {preview.length ? (
-                <section className="equipment-inspection-preview" aria-label="飞书写入预览">
-                  <h3>飞书写入预览</h3>
-                  <p>{selection?.linked ? '核对已有的检修关联，并补齐空白字段' : '确认关联并补齐空白字段'}</p>
-                  <dl>
-                    {preview.map(({ label, value }) => (
-                      <div key={label}><dt>{label}</dt><dd>{value}</dd></div>
-                    ))}
-                  </dl>
-                </section>
-              ) : null}
               {saveError ? <p className="equipment-inspection-error" role="alert">{saveError}</p> : null}
             </>
           )}

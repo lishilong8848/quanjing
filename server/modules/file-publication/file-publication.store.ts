@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import type { FilePublicationGroup, PreparedFilePublication } from './file-publication.gateway';
 
 export const publicationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+export const filePublicationStateRoot = () => resolve(process.env.FILE_PUBLICATION_STATE_DIR?.trim() || 'data/file-publications');
 
 export type PublicationStatus = 'syncing' | 'pending' | 'publishing' | 'published' | 'archived' | 'rejected' | 'failed';
 
@@ -62,7 +63,7 @@ function isError(error: unknown, code: string): boolean {
 
 @Injectable()
 export class FilePublicationStore {
-  private readonly root = resolve(process.env.FILE_PUBLICATION_STATE_DIR?.trim() || 'data/file-publications');
+  private readonly root = filePublicationStateRoot();
 
   async read(id: string): Promise<PublicationBatch | null> {
     let content: string;
@@ -111,7 +112,7 @@ export class FilePublicationStore {
           await handle.close();
         }
       }
-      await this.writeAtomic(join(stage, 'batch.json'), batch);
+      await writeFilePublicationJson(join(stage, 'batch.json'), batch);
       await rename(stage, target);
     } finally {
       if (dirname(resolve(stage)) === this.root) {
@@ -121,7 +122,7 @@ export class FilePublicationStore {
   }
 
   save(batch: PublicationBatch): Promise<void> {
-    return this.writeAtomic(join(this.batchDirectory(batch.id), 'batch.json'), batch);
+    return writeFilePublicationJson(join(this.batchDirectory(batch.id), 'batch.json'), batch);
   }
 
   filePath(batchId: string, fileId: string): string {
@@ -138,21 +139,22 @@ export class FilePublicationStore {
     return id + '.attachment';
   }
 
-  private async writeAtomic(target: string, batch: PublicationBatch): Promise<void> {
-    const next = target + '.' + randomUUID() + '.tmp';
-    const handle = await open(next, 'wx', 0o600);
+}
+
+export async function writeFilePublicationJson(target: string, value: unknown): Promise<void> {
+  const next = target + '.' + randomUUID() + '.tmp';
+  const handle = await open(next, 'wx', 0o600);
+  try {
     try {
-      try {
-        await handle.writeFile(JSON.stringify(batch), 'utf8');
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await rename(next, target);
+      await handle.writeFile(JSON.stringify(value), 'utf8');
+      await handle.sync();
     } finally {
-      await unlink(next).catch((error: unknown) => {
-        if (!isError(error, 'ENOENT')) throw error;
-      });
+      await handle.close();
     }
+    await rename(next, target);
+  } finally {
+    await unlink(next).catch((error: unknown) => {
+      if (!isError(error, 'ENOENT')) throw error;
+    });
   }
 }

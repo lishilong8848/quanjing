@@ -26,8 +26,18 @@ const helpers = require('../../server/common/feishu/bitable-direct-read');
 const floors = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'];
 let repairReads = 0;
 let lifecycleReads = 0;
+let bindingWrites = 0;
+let inspectionWrites = 0;
+const fixtureAssetId = (index) => `recFixtureAsset${index}`;
+const multiDevice = process.argv.includes('--multi-device');
+const extraDeviceId = 'recFixtureAssetB2';
+const inspection = { record_id: 'recFixtureInspectionB', fields: {
+  '名称（标题）': '隔离多设备检修', 楼栋: ['B楼'], 检修状态: '结束',
+  实际开始时间: Date.parse('2026-12-08T10:00:00+08:00'), 实际结束时间: Date.parse('2026-12-08T11:00:00+08:00'),
+  '进度（完成情况）': '隔离检修完成',
+} };
 const ledger = floors.map((b, i) => ({
-  record_id: `asset-${i}`,
+  record_id: fixtureAssetId(i),
   fields: {
     机楼: b,
     楼栋标识: b,
@@ -36,6 +46,9 @@ const ledger = floors.map((b, i) => ({
     数量: 1,
   },
 }));
+if (multiDevice) ledger.push({ record_id: extraDeviceId, fields: {
+  ...ledger[1].fields, 设备编号: 'B-311-UPS-02',
+} });
 const repairs = floors.map((b, i) => ({
   record_id: `repair-${i}`,
   fields: {
@@ -44,19 +57,19 @@ const repairs = floors.map((b, i) => ({
     设备编号: `${b[0]}-311-UPS-01`,
     设备名称: 'UPS',
     台账关联状态: '已关联',
-    关联台账记录ID: `asset-${i}`,
+    关联台账记录ID: fixtureAssetId(i),
     流程: i ? '维修完成' : '未开始',
     '故障发生现象描述-L': `${b}故障`,
   },
 }));
-repairs.push({
-  record_id: 'pending',
-  fields: {
-    ...repairs[0].fields,
-    维修单号: '待确认单',
-    台账关联状态: '待确认',
-  },
-});
+for (const [index, id] of [[0, 'recFixturePendingA'], [1, 'recFixturePendingB']]) {
+  repairs.push({
+    record_id: id,
+    fields: { ...repairs[index].fields, 维修单号: `待确认单-${index}`,
+      ...(multiDevice && index === 1 ? { 流程: '维修中' } : {}),
+      台账关联状态: index ? '待确认' : '已关联', 关联台账记录ID: index ? null : [{ type: 'text', text: '  ' }] },
+  });
+}
 repairs.push({
   record_id: 'stale-binding',
   fields: {
@@ -91,6 +104,9 @@ const {
 const {
   EquipmentLifecycleService,
 } = require('../../server/modules/equipment-lifecycle/equipment-lifecycle.service');
+const {
+  EquipmentRepairLinkGateway,
+} = require('../../server/modules/equipment-lifecycle/equipment-repair-link.gateway');
 const {
   UnifiedAccessGuard,
 } = require('../../server/common/access/unified-access.guard');
@@ -195,11 +211,22 @@ for (const [method, route, action] of [
       },
     ],
   })
+    .overrideProvider(EquipmentRepairLinkGateway)
+    .useValue({
+      listInspections: async () => multiDevice ? [inspection] : [],
+      readInspection: async (id) => multiDevice && id === inspection.record_id ? structuredClone(inspection) : null,
+      readRepair: async (id) => structuredClone(repairs.find((row) => row.record_id === id)),
+      updateRepair: async (id, fields) => {
+        if (Object.hasOwn(fields, '设备检修关联')) ++inspectionWrites;
+        else ++bindingWrites;
+        Object.assign(repairs.find((row) => row.record_id === id).fields, fields);
+      },
+    })
     .overrideProvider(EquipmentLifecycleService)
     .useValue({
       getDashboard: async (_refresh, building) => {
         lifecycleReads++;
-        const rows = ledger.map((record, i) => ({
+        const rows = ledger.slice(0, floors.length).map((record, i) => ({
           ...record,
           fields: {
             ...record.fields,
@@ -242,14 +269,15 @@ for (const [method, route, action] of [
     };
     for (const token of ['supervisor-0', 'guest', 'inventory_admin', 'station'])
       check(
-        (await get(token, 'asset-1')).status,
+        (await get(token, fixtureAssetId(1))).status,
         token === 'supervisor-0' ? 404 : 403,
       );
     check(repairReads, 0);
-    const endpoint = async (token, name, params = '', method = 'GET') => {
+    const endpoint = async (token, name, params = '', method = 'GET', body) => {
       const r = await fetch(`${url}/api/equipment-ledger/${name}${params}`, {
         method,
-        headers: token ? { cookie: `fixture_session=${token}` } : {},
+        headers: { ...(token ? { cookie: `fixture_session=${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        ...(body ? { body: JSON.stringify(body) } : {}),
       });
       return {
         status: r.status,
@@ -335,9 +363,9 @@ for (const [method, route, action] of [
         expectedFloors.includes('A楼') ? 1 : 0,
       );
     }
-    check((await get('', 'asset-0')).status, 403);
+    check((await get('', fixtureAssetId(0))).status, 403);
     check((await get('admin', undefined)).status, 400);
-    await get('admin', 'asset-0');
+    await get('admin', fixtureAssetId(0));
     for (const token of [
       'admin',
       'editor',
@@ -347,7 +375,7 @@ for (const [method, route, action] of [
         ? [Number(token.slice(-1))]
         : [0, 1, 2, 3, 4];
       for (const i of allowed) {
-        const response = await get(token, `asset-${i}`);
+        const response = await get(token, fixtureAssetId(i));
         check(response.status, 200);
         check(response.cache, 'no-store');
         check(
@@ -373,7 +401,7 @@ for (const [method, route, action] of [
     for (let i = 0; i < 5; i++)
       for (let j = 0; j < 5; j++)
         if (i !== j)
-          check((await get(`supervisor-${i}`, `asset-${j}`)).status, 404);
+          check((await get(`supervisor-${i}`, fixtureAssetId(j))).status, 404);
     for (const token of [
       'guest',
       'inventory_admin',
@@ -384,10 +412,91 @@ for (const [method, route, action] of [
       'supply_chain_admin',
       'station',
     ])
-      check((await get(token, 'asset-0')).status, 403);
+      check((await get(token, fixtureAssetId(0))).status, 403);
     check(repairReads, 1);
+    const own = { assetId: fixtureAssetId(0), repairId: 'recFixturePendingA' };
+    const bind = (token, body) => endpoint(token, 'repair-asset', '', 'POST', body);
+    const candidates = (token) => endpoint(token, 'unbound-repairs', `?assetId=${own.assetId}`);
+    const repairQueue = (token) => endpoint(token, 'unbound-repairs', '');
+    const devices = (token, repairId) => endpoint(token, 'repair-asset-candidates', `?repairId=${repairId}`);
+    check((await candidates('')).status, 403);
+    check((await candidates('supervisor-1')).status, 404);
+    const options = await candidates('supervisor-0');
+    check(options.status, 200);
+    check(options.cache, 'no-store');
+    check(options.body.items.map((row) => row.id), [own.repairId]);
+    check((await repairQueue('supervisor-0')).body.items.map((row) => row.id), [own.repairId]);
+    check((await repairQueue('admin')).body.items.map((row) => row.id).sort(), [own.repairId, 'recFixturePendingB'].sort());
+    check((await devices('', own.repairId)).status, 403);
+    check((await devices('supervisor-1', own.repairId)).status, 404);
+    const eligible = await devices('supervisor-0', own.repairId);
+    check(eligible.status, 200);
+    check(eligible.cache, 'no-store');
+    check(eligible.body.items.map((row) => ({ id: row.id, suggested: row.suggested })), [{ id: own.assetId, suggested: true }]);
+    check((await bind('guest', own)).status, 403);
+    check((await bind('supervisor-1', own)).status, 404);
+    check((await bind('supervisor-0', { ...own, repairId: 'recFixturePendingB' })).status, 404);
+    check(bindingWrites, 0);
+    const binding = await bind('supervisor-0', own);
+    check(binding.status, 201);
+    check(binding.cache, 'no-store');
+    check(binding.body.repair.id, own.repairId);
+    check(binding.body.alreadyLinked, false);
+    check(repairs.find((row) => row.record_id === own.repairId).fields['关联台账记录ID'], own.assetId);
+    check(repairs.find((row) => row.record_id === own.repairId).fields['台账关联状态'], '已关联');
+    check((await bind('supervisor-0', own)).body.alreadyLinked, true);
+    check(bindingWrites, 1);
+    check((await candidates('supervisor-0')).body.items, []);
+    check((await repairQueue('supervisor-0')).body.items, []);
+    check((await devices('supervisor-0', own.repairId)).status, 404);
+    check((await get('supervisor-0', own.assetId)).body.items.map((row) => row.id).sort(), [own.repairId, 'repair-0'].sort());
+    if (multiDevice) {
+      const pair = [fixtureAssetId(1), extraDeviceId];
+      const repairId = 'recFixturePendingB';
+      const bulk = { repairId, assetIds: [...pair].reverse() };
+      check((await bind('supervisor-0', bulk)).status, 404);
+      check((await bind('admin', { ...bulk, assetIds: [fixtureAssetId(0), pair[0]] })).status, 400);
+      check(bindingWrites, 1);
+      const saved = await bind('supervisor-1', bulk);
+      check(saved.status, 201);
+      check(saved.body.assetIds, pair);
+      check(saved.body.repair.status, '维修中');
+      const changed = repairs.find(row => row.record_id === repairId);
+      check(changed.fields['关联台账记录ID'], pair.join(','));
+      check(changed.fields['台账关联状态'], '已关联');
+      check((await bind('supervisor-1', { repairId, assetIds: pair })).body.alreadyLinked, true);
+      check((await bind('supervisor-1', { repairId, assetId: pair[0] })).status, 409);
+      check(bindingWrites, 2);
+      check((await repairQueue('supervisor-1')).body.items, []);
+      for (const id of pair) {
+        const read = await get('supervisor-1', id);
+        check(read.status, 200);
+        check(read.body.items.filter(row => row.id === repairId), [saved.body.repair]);
+      }
+      const summary = (await endpoint('supervisor-1', 'history-devices')).body;
+      check(summary.repairCounts.all, { completed: 1, pending: 1 });
+      check(summary.repairCounts.byBuilding['B楼'], { completed: 1, pending: 1 });
+      check(summary.devices.map(row => row.pending), [1, 1]);
+      const link = await endpoint('supervisor-1', 'repair-inspection', '', 'POST', {
+        repairId, assetId: extraDeviceId, inspectionId: inspection.record_id,
+      });
+      check(link.status, 201);
+      check(inspectionWrites, 1);
+      check(changed.fields['关联台账记录ID'], pair.join(','));
+      check(changed.fields['设备检修关联'], [inspection.record_id]);
+      check(changed.fields['流程'], '维修中');
+      for (const id of pair) {
+        const row = (await get('supervisor-1', id)).body.items.find(item => item.id === repairId);
+        check(row.status, '维修完成');
+        check(row.result, '隔离检修完成');
+        check(row.inspections[0].endedAt, '2026-12-08T03:00:00.000Z');
+      }
+      const completedSummary = (await endpoint('supervisor-1', 'history-devices')).body;
+      check(completedSummary.repairCounts.all, { completed: 2, pending: 0 });
+      check(completedSummary.devices.map(row => row.completed), [2, 1]);
+    }
     let inventoryChecks = 0;
-    for (const token of [
+    for (const token of process.argv.includes('--equipment-only') ? [] : [
       'inventory_admin',
       'supervisor-0',
       'guest',
@@ -417,7 +526,7 @@ for (const [method, route, action] of [
       root,
       'server/common/access/unified-access.guard.ts',
     );
-    const out = path.join(root, 'output/equipment-ledger-20261003-check');
+    const out = process.env.EQUIPMENT_HISTORY_TEST_REPORT_DIR || path.join(root, 'output/equipment-ledger-20261003-check');
     fs.mkdirSync(out, { recursive: true });
     fs.writeFileSync(
       path.join(out, 'http-permissions.json'),
@@ -427,8 +536,10 @@ for (const [method, route, action] of [
           inventoryChecks,
           repairReads,
           lifecycleReads,
+          bindingWrites,
+          inspectionWrites,
           checkedAt: new Date().toISOString(),
-          command: 'node test/integration/equipment-history-permissions.cjs',
+          command: ['node test/integration/equipment-history-permissions.cjs', ...process.argv.slice(2)].join(' '),
           files: [
             'server/common/access/unified-access.guard.ts',
             'server/modules/equipment-lifecycle/equipment-lifecycle.module.ts',
@@ -439,6 +550,7 @@ for (const [method, route, action] of [
             'server/modules/equipment-lifecycle/equipment-history.service.ts',
             'server/modules/equipment-lifecycle/equipment-history.model.ts',
             'server/modules/equipment-lifecycle/equipment-repair-source.service.ts',
+            'server/modules/equipment-lifecycle/equipment-repair-asset-binding.service.ts',
             'server/modules/equipment-lifecycle/equipment-lifecycle.mapper.ts',
             'test/integration/equipment-history-permissions.cjs',
           ].map((file) => ({
@@ -459,7 +571,7 @@ for (const [method, route, action] of [
       ),
     );
     console.log(
-      `HISTORY_HTTP_PASS checks=${checks} inventoryChecks=${inventoryChecks} repairReads=${repairReads}`,
+      `HISTORY_HTTP_PASS checks=${checks} inventoryChecks=${inventoryChecks} repairReads=${repairReads} bindingWrites=${bindingWrites}`,
     );
   } finally {
     await app.close();

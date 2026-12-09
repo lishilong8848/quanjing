@@ -4,7 +4,8 @@ const http = require('node:http');
 const { rspack } = require('@rspack/core');
 const root = path.resolve(__dirname, '../..');
 const fixture = path.join(root, 'test/fixtures/equipment-ledger-browser');
-const output = path.join(root, 'output/equipment-history-check/browser');
+const isolated = process.argv.includes('--isolated');
+const output = path.join(root, isolated ? 'output/equipment-history-isolated/browser' : 'output/equipment-history-check/browser');
 fs.mkdirSync(output, { recursive: true });
 const compiler = rspack({
   context: root,
@@ -84,10 +85,24 @@ async function start() {
     mapEquipmentRepair,
   } = require('../../server/modules/equipment-lifecycle/equipment-history.model');
   const read = (p) => JSON.parse(fs.readFileSync(path.join(root, p), 'utf8'));
-  const ledger = read(
+  const ledger = isolated ? ['A', 'B', 'C'].map((key) => ({
+    id: `recAsset${key}`,
+    fields: { 机楼: `${key}楼`, 楼栋标识: `${key}楼`, 设备名称: '测试UPS', 设备编号: `${key}-TEST-UPS`, 数量: 1 },
+  })) : read(
     'output/equipment-history-card-planning/full-audit-2026-10-02/ledger.json',
   ).records;
-  const repairs = read(
+  const repairFixture = (id, key, status, date) => ({
+    record_id: `recRepair${id}`, fields: {
+      维修单号: `隔离维修-${id}`, 流程: status, '故障发生现象描述-L': `隔离故障-${id}`,
+      '故障发生时间-L': Date.parse(date), '所属数据中心/楼栋-使用': `${key}楼`, 设备编号: `${key}-TEST-UPS`,
+      设备名称: '测试UPS', 台账关联状态: '已关联', 关联台账记录ID: `recAsset${key}`,
+    },
+  });
+  const repairs = isolated ? [
+    repairFixture('01', 'A', '维修完成', '2026-12-04T00:00:00Z'),
+    repairFixture('02', 'A', '维修完成', '2026-11-04T00:00:00Z'),
+    repairFixture('03', 'B', '未开始', '2026-12-08T00:00:00Z'),
+  ] : read(
     'output/equipment-history-check/live-repair-source.json',
   ).records;
   const aliases = new Map(ledger.map((r) => [r.id, r.fields['楼栋标识']]));
@@ -125,8 +140,18 @@ async function start() {
     assets.find((a) => a.id === pending[0]),
     empty,
   ];
+  const notices = [
+    { id: 'recNotice01', title: '隔离检修通告初次检修', startedAt: '2026-11-04T01:30:00Z', endedAt: '2026-11-04T03:15:00Z' },
+    { id: 'recNotice02', title: '隔离检修通告跨夜复修', startedAt: '2026-12-06T10:00:00Z', endedAt: '2026-12-07T01:00:00Z' },
+  ];
+  const unbound = mapEquipmentRepair(repairFixture('04', 'A', '维修完成', '2026-12-08T00:00:00Z'));
+  if (isolated) {
+    Object.assign(histories.get('recAssetA').find((row) => row.id === 'recRepair01'), {
+      inspectionIds: [notices[0].id], inspections: [notices[0]],
+    });
+  }
   const calls = [];
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1:43194');
     const json = (value, status = 200) => {
       res.statusCode = status;
@@ -135,6 +160,40 @@ async function start() {
     };
     if (url.pathname === '/fixture/assets') return json(picks);
     if (url.pathname === '/fixture/stats') return json(calls);
+    if (isolated && url.pathname === '/api/equipment-ledger/repair-inspections') {
+      const repair = histories.get(url.searchParams.get('assetId'))?.find((row) => row.id === url.searchParams.get('repairId'));
+      if (!repair) return json({ message: '维修单不存在' }, 404);
+      const items = notices.filter((notice) => notice.title.includes(url.searchParams.get('search') || '')).map((notice) => ({
+        ...notice, building: 'A楼', equipment: '测试UPS', cause: '', result: '', linked: !!repair.inspectionIds?.includes(notice.id), suggested: false,
+      }));
+      return json({ items, page: 1, totalPages: 1, total: items.length, repairUrl: '' });
+    }
+    if (isolated && url.pathname === '/api/equipment-ledger/unbound-repairs') {
+      const assetId = url.searchParams.get('assetId');
+      const items = assetId === 'recAssetA' && !histories.get(assetId).some((row) => row.id === unbound.id)
+        ? [{ ...unbound, building: 'A楼', deviceName: '测试UPS', deviceCode: 'A-TEST-UPS' }] : [];
+      return json({ items, page: 1, totalPages: 1, total: items.length });
+    }
+    if (isolated && req.method === 'POST' && ['/api/equipment-ledger/repair-inspection', '/api/equipment-ledger/repair-asset'].includes(url.pathname)) {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const { assetId, repairId, inspectionId } = JSON.parse(body);
+      const items = histories.get(assetId);
+      if (assetId !== 'recAssetA' || !items) return json({ message: '设备不存在' }, 404);
+      let repair = items.find((row) => row.id === repairId);
+      if (url.pathname.endsWith('/repair-asset') && repairId === unbound.id) {
+        if (!repair) items.unshift(unbound);
+        return json({ repair: unbound, alreadyLinked: !!repair });
+      }
+      const notice = notices.find((item) => item.id === inspectionId);
+      if (!repair || !notice) return json({ message: '检修通告不存在' }, 404);
+      const alreadyLinked = repair.inspectionIds?.includes(notice.id) || false;
+      if (!alreadyLinked) {
+        repair = { ...repair, status: '维修完成', inspectionIds: [...(repair.inspectionIds || []), notice.id], inspections: [notice, ...(repair.inspections || [])] };
+        items[items.findIndex((row) => row.id === repairId)] = repair;
+      }
+      return json({ repair, alreadyLinked, repairUrl: '', fieldsWritten: alreadyLinked ? [] : ['设备检修关联'] });
+    }
     if (url.pathname === '/api/equipment-ledger/history') {
       const id = url.searchParams.get('assetId'),
         mode = url.searchParams.get('__case');

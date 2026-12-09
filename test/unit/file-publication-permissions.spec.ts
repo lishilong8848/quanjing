@@ -35,6 +35,12 @@ describe('file publication access', () => {
       pages: ['/file-publication'],
       readable: true,
     });
+    expect(classifyBusinessRequest('/api/file-publication/presets', 'POST')).toMatchObject({ kind: 'admin' });
+    expect(classifyBusinessRequest('/api/file-publication/options', 'GET').candidatePermissions).toEqual([
+      { module: 'file_publication', action: 'read' },
+      { module: 'file_publication', action: 'create' },
+      { module: 'file_publication_table', action: 'read' },
+    ]);
   });
 
   it('does not grant access to source records through publication or page access alone', () => {
@@ -68,9 +74,6 @@ describe('file publication access', () => {
       ['POST', '/api/file-publication/records', 'create'],
       ['PATCH', '/api/file-publication/records/:id', 'update'],
       ['POST', '/api/file-publication/records/:id/delete', 'delete'],
-    ]);
-    expect(classifyBusinessRequest('/api/file-publication/options', 'GET').candidatePermissions).toEqual([
-      { module: 'file_publication', action: 'read' }, { module: 'file_publication_table', action: 'read' },
     ]);
   });
 });

@@ -880,7 +880,7 @@ describe('attendance anomaly card', () => {
         },
       ],
     });
-    expect(serialized).toContain('进入钉钉后选择“补卡申请”');
+    expect(serialized).toContain('确认未打卡后，可进入钉钉选择“补卡申请”');
     expect(serialized).not.toContain('数据来源');
     expect(serialized).not.toContain('callback');
   });

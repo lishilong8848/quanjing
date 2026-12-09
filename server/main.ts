@@ -302,6 +302,15 @@ export async function bootstrap() {
   app.enableShutdownHooks();
   app.use(createHotfixActivationMiddleware(activation, apiMountPath));
   app.disable('x-powered-by');
+  if (environmentFlag('ATTENDANCE_CORRECTION_ENABLED')) {
+    // Enlarge the parser only for the single base64 image upload route.
+    app.useBodyParser('json', {
+      limit: '7mb',
+      type: (request) => request.method === 'POST' &&
+        request.url?.split('?')[0] === `${apiMountPath}/attendance/corrections/evidence` &&
+        /^application\/json(?:\s*;|$)/iu.test(String(request.headers['content-type'] || '')),
+    });
+  }
   app.useBodyParser('json', {
     limit: process.env.BODY_SIZE_LIMIT || '1mb',
   });

@@ -49,6 +49,8 @@ import {
   getTodayOperationsOverview,
 } from '@/api';
 import { useAccess } from '@/access/AccessProvider';
+import { canAccessPage, hasAuthenticatedAccessIdentity } from '@/access/access-policy';
+import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { canUsePageAction } from '../business-action-access';
 import { AlarmAiConnectionBadge } from '@/components/AlarmAiConnectionBadge';
 import { useNantongAssistantPageSummary } from '@/components/NantongAssistantHost';
@@ -1783,6 +1785,7 @@ function TodayOperationsPanoramaContent() {
               canViewAttendance={canReadAttendance}
               canManualSync={role === 'admin'}
               canViewCorrectionEvidence={role === 'admin'}
+              canOpenCorrectionRequests={hasAuthenticatedAccessIdentity(access) && canAccessPage(role, ATTENDANCE_CORRECTION_PATH, access.pagePaths)}
             />
           ) : null}
           <BuildingMetricDetailDialog

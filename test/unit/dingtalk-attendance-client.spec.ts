@@ -284,6 +284,29 @@ describe('DingTalkAttendanceClient', () => {
     ).toHaveLength(4);
   });
 
+  it('separates a known empty attendance detail list from missing or incomplete data', async () => {
+    const post = jest.fn(async (url: string): Promise<{ data: Record<string, unknown> }> => {
+      if (url.endsWith('/v1.0/oauth2/accessToken')) {
+        return { data: { accessToken: 'access-token', expireIn: 7200 } };
+      }
+      if (url.includes('/attendance/listRecord')) {
+        return { data: { errcode: 0, recordresult: [] } };
+      }
+      throw new Error('unexpected request');
+    });
+    const client = new DingTalkAttendanceClient({ axiosRef: { post } } as unknown as HttpService);
+    const query = { start: '2026-08-30 00:00:00', end: '2026-08-30 23:59:59', userIds: ['fixture-user'] };
+    await expect(client.listAttendanceDetails(query)).resolves.toEqual([]);
+    post.mockResolvedValueOnce({ data: { errcode: 0, result: {} } });
+    await expect(client.listAttendanceDetails(query)).rejects.toThrow('考勤明细缺少记录列表');
+    post.mockResolvedValueOnce({ data: { errcode: 0, recordresult: [], hasMore: true } });
+    await expect(client.listAttendanceDetails(query)).rejects.toThrow('考勤明细未完整返回');
+    post.mockResolvedValueOnce({ data: { errcode: 0, recordresult: [{}] } });
+    await expect(client.listAttendanceDetails(query)).rejects.toThrow('考勤明细缺少人员标识');
+    post.mockResolvedValueOnce({ data: { errcode: 0, result: { recordresult: [{ userid: 'fixture-user', checkType: 'OnDuty' }] } } });
+    await expect(client.listAttendanceDetails(query)).resolves.toMatchObject([{ userId: 'fixture-user', checkType: 'OnDuty' }]);
+  });
+
   it('persists and enforces the daily attendance API hard limit', async () => {
     process.env.DINGTALK_ATTENDANCE_API_DAILY_LIMIT = '2';
     const post = jest.fn(async (url: string) => {

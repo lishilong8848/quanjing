@@ -16,6 +16,7 @@ import type { SelfServiceScheduleResponse } from '@shared/self-service-schedule.
 import type { SelfServiceApplicant } from '@shared/self-service-applicant';
 import { createScheduleReadCache, readScheduleOnce } from './schedule-read-cache';
 import { canAccessPage, hasAuthenticatedAccessIdentity } from '@/access/access-policy';
+import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { resolveLeaveRequestApplicant } from '@shared/leave-request-applicant';
 import { canSelectWorkforcePerson } from '@shared/workforce-request-applicant';
 import { Button } from '@/components/ui/button';
@@ -329,6 +330,10 @@ import {
 } from './change-summary-report-task';
 import { LeaveRequestPersonPicker } from './LeaveRequestPersonPicker';
 import { cn } from '@/lib/utils';
+
+const LazyEmbeddedAttendanceCorrections = React.lazy(() =>
+  import('../AttendanceCorrections').then(({ EmbeddedAttendanceCorrections }) => ({ default: EmbeddedAttendanceCorrections })),
+);
 
 type OvertimeRequestDialogModule = typeof import('./OvertimeRequestDialog');
 
@@ -3676,10 +3681,12 @@ function ScheduleTodayAttendance({
   enabled,
   canManualSync,
   canViewCorrectionEvidence,
+  canOpenCorrectionRequests,
 }: {
   enabled: boolean;
   canManualSync: boolean;
   canViewCorrectionEvidence: boolean;
+  canOpenCorrectionRequests: boolean;
 }) {
   const attendance = useTodayAttendanceSnapshot(enabled);
   return (
@@ -3688,6 +3695,7 @@ function ScheduleTodayAttendance({
         {...attendance}
         canManualSync={canManualSync}
         canViewCorrectionEvidence={canViewCorrectionEvidence}
+        canOpenCorrectionRequests={canOpenCorrectionRequests}
       />
     </div>
   );
@@ -3838,7 +3846,8 @@ function MonthlySchedulePageContent() {
   const canCreatePersonality = canUsePageAction(access, 'personality', 'create', legacySelfService);
   const canSubmitChangeDrillReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeDrillReportForRole(role));
   const canSubmitChangeSummaryReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeSummaryReportForRole(role)) && Boolean(principalFingerprint);
-  const canUseSelfServiceTools = legacySelfService || canCreateLeaveRequest || canCreateOvertimeRequest || canCreateChange || canUpdateChange || canManageMonthlySchedule || canCreateMonthlySchedule || canReadTimeInsights || canCreateThresholdAdjustment || canCreatePersonality || canRefreshMonthlySchedule || canSendMonthlySchedule;
+  const canOpenCorrectionRequests = hasAuthenticatedAccessIdentity(access) && canAccessPage(role, ATTENDANCE_CORRECTION_PATH, access.pagePaths);
+  const canUseSelfServiceTools = legacySelfService || canOpenCorrectionRequests || canCreateLeaveRequest || canCreateOvertimeRequest || canCreateChange || canUpdateChange || canManageMonthlySchedule || canCreateMonthlySchedule || canReadTimeInsights || canCreateThresholdAdjustment || canCreatePersonality || canRefreshMonthlySchedule || canSendMonthlySchedule;
   const canViewPrivateProfile = canViewPersonProfileDetails(access);
   const canDeleteMonthlySchedule = canUsePageAction(access, 'schedule_assignments', 'delete', capabilities.canDelete);
   const [selectedDate, setSelectedDate] = useState<Date>(() =>
@@ -4289,6 +4298,8 @@ function MonthlySchedulePageContent() {
   const monthlyScheduleFormDeepLinkConsumedRef = useRef(false);
   const commonToolsTriggerRef = useRef<HTMLButtonElement>(null);
   const leaveRequestMenuHandoffRef = useRef(false);
+  const correctionMenuHandoffRef = useRef(false);
+  const [correctionDialogOpen, setCorrectionDialogOpen] = useState(false);
   const leaveRequestReturnFocusRef = useRef<HTMLButtonElement | null>(null);
   const employeeOnboardingDialogRef =
     useRef<NewEmployeeOnboardingDialogHandle>(null);
@@ -10671,16 +10682,17 @@ function MonthlySchedulePageContent() {
                   常用工具
                 </Button>
               </DropdownMenuTrigger>
-              {!leaveRequestDialogOpen && (
+              {!leaveRequestDialogOpen && !correctionDialogOpen && (
               <DropdownMenuContent
                 align="start"
                 sideOffset={6}
                 className="min-w-44 rounded-lg border-blue-100 bg-white p-1 shadow-lg"
                 data-screenshot-hidden="true"
                 onCloseAutoFocus={(event) => {
-                  if (leaveRequestMenuHandoffRef.current) {
+                  if (leaveRequestMenuHandoffRef.current || correctionMenuHandoffRef.current) {
                     event.preventDefault();
                     leaveRequestMenuHandoffRef.current = false;
+                    correctionMenuHandoffRef.current = false;
                   }
                 }}
               >
@@ -10690,6 +10702,18 @@ function MonthlySchedulePageContent() {
                     人员相关
                   </DropdownMenuSubTrigger>
                   <DropdownMenuSubContent className="min-w-48 rounded-lg border-blue-100 bg-white p-1 shadow-lg">
+                    {canOpenCorrectionRequests && (
+                      <DropdownMenuItem
+                        onSelect={() => {
+                          correctionMenuHandoffRef.current = true;
+                          setCorrectionDialogOpen(true);
+                        }}
+                        className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-sm text-blue-700 focus:bg-blue-50 focus:text-blue-700"
+                      >
+                        <ClipboardPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                        考勤补卡
+                      </DropdownMenuItem>
+                    )}
                     {canCreateLeaveRequest && (<DropdownMenuItem
                       onSelect={() => {
                         if (selfServiceOnly && !selfServiceIdentityReady) { toast.info(selfServiceIdentity?.error || '正在核对本人身份与班次，请稍候'); return; }
@@ -11143,6 +11167,7 @@ function MonthlySchedulePageContent() {
               enabled={canLoadTodayAttendance}
               canManualSync={role === 'admin'}
               canViewCorrectionEvidence={role === 'admin'}
+              canOpenCorrectionRequests={canOpenCorrectionRequests}
             />
           )}
 
@@ -14048,6 +14073,34 @@ function MonthlySchedulePageContent() {
                       : '提交'}
               </Button>
             </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={correctionDialogOpen && canOpenCorrectionRequests} onOpenChange={setCorrectionDialogOpen}>
+        <DialogContent
+          className="flex max-h-[calc(100dvh-1rem)] max-w-6xl flex-col gap-0 overflow-hidden rounded-2xl p-0"
+          onCloseAutoFocus={(event) => {
+            if (commonToolsTriggerRef.current) {
+              event.preventDefault();
+              correctionMenuHandoffRef.current = false;
+              commonToolsTriggerRef.current.focus({ preventScroll: true });
+            }
+          }}
+          onPointerDownOutside={(event) => event.preventDefault()}
+        >
+          <DialogHeader className="shrink-0 border-b border-blue-100 px-4 py-3 pr-12 text-left sm:px-5 sm:pr-12">
+            <DialogTitle className="flex items-center gap-2 text-base font-semibold text-slate-900">
+              <ClipboardPlus className="size-5 text-blue-700" aria-hidden="true" />
+              考勤补卡
+            </DialogTitle>
+            <DialogDescription className="text-xs text-slate-600">也可在飞书应用私聊发送「补卡」发起申请。</DialogDescription>
+          </DialogHeader>
+          <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain bg-slate-50 p-3 sm:p-5">
+            <ErrorBoundary fallback={<p className="text-sm text-rose-800" role="alert">补卡界面加载失败，请刷新页面后重试。</p>}>
+              <React.Suspense fallback={<p className="text-sm text-slate-600" role="status">正在打开考勤补卡…</p>}>
+                <LazyEmbeddedAttendanceCorrections />
+              </React.Suspense>
+            </ErrorBoundary>
           </div>
         </DialogContent>
       </Dialog>

@@ -19,6 +19,12 @@ import {
   resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
 import { PurchaseInventoryService } from '../../server/modules/purchase-inventory/purchase-inventory.service';
+import { PurchaseAccessPolicyService } from '../../server/modules/purchase-inventory/purchase-access-policy.service';
+import { PurchaseRecordDeletionService } from '../../server/modules/purchase-inventory/purchase-record-deletion.service';
+import { canDeletePurchaseItem } from '../../shared/purchase-record-delete-policy';
+import { PROFESSIONAL_SPECIALTIES } from '../../shared/professional-access';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { ForbiddenException } from '@nestjs/common';
 
 const ENV_KEYS = [
   'FEISHU_PURCHASE_INVENTORY_SOURCE_URL',
@@ -96,6 +102,65 @@ describe('PurchaseInventoryService', () => {
     await expect(service.getFreshOrderDashboard()).rejects.toThrow('刷新未完成');
     jest.mocked(fetchBitableRecords).mockResolvedValue([]);
     await expect(service.getFreshOrderDashboard()).resolves.toMatchObject({ refreshState: 'fresh' });
+  });
+
+  it('uses only fresh execution rows for scoped deletes when ancillary sources are unavailable', async () => {
+    const service = new PurchaseInventoryService({ axiosRef: {} } as never);
+    const policy = new PurchaseAccessPolicyService(service);
+    const batchDeleteRecordsAsApp = jest.fn().mockResolvedValue(undefined);
+    const deletion = new PurchaseRecordDeletionService({ batchDeleteRecordsAsApp } as never);
+    const local = executionRecord('recLocalOnly', '审批通过（待下单）');
+    const localOther = executionRecord('recLocalOther', '未开始（待审批）');
+    localOther.fields.专业 = '其他';
+    const foreign = executionRecord('recForeign', '审批通过（待下单）');
+    foreign.fields.申请楼栋 = ['B楼'];
+    const missingBuilding = executionRecord('recNoOwner', '审批通过（待下单）');
+    missingBuilding.fields.申请楼栋 = [];
+    jest.mocked(fetchBitableRecords).mockImplementation(async (_, { tableId }) => {
+      if (tableId === process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID) return [local, localOther, foreign, missingBuilding];
+      throw new Error('unavailable auxiliary source');
+    });
+    const freshRows = [local, localOther, foreign, missingBuilding];
+    jest.mocked(fetchBitableRecordsByIds).mockImplementation(async (_, _source, ids) => freshRows.filter(row => ids.includes(row.record_id)));
+    const supervisor: AccessPrincipal = {
+      role: 'building_admin', purchaseBuilding: 'A楼',
+      effectiveAuthorization: {
+        mode: 'independent',
+        baseline: { nativeRole: null, pages: ['/purchase-inventory-management'], rules: [] },
+        overrides: { allowPages: [], denyPages: [], rules: [
+          { id: 'local-delete', module: 'purchase', actions: ['delete'], buildings: ['A楼'], specialties: null, effect: 'allow' },
+        ] },
+      },
+    };
+    const execute = async (...ids: string[]) => deletion.deleteRecords(await policy.authorizeDelete(supervisor, {
+      records: ids.map(executionRecordId => ({ key: executionRecordId, submissionRecordId: null, executionRecordId })),
+    }));
+
+    await expect(service.getFreshOrderDashboard()).rejects.toThrow('刷新未完成');
+    jest.mocked(fetchBitableRecords).mockClear();
+    await expect(execute(local.record_id)).resolves.toMatchObject({ deletedItems: 1 });
+    await expect(execute(local.record_id, localOther.record_id)).resolves.toMatchObject({ deletedItems: 2 });
+    expect(fetchBitableRecords).not.toHaveBeenCalled();
+    expect(fetchBitableRecordsByIds).toHaveBeenLastCalledWith(expect.anything(),
+      expect.objectContaining({ tableId: process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID }), [local.record_id, localOther.record_id]);
+    expect(batchDeleteRecordsAsApp).toHaveBeenLastCalledWith({
+      submissionRecordIds: [], executionRecordIds: [local.record_id, localOther.record_id],
+    });
+
+    batchDeleteRecordsAsApp.mockClear();
+    await expect(execute(local.record_id, foreign.record_id)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(execute(missingBuilding.record_id)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(execute('recNotPresent')).rejects.toBeInstanceOf(ForbiddenException);
+    expect(batchDeleteRecordsAsApp).not.toHaveBeenCalled();
+
+    const effective = supervisor.effectiveAuthorization!;
+    const item = { building: 'A楼', specialty: '其他', stage: 'approval', purchaseCompleted: false } as const;
+    expect(canDeletePurchaseItem(supervisor, item)).toBe(true);
+    expect(canDeletePurchaseItem(supervisor, { ...item, deleteScope: { building: '', specialty: '其他' } })).toBe(false);
+    effective.overrides.rules[0].specialties = [...PROFESSIONAL_SPECIALTIES];
+    expect(canDeletePurchaseItem(supervisor, item)).toBe(false);
+    await expect(execute(localOther.record_id)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(batchDeleteRecordsAsApp).not.toHaveBeenCalled();
   });
 
   it('refreshes changed historical orders after a known write even on ordinary re-entry inside the cache TTL', async () => {

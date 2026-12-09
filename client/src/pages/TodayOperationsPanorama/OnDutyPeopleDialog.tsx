@@ -20,6 +20,7 @@ interface OnDutyPeopleDialogProps {
   canViewAttendance?: boolean;
   canManualSync?: boolean;
   canViewCorrectionEvidence?: boolean;
+  canOpenCorrectionRequests?: boolean;
 }
 
 function formatDate(value: string | null): string {
@@ -44,6 +45,7 @@ export function OnDutyPeopleDialog({
   canViewAttendance = false,
   canManualSync = false,
   canViewCorrectionEvidence = false,
+  canOpenCorrectionRequests = false,
 }: OnDutyPeopleDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -191,6 +193,7 @@ export function OnDutyPeopleDialog({
             title="今日考勤异常"
             canManualSync={canManualSync}
             canViewCorrectionEvidence={canViewCorrectionEvidence}
+            canOpenCorrectionRequests={canOpenCorrectionRequests}
           />}
         </div>
       </DialogContent>

@@ -39,6 +39,7 @@ export const PAGE_ACCESS_CATALOG = [
     "label": "排班中心",
     "group": "people"
   },
+  { path: '/attendance-corrections', label: '考勤补卡', group: 'people' },
   {
     "path": "/organization",
     "label": "组织架构",
@@ -180,7 +181,7 @@ const GUEST_PAGES = new Set([
   '/system-monthly-report',
 ]);
 const MONTHLY_SCHEDULE_PAGE = '/monthly-schedule';
-const SITE_MEMBER_PAGES = [MONTHLY_SCHEDULE_PAGE, '/today-operations-panorama', CROSS_INSPECTION_PAGE];
+const SITE_MEMBER_PAGES = [MONTHLY_SCHEDULE_PAGE, '/today-operations-panorama', CROSS_INSPECTION_PAGE, '/attendance-corrections'];
 const CONSTRUCTION_MANAGEMENT_PAGE = '/construction-management';
 const CONTRACT_MANAGEMENT_PAGE = '/contract-management';
 const INVENTORY_MANAGEMENT_PAGE = '/inventory-management';
@@ -191,6 +192,7 @@ export function defaultCanAccessPage(role: AccessRole, pathname: string): boolea
   if (normalizedPathname === RETIRED_EXHAUST_VALVE_PAGE || normalizedPathname.startsWith(RETIRED_EXHAUST_VALVE_PAGE + '/')) return false;
   if (role === 'site_member') return SITE_MEMBER_PAGES.some(page => normalizedPathname === page || normalizedPathname.startsWith(`${page}/`)) || defaultCanAccessPage('guest', pathname);
   if (role === 'admin') return true;
+  if (normalizedPathname === '/attendance-corrections') return role !== 'guest';
   if (role === 'guest' && normalizedPathname.startsWith('/monthly-schedule/')) return false;
   if (role === 'guest' && ['/today-operations-panorama', '/monthly-operations', '/operations-kb', '/meeting-management', '/system-monthly-report', '/ali-monthly-report'].some(path => normalizedPathname === path || normalizedPathname.startsWith(`${path}/`))) return false;
   if (normalizedPathname === '/system-configuration' || normalizedPathname.startsWith('/system-configuration/')) return false;
@@ -288,6 +290,7 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/duty-schedules\/(?:long-white-duty-staff|travel-staff|work-calendar|emergency-duty|exception-follow-ups)(?:\/|$)/, ['/monthly-schedule', '/today-operations-panorama'], true],
   [/^\/api\/bitable\/(?:today-operations-(?:alarms|overview|kpis)|alarm-human-reviews)(?:\/|$)/, ['/today-operations-panorama'], true],
   [/^\/api\/bitable\/monthly-operations-[a-z-]+(?:\/|$)/, ['/monthly-operations'], true],
+  [/^\/api\/attendance\/corrections(?:\/|$)/, ['/attendance-corrections', '/monthly-schedule', '/today-operations-panorama'], true],
   [/^\/api\/attendance(?:\/|$)/, ['/monthly-schedule', '/today-operations-panorama'], false],
   [/^\/api\/meeting-management\/(?:snapshot|records\/[^/]+|weekly\/(?:workspace|records\/[^/]+))$/, ['/meeting-management'], true],
   [/^\/api\/meeting-management(?:\/|$)/, ['/meeting-management'], false],

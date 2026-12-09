@@ -6,6 +6,8 @@ const ACTIONS = new Set([
   'choose_comprehensive', 'choose_building_self', 'approve_pending_comprehensive',
   'approve_pending_building_self', 'open_item_reject', 'cancel_item_reject', 'submit_item_reject',
   'acknowledged', 'resolved', 'edit', 'list', 'summary', 'submit',
+  'attendance_correction_open', 'attendance_correction_approve', 'attendance_correction_pick_date',
+  'attendance_correction_reminder_open',
 ]);
 const FORMS = new Set([
   'leave_approve_submit', 'leave_reject_submit', 'leave_substitute_decision_submit', 'leave_substitute_review_submit',
@@ -13,6 +15,8 @@ const FORMS = new Set([
   'purchase_batch_order_submit', 'purchase_batch_receipt_submit',
   'today_operations_resolve_submit', 'today_operations_follow_up_submit',
   'follow_up_submit', 'follow_up_edit', 'follow_up_list',
+  'attendance_correction_pick_date', 'attendance_correction_pick_point',
+  'attendance_correction_submit', 'attendance_correction_reject',
 ]);
 
 /** Closed labels only: never log raw form names, values, IDs or callback capabilities. */

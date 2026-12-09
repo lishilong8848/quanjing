@@ -2,6 +2,9 @@ import { HttpService } from '@nestjs/axios';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Request } from 'express';
+import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import type { UnifiedAccessService } from '../../common/access/unified-access.service';
 import { NantongAssistantService } from './nantong-assistant.service';
 import * as businessReader from './nantong-assistant-business-reader';
 
@@ -142,6 +145,50 @@ describe('NantongAssistantService', () => {
       ] }, 'business-one', 'inventory_admin', {} as never, {} as never);
       expect(post).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(post.mock.calls[0][1])).not.toContain('隔离台账内容');
+    } finally { read.mockRestore(); }
+  });
+
+  it('requires the same current signed-in identity before enabling business reads for a role-less session', async () => {
+    const principal: AccessPrincipal = {
+      role:'guest', accountId:'local-custom-assistant', purchaseBuilding:null, authorizationVersion:1,
+      effectiveAuthorization:{
+        mode:'independent',
+        baseline:{nativeRole:null, pages:[], rules:[{
+          id:'inventory-a', module:'inventory', effect:'allow', actions:['read'], buildings:['A楼'], specialties:null,
+        }]},
+        overrides:{allowPages:[], denyPages:[], rules:[]},
+      },
+    };
+    const session = { principal, principalFingerprint:'custom-session', expiresAt:Date.now()+60_000 };
+    const access = {
+      cookieName:'vnet_access_session', isAccessControlEnabled:()=>true,
+      getUnrestrictedPrincipalFingerprint:()=> 'unrestricted',
+      readSessionIdentity:(token:string)=>token === 'verified-cookie'
+        ? session : { principal:{role:'guest', purchaseBuilding:null}, principalFingerprint:null, expiresAt:null },
+    } as unknown as UnifiedAccessService;
+    const original = {
+      headers:{cookie:'vnet_access_session=verified-cookie'}, accessPrincipal:principal,
+      accessPrincipalFingerprint:'custom-session',
+    };
+    const ask = (target: object) => service.chat({
+      ...{role:'admin'}, messages:[{role:'user', content:'A楼 C4019 库存'}],
+    }, 'business-custom', 'guest', target as Request, access);
+    const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
+      text:'夹具余量 9 箱', source:{id:'inventory-ledger',title:'库存台账',pagePath:'/inventory-management',status:'ok',readAt:'2026-12-02T12:00:00Z'},
+    });
+    try {
+      for (const invalid of [
+        {...original, headers:{}},
+        {...original, headers:{cookie:'vnet_access_session=wrong'}},
+        {...original, accessPrincipalFingerprint:'unrestricted'},
+        {...original, accessPrincipal:{...principal, authorizationVersion:2}},
+      ]) {
+        await expect(ask(invalid)).resolves.toEqual({answer:'请登录后按当前账号权限查询业务数据。'});
+      }
+      expect(read).not.toHaveBeenCalled();
+      await expect(ask(original)).resolves.toMatchObject({answer:expect.stringContaining('夹具余量 9 箱')});
+      expect(read).toHaveBeenCalledWith(expect.objectContaining({id:'inventory-ledger'}), expect.any(Object), original, access);
+      expect(post).not.toHaveBeenCalled();
     } finally { read.mockRestore(); }
   });
 

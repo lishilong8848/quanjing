@@ -10,6 +10,12 @@ import { FilePublicationModule } from '../../server/modules/file-publication/fil
 import { FilePublicationService } from '../../server/modules/file-publication/file-publication.service';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 
+jest.mock('../../server/common/hotfix-runtime-activation', () => ({
+  currentHotfixActivation: () => ({ isAcceptingNewWork: () => true }),
+  runHotfixInitialization: async (_owner: unknown, fn: () => void) => fn(),
+  cancelHotfixInitialization: async () => undefined,
+}));
+
 describe('file publication HTTP flow', () => {
   it('accepts one multipart batch, requires an approver, and returns its published files', async () => {
     const stateRoot = await mkdtemp(join(tmpdir(), 'file-publication-http-'));
@@ -33,7 +39,8 @@ describe('file publication HTTP flow', () => {
       const notifyRecipient = jest.fn(async (_batch: { id: string }, _group: { id: string; name: string }) => 'om_publication');
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
-          tables: () => [], groups: () => groups, parse: async () => preview,
+          tables: () => [{ link, label: preview.tableName }], groups: () => groups, parse: async () => preview,
+          recordSources: () => [{ url: link, label: preview.tableName }],
           prepareBatch, commitBatch, notifyRecipient, resolveManualRecipients,
         }).compile();
       app = module.createNestApplication();
@@ -47,6 +54,7 @@ describe('file publication HTTP flow', () => {
       await app.listen(0, '127.0.0.1');
       const api = `${await app.getUrl()}/api/file-publication`;
       const service = app.get(FilePublicationService);
+      jest.spyOn(service as unknown as { wake(): void }, 'wake').mockImplementation(() => undefined);
       const send = (path: string, actor?: string, body?: FormData | string) => fetch(api + path, {
         method: body === undefined ? 'GET' : 'POST', body,
         headers: {
@@ -140,7 +148,8 @@ describe('file publication HTTP flow', () => {
       const resolveManualRecipients = jest.fn(async () => []);
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
-          tables: () => [], groups: () => [{ id: 'oc_forbidden_on_archive', name: '仅用于门禁演练' }],
+          tables: () => [{ link, label: preview.tableName }], groups: () => [{ id: 'oc_forbidden_on_archive', name: '仅用于门禁演练' }],
+          recordSources: () => [{ url: link, label: preview.tableName }],
           parse: async () => preview, prepareBatch, commitBatch, notifyRecipient, resolveManualRecipients,
         }).compile();
       const tablePermission = {
@@ -163,6 +172,7 @@ describe('file publication HTTP flow', () => {
       await app.listen(0, '127.0.0.1');
       const api = `${await app.getUrl()}/api/file-publication`;
       const service = app.get(FilePublicationService);
+      jest.spyOn(service as unknown as { wake(): void }, 'wake').mockImplementation(() => undefined);
       const send = (path: string, actor = 'uploader', body?: FormData | string) => fetch(api + path, {
         method: body === undefined ? 'GET' : 'POST', body,
         headers: { 'x-test-actor': actor, ...(typeof body === 'string' ? { 'Content-Type': 'application/json' } : {}) },

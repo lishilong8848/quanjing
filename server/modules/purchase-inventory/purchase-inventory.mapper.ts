@@ -186,6 +186,11 @@ export function buildPurchaseInventoryView(
   };
 }
 
+export function buildPurchaseExecutionDeleteRows(executions: BitableRecordItem[]): PurchaseInventoryRequestItem[] {
+  // A record's delete scope must come from its own fields, not the requester or catalog fallback.
+  return buildRequests([], executions, { bySku: new Map(), byName: new Map() }, new Map());
+}
+
 function buildRequests(
   submissions: BitableRecordItem[],
   executions: BitableRecordItem[],
@@ -277,7 +282,7 @@ function buildRequests(
           itemName(executionFields, submissionFields) ||
           catalogItem?.name ||
           '未命名物品';
-        const building =
+        const recordBuilding =
           text(submissionFields, [
             '申请楼栋（多楼请选H楼，备注里填写详情）',
             '申请楼栋（多楼请选E楼，备注里填写详情）',
@@ -289,7 +294,9 @@ function buildRequests(
             '申请楼栋（多楼请选E楼，备注里填写详情）',
             '申请楼栋',
             '楼栋',
-          ]) ||
+          ]);
+        const recordSpecialty = text(executionFields, ['专业']) || text(submissionFields, ['专业']);
+        const building = recordBuilding ||
           employeeBuildingByName.get(normalizePersonName(requester)) ||
           catalogItem?.building ||
           '';
@@ -354,11 +361,8 @@ function buildRequests(
             extractFeishuOpenId(purchaserField),
           ),
           building,
-          specialty:
-            text(executionFields, ['专业']) ||
-            text(submissionFields, ['专业']) ||
-            catalogItem?.specialty ||
-            '',
+          specialty: recordSpecialty || catalogItem?.specialty || '',
+          ...(execution && !submission ? { deleteScope: { building: recordBuilding, specialty: recordSpecialty } } : {}),
           primaryCategory:
             text(executionFields, ['一级分类']) ||
             text(submissionFields, ['一级分类']) ||

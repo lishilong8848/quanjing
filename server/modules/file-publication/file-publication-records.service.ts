@@ -2,7 +2,7 @@ import {
   BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException, ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { canPerformBusinessAction, type BusinessAction } from '../../../shared/business-permissions';
+import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import {
   FilePublicationGateway, type FilePublicationRecordColumn, type FilePublicationRecordSchema, type FilePublicationTableRecord,
@@ -26,7 +26,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 function can(principal: AccessPrincipal | undefined, action: BusinessAction): boolean {
-  return !!principal && principal.role !== 'guest' && !principal.requiresPasswordChange &&
+  return isSignedInBusinessPrincipal(principal) &&
     canPerformBusinessAction(principal, { module: MODULE, action });
 }
 

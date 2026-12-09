@@ -8,7 +8,7 @@ import { createReadStream } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { canPerformBusinessAction, type BusinessAction } from '../../../shared/business-permissions';
+import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
 import { cancelHotfixInitialization, currentHotfixActivation, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
 import { FilePublicationDeliveryRejected, FilePublicationGateway, type FilePublicationFile } from './file-publication.gateway';
 import {
@@ -72,13 +72,17 @@ function identify(principal: AccessPrincipal): string {
 }
 
 function allowed(principal: AccessPrincipal | undefined, action: BusinessAction): principal is AccessPrincipal {
-  return !!principal && principal.role !== 'guest' && !principal.requiresPasswordChange &&
+  return isSignedInBusinessPrincipal(principal) &&
     canPerformBusinessAction(principal, { module: 'file_publication', action });
 }
 
 function canArchive(principal: AccessPrincipal | undefined): boolean {
   return allowed(principal, 'create') &&
     canPerformBusinessAction(principal, { module: 'file_publication_table', action: 'create' });
+}
+
+export function canManagePublicationPresets(principal: AccessPrincipal | undefined): principal is AccessPrincipal {
+  return principal?.role === 'admin' && !principal.impersonation && !principal.requiresPasswordChange;
 }
 
 function requirePermission(principal: AccessPrincipal | undefined, action: BusinessAction): AccessPrincipal {
@@ -175,7 +179,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
   onModuleInit(): Promise<void> {
     return runHotfixInitialization(this, () => {
       try {
-        if (!this.gateway.tables().length) return;
+        this.gateway.tables();
       } catch {
         this.logger.error('文件发布台账配置不可用，后台同步未启动');
         return;
@@ -195,21 +199,38 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     await this.pending;
   }
 
-  getOptions(principal: AccessPrincipal | undefined) {
+  getOptions(principal: AccessPrincipal | undefined, verifiedPresetAdministrator = false) {
     const canReadPublication = allowed(principal, 'read');
-    const canManageRecords = !!principal && principal.role !== 'guest' && !principal.requiresPasswordChange &&
+    const canPublish = allowed(principal, 'create');
+    const canManageRecords = isSignedInBusinessPrincipal(principal) &&
       canPerformBusinessAction(principal, { module: 'file_publication_table', action: 'read' });
-    if (!canReadPublication && !canManageRecords) requirePermission(principal, 'read');
+    if (!canReadPublication && !canPublish && !canManageRecords) requirePermission(principal, 'read');
+    const canManagePresets = verifiedPresetAdministrator && canManagePublicationPresets(principal);
     return {
-      groups: canReadPublication ? this.gateway.groups() : [],
-      sources: this.gateway.tables().map(table => ({ label: table.label, url: table.link })),
+      groups: canReadPublication || canPublish ? this.gateway.groups() : [],
+      ...(canManagePresets ? this.gateway.presetOptions() : {
+        sources: canPublish ? this.gateway.tables().map(table => ({ label: table.label, url: table.link })) : [],
+      }),
+      recordSources: canManageRecords ? this.gateway.recordSources() : [],
       canReadPublication,
-      canPublish: canReadPublication && allowed(principal, 'create'),
-      canArchive: canReadPublication && canArchive(principal),
+      canPublish,
+      canArchive: canArchive(principal),
       canReview: canReadPublication && allowed(principal, 'approve'),
       canManageRecords,
       limits: FILE_PUBLICATION_LIMITS,
     };
+  }
+
+  async changePresets(principal: AccessPrincipal | undefined, input: unknown) {
+    if (!canManagePublicationPresets(principal)) throw new ForbiddenException('只有平台管理员可以维护共享预存台账');
+    const change = await this.gateway.planPresetChange(input);
+    return this.serialAdmission(async () => {
+      if (change.retiredUrl && (await this.store.list()).some(batch =>
+        batch.status === 'syncing' && batch.sourceUrl === change.retiredUrl)) {
+        throw new ConflictException('该台账有文件正在同步，请等同步完成后再更换链接或删除');
+      }
+      return this.gateway.savePresetChange(change);
+    });
   }
 
   parse(principal: AccessPrincipal | undefined, input: { link?: unknown; files?: unknown }) {
@@ -378,6 +399,9 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     return this.serialAdmission(async () => {
       const duplicate = await this.findSubmission(batchId, fingerprint);
       if (duplicate) return this.present(duplicate, publisher);
+      if (!this.gateway.tables().some(table => table.link === preview.sourceUrl)) {
+        throw new BadRequestException({ code: 'PUBLICATION_SCHEMA_CHANGED', message: '该台账已不再可选，请重新选择台账' });
+      }
       const batch: PublicationBatch = {
         id: batchId, requestId, publisherId, fingerprint, publisher: submitterName(publisher),
         sourceUrl: preview.sourceUrl, title: preview.title, code: preview.code,

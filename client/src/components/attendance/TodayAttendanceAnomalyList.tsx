@@ -1,5 +1,7 @@
 import { useState } from 'react';
-import { AlertTriangle, CheckCircle2, Clock3, RefreshCw } from 'lucide-react';
+import { AlertTriangle, CalendarClock, CheckCircle2, Clock3, RefreshCw } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ATTENDANCE_CORRECTION_PATH } from '../../navigation/attendance-correction-route';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
@@ -24,6 +26,7 @@ interface TodayAttendanceAnomalyListProps {
   title?: string;
   canManualSync?: boolean;
   canViewCorrectionEvidence?: boolean;
+  canOpenCorrectionRequests?: boolean;
   manualSync?: () => void;
   manualSyncState?: 'idle' | 'submitting' | 'accepted' | 'pending' | 'success' | 'error';
   manualSyncError?: string | null;
@@ -37,6 +40,7 @@ export function TodayAttendanceAnomalyList({
   title = '今日考勤异常一览',
   canManualSync = false,
   canViewCorrectionEvidence = false,
+  canOpenCorrectionRequests = false,
   manualSync,
   manualSyncState = 'idle',
   manualSyncError,
@@ -153,7 +157,7 @@ export function TodayAttendanceAnomalyList({
             <CheckCircle2 className="size-4 shrink-0" aria-hidden="true" />
           )}
           <h3 className="min-w-0 text-sm font-semibold">{resolvedTitle}</h3>
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
             {hasData && hasCompletedData && (
               <span className="text-xs font-semibold">
                 {getTodayAttendanceCardLabel(
@@ -187,6 +191,13 @@ export function TodayAttendanceAnomalyList({
               <AttendanceHistoryDialogButton
                 canViewCorrectionEvidence={canViewCorrectionEvidence}
               />
+            )}
+            {canOpenCorrectionRequests && (
+              <Button asChild variant="ghost" size="sm" className="h-7 shrink-0 gap-1 px-1.5" title="考勤补卡申请和审批">
+                <Link to={ATTENDANCE_CORRECTION_PATH}>
+                  <CalendarClock aria-hidden="true" />补卡
+                </Link>
+              </Button>
             )}
             {showManualSync && (
               <Button

@@ -91,7 +91,9 @@ createRoot(document.getElementById('root')!).render(
         ))}
       </select>
     </div>
-    <LedgerPage canForceRefresh readTiming={{ pollMs: 200, maxWaitMs: 5000 }} />
+    <LedgerPage canForceRefresh
+      canBindRepair={document.documentElement.dataset.ledgerSource === 'pending-repairs' && !new URLSearchParams(location.search).has('readOnly')}
+      readTiming={{ pollMs: 200, maxWaitMs: 5000 }} />
     <output
       id="fixture-measurements"
       style={{ display: 'block', fontSize: '.65rem', overflowWrap: 'anywhere' }}

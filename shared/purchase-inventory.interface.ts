@@ -36,6 +36,8 @@ export interface PurchaseInventoryRequestItem {
   purchaserChatUrl: string | null;
   building: string;
   specialty: string;
+  /** Canonical record fields only; display metadata may be filled from auxiliary tables. */
+  deleteScope?: { building: string; specialty: string };
   primaryCategory: string;
   secondaryCategory: string;
   stage: PurchaseInventoryStage;

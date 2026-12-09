@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, Controller, Get, Header, Param, Post, Query, Req, Res,
+  BadRequestException, Body, Controller, ForbiddenException, Get, Header, Optional, Param, Post, Query, Req, Res,
   StreamableFile, UploadedFiles, UseInterceptors,
 } from '@nestjs/common';
 import { FilesInterceptor } from '@nestjs/platform-express';
@@ -10,7 +10,10 @@ import { unlink } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { FILE_PUBLICATION_LIMITS, FilePublicationService, publicationFilename, type PublicationHistoryQuery } from './file-publication.service';
+import { AdminOnly } from '../../common/access/unified-access.decorators';
+import { readAccessCookie } from '../../common/access/unified-access.guard';
+import { UnifiedAccessService } from '../../common/access/unified-access.service';
+import { canManagePublicationPresets, FILE_PUBLICATION_LIMITS, FilePublicationService, publicationFilename, type PublicationHistoryQuery } from './file-publication.service';
 
 type AccessRequest = Request & { accessPrincipal?: AccessPrincipal };
 const uploadPrefix = 'vnet-file-publication-';
@@ -26,12 +29,37 @@ function decodeMultipartJson(value: unknown): unknown {
 
 @Controller('api/file-publication')
 export class FilePublicationController {
-  constructor(private readonly service: FilePublicationService) {}
+  constructor(private readonly service: FilePublicationService, @Optional() private readonly access?: UnifiedAccessService) {}
 
   @Get('options')
   @Header('Cache-Control', 'private, no-store')
   getOptions(@Req() request: AccessRequest) {
-    return this.service.getOptions(request.accessPrincipal);
+    return this.service.getOptions(request.accessPrincipal, canManagePublicationPresets(this.presetAdministrator(request)));
+  }
+
+  @AdminOnly()
+  @Post('presets')
+  @Header('Cache-Control', 'private, no-store')
+  changePresets(@Req() request: AccessRequest, @Body() body: unknown) {
+    const principal = this.presetAdministrator(request);
+    if (!canManagePublicationPresets(principal)) throw new ForbiddenException('请使用平台管理员账号维护共享预存台账');
+    let origin: string;
+    try {
+      origin = new URL(process.env.PUBLIC_BASE_URL?.trim() || `${request.protocol}://${request.get('host')}`).origin;
+    } catch {
+      throw new ForbiddenException('共享预存台账只能由本站页面提交');
+    }
+    if (request.headers.origin !== origin || request.headers['sec-fetch-site'] === 'cross-site') {
+      throw new ForbiddenException('共享预存台账只能由本站页面提交');
+    }
+    return this.service.changePresets(principal, body);
+  }
+
+  private presetAdministrator(request: AccessRequest) {
+    if (!this.access?.isAccessControlEnabled() || !canManagePublicationPresets(request.accessPrincipal)) return undefined;
+    const cookie = readAccessCookie(request.headers.cookie, this.access);
+    if (!cookie.value || cookie.diagnostic) return undefined;
+    return this.access.readSession(cookie.value).principal;
   }
 
   @Post('parse')

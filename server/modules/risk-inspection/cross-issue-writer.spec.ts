@@ -330,6 +330,43 @@ describe('cross-inspection issue Bitable writes', () => {
     }
   });
 
+  it('lets signed-in custom roles register and edit within their grant but not as an anonymous guest', async () => {
+    const { writer, seed, read, post, put } = harness();
+    const anonymous = { role: 'guest', purchaseBuilding: null } as const;
+    const actor: AccessPrincipal = {
+      ...anonymous, accountId: 'local-custom-cross',
+      effectiveAuthorization: {
+        mode: 'independent',
+        baseline: { nativeRole: null, pages: [], rules: [{
+          id: 'risk-a', module: 'risk', effect: 'allow', actions: ['read', 'update'], buildings: ['A楼'], specialties: null,
+        }] },
+        overrides: { allowPages: [], denyPages: [], rules: [] },
+      },
+    };
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recOtherBuilding', summary('drill', undefined, '南通B楼'));
+    await expect(writer.editor('drill', undefined, anonymous)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(writer.editor('drill', undefined, { ...actor, accountId: undefined })).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(writer.editor('drill', undefined, { ...actor, requiresPasswordChange: true })).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(writer.editor('drill', 'recOtherBuilding', actor)).rejects.toBeInstanceOf(ForbiddenException);
+    const form = await writer.editor('drill', undefined, actor);
+    expect(form.fields.find(field => field.key === 'building')?.options?.map(option => option.value)).toEqual(['南通A楼']);
+
+    const payload = { clientMutationId: MUTATION, values: { building: '南通A楼', month: '11月', description: '测试授权登记' } };
+    await expect(writer.save('drill', undefined, { ...payload, values: { ...payload.values, building: '南通B楼' } }, actor))
+      .rejects.toBeInstanceOf(BadRequestException);
+    expect(post).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+    const saved = await writer.save('drill', undefined, payload, actor);
+    const edit = await writer.editor('drill', saved.recordId, actor);
+    await writer.save('drill', saved.recordId, { clientMutationId: MUTATION, revision: edit.revision, values: { description: '测试授权编辑' } }, actor);
+    expect(read(CROSS_ISSUE_SUMMARY_TABLE, saved.recordId)?.fields).toMatchObject({ 楼栋: '南通A楼', 问题: '测试授权编辑' });
+
+    actor.effectiveAuthorization!.baseline.rules[0].specialties = ['电气'];
+    expect(canEditCrossIssue(actor, { fields: { ...summary('drill'), 专业: '电气' } })).toBe(true);
+    expect(canEditCrossIssue(actor, { fields: { ...summary('drill'), 专业: '暖通' } })).toBe(false);
+    expect(canEditCrossIssue(actor, { fields: summary('drill') })).toBe(false);
+  });
+
   it('rebinds only the edited aggregate when its detail is shared and changed', async () => {
     const { writer, seed, read, post, put } = harness();
     const { tableId, label } = CROSS_ISSUE_SOURCES.drill;

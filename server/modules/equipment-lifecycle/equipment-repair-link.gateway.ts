@@ -12,6 +12,7 @@ import {
   invalidateBitableRecordCache,
   type BitableRecordItem,
 } from '../../common/feishu/bitable-direct-read';
+import { equipmentRepairAssetIds } from './equipment-history.model';
 
 export const EQUIPMENT_REPAIR_BASE = 'RR4Sbm81xaII07sW0kacCb9xnih';
 export const EQUIPMENT_REPAIR_TABLE = 'tblschT48zXwigUG';
@@ -67,6 +68,7 @@ export const EQUIPMENT_INSPECTION_FIELDS = [
 const RECORD_ID = /^rec[A-Za-z0-9_-]{1,127}$/u;
 const DATE_FIELDS = new Set(['维修开始时间-L', '维修结束时间（2026）-L']);
 const TEXT_FIELDS = new Set(['故障维修原因-L', '维修进展描述-L']);
+const ASSET_BINDING_FIELDS = ['台账关联状态', '关联台账记录ID', '台账关联说明'] as const;
 const BASE_V3 = `https://open.feishu.cn/open-apis/base/v3/bases/${EQUIPMENT_REPAIR_BASE}/tables`;
 const REPAIR_V1 = `https://open.feishu.cn/open-apis/bitable/v1/apps/${EQUIPMENT_REPAIR_BASE}/tables/${EQUIPMENT_REPAIR_TABLE}`;
 
@@ -74,7 +76,7 @@ const REPAIR_V1 = `https://open.feishu.cn/open-apis/bitable/v1/apps/${EQUIPMENT_
 export class EquipmentRepairLinkGateway {
   constructor(private readonly http: HttpService) {}
 
-  async listInspections(): Promise<BitableRecordItem[]> {
+  async listInspections(forceRefresh = false): Promise<BitableRecordItem[]> {
     const records = await fetchBitableRecords(this.http, {
       appToken: EQUIPMENT_REPAIR_BASE,
       tableId: EQUIPMENT_INSPECTION_TABLE,
@@ -85,6 +87,7 @@ export class EquipmentRepairLinkGateway {
         conditions: [{ field_name: '检修状态', operator: 'is', value: ['结束'] }],
       },
       cacheTtlMs: 5 * 60 * 1000,
+      forceRefresh,
       allowStale: false,
       strict: true,
     }).catch(() => {
@@ -105,8 +108,16 @@ export class EquipmentRepairLinkGateway {
     this.assertId(id);
     const cells = Object.entries(fields);
     if (!cells.length) return;
+    const bindsAsset = ASSET_BINDING_FIELDS.some(name => Object.hasOwn(fields, name));
+    if (bindsAsset && (cells.length !== ASSET_BINDING_FIELDS.length || !ASSET_BINDING_FIELDS.every(name => Object.hasOwn(fields, name)))) {
+      throw new BadRequestException('设备关联必须同时写入关联状态、台账记录ID和说明');
+    }
     for (const [name, value] of cells) {
-      const valid = name === '设备检修关联'
+      const valid = bindsAsset
+        ? name === '台账关联状态' ? value === '已关联' : name === '关联台账记录ID'
+          ? typeof value === 'string' && equipmentRepairAssetIds(value)?.join(',') === value && value.length > 0
+          : typeof value === 'string' && Boolean(value.trim()) && value.length <= 200
+        : name === '设备检修关联'
         ? Array.isArray(value) && value.length > 0 && value.every(id => typeof id === 'string' && RECORD_ID.test(id)) && new Set(value).size === value.length
         : DATE_FIELDS.has(name)
           ? typeof value === 'number' && Number.isSafeInteger(value) && value > 0
@@ -121,7 +132,9 @@ export class EquipmentRepairLinkGateway {
       throw new ServiceUnavailableException('维修记录写入结果未确认，请核对原记录后重试');
     } finally {
       invalidateBitableRecordCache({ appToken: EQUIPMENT_REPAIR_BASE, tableId: EQUIPMENT_REPAIR_TABLE, deletePersisted: true });
-      invalidateBitableRecordCache({ appToken: EQUIPMENT_REPAIR_BASE, tableId: EQUIPMENT_INSPECTION_TABLE, deletePersisted: true });
+      if (Object.hasOwn(fields, '设备检修关联')) {
+        invalidateBitableRecordCache({ appToken: EQUIPMENT_REPAIR_BASE, tableId: EQUIPMENT_INSPECTION_TABLE, deletePersisted: true });
+      }
     }
   }
 

@@ -1,13 +1,15 @@
 import { HttpService } from '@nestjs/axios';
 import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
-import { lstat } from 'node:fs/promises';
+import { createReadStream, readFileSync } from 'node:fs';
+import { lstat, mkdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import FormData = require('form-data');
 import { readEnv } from '../../common/config/external-services.config';
 import { readPublicApplicationUrl } from '../../common/config/public-application-url';
 import { getTenantAccessToken } from '../../common/feishu/bitable-direct-read';
 import { readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
+import { filePublicationStateRoot, writeFilePublicationJson } from './file-publication.store';
 
 const FEISHU = 'https://open.feishu.cn/open-apis';
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
@@ -170,14 +172,16 @@ function parseLink(raw: unknown): TableLink | null {
   }
 }
 
+function parseConfiguredTable(row: Record<string, unknown>): ConfiguredTable | null {
+  const link = parseLink(row.url);
+  const name = label(row.label);
+  const extras = row.extraFields ?? [];
+  if (!link || !name || !Array.isArray(extras) || extras.length > 12 || extras.some(value => !label(value))) return null;
+  return { ...link, label: name, extraFields: extras.map(label) };
+}
+
 function configuredTables(): ConfiguredTable[] {
-  const tables = configuration('FILE_PUBLICATION_TABLES_JSON', row => {
-    const link = parseLink(row.url);
-    const name = label(row.label);
-    const extras = row.extraFields ?? [];
-    if (!link || !name || !Array.isArray(extras) || extras.length > 12 || extras.some(value => !label(value))) return null;
-    return { ...link, label: name, extraFields: extras.map(label) };
-  }, JSON.stringify([{
+  const tables = configuration('FILE_PUBLICATION_TABLES_JSON', parseConfiguredTable, JSON.stringify([{
     label: '文件发布台账',
     url: 'https://vnet.feishu.cn/base/MliKbC3fXa8PXrsndKscmxjdn1g?table=tblzKmM9oQrtJwIw',
   }]));
@@ -185,6 +189,16 @@ function configuredTables(): ConfiguredTable[] {
     throw new ServiceUnavailableException('文件发布台账配置重复');
   }
   return tables;
+}
+
+function presetSources(tables: ConfiguredTable[]) {
+  return tables.map(({ label, url }) => ({ label, url }));
+}
+
+interface PublicationPresetChange {
+  revision: string;
+  next: ConfiguredTable[];
+  retiredUrl?: string;
 }
 
 function checkFiles(files: readonly FilePublicationFile[], allowEmpty: boolean): void {
@@ -292,6 +306,8 @@ export function buildFilePublicationCard(batch: {
 
 @Injectable()
 export class FilePublicationGateway {
+  private readonly presetPath = join(filePublicationStateRoot(), 'shared-table-presets.json');
+
   constructor(private readonly http: HttpService) {}
 
   groups(): FilePublicationGroup[] {
@@ -307,11 +323,90 @@ export class FilePublicationGateway {
   }
 
   tables(): Array<{ key: string; label: string; link: string }> {
-    return configuredTables().map(table => ({ key: table.key, label: table.label, link: table.url }));
+    return this.publicationTables().map(table => ({ key: table.key, label: table.label, link: table.url }));
+  }
+
+  recordSources() {
+    return presetSources(configuredTables());
+  }
+
+  presetOptions() {
+    const tables = this.publicationTables();
+    return { sources: presetSources(tables), presetRevision: this.presetRevision(tables) };
+  }
+
+  async planPresetChange(input: unknown): Promise<PublicationPresetChange> {
+    const { revision, action, currentUrl, label: name, url } = object(input);
+    if (typeof revision !== 'string' || !/^[a-f0-9]{64}$/u.test(revision) ||
+        (action !== 'add' && action !== 'update' && action !== 'delete')) {
+      throw new BadRequestException('台账维护参数无效，请刷新后重试');
+    }
+    const tables = this.publicationTables();
+    this.assertPresetRevision(tables, revision);
+    const index = action === 'add' ? -1 : tables.findIndex(table => table.url === currentUrl);
+    const current = tables[index];
+    if (action !== 'add' && !current) throw new BadRequestException('找不到要维护的预存台账');
+    if (action === 'delete') {
+      return { revision, next: tables.filter((_, row) => row !== index), retiredUrl: current.url };
+    }
+    const candidate = parseConfiguredTable({ label: name, url });
+    if (!candidate) throw new BadRequestException('请输入台账名称和包含数据表的飞书多维表链接');
+    if (tables.some((table, row) => row !== index && table.key === candidate.key)) {
+      throw new ConflictException('这个飞书多维表链接已预存');
+    }
+    if (!current && tables.length >= 40) throw new BadRequestException('最多预存 40 张台账');
+    if (current?.key === candidate.key) candidate.extraFields = current.extraFields;
+    else await this.inspectTarget(await this.resolveTarget(candidate), []);
+    return {
+      revision,
+      next: current ? tables.map((table, row) => row === index ? candidate : table) : [...tables, candidate],
+      ...(current && current.key !== candidate.key ? { retiredUrl: current.url } : {}),
+    };
+  }
+
+  async savePresetChange(change: PublicationPresetChange) {
+    this.assertPresetRevision(this.publicationTables(), change.revision);
+    const rows = change.next.map(({ label, url, extraFields }) => ({ label, url, extraFields }));
+    await mkdir(dirname(this.presetPath), { recursive: true });
+    await writeFilePublicationJson(this.presetPath, { schema: 1, tables: rows });
+    return { sources: presetSources(change.next), presetRevision: this.presetRevision(change.next) };
+  }
+
+  private publicationTables(): ConfiguredTable[] {
+    let content: string;
+    try {
+      content = readFileSync(this.presetPath, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return configuredTables();
+      throw new ServiceUnavailableException('共享预存台账不可读取，请联系平台管理员');
+    }
+    try {
+      const { schema, tables } = object(JSON.parse(content));
+      if (schema !== 1 || !Array.isArray(tables) || tables.length > 40) throw new Error();
+      const rows = tables.map(row => {
+        const parsed = parseConfiguredTable(object(row));
+        if (!parsed) throw new Error();
+        return parsed;
+      });
+      if (new Set(rows.map(row => row.key)).size !== rows.length) throw new Error();
+      return rows;
+    } catch {
+      throw new ServiceUnavailableException('共享预存台账配置损坏，请联系平台管理员');
+    }
+  }
+
+  private presetRevision(tables: ConfiguredTable[]) {
+    return createHash('sha256').update(JSON.stringify(tables)).digest('hex');
+  }
+
+  private assertPresetRevision(tables: ConfiguredTable[], revision: string) {
+    if (revision !== this.presetRevision(tables)) {
+      throw new ConflictException({ code: 'PUBLICATION_PRESETS_CHANGED', message: '共享台账已被更新，请刷新后重试' });
+    }
   }
 
   async getRecordSchema(link: string): Promise<FilePublicationRecordSchema> {
-    const target = await this.target(link);
+    const target = await this.target(link, true);
     const auth = await this.tenantToken();
     const fields = await this.listFields(target, auth, true);
     return {
@@ -601,7 +696,10 @@ export class FilePublicationGateway {
   }
 
   private async inspect(link: string, files: readonly FilePublicationFile[]) {
-    const target = await this.target(link);
+    return this.inspectTarget(await this.target(link), files);
+  }
+
+  private async inspectTarget(target: ConfiguredTable & { appToken: string }, files: readonly FilePublicationFile[]) {
     const auth = await this.tenantToken();
     const fields = await this.listFields(target, auth);
     const batch = namedField(fields, METADATA_NAMES.batch, 1);
@@ -642,11 +740,15 @@ export class FilePublicationGateway {
     } };
   }
 
-  private async target(link: string): Promise<ConfiguredTable & { appToken: string }> {
+  private async target(link: string, recordAccess = false): Promise<ConfiguredTable & { appToken: string }> {
     const parsed = parseLink(link);
     if (!parsed) throw new BadRequestException('请输入包含数据表的飞书多维表链接');
-    const table = configuredTables().find(entry => entry.key === parsed.key);
+    const table = (recordAccess ? configuredTables() : this.publicationTables()).find(entry => entry.key === parsed.key);
     if (!table) throw new BadRequestException('该多维表尚未配置为文件发布台账');
+    return this.resolveTarget(table);
+  }
+
+  private async resolveTarget(table: ConfiguredTable): Promise<ConfiguredTable & { appToken: string }> {
     if (table.kind === 'base') return { ...table, appToken: table.token };
     const auth = await this.tenantToken();
     const data = await this.api('解析飞书知识库链接', () => this.http.axiosRef.get(`${FEISHU}/wiki/v2/spaces/get_node`, {
@@ -669,7 +771,7 @@ export class FilePublicationGateway {
   }
 
   private async recordTarget(link: string, expected?: FilePublicationRecordTarget) {
-    const target = await this.target(link);
+    const target = await this.target(link, true);
     if (expected && (target.appToken !== expected.appToken || target.tableId !== expected.tableId)) {
       throw new ConflictException('链接对应的多维表已变化，请重新加载');
     }

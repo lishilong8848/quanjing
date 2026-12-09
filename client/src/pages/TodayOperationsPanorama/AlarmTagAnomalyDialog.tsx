@@ -28,9 +28,8 @@ import {
 } from '@/components/ui/dialog';
 import { formatAlarmDateTime } from './alarm-model';
 import { useAccess } from '@/access/AccessProvider';
-import { canUsePageAction } from '../business-action-access';
 import type { AlarmHumanReview, AlarmReviewTask } from '@shared/today-operations-alarm-review.interface';
-import { AlarmReviewDialog } from './AlarmReviewDialog';
+import { AlarmReviewDialog, canUseAlarmReviewAction } from './AlarmReviewDialog';
 
 interface Props {
   open: boolean;
@@ -70,7 +69,7 @@ function reviewNotice(
 
 export function AlarmTagAnomalyDialog({ open, onOpenChange, snapshot, businessDate, initialPageLoaded = false }: Props) {
   const access = useAccess();
-  const canReview = canUsePageAction(access, 'alarm_review', 'confirm', access.role === 'admin' || access.role === 'editor') || canUsePageAction(access, 'alarm_review', 'update', access.role === 'admin' || access.role === 'editor');
+  const canReview = canUseAlarmReviewAction(access, 'read') && canUseAlarmReviewAction(access, 'confirm');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewItems, setReviewItems] = useState<TodayOperationsAlarmItem[]>([]);

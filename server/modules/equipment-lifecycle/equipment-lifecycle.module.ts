@@ -8,6 +8,7 @@ import { EquipmentHistoryService } from './equipment-history.service';
 import { EquipmentRepairSourceService } from './equipment-repair-source.service';
 import { EquipmentRepairLinkGateway } from './equipment-repair-link.gateway';
 import { EquipmentRepairLinkService } from './equipment-repair-link.service';
+import { EquipmentRepairAssetBindingService } from './equipment-repair-asset-binding.service';
 
 @Module({
   imports: [HttpModule.register({ timeout: 60_000, maxRedirects: 5 })],
@@ -19,6 +20,7 @@ import { EquipmentRepairLinkService } from './equipment-repair-link.service';
     EquipmentHistoryService,
     EquipmentRepairLinkGateway,
     EquipmentRepairLinkService,
+    EquipmentRepairAssetBindingService,
   ],
   exports: [EquipmentLifecycleService],
 })

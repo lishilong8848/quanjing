@@ -37,6 +37,7 @@ import { AttendancePeriodicSummaryLocalSchedulerService } from '@server/modules/
 import { AttendanceHistoryController } from '@server/modules/duty-schedule/attendance-history.controller';
 import { AttendanceHistoryService } from '@server/modules/duty-schedule/attendance-history.service';
 import { AttendanceCorrectionEvidenceStorageService } from '@server/modules/duty-schedule/attendance-correction-evidence-storage.service';
+import { AttendanceCorrectionModule } from '../attendance-correction/attendance-correction.module';
 import { SelfServiceScheduleController } from './self-service-schedule.controller';
 
 const databaseFallbackProviders =
@@ -54,6 +55,7 @@ const databaseFallbackProviders =
     BitableSyncModule,
     OvertimeWorkflowModule,
     LeaveWorkflowModule,
+    AttendanceCorrectionModule,
   ],
   controllers: [
     DutyScheduleController,

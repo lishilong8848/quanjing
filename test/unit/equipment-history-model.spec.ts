@@ -1,4 +1,5 @@
 import {
+  equipmentRepairAssetIds,
   matchEquipmentRepair,
   mapEquipmentRepair,
 } from '../../server/modules/equipment-lifecycle/equipment-history.model';
@@ -7,7 +8,7 @@ import { mapLedgerRecords } from '../../server/modules/equipment-lifecycle/equip
 const ledger = (quantity: number | null = 1) =>
   mapLedgerRecords([
     {
-      record_id: 'asset-a',
+      record_id: 'recAssetA',
       fields: {
         机楼: 'A楼',
         设备编号: 'A-311-CRAH-01',
@@ -26,7 +27,7 @@ const repair = (patch: Record<string, unknown> = {}) => ({
     '所属数据中心/楼栋-使用': '南通A楼',
     流程: '维修完成',
     台账关联状态: '已关联',
-    关联台账记录ID: 'asset-a',
+    关联台账记录ID: 'recAssetA',
     ...patch,
   },
 });
@@ -35,7 +36,7 @@ describe('two-table equipment repair identity', () => {
   it('matches only the uniquely identified single device', () =>
     expect(
       matchEquipmentRepair(ledger(), [repair()]).get('repair-1')?.assetId,
-    ).toBe('asset-a'));
+    ).toBe('recAssetA'));
   it.each([null, 2, 0])('rejects non-single quantity %s', (quantity) =>
     expect(
       matchEquipmentRepair(ledger(quantity), [repair()]).get('repair-1')
@@ -94,7 +95,7 @@ describe('two-table equipment repair identity', () => {
           维修跟进记录: [{ id: 'unused' }],
         }),
       ]).get('repair-1')?.assetId,
-    ).toBe('asset-a'));
+    ).toBe('recAssetA'));
   it('rejects stale bindings even if the new device number matches', () =>
     expect(
       matchEquipmentRepair(ledger(), [
@@ -103,17 +104,33 @@ describe('two-table equipment repair identity', () => {
     ).toBeNull());
   it('uses the confirmed record ID when repair descriptions are incomplete or stale', () => {
     const asset = ledger()[0];
-    const other = { ...asset, id: 'asset-b' };
+    const other = { ...asset, id: 'recAssetB' };
     const rows = [repair({
       设备编号: '',
       '设备编号-L': '',
       设备名称: '旧称',
       '所属数据中心/楼栋-使用': '',
-      关联台账记录ID: 'asset-b',
+      关联台账记录ID: 'recAssetB',
     })];
-    expect(matchEquipmentRepair([asset, other], rows).get('repair-1')?.assetId).toBe('asset-b');
+    expect(matchEquipmentRepair([asset, other], rows).get('repair-1')?.assetId).toBe('recAssetB');
     expect(matchEquipmentRepair([asset], rows).get('repair-1')?.assetId).toBeNull();
     expect(matchEquipmentRepair([other, other], rows).get('repair-1')?.assetId).toBeNull();
+  });
+  it('reads a canonical set from Feishu text fragments without inventing missing IDs', () => {
+    expect(equipmentRepairAssetIds([{ type: 'text', text: 'recAssetB, ' }, { type: 'text', text: 'recAssetA' }])).toEqual(['recAssetA', 'recAssetB']);
+    expect(equipmentRepairAssetIds([{ text: '  ', type: 'text' }])).toEqual([]);
+    expect(equipmentRepairAssetIds(['recAssetA,', { type: 'url', text: 'recAssetB' }])).toBeNull();
+    expect(equipmentRepairAssetIds('recAssetA,recAssetA')).toBeNull();
+    expect(equipmentRepairAssetIds('recAssetA,,recAssetB')).toBeNull();
+  });
+  it('indexes each visible explicitly linked device without revealing absent or unconfirmed memberships', () => {
+    const first = ledger()[0];
+    const second = { ...first, id: 'recAssetB' };
+    const unlinked = { ...first, id: 'recOther' };
+    const rows = [repair({ 关联台账记录ID: 'recAssetB,recAssetA', 设备编号: '旧号' })];
+    expect(matchEquipmentRepair([first,second,unlinked], rows).get('repair-1')).toMatchObject({ assetId: first.id, assetIds: [first.id, second.id] });
+    expect(matchEquipmentRepair([second,unlinked], rows).get('repair-1')).toMatchObject({ assetId: second.id, assetIds: [second.id] });
+    expect(matchEquipmentRepair([first,second], [repair({ 关联台账记录ID: 'recAssetA,recAssetB', 台账关联状态: '待确认' })]).get('repair-1')?.assetIds).toEqual([]);
   });
   it('honours a source pending-confirmation decision', () =>
     expect(
@@ -128,7 +145,7 @@ describe('two-table equipment repair identity', () => {
         [repair({ 台账关联状态: '', 关联台账记录ID: '' })],
         false,
       ).get('repair-1')?.assetId,
-    ).toBe('asset-a'));
+    ).toBe('recAssetA'));
   it('keeps not-started distinct from completed maintenance', () =>
     expect(mapEquipmentRepair(repair({ 流程: '未开始' })).status).toBe(
       '未开始',

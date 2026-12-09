@@ -10,11 +10,30 @@ function Fixture() {
   const [assets, setAssets] = useState<LedgerAsset[]>([]);
   const [asset, setAsset] = useState<LedgerAsset | null>(null);
   const [mode, setMode] = useState('normal');
+  const params = new URLSearchParams(window.location.search);
+  const isolated = params.has('isolated');
+  const previewBinding = isolated && params.has('binding');
   useEffect(() => {
     void fetch('/fixture/assets')
       .then((r) => r.json())
-      .then(setAssets);
-  }, []);
+      .then((items: LedgerAsset[]) => {
+        setAssets(items);
+        if (isolated) setAsset(items[0] || null);
+      });
+  }, [isolated]);
+  useEffect(() => {
+    if (!previewBinding || !asset) return;
+    const observer = new MutationObserver(() => {
+      const trigger = [...document.querySelectorAll<HTMLButtonElement>('.equipment-history-heading-actions button')]
+        .find((button) => !button.disabled && button.textContent?.trim() === '关联已有维修单');
+      if (trigger) {
+        observer.disconnect();
+        trigger.click();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
+    return () => observer.disconnect();
+  }, [asset, previewBinding]);
   return (
     <main style={{ maxWidth: '60rem', margin: '2rem auto', padding: '1rem' }}>
       <h1>设备机历开发验收</h1>
@@ -50,6 +69,7 @@ function Fixture() {
       </div>
       <AssetDetail
         asset={asset}
+        canLinkInspection={isolated}
         lifecycleLoading={false}
         lifecycleError=""
         detailLoading={false}

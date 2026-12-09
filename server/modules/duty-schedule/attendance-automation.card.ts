@@ -22,6 +22,7 @@ export interface PersonalAttendanceAnomalyCardInput {
   dingTalkCorrectionUrl: string;
   leaveRequestUrl: string;
   scheduleUrl: string;
+  correctionActions?: readonly { label: string; value: Record<string, unknown> }[];
 }
 
 export interface AttendanceSummarySection {
@@ -175,6 +176,20 @@ export function buildAttendanceAnomalyCard(
 export function buildPersonalAttendanceAnomalyCard(
   input: PersonalAttendanceAnomalyCardInput,
 ): AttendanceAnomalyCard {
+  const correctionButtons: AttendanceCardButton[] = (input.correctionActions ?? []).slice(0, 6).map(action => ({
+    tag: 'button',
+    type: 'primary_filled',
+    width: 'fill',
+    text: { tag: 'plain_text', content: safePlainText(action.label) },
+    behaviors: [{ type: 'callback', value: action.value }],
+  }));
+  if (!correctionButtons.length) correctionButtons.push({
+    tag: 'button',
+    type: 'primary_filled',
+    width: 'fill',
+    text: { tag: 'plain_text', content: '前往钉钉补卡' },
+    behaviors: [{ type: 'open_url', default_url: input.dingTalkCorrectionUrl }],
+  });
   const elements: AttendanceAnomalyCard['body']['elements'] = [
     {
       tag: 'markdown',
@@ -196,7 +211,9 @@ export function buildPersonalAttendanceAnomalyCard(
       tag: 'markdown',
       content: [
         '**请及时处理**',
-        '未打卡请进入钉钉后选择“补卡申请”提交。',
+        input.correctionActions?.length
+          ? '在下方点击对应卡点，核对后在飞书填写补卡申请。'
+          : '确认未打卡后，可进入钉钉选择“补卡申请”。',
         '如本次未打卡是因请休假，请确认请休假申请是否已经提交。',
         '<font color="grey">已完成补卡或请休假可忽略本提醒；如排班、请休假、替班信息有误，请及时联系楼栋主管。</font>',
       ].join('\n'),
@@ -212,18 +229,7 @@ export function buildPersonalAttendanceAnomalyCard(
           direction: 'vertical',
           vertical_spacing: '8px',
           elements: [
-            {
-              tag: 'button',
-              type: 'primary_filled',
-              width: 'fill',
-              text: { tag: 'plain_text', content: '前往钉钉补卡' },
-              behaviors: [
-                {
-                  type: 'open_url',
-                  default_url: input.dingTalkCorrectionUrl,
-                },
-              ],
-            },
+            ...correctionButtons,
             {
               tag: 'button',
               type: 'default',

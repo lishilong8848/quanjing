@@ -3,7 +3,7 @@ import { Duplex, PassThrough } from 'node:stream';
 import type { Socket } from 'node:net';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { businessAuthorizationIdentityKey, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { businessAuthorizationIdentityKey, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal } from '../../../shared/business-permissions';
 import { canAccessBuilding } from '../../../shared/building-access';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES, type NantongAssistantBusinessSource } from '../../../shared/nantong-assistant-business-sources';
 import type { NantongAssistantBusinessQuery, NantongAssistantSourceResult } from '../../../shared/nantong-assistant.interface';
@@ -30,14 +30,17 @@ const isObject = (v: unknown): v is ObjectRow => v !== null && typeof v === 'obj
 const unavailable = () => new Error('业务数据读取未完成');
 
 function validIdentity(session: GuardIdentity, cookie: string, access: UnifiedAccessService) {
-  if (!access.isAccessControlEnabled() || !session.accessPrincipal || !session.accessPrincipalFingerprint ||
-      session.accessPrincipalFingerprint === access.getUnrestrictedPrincipalFingerprint() ||
-      session.accessPrincipal.requiresPasswordChange || session.accessPrincipal.role === 'guest') return false;
+  if (!access.isAccessControlEnabled() || !isSignedInBusinessPrincipal(session.accessPrincipal) ||
+      !session.accessPrincipalFingerprint || session.accessPrincipalFingerprint === access.getUnrestrictedPrincipalFingerprint()) return false;
   const selected = readAccessCookie(cookie, access);
   if (!selected.value || selected.diagnostic) return false;
   const actual = access.readSessionIdentity(selected.value);
-  return actual.principalFingerprint === session.accessPrincipalFingerprint && !actual.principal.requiresPasswordChange &&
+  return actual.principalFingerprint === session.accessPrincipalFingerprint && isSignedInBusinessPrincipal(actual.principal) &&
     businessAuthorizationIdentityKey(actual.principal) === businessAuthorizationIdentityKey(session.accessPrincipal);
+}
+
+export function hasVerifiedAssistantIdentity(request: Request & GuardIdentity, access: UnifiedAccessService): boolean {
+  return validIdentity(request, request.headers?.cookie || '', access);
 }
 
 function sessionHeaders(request: Request, access: UnifiedAccessService): Record<string, string> {

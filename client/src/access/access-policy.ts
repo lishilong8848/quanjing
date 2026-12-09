@@ -12,6 +12,7 @@ import type {
 } from '@shared/access-control.interface';
 import type { PurchaseInventoryRequestItem } from '@shared/purchase-inventory.interface';
 import { canManageProfessionalRecord } from '@shared/professional-access';
+import { canDeletePurchaseItem } from '@shared/purchase-record-delete-policy';
 import { parsePurchaseAttachmentLocation } from '../pages/PurchaseLifecycleAttachment/location';
 import { parsePaymentTarget } from '../pages/PurchaseLifecyclePaymentUpload/state';
 
@@ -312,21 +313,7 @@ export function canDeletePurchaseRecord(
   principal: AccessPrincipal,
   item: PurchaseInventoryRequestItem,
 ): boolean {
-  if (principal.role === 'editor' && item.stage !== 'stocked') return false;
-  if (principal.role === 'purchase_applicant' && !canApplicantMaintainPurchaseRecord(principal,item)) return false;
-  if (isProfessionalBusinessPrincipal(principal)) return canManageProfessionalRecord(principal, item.specialty, item.building, { module: 'purchase', action: 'delete' });
-
-  if (
-    (principal.role === 'building_admin' &&
-      canAccessBuilding(principal, item.building)) ||
-    principal.role === 'admin' ||
-    principal.role === 'purchase_admin' ||
-    principal.role === 'supply_chain_admin'
-  ) {
-    return true;
-  }
-  if (principal.role === 'editor') return item.stage === 'stocked';
-  return canApplicantMaintainPurchaseRecord(principal, item);
+  return canDeletePurchaseItem(principal, item);
 }
 
 export function canDeleteCompletedPurchaseRecords(

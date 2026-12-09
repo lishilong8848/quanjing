@@ -8,6 +8,8 @@ import {createBusinessPermissionEvaluator,hasBusinessPermissionSomewhere} from '
 import {CROSS_INSPECTION_PAGE} from '../../shared/page-access';
 import {PERMISSION_ROUTE_CLASSIFICATIONS} from '../../shared/permission-route-classification';
 import {SITE_MEMBER_BACKUP_ACCOUNT_ID} from '../../shared/site-member-backup';
+import {FilePublicationController} from '../../server/modules/file-publication/file-publication.controller';
+import {FilePublicationRecordsController} from '../../server/modules/file-publication/file-publication-records.controller';
 
 class Endpoint {handle(){}}
 ProfessionalScoped()(Endpoint.prototype,'handle',Object.getOwnPropertyDescriptor(Endpoint.prototype,'handle')!);
@@ -36,6 +38,29 @@ describe('configured business guard direct API checks',()=>{
     expect(request(principal,'/api/purchase-inventory/application-options')).toBe(true);
     expect(request(principal,'/api/purchase-inventory/dashboard')).toBe(false);
     expect(request(principal,'/api/purchase-inventory/records/recSynthetic','PATCH')).toBe(false);
+  });
+  it('admits shared publication choices for explicit create while keeping history and admin writes separate',()=>{
+    const principal=actor([rule('file_publication',['create'])]);
+    expect(request(principal,'/api/file-publication/options')).toBe(true);
+    expect(request(principal,'/api/file-publication/parse','POST')).toBe(true);
+    expect(request(principal,'/api/file-publication/batches')).toBe(false);
+    expect(request(principal,'/api/file-publication/presets','POST')).toBe(false);
+    expect(request(actor([rule('file_publication_table',['read'])]),'/api/file-publication/options')).toBe(true);
+  });
+  it('honors a legacy record-only personal grant at the actual file publication options and query handlers',()=>{
+    const legacy:AccessPrincipal={role:'building_admin',purchaseBuilding:'A楼',accountId:'local-legacy-building',
+      personalRules:[rule('file_publication_table',['read'])]};
+    const guard=new UnifiedAccessGuard(new Reflector(),{
+      cookieName:'synthetic',isAccessControlEnabled:()=>true,
+      renew:()=>({principal:legacy,principalFingerprint:'synthetic'}),
+    } as never);
+    const check=(method:string,path:string,handler:Function,controller:Function)=>{
+      const req={method,originalUrl:path,url:path,query:{},headers:{}};
+      return guard.canActivate({getClass:()=>controller,getHandler:()=>handler,switchToHttp:()=>({getRequest:()=>req,getResponse:()=>({once:jest.fn()})})} as never);
+    };
+    expect(check('GET','/api/file-publication/options',FilePublicationController.prototype.getOptions,FilePublicationController)).toBe(true);
+    expect(check('POST','/api/file-publication/records/query',FilePublicationRecordsController.prototype.query,FilePublicationRecordsController)).toBe(true);
+    expect(check('POST','/api/file-publication/presets',FilePublicationController.prototype.changePresets,FilePublicationController)).toBe(false);
   });
   it('confirm-only inventory can use shared choices without receiving create',()=>{
     const principal=actor([rule('inventory',['confirm'])]);

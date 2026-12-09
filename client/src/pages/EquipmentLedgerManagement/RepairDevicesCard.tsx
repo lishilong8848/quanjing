@@ -136,8 +136,10 @@ export function RepairDevicesCard({
       ),
     [query.data, building],
   );
-  const completed = devices.reduce((n, d) => n + d.completed, 0);
-  const pending = devices.reduce((n, d) => n + d.pending, 0);
+  const repairCounts = query.data?.repairCounts;
+  const counts = building ? repairCounts?.byBuilding[building] : repairCounts?.all;
+  const completed = counts?.completed ?? devices.reduce((n, d) => n + d.completed, 0);
+  const pending = counts?.pending ?? devices.reduce((n, d) => n + d.pending, 0);
   const ready = query.data?.status === 'ready';
   const updatedAt = query.data?.updatedAt;
   const error =
@@ -496,7 +498,7 @@ export function RepairDevicesCard({
             <p className="equipment-repair-result-count">
               <strong>{deviceCount}</strong>台设备
               <span>·</span>
-              <strong>{recordCount}</strong>条维修记录
+              <strong>{recordCount}</strong>条机历记录
             </p>
           ) : null}
           <div ref={deviceList} className="equipment-repair-device-list">

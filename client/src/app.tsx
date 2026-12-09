@@ -8,6 +8,7 @@ import { GlobalAppShell } from './components/GlobalAppShell';
 import Layout from './components/Layout';
 import { RouteLoadingIndicator } from './components/RouteLoadingIndicator';
 import { getNavigationBrowserTitle } from './navigation/page-switcher';
+import { ATTENDANCE_CORRECTION_PATH } from './navigation/attendance-correction-route';
 import { PURCHASE_APPLICATION_DIRECT_PATH } from './navigation/purchase-application-route';
 import NotFound from './pages/NotFound/NotFound';
 
@@ -47,6 +48,7 @@ const EquipmentPatrolDashboardPage = React.lazy(
   () => import('./pages/EquipmentPatrolDashboard'),
 );
 const MonthlySchedule = React.lazy(() => import('./pages/MonthlySchedule'));
+const AttendanceCorrectionsPage = React.lazy(() => import('./pages/AttendanceCorrections'));
 const MbtiAssessmentFlow = React.lazy(() => import('./pages/MbtiAssessment/MbtiAssessmentFlow'));
 const OvertimeConfirmationPage = React.lazy(
   () => import('./pages/OvertimeConfirmation'),
@@ -279,6 +281,9 @@ const RoutesComponent = () => {
           </Route>
         </Route>
         <Route element={<RouteAccessGuard />}>
+          <Route element={<RouteContentBoundary />}>
+            <Route path={ATTENDANCE_CORRECTION_PATH} element={<AttendanceCorrectionsPage />} />
+          </Route>
           <Route element={<GlobalAppShell />}>
             <Route element={<RouteContentBoundary />}>
               <Route element={<Layout />}>

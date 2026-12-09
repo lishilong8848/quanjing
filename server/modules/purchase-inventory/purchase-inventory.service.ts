@@ -27,6 +27,7 @@ import {
 import {
   buildPurchaseInventoryStableView,
   buildPurchaseInventoryView,
+  buildPurchaseExecutionDeleteRows,
   isCompletedPurchaseWorkflowStatus,
   purchaseDashboardWorkflowStatus,
 } from './purchase-inventory.mapper';
@@ -652,9 +653,9 @@ export class PurchaseInventoryService extends PurchaseDashboardReader implements
     refresh: async () => { await this.orders.getDashboard(true); },
   });
 
-  constructor(httpService: HttpService) {
-    super(httpService);
-    this.orders = new PurchaseDashboardReader(httpService, true);
+  constructor(private readonly purchaseHttpService: HttpService) {
+    super(purchaseHttpService);
+    this.orders = new PurchaseDashboardReader(purchaseHttpService, true);
   }
 
   onModuleInit(): void { this.backgroundRefresh.start(); }
@@ -667,6 +668,20 @@ export class PurchaseInventoryService extends PurchaseDashboardReader implements
 
   getOrdersDisplayDashboard(refresh: boolean | 'active'): Promise<PurchaseInventoryResponse> {
     return this.orders.getDisplayDashboard(refresh);
+  }
+
+  async getFreshExecutionDeleteRows(executionIds: readonly string[]) {
+    const source = parseFeishuBitableLink(readEnv('FEISHU_PURCHASE_INVENTORY_SOURCE_URL'));
+    const tableId = readEnv('FEISHU_PURCHASE_EXECUTION_TABLE_ID');
+    const appToken = await resolveBitableAppToken(this.purchaseHttpService, {
+      appToken: readEnv('FEISHU_PURCHASE_INVENTORY_APP_TOKEN') || source.appToken,
+      wikiToken: readEnv('FEISHU_PURCHASE_INVENTORY_WIKI_TOKEN') || source.wikiToken,
+      tableName: TABLES.executions.name,
+    });
+    const records = await fetchBitableRecordsByIds(this.purchaseHttpService, {
+      appToken, tableId, tableName: TABLES.executions.name,
+    }, executionIds);
+    return buildPurchaseExecutionDeleteRows(records);
   }
 
   async getFreshOrderDashboard(): Promise<PurchaseInventoryResponse> {

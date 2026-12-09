@@ -119,6 +119,28 @@ describe('equipment repair link gateway', () => {
     });
   });
 
+  it('writes only the three confirmed binding fields for an existing repair', async () => {
+    const fields = { 台账关联状态: '已关联', 关联台账记录ID: 'recAssetOne', 台账关联说明: '设备台账前端人工确认' };
+    http.axiosRef.put.mockResolvedValue({ data: { code: 0 } });
+    await gateway.updateRepair(repairId, fields);
+    expect(http.axiosRef.put).toHaveBeenCalledWith(expect.stringContaining(`/records/${repairId}`), { fields }, expect.anything());
+    expect(invalidateBitableRecordCache).toHaveBeenCalledTimes(1);
+    await expect(gateway.updateRepair(repairId, { ...fields, 流程: '维修完成' })).rejects.toBeInstanceOf(BadRequestException);
+    await expect(gateway.updateRepair(repairId, { ...fields, 关联台账记录ID: 'unverified' })).rejects.toBeInstanceOf(BadRequestException);
+    expect(http.axiosRef.put).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes multiple verified ledger IDs as one text field and never sends malformed or duplicate IDs', async () => {
+    const fields = { 台账关联状态: '已关联', 关联台账记录ID: 'recAssetOne,recAssetTwo', 台账关联说明: '设备台账前端人工确认' };
+    http.axiosRef.put.mockResolvedValue({ data: { code: 0 } });
+    await gateway.updateRepair(repairId, fields);
+    expect(http.axiosRef.put).toHaveBeenCalledWith(expect.stringContaining(`/records/${repairId}`), { fields }, expect.anything());
+    for (const id of ['recAssetOne,', 'recAssetOne,invalid', 'recAssetOne,recAssetOne', ['recAssetOne', 'recAssetTwo']]) {
+      await expect(gateway.updateRepair(repairId, { ...fields, 关联台账记录ID: id })).rejects.toBeInstanceOf(BadRequestException);
+    }
+    expect(http.axiosRef.put).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { 流程: '维修完成' },
     { 台账关联状态: '已关联' },

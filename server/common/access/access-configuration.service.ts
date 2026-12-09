@@ -302,6 +302,24 @@ export class AccessConfigurationService implements OnModuleInit {
     const account = this.accounts()[id];
     return account && account.version === version && this.validateSession(id, version, account.role, account.building, account.specialties, account.buildings) ? toPrincipal(account) : undefined;
   }
+  /** Return only the verified Feishu alias of a current personal password login. */
+  verifiedPersonnelFeishuAccountId(principal: AccessPrincipal): string | undefined {
+    const appId = process.env.FEISHU_APP_ID?.trim();
+    const id = principal.accountId;
+    if (!appId || !id || principal.role === 'guest' || principal.impersonation || principal.requiresPasswordChange) return;
+    const state = this.store.read(), accounts = this.accounts(state), account = accounts[id];
+    if (!account || account.kind !== 'local' || account.loginMethod !== 'personnel-password' ||
+        account.personnelAppId !== appId || account.personnelActive !== true ||
+        !this.validateStoredSession(account, state, principal.authorizationVersion, principal.role, principal.purchaseBuilding, principal.specialties, principal.buildings)) return;
+    const identity = account.personnelIdentity || account.id;
+    const matches = Object.values(accounts).filter(candidate => candidate.kind === 'feishu' &&
+      candidate.appId === appId && candidate.siteMember === true && candidate.personnelIdentity === identity);
+    if (matches.length !== 1) return;
+    const [alias] = matches;
+    if (!alias.openId || alias.role === 'guest' || alias.external || alias.permissionsRevoked ||
+        alias.id !== 'feishu-' + feishuIdentityFingerprint(appId, alias.openId)) return;
+    if (this.validateStoredSession(alias, state, alias.version, alias.role, alias.building, alias.specialties, alias.buildings)) return alias.id;
+  }
   impersonationTarget(id: string): AccessPrincipal | undefined {
     const account = this.accounts()[id];
     return account ? this.currentPrincipal(id, account.version) : undefined;

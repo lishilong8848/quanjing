@@ -1,4 +1,5 @@
 import { PersonnelProfileCardActionService } from '../../common/access/personnel-profile-card-action.service';
+import { AttendanceCorrectionModule } from '../attendance-correction/attendance-correction.module';
 import { HttpModule, HttpService } from '@nestjs/axios';
 import { Module } from '@nestjs/common';
 import { readEnv } from '../../common/config/external-services.config';
@@ -69,6 +70,7 @@ function purchasePlatformRecoveryOptions(): { enabled: boolean } {
   imports: [
     HttpModule.register({ timeout: 60_000, maxRedirects: 5 }),
     OvertimeWorkflowModule,
+    AttendanceCorrectionModule,
     LeaveWorkflowModule,
     BitableSyncModule,
     InventoryOutboundApprovalModule,

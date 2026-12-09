@@ -1,0 +1,60 @@
+.file-publication__command-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .6rem;
+  margin-inline-start: auto;
+}
+
+.file-publication__preset-trigger { color: #123d77; background: #fff; }
+.file-publication__preset-trigger:hover { color: #0c3068; background: #eaf3ff; }
+
+.file-publication__preset-dialog {
+  width: min(44rem, calc(100% - 1.5rem));
+  max-width: none;
+  max-height: min(88vh, 55rem);
+  overflow: auto;
+}
+
+.file-publication__preset-dialog [data-slot="dialog-header"] { padding-inline-end: 1.6rem; }
+.file-publication__preset-toolbar,
+.file-publication__preset-actions { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+.file-publication__preset-toolbar h3,
+.file-publication__preset-form h3 { margin: 0; font-size: .9rem; font-weight: 650; }
+.file-publication__preset-toolbar h3 span { margin-inline-start: .45rem; color: #52637b; font-weight: 400; }
+
+.file-publication__preset-list {
+  max-height: 17rem;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #e0e7f1;
+  border-radius: .5rem;
+}
+.file-publication__preset-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem 1rem;
+  padding: .55rem .75rem;
+}
+.file-publication__preset-row + .file-publication__preset-row { border-top: 1px solid #e0e7f1; }
+.file-publication__preset-entry { min-width: 0; display: grid; gap: .1rem; font-size: .85rem; overflow-wrap: anywhere; }
+.file-publication__preset-entry span { color: #52637b; font-size: .75rem; }
+.file-publication__preset-actions { justify-content: flex-end; flex-shrink: 0; }
+.file-publication__preset-actions button[aria-label^="删除"] { color: #9b2632; }
+
+.file-publication__preset-form { display: grid; gap: .65rem; padding: .8rem; border: 1px solid #d6e3f6; border-radius: .5rem; }
+.file-publication__preset-form label { display: grid; gap: .35rem; min-width: 0; font-size: .85rem; }
+.file-publication__preset-form p { margin: 0; overflow-wrap: anywhere; font-size: .87rem; }
+.file-publication__preset-error,
+.file-publication__preset-notice,
+.file-publication__preset-empty { margin: 0; border-radius: .45rem; padding: .55rem .7rem; font-size: .85rem; }
+.file-publication__preset-error { background: #fff2f2; color: #9b2632; }
+.file-publication__preset-notice { background: #eaf7f0; color: #176549; }
+.file-publication__preset-empty { background: #f4f7fc; color: #52637b; }
+
+@media (max-width: 560px) {
+  .file-publication__preset-dialog { padding: 1rem; }
+  .file-publication__preset-row { align-items: stretch; flex-direction: column; }
+}

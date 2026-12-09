@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, HttpException, Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
-import type { AccessRole } from '../../../shared/access-control.interface';
+import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { decideBusinessPermission, isSignedInBusinessPrincipal } from '../../../shared/business-permissions';
 import type { AlarmReviewPerson, AlarmReviewTask } from '../../../shared/today-operations-alarm-review.interface';
 import { AlarmReviewGateway } from './alarm-review.gateway';
 import { AlarmReviewStore } from './alarm-review.store';
@@ -20,27 +21,27 @@ export class AlarmReviewService implements OnModuleInit, OnModuleDestroy {
     this.timer.unref();
   }
   onModuleDestroy(): void { this.stopped = true; if (this.timer) clearInterval(this.timer); }
-  async candidates(role: AccessRole): Promise<AlarmReviewPerson[]> {
-    this.authorize(role);
+  async candidates(access: AccessPrincipal | undefined, principal: string): Promise<AlarmReviewPerson[]> {
+    this.authorize(access, 'read', principal);
     const directory = await this.people.getCachedActivePersonnelDirectory();
     return directory.personnel.map(({ recordId, name, position, buildings }) => ({ recordId, name, position, buildings }));
   }
-  async submit(input: unknown, role: AccessRole, principal: string): Promise<AlarmReviewTask> {
-    this.authorize(role, principal);
+  async submit(input: unknown, access: AccessPrincipal | undefined, principal: string): Promise<AlarmReviewTask> {
+    this.authorize(access, 'confirm', principal);
     const request = normalizeAlarmReviewRequest(input);
     const directory = await this.people.getCachedActivePersonnelDirectory();
     const person = directory.personnel.find((entry) => entry.recordId === request.responsibleRecordId && entry.openId);
     if (!person) throw new BadRequestException('请选择可关联飞书身份的在职责任人');
     return this.store.create(request, person.name, person.openId, principal);
   }
-  status(id: string, role: AccessRole, principal: string): AlarmReviewTask {
-    this.authorize(role, principal); return this.store.get(id, principal);
+  status(id: string, access: AccessPrincipal | undefined, principal: string): AlarmReviewTask {
+    this.authorize(access, 'read', principal); return this.store.get(id, principal);
   }
-  retry(id: string, role: AccessRole, principal: string): AlarmReviewTask {
-    this.authorize(role, principal); return this.store.retry(id, principal);
+  retry(id: string, access: AccessPrincipal | undefined, principal: string): AlarmReviewTask {
+    this.authorize(access, 'update', principal); return this.store.retry(id, principal);
   }
-  recover(clientMutationId: string, role: AccessRole, principal: string): AlarmReviewTask | null {
-    this.authorize(role, principal);
+  recover(clientMutationId: string, access: AccessPrincipal | undefined, principal: string): AlarmReviewTask | null {
+    this.authorize(access, 'read', principal);
     if (!/^alarm-review-[A-Za-z0-9_-]{8,100}$/.test(clientMutationId)) throw new BadRequestException('复核提交标识无效');
     return this.store.findByMutation(clientMutationId, principal);
   }
@@ -73,8 +74,12 @@ export class AlarmReviewService implements OnModuleInit, OnModuleDestroy {
       }
     } finally { this.busy = false; }
   }
-  private authorize(role: AccessRole, principal?: string): void {
-    if (!['admin', 'editor'].includes(role) || principal === '') throw new ForbiddenException('当前登录身份没有异常复核权限');
+  private authorize(access: AccessPrincipal | undefined, action: 'read' | 'confirm' | 'update', principal: string): void {
+    if (principal && isSignedInBusinessPrincipal(access)) {
+      const decision = decideBusinessPermission(access, { module: 'alarm_review', action });
+      if (decision.allowed && (access.effectiveAuthorization || decision.source === 'allow' || access.role === 'admin' || access.role === 'editor')) return;
+    }
+    throw new ForbiddenException('当前登录身份没有异常复核权限');
   }
 }
 function safeError(error: unknown): string {

@@ -3,7 +3,7 @@ import { BadRequestException, ConflictException, ForbiddenException, NotFoundExc
 import type { HttpService } from '@nestjs/axios';
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal, BuildingAdminBuilding } from '../../../shared/access-control.interface';
-import { canPerformBusinessAction, decideBusinessPermission, hasBusinessPermissionSomewhere, type BusinessPermissionTarget } from '../../../shared/business-permissions';
+import { canPerformBusinessAction, decideBusinessPermission, hasBusinessPermissionSomewhere, isSignedInBusinessPrincipal, type BusinessPermissionTarget } from '../../../shared/business-permissions';
 import { normalizeProfessionalScope, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import type { CrossIssueEditField, CrossIssueEditor, CrossIssueKind } from '../../../shared/risk-inspection.interface';
 import { recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
@@ -30,7 +30,7 @@ export type CrossIssuePrincipal = AccessPrincipal & {
 };
 
 export function canManageCrossIssues(principal?: CrossIssuePrincipal): boolean {
-  if (!principal || principal.role === 'guest' || principal.requiresPasswordChange) return false;
+  if (!isSignedInBusinessPrincipal(principal)) return false;
   if (principal.role === 'site_member') {
     return !!principal.crossIssueMemberBuildings?.some(building => canWriteCrossIssueBuilding(principal, building));
   }
@@ -42,7 +42,7 @@ export function crossIssuePermissionBuilding(value: unknown): string {
 }
 
 function canWriteCrossIssueBuilding(principal: CrossIssuePrincipal | undefined, building: string, record?: BitableRecordItem): boolean {
-  if (!principal || principal.role === 'guest' || principal.requiresPasswordChange) return false;
+  if (!isSignedInBusinessPrincipal(principal)) return false;
   const target = { ...riskWrite, building, specialty: recordProfessionalSpecialty(record) };
   if (principal.role !== 'site_member') return canPerformBusinessAction(principal, target);
   return canReadCrossIssueAsMember(principal, building, record) && memberRiskDecision(principal, target).source !== 'deny';

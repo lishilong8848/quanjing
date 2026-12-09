@@ -1,6 +1,7 @@
 import {
   cachedHistory,
   historyCacheKey,
+  invalidateCachedHistory,
 } from '../../client/src/pages/EquipmentLedgerManagement/history-cache';
 import type { LedgerCache } from '../../client/src/pages/EquipmentLedgerManagement/use-ledger-query';
 
@@ -43,5 +44,27 @@ describe('device history cache isolation', () => {
       cache.set(key, { value: { ...value, ...changes }, at: 1000 });
       expect(cachedHistory(cache, key, 'a', 1001)).toBeNull();
     }
+  });
+  it('invalidates only the edited device history across all ledger snapshots', () => {
+    const other = historyCacheKey('b', 'v1');
+    const key = historyCacheKey('a', 'v1');
+    const older = historyCacheKey('a', 'older');
+    const cache: LedgerCache = new Map([
+      [key, { value, at: 1000 }],
+      [older, { value, at: 1000 }],
+      [other, { value: { ...value, assetId: 'b' }, at: 1000 }],
+      ['other-cache', { value, at: 1000 }],
+    ]);
+    invalidateCachedHistory(cache, 'a');
+    expect([...cache.keys()]).toEqual([other, 'other-cache']);
+  });
+  it('invalidates each bound device history and retains other cache entries', () => {
+    const keys = ['a', 'b', 'c'].map(assetId => historyCacheKey(assetId, 'v1'));
+    const cache: LedgerCache = new Map(keys.map((key, i) => [key, { value: { ...value, assetId: 'abc'[i] }, at: 1000 }]));
+    cache.set('other-cache', { value, at: 1000 });
+    invalidateCachedHistory(cache, ['a', 'b']);
+    expect([...cache.keys()]).toEqual([keys[2], 'other-cache']);
+    invalidateCachedHistory(cache);
+    expect([...cache.keys()]).toEqual(['other-cache']);
   });
 });

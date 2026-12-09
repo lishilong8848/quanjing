@@ -24,6 +24,7 @@ function prepareGateway(batchField?: string) {
     return rows.get(id)!;
   };
   const gateway = {
+    tables: () => [{ link: url }],
     groups: () => groups,
     parse: jest.fn().mockResolvedValue({
       ...records, fields: [{ key: 'fldTitle', name: '资料名称', value: '巡检规程' }],

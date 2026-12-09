@@ -5,8 +5,13 @@ jest.mock(
 );
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import {
+  bindRepairAsset,
   getLedgerLifecycleDashboard,
   getEquipmentHistoryDevices,
+  getEquipmentHistoryState,
+  getRepairAssetCandidates,
+  getUnboundRepairs,
+  linkRepairInspection,
 } from '../../client/src/pages/EquipmentLedgerManagement/api';
 
 describe('equipment workspace API failures', () => {
@@ -36,5 +41,71 @@ describe('equipment workspace API failures', () => {
     await expect(
       getEquipmentHistoryDevices(false, new AbortController().signal),
     ).rejects.toThrow('维修设备读取失败');
+  });
+  it('preserves multiple distinct completed notices and their own times on the repair receipt and history read', async () => {
+    const repair = {
+      id: 'repair-1', status: '维修完成', fault: '故障', inspectionIds: ['notice-1', 'notice-2'],
+      inspections: [
+        { id: 'notice-1', title: '第一次检修', startedAt: '2026-11-18T01:00:00Z', endedAt: '2026-11-18T02:00:00Z' },
+        { id: 'notice-2', title: '再次检修', startedAt: '2026-12-08T02:00:00Z', endedAt: '2026-12-08T04:00:00Z' },
+      ],
+    };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { repair, repairUrl: '', alreadyLinked: false, fieldsWritten: ['设备检修关联'] } });
+    await expect(linkRepairInspection({ assetId: 'asset-1', repairId: repair.id, inspectionId: 'notice-2' }))
+      .resolves.toMatchObject({ repair });
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { assetId: 'asset-1', status: 'ready', refreshing: false, items: [repair] } });
+    await expect(getEquipmentHistoryState('asset-1', false, new AbortController().signal))
+      .resolves.toMatchObject({ items: [repair] });
+  });
+  it('does not present an invalid notice payload as a verified history result', async () => {
+    const repair = { id: 'repair-1', status: '维修完成', fault: '故障', inspectionIds: ['notice-1'], inspections: [{ id: 'notice-1' }] };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { repair, repairUrl: '', alreadyLinked: false, fieldsWritten: [] } });
+    await expect(linkRepairInspection({ assetId: 'asset-1', repairId: repair.id, inspectionId: 'notice-1' }))
+      .rejects.toThrow('关联回执未核对');
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { assetId: 'asset-1', status: 'ready', refreshing: false, items: [repair] } });
+    await expect(getEquipmentHistoryState('asset-1', false, new AbortController().signal)).rejects.toThrow('机历信息返回异常');
+  });
+  it('binds only the selected existing repair and rejects a different returned identity', async () => {
+    const item = { id: 'repair-1', repairNumber: '历史维修001', status: '维修完成', faultAt: null,
+      deviceName: 'UPS', deviceCode: 'UPS001', building: 'A楼', fault: '故障' };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { items: [item], page: 1, total: 1, totalPages: 1 } });
+    await expect(getUnboundRepairs({ assetId: 'asset-1', search: '', page: 1 }, new AbortController().signal))
+      .resolves.toMatchObject({ items: [item] });
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { repair: item, alreadyLinked: false } });
+    await expect(bindRepairAsset({ assetId: 'asset-1', repairId: item.id })).resolves.toMatchObject({ repair: item });
+    expect(axiosForBackend).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'POST',
+      url: '/api/equipment-ledger/repair-asset', data: { assetId: 'asset-1', repairId: item.id } }));
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { repair: item, alreadyLinked: false } });
+    await expect(bindRepairAsset({ assetId: 'asset-1', repairId: 'different' })).rejects.toThrow('维修单关联回执未核对');
+  });
+  it('lists unbound repairs without a chosen device and only queries candidates for the selected repair', async () => {
+    const signal = new AbortController().signal;
+    const emptyPage = { items: [], page: 1, total: 0, totalPages: 1 };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: emptyPage });
+    await expect(getUnboundRepairs({ search: '维修单1', page: 1 }, signal)).resolves.toEqual(emptyPage);
+    expect(axiosForBackend).toHaveBeenLastCalledWith(expect.objectContaining({
+      method: 'GET', url: '/api/equipment-ledger/unbound-repairs', params: { search: '维修单1', page: 1 }, signal,
+    }));
+    const candidate = { id: 'recAsset', building: 'A楼', name: 'UPS', code: 'A-UPS', model: '', suggested: false };
+    const candidatePage = { ...emptyPage, items: [candidate], total: 1 };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: candidatePage });
+    await expect(getRepairAssetCandidates({ repairId: 'recRepair', page: 1, search: 'A-UPS' }, signal)).resolves.toEqual(candidatePage);
+    expect(axiosForBackend).toHaveBeenLastCalledWith(expect.objectContaining({
+      method: 'GET', url: '/api/equipment-ledger/repair-asset-candidates', params: { repairId: 'recRepair', page: 1, search: 'A-UPS' }, signal,
+    }));
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { ...candidatePage, items: [{ ...candidate, suggested: 'yes' }] } });
+    await expect(getRepairAssetCandidates({ repairId: 'recRepair', page: 1, search: '' }, signal)).rejects.toThrow('可关联设备返回异常');
+  });
+  it('accepts only an exact multi-device binding receipt, regardless of device order', async () => {
+    const repair = { id: 'recRepair', status: '维修中', fault: '故障' };
+    const request = { repairId: repair.id, assetIds: ['recAssetZ', 'recAssetA'] };
+    const receipt = { repair, alreadyLinked: false, assetIds: ['recAssetA', 'recAssetZ'] };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: receipt });
+    await expect(bindRepairAsset(request)).resolves.toEqual(receipt);
+    expect(axiosForBackend).toHaveBeenLastCalledWith(expect.objectContaining({ data: request }));
+    for (const ids of [undefined, ['recAssetA'], ['recAssetA', 'recAssetA'], ['recAssetA', 'recWrong']]) {
+      (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { ...receipt, assetIds: ids } });
+      await expect(bindRepairAsset(request)).rejects.toThrow('关联回执未核对');
+    }
   });
 });

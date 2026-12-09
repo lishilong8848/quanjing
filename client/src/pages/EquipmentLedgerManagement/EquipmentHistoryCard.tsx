@@ -5,32 +5,37 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import type { EquipmentHistoryState, EquipmentRepairHistory } from '@shared/equipment-history.interface';
 import { getEquipmentHistoryState } from './api';
-import { cachedHistory, historyCacheKey } from './history-cache';
+import { cachedHistory, historyCacheKey, invalidateCachedHistory } from './history-cache';
 import type { LedgerCache } from './use-ledger-query';
+import { RepairAssetBindingDialog } from './RepairAssetBindingDialog';
 import { RepairInspectionDialog } from './RepairInspectionDialog';
 import './history.css';
 
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
 function time(value: string | null): string {
-  if (!value) return '未填写';
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(new Date(value));
+  const instant = Date.parse(value || '');
+  return Number.isFinite(instant) ? dateFormat.format(instant) : '未填写';
 }
 
 export function EquipmentHistoryCard({
   assetId,
+  assetLabel,
   cache,
   snapshotId = '',
   canLinkInspection = false,
   onInspectionLinked,
 }: {
   assetId: string;
+  assetLabel?: string;
   cache?: LedgerCache;
   snapshotId?: string;
   canLinkInspection?: boolean;
@@ -45,22 +50,20 @@ export function EquipmentHistoryCard({
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [linking, setLinking] = useState<EquipmentRepairHistory | null>(null);
+  const [binding, setBinding] = useState(false);
   const forceRefresh = useRef(false);
   const returnFocus = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const current = state?.assetId === assetId ? state : null;
+  const readyToEdit = canLinkInspection && current?.status === 'ready' && !loading && !current.stale && !error;
   useEffect(() => {
     setSearch('');
     setLinking(null);
+    setBinding(false);
   }, [assetId]);
   useEffect(() => {
     const cached = retry === 0 ? cachedHistory(cache, key, assetId) : null;
-    if (cached) {
-      setState(cached);
-      setLoading(false);
-      setError('');
-      return;
-    }
+    if (cached) setState(cached);
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const started = Date.now();
@@ -74,7 +77,7 @@ export function EquipmentHistoryCard({
           controller.signal,
         );
         if (controller.signal.aborted) return;
-        setState(next);
+        if (next.status === 'ready') setState(next);
         if (next.status === 'ready' && !next.refreshing) {
           cache?.set(key, { value: next, at: Date.now() });
           if (cache && cache.size > 60)
@@ -120,13 +123,24 @@ export function EquipmentHistoryCard({
       if (timer) clearTimeout(timer);
     };
   }, [assetId, retry, cache, key]);
-  const refreshAfterLink = (repair: EquipmentRepairHistory) => {
-    cache?.delete(key);
-    setState((previous) => previous?.assetId === assetId
-      ? { ...previous, items: previous.items.map((item) => item.id === repair.id ? repair : item) }
-      : previous);
+  const refreshAfterLink = (repair: EquipmentRepairHistory, assetIds?: readonly string[]) => {
+    // A linked inspection changes the shared repair and all its related equipment histories.
+    invalidateCachedHistory(cache, assetIds);
+    setState((previous) => {
+      if (previous?.assetId !== assetId) return previous;
+      const items = previous.items.some((item) => item.id === repair.id)
+        ? previous.items.map((item) => item.id === repair.id ? repair : item)
+        : [repair, ...previous.items];
+      items.sort((a, b) => (b.faultAt || b.startedAt || '').localeCompare(a.faultAt || a.startedAt || '') ||
+        b.repairNumber.localeCompare(a.repairNumber));
+      return { ...previous, items };
+    });
     setRetry((n) => n + 1);
     onInspectionLinked?.();
+  };
+  const restoreFocus = () => {
+    const button = returnFocus.current;
+    (button?.isConnected && !button.disabled ? button : heading.current)?.focus({ preventScroll: true });
   };
   const items = useMemo(() => {
     const query = search.trim().normalize('NFKC').toLocaleLowerCase();
@@ -141,6 +155,7 @@ export function EquipmentHistoryCard({
           item.status,
           item.parts,
           item.actions,
+          ...(item.inspections || []).map((inspection) => inspection.title),
         ]
           .join(' ')
           .normalize('NFKC')
@@ -162,19 +177,35 @@ export function EquipmentHistoryCard({
             <span>{current.items.length}</span>
           ) : null}
         </h3>
-        <Button
-          variant="ghost"
-          size="sm"
-          aria-label={error ? '重试读取机历信息' : '刷新机历信息'}
-          disabled={loading}
-          onClick={() => {
-            forceRefresh.current = true;
-            setRetry((n) => n + 1);
-          }}
-        >
-          <RefreshCw aria-hidden="true" />
-          {error ? '重试' : '刷新'}
-        </Button>
+        <div className="equipment-history-heading-actions">
+          {canLinkInspection ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-haspopup="dialog"
+              onClick={(event) => {
+                returnFocus.current = event.currentTarget;
+                setBinding(true);
+              }}
+            >
+              <Link2 aria-hidden="true" /> 关联已有维修单
+            </Button>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-label={error ? '重试读取机历信息' : '刷新机历信息'}
+            disabled={loading}
+            onClick={() => {
+              forceRefresh.current = true;
+              setRetry((n) => n + 1);
+            }}
+          >
+            <RefreshCw aria-hidden="true" />
+            {error ? '重试' : '刷新'}
+          </Button>
+        </div>
       </header>
       {error ? (
         <p className="equipment-history-message" role="alert">
@@ -198,7 +229,7 @@ export function EquipmentHistoryCard({
               <Search aria-hidden="true" />
               <Input
                 aria-label="搜索机历信息"
-                placeholder="搜索维修单、故障、原因"
+                placeholder="搜索维修单、故障、检修通告"
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
@@ -220,7 +251,7 @@ export function EquipmentHistoryCard({
                           {item.status}
                         </span>
                         {item.inspectionIds?.length ? (
-                          <span className="equipment-inspection-tag">已关联检修</span>
+                          <span className="equipment-inspection-tag">{item.inspectionIds.length} 条检修</span>
                         ) : null}
                         <ChevronDown
                           className="equipment-history-toggle"
@@ -251,8 +282,24 @@ export function EquipmentHistoryCard({
                       ))}
                     </dl>
                   </details>
-                  {canLinkInspection && !loading && !current.stale && !error &&
-                    (item.status === '未开始' || item.status === '维修中') ? (
+                  {item.inspections?.length ? (
+                    <ul className="equipment-history-inspections" aria-label="已关联检修通告">
+                      {item.inspections.map((inspection) => (
+                        <li key={inspection.id}>
+                          <div className="equipment-history-inspection-heading">
+                            <strong>{inspection.title}</strong>
+                            <span className="equipment-inspection-tag">已结束</span>
+                          </div>
+                          <div className="equipment-history-date">
+                            <span>检修开始 <time dateTime={inspection.startedAt}>{time(inspection.startedAt)}</time></span>
+                            <span>检修结束 <time dateTime={inspection.endedAt}>{time(inspection.endedAt)}</time></span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                  {readyToEdit &&
+                    ['未开始', '维修中', '维修完成'].includes(item.status) ? (
                     <div className="equipment-history-actions">
                       <Button
                         type="button"
@@ -265,7 +312,7 @@ export function EquipmentHistoryCard({
                         }}
                       >
                         <Link2 aria-hidden="true" />
-                        {item.inspectionIds?.length ? '核对检修关联' : '关联检修'}
+                        {item.inspectionIds?.length ? '继续关联检修' : '关联检修'}
                       </Button>
                     </div>
                   ) : null}
@@ -279,17 +326,27 @@ export function EquipmentHistoryCard({
           )}
         </>
       ) : null}
+      {canLinkInspection && binding ? (
+        <RepairAssetBindingDialog
+          key={assetId}
+          assetId={assetId}
+          open={binding}
+          onOpenChange={(open) => {
+            setBinding(open);
+            if (!open) requestAnimationFrame(restoreFocus);
+          }}
+          onBound={refreshAfterLink}
+        />
+      ) : null}
       {canLinkInspection && linking ? (
         <RepairInspectionDialog
           key={linking.id}
           assetId={assetId}
+          assetLabel={assetLabel}
           repair={linking}
           onClose={() => setLinking(null)}
           onLinked={refreshAfterLink}
-          onRestoreFocus={() => {
-            const target = returnFocus.current?.isConnected ? returnFocus.current : heading.current;
-            target?.focus({ preventScroll: true });
-          }}
+          onRestoreFocus={restoreFocus}
         />
       ) : null}
     </Card>
