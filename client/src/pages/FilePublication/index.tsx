@@ -19,6 +19,7 @@ import {
   type PublicationOptions, type PublicationSubmissionMode,
 } from './api';
 import PresetManager from './PresetManager';
+import PublicationSourcePicker from './PublicationSourcePicker';
 import RecordManager from './RecordManager';
 import { readPublicationDraft, updatePublicationDraft, type PublicationDraft } from './publication-draft';
 import './styles.css';
@@ -205,9 +206,8 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const groups = options.data?.groups || [];
   const sources = options.data?.sources || [];
   const recordSources = options.data?.recordSources ?? sources;
-  const favoriteSources = sources.filter(source => favoriteUrls.includes(source.url));
-  const otherSources = sources.filter(source => !favoriteUrls.includes(source.url));
   const selectedSource = preview && !schemaStale ? sources.find(source => source.url === preview.sourceUrl) : undefined;
+  const selectedPresetUrl = sources.find(source => source.url === link)?.url ?? selectedSource?.url ?? '';
   const sourceUnavailable = options.isSuccess && !!preview?.sourceUrl &&
     !sources.some(source => source.url === preview.sourceUrl);
   const limits = options.data?.limits || DEFAULT_LIMITS;
@@ -617,29 +617,15 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
               <fieldset disabled={locked} className="file-publication__source">
                 <label className="file-publication__label" htmlFor="publication-bitable">台账多维表 <span>用于保存发布记录</span></label>
                 {sources.length > 0 && (
-                  <div className="file-publication__source-presets">
-                    <select className="file-publication__select" aria-label="选择预存台账" value={selectedSource?.url ?? ''}
-                      onChange={event => {
-                        const url = event.currentTarget.value;
-                        if (!url) return;
-                        if (url !== link) changeLink(url);
-                        void parse(url);
-                      }}>
-                      <option value="" disabled>选择预存台账</option>
-                      {favoriteSources.length > 0 && <optgroup label="我的常用台账">
-                        {favoriteSources.map(source => <option key={source.url} value={source.url}>{source.label}</option>)}
-                      </optgroup>}
-                      {otherSources.length > 0 && <optgroup label="共享预存台账">
-                        {otherSources.map(source => <option key={source.url} value={source.url}>{source.label}</option>)}
-                      </optgroup>}
-                    </select>
+                  <PublicationSourcePicker key={scope} sources={sources} favoriteUrls={favoriteUrls} selectedUrl={selectedPresetUrl}
+                    onSelect={url => { if (url !== link) changeLink(url); void parse(url); }}>
                     {draftAccount && selectedSource && (
                       <Button type="button" variant="outline" disabled={parsing} onClick={toggleFavorite}>
                         <Bookmark aria-hidden="true" fill={favoriteUrls.includes(selectedSource.url) ? 'currentColor' : 'none'} />
                         {favoriteUrls.includes(selectedSource.url) ? '移出常用' : '加入常用'}
                       </Button>
                     )}
-                  </div>
+                  </PublicationSourcePicker>
                 )}
                 <div className="file-publication__source-input">
                   <Input

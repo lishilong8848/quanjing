@@ -141,6 +141,7 @@ def run_action(payload: dict, api: NativeFeishu | None) -> dict:
         data = report.collect_report_data(period, config)
         if any(data.sources.get(name) for name in ['professional_line_error', 'operation_line_error', 'previous_memory_error']):
             raise RuntimeError('上一期继承内容读取失败，请核对文档权限后重试')
+        data.h_monthly = report.collect_weekly_h_monthly(period, api, config)
         # Preserve responsibility and deadlines; the legacy Ali cleaner discards @ suffixes.
         report.extract_ali_todos_from_text = report.extract_todos_from_meeting_field
         data.meeting_todos, data.ali_meeting_todos = report.weekly_record_todos(selected_fields)

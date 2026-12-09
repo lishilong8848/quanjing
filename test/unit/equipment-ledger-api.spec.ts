@@ -42,6 +42,38 @@ describe('equipment workspace API failures', () => {
       getEquipmentHistoryDevices(false, new AbortController().signal),
     ).rejects.toThrow('维修设备读取失败');
   });
+  it('preserves separate closure and association counts and rejects invalid values', async () => {
+    const counts = { completed: 2, pending: 1, needsClosure: 3 };
+    const devices = [{ ...counts, count: 6 }];
+    const associationIssues = { total: 1, byReason: { 关联对象不存在: 1 } };
+    const data = { status: 'ready', refreshing: false, devices, associationIssues,
+      repairCounts: { all: counts, byBuilding: { A楼: counts } } };
+    const signal = new AbortController().signal;
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data });
+    await expect(getEquipmentHistoryDevices(false, signal)).resolves.toEqual(data);
+    for (const bad of [
+      { ...data, devices: [{ ...devices[0], needsClosure: -1 }] },
+      { ...data, associationIssues: { ...associationIssues, byReason: [] } },
+      { ...data, repairCounts: { ...data.repairCounts, all: { ...counts, needsClosure: '3' } } },
+    ]) {
+      (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: bad });
+      await expect(getEquipmentHistoryDevices(false, signal)).rejects.toThrow('维修设备读取失败');
+    }
+  });
+  it('keeps the unclosed marker in both history and unbound rows without converting the workflow status', async () => {
+    const row = { id: 'recClosure', repairNumber: '测试待结案', status: '维修中', fault: '故障',
+      needsClosure: true, faultAt: null, deviceName: 'UPS', deviceCode: 'A-UPS', building: 'A楼' };
+    const signal = new AbortController().signal;
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: {
+      assetId: 'recAsset', status: 'ready', refreshing: false, items: [row],
+    } });
+    await expect(getEquipmentHistoryState('recAsset', false, signal)).resolves.toMatchObject({ items: [row] });
+    const unbound = { items: [row], page: 1, total: 1, totalPages: 1 };
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: unbound });
+    await expect(getUnboundRepairs({ search: '', page: 1 }, signal)).resolves.toEqual(unbound);
+    (axiosForBackend as jest.Mock).mockResolvedValueOnce({ data: { ...unbound, items: [{ ...row, needsClosure: 'false' }] } });
+    await expect(getUnboundRepairs({ search: '', page: 1 }, signal)).rejects.toThrow('待关联维修单返回异常');
+  });
   it('preserves multiple distinct completed notices and their own times on the repair receipt and history read', async () => {
     const repair = {
       id: 'repair-1', status: '维修完成', fault: '故障', inspectionIds: ['notice-1', 'notice-2'],

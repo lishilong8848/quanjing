@@ -162,7 +162,7 @@ export function RepairAssetBindingDialog({ assetId, open, onOpenChange, onBound 
               <p>{[deviceRepair.deviceName ? `原设备 ${deviceRepair.deviceName}` : '',
                 deviceRepair.deviceCode ? `原设备编号 ${deviceRepair.deviceCode}` : ''].filter(Boolean).join(' · ')}</p>
             ) : null}
-            <p>{[deviceRepair.building, deviceRepair.status, faultTime(deviceRepair.faultAt)].filter(Boolean).join(' · ')}</p>
+            <p>{[deviceRepair.building, deviceRepair.status, deviceRepair.needsClosure ? '待结案' : '', faultTime(deviceRepair.faultAt)].filter(Boolean).join(' · ')}</p>
             {deviceRepair.fault ? <p><strong>故障描述</strong> {deviceRepair.fault}</p> : null}
           </section>
         ) : null}
@@ -197,7 +197,7 @@ export function RepairAssetBindingDialog({ assetId, open, onOpenChange, onBound 
                         const repair = 'repairNumber' in item ? item : null;
                         const asset = 'suggested' in item ? item : null;
                         const title = repair ? [repair.repairNumber, repair.deviceName].filter(Boolean).join(' · ') || '未填写单号的维修记录' : asset?.name || '未命名设备';
-                        const meta = repair ? [repair.building, repair.deviceCode, repair.status, faultTime(repair.faultAt)]
+                        const meta = repair ? [repair.building, repair.deviceCode, repair.status, repair.needsClosure ? '待结案' : '', faultTime(repair.faultAt)]
                           : [asset?.building, asset?.code, asset?.model, asset?.suggested ? '匹配设备信息' : ''];
                         const checked = asset ? selectedDevices.some((device) => device.id === asset.id) : selection?.id === item.id;
                         return (

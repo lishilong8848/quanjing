@@ -16,11 +16,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import uuid
 import zipfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import parse_qs, urlparse
@@ -173,6 +174,7 @@ class NantongWeeklyData:
     eop_references: list[dict[str, Any]] = field(default_factory=list)
     previous_safety_backlog: dict[str, list[str]] = field(default_factory=dict)
     next_week_work: dict[str, list[str]] = field(default_factory=dict)
+    h_monthly: dict[str, dict[str, Any]] = field(default_factory=dict)
     sources: dict[str, Any] = field(default_factory=dict)
 
 
@@ -947,6 +949,307 @@ def render_weekly_overview(data: NantongWeeklyData, stats: dict[str, Any]) -> st
     return overview
 
 
+WEEKLY_BUSINESS_ZONE = timezone(timedelta(hours=8))
+
+
+def weekly_buildings(value: Any) -> set[str]:
+    text = unicodedata.normalize("NFKC", stringify_cell(value)).upper()
+    groups = re.findall(r"(?<![A-Z0-9])([ABCDEH]+)\s*(?:楼|栋)", text)
+    return {f"{letter}楼" for group in groups for letter in group}
+
+
+def weekly_business_timestamp(value: Any) -> datetime | None:
+    # Keep Feishu epoch timestamps raw until they can be interpreted in the business timezone.
+    if isinstance(value, dict):
+        return weekly_business_timestamp(next((value[key] for key in ("value", "text")
+                                                if value.get(key) not in (None, "")), None))
+    if isinstance(value, list):
+        return weekly_business_timestamp(value[0]) if len(value) == 1 else None
+    text = compact_text(value)
+    if re.fullmatch(r"(?:\d{10}|\d{13})(?:\.0+)?", text):
+        integer = text.split(".")[0]
+        return datetime.fromtimestamp(int(integer) / (1000 if len(integer) == 13 else 1), WEEKLY_BUSINESS_ZONE)
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("/", "-").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return stamp.astimezone(WEEKLY_BUSINESS_ZONE) if stamp.tzinfo else stamp.replace(tzinfo=WEEKLY_BUSINESS_ZONE)
+
+
+def weekly_business_date(value: Any) -> date | None:
+    stamp = weekly_business_timestamp(value)
+    return stamp.date() if stamp else None
+
+
+def weekly_report_months(end: date) -> tuple[str, str]:
+    return (str(end.replace(day=1) - timedelta(days=1))[:7], str(end)[:7])
+
+
+def weekly_drill_month(fields: dict[str, Any]) -> str:
+    year = compact_text(stringify_cell(fields.get("演练年份"))).removesuffix("年")
+    name = compact_text(stringify_cell(fields.get("演练月份"))).lower().removesuffix("月")
+    months = {label.lower(): index for labels in (calendar.month_name, calendar.month_abbr)
+              for index, label in enumerate(labels) if index} | {"sept": 9}
+    number = months.get(name) or (int(name) if name.isdecimal() else 0)
+    if re.fullmatch(r"\d{4}", year) and 1 <= number <= 12:
+        return f"{year}-{number:02d}"
+    date_value = weekly_business_date(fields.get("计划演练时间"))
+    return str(date_value)[:7] if date_value else ""
+
+
+def summarize_weekly_h_drills(rows: list[dict[str, Any]], month: str, cutoff: date) -> dict[str, Any]:
+    buildings = {"A楼", "B楼", "C楼", "D楼", "E楼"}
+    newest: dict[str, tuple[datetime, dict[str, str], set[str], date | None]] = {}
+    for row in rows:
+        raw = record_fields(row)
+        if weekly_drill_month(raw) != month:
+            continue
+        fields = normalize_record(row)
+        areas = weekly_buildings(raw.get("实施区域")) & buildings
+        category = fields.get("演练类别", "")
+        if not areas or not (category == "计划演练" or category.startswith("突袭演练")):
+            continue
+        identity = fields.get("计划ID") or record_id(row)
+        if not identity:
+            raise ValueError("演练明细缺少记录标识")
+        stamp = weekly_business_timestamp(raw.get("最后更新") or row.get("last_modified_time"))
+        actual = weekly_business_date(raw.get("实际演练时间"))
+        order = stamp or datetime.min.replace(tzinfo=WEEKLY_BUSINESS_ZONE)
+        current = newest.get(identity)
+        if not current or order > current[0]:
+            newest[identity] = (order, fields, areas, actual)
+        elif order == current[0] and (fields, areas, actual) != current[1:]:
+            raise ValueError("演练明细中存在无法区分的新旧记录")
+    groups: dict[str, set[str]] = {}
+    plan_count_known = True
+    plan_total = plan_done = surprise_total = surprise_done = 0
+    sources: set[str] = set()
+    scenes: list[str] = []
+    for _, fields, areas, actual in newest.values():
+        status = fields.get("演练状态", "")
+        execution = fields.get("执行状态", "")
+        if any(marker in status + execution for marker in ("取消", "终止", "作废")):
+            continue
+        done = bool(actual and actual <= cutoff and execution != "未执行" and (
+            status in {"完成", "已完成"} or execution in {"已执行", "已完成", "完成"}))
+        if fields.get("演练类别") == "计划演练":
+            number = fields.get("计划编号")
+            if number:
+                groups.setdefault(number, set()).add(fields.get("演练来源", ""))
+            else:
+                plan_count_known = False
+            plan_total += len(areas)
+            plan_done += len(areas) if done else 0
+        else:
+            surprise_total += len(areas)
+            if done:
+                surprise_done += len(areas)
+                scenes.append(fields.get("演练场景", ""))
+                sources.update(fields[name] for name in ("编码", "计划ID") if fields.get(name))
+    company_ali = None
+    if plan_count_known and groups and all(len(kinds) == 1 and kinds <= {"公司", "阿里"} for kinds in groups.values()):
+        company_ali = tuple(sum(kinds == {kind} for kinds in groups.values()) for kind in ("公司", "阿里"))
+    return dict(plans=len(groups) if plan_count_known else None, company_ali=company_ali,
+                plan_total=plan_total, plan_done=plan_done, surprise_total=surprise_total,
+                surprise_done=surprise_done, scenes=unique_texts(scenes), sources=sources)
+
+
+def collect_weekly_h_monthly(period: WeeklyPeriod, api: Any, config: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    from concurrent.futures import ThreadPoolExecutor
+
+    previous, current = weekly_report_months(period.end)
+    target = (previous, current)
+    next_month = (period.end.replace(day=28) + timedelta(days=4)).replace(day=1)
+    bounded = WeeklyPeriod(date.fromisoformat(previous + "-01"), next_month - timedelta(days=1), period.week_number)
+    result: dict[str, dict[str, Any]] = {month: {} for month in target}
+
+    def records(base, table, fields, filters, optional=()):
+        names = set(api.fields(base, table).values())
+        if not set(fields) <= names:
+            raise ValueError("周报统计来源缺少必需字段")
+        return api.list_records(base_token=base, table_id=table, field_ids=fields + [n for n in optional if n in names],
+                                identity="bot", max_pages=15, filter_json=filters, require_complete=True)
+
+    def drill_records():
+        fields = ["演练年份", "演练月份", "实施区域", "演练类别", "计划ID", "计划编号", "演练状态",
+                  "执行状态", "实际演练时间", "计划演练时间", "最后更新", "演练场景", "编码"]
+        return records(config["drill_source_base_token"], config["drill_source_table_id"], fields,
+                       {"conjunction": "or", "conditions": [
+                           {"field_name": "演练年份", "operator": "is", "value": [year + suffix]}
+                           for year in sorted({month[:4] for month in target}) for suffix in ("", "年")
+                       ] + [{"field_name": "计划演练时间", "operator": "contains", "value": [month + "-"]}
+                            for month in target]}, ("演练来源",))
+
+    def training_records():
+        base = os.getenv("FEISHU_TRAINING_APP_TOKEN", "").strip()
+        if not base:
+            wiki = os.getenv("FEISHU_TRAINING_WIKI_TOKEN", "").strip() or "P8R2w5FXRiNpBjkJ3WVcegJ0nzh"
+            if not re.fullmatch(r"[A-Za-z0-9]+", wiki):
+                raise ValueError("培训知识库标识无效")
+            node = api.request("GET", "wiki/v2/spaces/get_node", params={"token": wiki}, read=True).get("node", {})
+            if node.get("obj_type") != "bitable":
+                raise ValueError("培训资料不是飞书多维表")
+            base = node.get("obj_token", "")
+        table = os.getenv("FEISHU_TRAINING_ACTIVE_STATS_TABLE_ID", "").strip() or "tblACdnEXt1FVcPV"
+        if not all(re.fullmatch(r"[A-Za-z0-9]+", value) for value in (base, table)):
+            raise ValueError("培训多维表标识无效")
+        return records(base, table, ["年份", "月份", "楼栋", "本月培训课程数量", "培训完成率"],
+                       {"logic": "and", "conditions": [["楼栋", "=", "H楼"]]}, ("已完成培训课程数量",))
+
+    def maintenance_records():
+        query = date_range_filter("计划开始维护时间", bounded)
+        query["conditions"].append(["楼栋", "=", "H楼"])
+        return records("HU38bc1vnamMK9sCeOgclUvXnFc", "tblzk7WrXxNWQy6V",
+                       ["楼栋", "计划开始维护时间", "实际开始时间", "实际结束时间", "维护实施状态"], query,
+                       ("是否结束", "维护实施状态（新）"))
+
+    sources = {"drills": (drill_records, summarize_weekly_h_drills), "training": (training_records, summarize_h_training),
+               "maintenance": (maintenance_records, summarize_h_maintenance)}
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pending = {name: pool.submit(reader) for name, (reader, _) in sources.items()}
+        for name, job in pending.items():
+            try:
+                raw = job.result()
+            except (ValueError, RuntimeError):
+                continue  # A failed source never represents zero work.
+            for month in target:
+                try:
+                    result[month][name] = sources[name][1](raw, month, period.end)
+                except ValueError:
+                    continue
+    last_drills = result[previous].get("drills")
+    if last_drills and last_drills["sources"]:
+        try:
+            period_for_issues = WeeklyPeriod(bounded.start, period.end, period.week_number)
+            issues = records(config["base_token"], config["tables"]["ali_weekly_drills"],
+                             ["SourceID", "演练机楼", "演练日期", "演练场景提取",
+                              "风险&问题内容描述（互联侧）", "风险&问题内容描述（阿里侧）"],
+                             date_range_filter("演练日期", period_for_issues))
+            last_drills["problems"] = unique_texts(
+                normalize_ali_weekly_drill(fields)["problem"]
+                for row in issues if (fields := normalize_record(row)).get("SourceID") in last_drills["sources"]
+                and weekly_buildings(fields.get("演练机楼")) & {"A楼", "B楼", "C楼", "D楼", "E楼"})
+        except (ValueError, RuntimeError):
+            pass
+    return result
+
+
+def summarize_h_training(rows: list[dict[str, Any]], month: str, cutoff: date) -> tuple[int, int | None, str]:
+    """Use the official building/month summary without deriving course counts from its rate."""
+    from decimal import Decimal, InvalidOperation
+
+    target = date.fromisoformat(f"{month}-01")
+    if target > cutoff:
+        raise ValueError("H楼培训汇总月份不能晚于周报结束日")
+    matching = []
+    for row in rows:
+        fields = record_fields(row) if "fields" in row else row
+        if weekly_buildings(fields.get("楼栋")) != {"H楼"}:
+            continue
+        year = re.fullmatch(r"(\d{4})\s*年?", stringify_cell(fields.get("年份")).strip())
+        plan_month = re.fullmatch(r"(0?[1-9]|1[0-2])\s*月?", stringify_cell(fields.get("月份")).strip())
+        if not year or not plan_month:
+            raise ValueError("H楼培训汇总缺少有效的年份或月份")
+        if (int(year[1]), int(plan_month[1])) == (target.year, target.month):
+            matching.append(fields)
+    if len(matching) != 1:
+        raise ValueError(f"{month} H楼培训汇总记录缺失或重复")
+    fields = matching[0]
+
+    def as_number(text: str, field: str) -> Decimal:
+        try:
+            value = Decimal(text)
+        except InvalidOperation as exc:
+            raise ValueError(f"H楼培训汇总的{field}无法识别") from exc
+        if not value.is_finite() or value < 0:
+            raise ValueError(f"H楼培训汇总的{field}无法识别")
+        return value
+
+    def course_count(field: str, optional: bool = False) -> int | None:
+        text = stringify_cell(fields.get(field)).strip()
+        if optional and not text:
+            return None
+        value = as_number(text, field)
+        if value != value.to_integral_value():
+            raise ValueError(f"H楼培训汇总的{field}不是整数")
+        return int(value)
+
+    planned = course_count("本月培训课程数量")
+    assert planned is not None
+    completed = course_count("已完成培训课程数量", optional=True)
+    rate_text = stringify_cell(fields.get("培训完成率")).strip()
+    rate = as_number(rate_text.removesuffix("%").strip(), "培训完成率")
+    if not rate_text.endswith("%"):
+        rate *= 100
+    if rate > 100:
+        raise ValueError("H楼培训汇总的培训完成率超出范围")
+    display = f"{rate:.2f}".rstrip("0").rstrip(".")
+    return planned, completed, f"{display}%"
+
+
+def render_h_building_section(data: NantongWeeklyData) -> str:
+    parts = ["<h3>H楼:</h3>", "<h4>一、演练</h4>"]
+    months = zip(("上月", "本月"), weekly_report_months(reference_date_for(data.end_date)))
+
+    def rate(done: int, planned: int) -> str:
+        return format_percent_ratio(done, planned) if planned else "不适用（无计划）"
+
+    unavailable = "未取得可核对的源数据。"
+    training_lines: list[str] = []
+    maintenance_lines: list[str] = []
+    for label, month in months:
+        summary = data.h_monthly.get(month, {})
+        prefix = f"{label}（{month}）"
+        drills = summary.get("drills")
+        surprise = [f"{prefix}突袭演练{unavailable}"]
+        planned = f"{prefix}计划演练{unavailable}"
+        if drills is not None:
+            total, done = drills["surprise_total"], drills["surprise_done"]
+            surprise = [f"完成情况：{prefix} A–E 楼计划突袭演练{total}场，已完成{done}场，完成率{rate(done, total)}。"]
+            if label == "上月":
+                surprise.extend([
+                    "演练场景：" + ("；".join(drills["scenes"]) if drills["scenes"] else "暂无已完成场次记录"),
+                    "演练问题项：" + ("；".join(drills["problems"]) if drills.get("problems") else "暂无可关联的问题明细"),
+                ])
+            total, done = drills["plan_total"], drills["plan_done"]
+            count = drills["plans"]
+            split = drills.get("company_ali")
+            program = f"计划演练{count}个" if count is not None else "计划数量待核对"
+            split_text = f"（公司{split[0]}个、阿里{split[1]}个）" if split else ("（来源未区分公司和阿里）" if total else "")
+            planned = (f"完成情况：{prefix}{program}{split_text}，覆盖 A–E 楼共{total}场，"
+                       f"已完成{done}场，完成率{rate(done, total)}。")
+        elif label == "上月":
+            surprise.extend(["演练场景：暂无可核对记录", "演练问题项：暂无可核对记录"])
+        parts.extend([f"<h5>{label}突袭演练</h5>", render_numbered_items(surprise),
+                      f"<h5>{label}计划演练</h5>", render_numbered_items([planned])])
+        training = summary.get("training")
+        if training is None:
+            training_lines.append(f"{prefix}培训汇总{unavailable}")
+        else:
+            total, done, completion = training
+            done_text = "" if done is None else f"，已完成{done}个"
+            training_lines.append(f"{prefix}计划培训课程{total}个{done_text}，培训完成率{completion}。")
+        maintenance = summary.get("maintenance")
+        if maintenance is None:
+            maintenance_lines.append(f"{prefix}维护{unavailable}")
+        else:
+            total, done = maintenance
+            maintenance_lines.append(f"{prefix}计划维护{total}项，已完成{done}项，完成率{rate(done, total)}。")
+    parts.extend([
+        "<h4>二、培训</h4>",
+        "<h5>培训完成情况</h5>",
+        render_numbered_items(training_lines),
+        "<h4>三、维护</h4>",
+        "<h5>维护完成情况</h5>",
+        render_numbered_items(maintenance_lines),
+    ])
+    for heading in ("四、其他", "五、本周交接的值班注意事项", "六、下周工作安排"):
+        parts.extend([f"<h4>{heading}</h4>", "<p>＿＿</p>"])
+    return "".join(parts)
+
+
 def render_docx_xml(data: NantongWeeklyData) -> tuple[str, dict[str, Any]]:
     maintenance_summary = maintenance_quantity_summary(data.maintenance)
     drill_summary = drill_quantity_summary(data.drills)
@@ -1018,6 +1321,7 @@ def render_docx_xml(data: NantongWeeklyData) -> tuple[str, dict[str, Any]]:
     parts.extend(
         [
             render_unassigned_drills(data),
+            render_h_building_section(data),
             "<hr/>",
             render_professional_section(data),
             "<hr/>",
@@ -1395,15 +1699,9 @@ def render_professional_section(data: NantongWeeklyData) -> str:
     parts = ['<h1><span text-color="purple">三、专业线</span></h1>']
     order = [('电气', '电气专业线'), ('暖通', '暖通专业线'),
              ('弱电', '弱电专业线'), ('EHS&消防', 'EHS & 消防专业线')]
-    for offset in (0, 2):
-        parts.append('<grid>')
-        for key, title in order[offset:offset + 2]:
-            items = grouped.get(key) or []
-            parts.extend(['<column width-ratio="0.5">',
-                f'<h2>{escape_text(title)}</h2>',
-                render_summary_numbered_items(items) if items else '<p>待补充。</p>',
-                '</column>'])
-        parts.append('</grid>')
+    for key, title in order:
+        parts.append(f'<h2>{escape_text(title)}</h2>')
+        parts.append(render_summary_numbered_items(grouped[key]) if key in grouped else '<p>待补充。</p>')
     if grouped.get('其他'):
         parts.append('<h2>其他专业事项</h2>')
         parts.append(render_summary_numbered_items(grouped['其他']))
@@ -2482,12 +2780,14 @@ def extract_building_memory_from_markdown(content: str) -> tuple[dict[str, list[
     safety_backlog: dict[str, list[str]] = {building: [] for building in BUILDINGS}
     next_week_work: dict[str, list[str]] = {building: [] for building in BUILDINGS}
     heading_pattern = re.compile(
-        r"^\s{0,3}#{1,6}\s*(?:\*\*)?\s*(A楼|B楼|C楼|D楼|E楼|110站)\s*[:：]?\s*(?:\*\*)?\s*$",
+        r"^\s{0,3}#{1,6}\s*(?:\*\*)?\s*(A楼|B楼|C楼|D楼|E楼|110站|H楼)\s*[:：]?\s*(?:\*\*)?\s*$",
         re.M,
     )
     matches = list(heading_pattern.finditer(text))
     for index, match in enumerate(matches):
         building = match.group(1)
+        if building not in BUILDINGS:
+            continue
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         section = text[match.end() : end]
         safety_backlog[building] = extract_markdown_items_between(
@@ -2704,6 +3004,43 @@ def summarize_ali_drill_problem(value: Any, scenario: Any = "") -> str:
     if not items:
         return ""
     return truncate_summary_item("；".join(unique_texts(items)[:2]), 110)
+
+
+def summarize_h_maintenance(rows: list[dict[str, Any]], month: str, cutoff: date) -> tuple[int, int]:
+    planned = done = 0
+    seen: set[str] = set()
+    canceled = {"取消", "已取消", "终止", "已终止", "作废", "已作废"}
+    ended = {"正常结束", "延迟结束", "超时结束", "已结束", "已完成"}
+    for row in rows:
+        rid = record_id(row)
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        fields = record_fields(row)
+        if weekly_buildings(fields.get("楼栋")) != {"H楼"}:
+            continue
+        planned_start = weekly_business_date(fields.get("计划开始维护时间"))
+        if planned_start is None or planned_start.isoformat()[:7] != month:
+            continue
+        execution = compact_text(stringify_cell(fields.get("维护实施状态")))
+        status = compact_text(stringify_cell(fields.get("维护实施状态（新）")))
+        if execution in canceled or status in canceled:
+            continue
+        planned += 1
+        actual_start = weekly_business_timestamp(fields.get("实际开始时间"))
+        actual_end = weekly_business_timestamp(fields.get("实际结束时间"))
+        if actual_end is None or actual_end.date() > cutoff:
+            continue
+        if actual_start is not None and actual_end <= actual_start:
+            continue
+        if actual_start is None and stringify_cell(fields.get("实际开始时间")).strip():
+            continue
+        if re.search(r"未开始|未执行|进行中|执行中|待开始|待执行", execution):
+            continue
+        closed = stringify_cell(fields.get("是否结束")).strip().lower() in {"true", "1", "是"}
+        if execution in ended or closed or actual_start is not None:
+            done += 1
+    return planned, done
 
 
 def normalize_maintenance(fields: dict[str, str]) -> dict[str, Any]:

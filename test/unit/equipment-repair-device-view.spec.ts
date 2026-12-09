@@ -133,6 +133,27 @@ describe('repair device view', () => {
       }).deviceCount,
     ).toBe(0);
   });
+  it('shows ended-but-unclosed separately without counting it as pending or completed', () => {
+    const rows = [
+      { ...devices[0], count: 4, needsClosure: 1 },
+      { ...devices[1], count: 2, needsClosure: 1 },
+    ];
+    expect(getRepairDeviceView(rows, { ...filters, status: 'pending' })).toMatchObject({
+      deviceCount: 1, recordCount: 1,
+    });
+    expect(getRepairDeviceView(rows, { ...filters, status: 'completed' })).toMatchObject({
+      deviceCount: 2, recordCount: 3,
+    });
+    expect(getRepairDeviceView(rows, { ...filters, status: 'needsClosure' })).toMatchObject({
+      deviceCount: 2, recordCount: 2,
+    });
+    expect(getRepairDeviceView(rows, { ...filters, status: 'needsClosure', floor: 'E楼' })).toMatchObject({
+      deviceCount: 1, recordCount: 1,
+    });
+    expect(getRepairDeviceView(devices, { ...filters, status: 'needsClosure' })).toMatchObject({
+      deviceCount: 0, recordCount: 0,
+    });
+  });
   it.each([
     'c-127-cwp',
     'Ｃ－１２７－ＣＷＰ',

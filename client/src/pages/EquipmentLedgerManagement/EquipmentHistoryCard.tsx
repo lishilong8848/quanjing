@@ -153,6 +153,7 @@ export function EquipmentHistoryCard({
           item.cause,
           item.result,
           item.status,
+          item.needsClosure ? '待结案 有结束时间但未结案' : '',
           item.parts,
           item.actions,
           ...(item.inspections || []).map((inspection) => inspection.title),
@@ -246,9 +247,9 @@ export function EquipmentHistoryCard({
                           {item.repairNumber || '维修记录'}
                         </span>
                         <span
-                          className={`equipment-history-status ${item.status === '维修完成' ? 'is-completed' : ''}`}
+                          className={'equipment-history-status ' + (item.needsClosure ? 'is-closure' : item.status === '维修完成' ? 'is-completed' : '')}
                         >
-                          {item.status}
+                          {item.needsClosure ? '待结案' : item.status}
                         </span>
                         {item.inspectionIds?.length ? (
                           <span className="equipment-inspection-tag">{item.inspectionIds.length} 条检修</span>
@@ -264,6 +265,11 @@ export function EquipmentHistoryCard({
                       <span className="equipment-history-date">
                         故障时间 {time(item.faultAt)}
                       </span>
+                      {item.needsClosure && (
+                        <span className="equipment-history-date">
+                          有结束时间但未结案 · 当前流程 {item.status}
+                        </span>
+                      )}
                     </summary>
                     <dl>
                       {Object.entries({

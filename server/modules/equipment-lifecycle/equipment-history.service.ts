@@ -5,6 +5,7 @@ import type {
   EquipmentHistoryState,
   EquipmentRepairHistory,
   EquipmentHistoryDevicesState,
+  EquipmentRepairCounts,
 } from '../../../shared/equipment-history.interface';
 import type { HistoryLedgerAsset } from './equipment-history.model';
 import { getRecordId, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
@@ -18,10 +19,20 @@ import {
   withCompletedEquipmentInspections,
 } from './equipment-history.model';
 
-function countRepairs(records: ReadonlyMap<string, boolean>) {
-  let pending = 0;
-  for (const unfinished of records.values()) if (unfinished) pending += 1;
-  return { completed: records.size - pending, pending };
+const repairBucket = (repair: EquipmentRepairHistory) =>
+  repair.status === '维修完成' ? 'completed' : repair.needsClosure ? 'needsClosure' : 'pending';
+type RepairBucket = ReturnType<typeof repairBucket>;
+const priority: Record<RepairBucket, number> = { completed: 0, needsClosure: 1, pending: 2 };
+
+function countRepairs(records: Iterable<RepairBucket>): EquipmentRepairCounts {
+  const counts = { completed: 0, pending: 0, needsClosure: 0 };
+  for (const bucket of records) counts[bucket] += 1;
+  return counts;
+}
+
+function includeRepair(records: Map<string, RepairBucket>, id: string, bucket: RepairBucket) {
+  const previous = records.get(id);
+  if (previous === undefined || priority[previous] < priority[bucket]) records.set(id, bucket);
 }
 
 @Injectable()
@@ -29,6 +40,7 @@ export class EquipmentHistoryService {
   private cache: {
     key: string;
     items: Map<string, EquipmentRepairHistory[]>;
+    associationIssues: NonNullable<EquipmentHistoryDevicesState['associationIssues']>;
   } | null = null;
   constructor(
     private readonly ledger: EquipmentLedgerService,
@@ -73,27 +85,26 @@ export class EquipmentHistoryService {
         refreshing: source.refreshing,
         error: source.error,
       };
-    const items = this.index(
+    const { items, associationIssues } = this.index(
       `${ledger.snapshotId}|${source.snapshot.version}`,
       ledger.assets,
       source.snapshot.records,
     );
     const devices = ledger.assets.filter(a => (!building || a.building === building) && items.has(a.id));
     const notices = await this.completedInspections(devices.flatMap(asset => items.get(asset.id)!), principal, refresh);
-    const all = new Map<string, boolean>();
-    const byBuilding = new Map<string, Map<string, boolean>>();
+    const all = new Map<string, RepairBucket>();
+    const byBuilding = new Map<string, Map<string, RepairBucket>>();
     const summaries = devices.map(asset => {
       const records = items.get(asset.id)!.map(history => notices.apply(history, asset.building));
-      const floor = byBuilding.get(asset.building) ?? new Map<string, boolean>();
+      const floor = byBuilding.get(asset.building) ?? new Map<string, RepairBucket>();
       byBuilding.set(asset.building, floor);
-      let pending = 0;
-      for (const repair of records) {
-        const unfinished = repair.status !== '维修完成';
-        if (unfinished) pending += 1;
-        floor.set(repair.id, unfinished || floor.get(repair.id) === true);
-        all.set(repair.id, unfinished || all.get(repair.id) === true);
-      }
-      return { asset, count: records.length, completed: records.length - pending, pending,
+      const buckets = records.map(repair => {
+        const bucket = repairBucket(repair);
+        includeRepair(floor, repair.id, bucket);
+        includeRepair(all, repair.id, bucket);
+        return bucket;
+      });
+      return { asset, count: records.length, ...countRepairs(buckets),
         lastFaultAt: records[0].faultAt, latestFault: records[0].fault };
     });
     return {
@@ -103,7 +114,8 @@ export class EquipmentHistoryService {
       stale: source.stale || Boolean(notices.error),
       error: source.error || notices.error,
       updatedAt: new Date(source.snapshot.fetchedAt).toISOString(),
-      repairCounts: { all: countRepairs(all), byBuilding: Object.fromEntries([...byBuilding].map(([key, rows]) => [key, countRepairs(rows)])) },
+      repairCounts: { all: countRepairs(all.values()), byBuilding: Object.fromEntries([...byBuilding].map(([key, rows]) => [key, countRepairs(rows.values())])) },
+      ...(!building && principal?.role === 'admin' && createBusinessPermissionEvaluator(principal)({ module: 'equipment_ledger', action: 'read' }).allowed ? { associationIssues } : {}),
       devices: summaries.sort(
         (a, b) => b.count - a.count || (b.lastFaultAt || '').localeCompare(a.lastFaultAt || '') ||
           a.asset.code.localeCompare(b.asset.code),
@@ -164,7 +176,7 @@ export class EquipmentHistoryService {
         error: source.error,
       };
     const key = `${ledger.snapshotId}|${source.snapshot.version}`;
-    const items = this.index(key, ledger.assets, source.snapshot.records);
+    const { items } = this.index(key, ledger.assets, source.snapshot.records);
     const histories = items.get(assetId) || [];
     const notices = await this.completedInspections(histories, principal, refresh);
     return {
@@ -202,7 +214,7 @@ export class EquipmentHistoryService {
       apply: (history: EquipmentRepairHistory, building: string) => withCompletedEquipmentInspections(history,
         (history.inspectionIds || []).flatMap(id => {
           const detail = byId.get(id);
-          return detail?.buildings.includes(building) ? [detail] : [];
+          return detail && detail.repairId === history.id && detail.buildings.includes(building) ? [detail] : [];
         })),
     };
   }
@@ -215,8 +227,14 @@ export class EquipmentHistoryService {
     if (this.cache?.key !== key) {
       const matches = matchEquipmentRepair(assets, records);
       const items = new Map<string, EquipmentRepairHistory[]>();
+      const associationIssues: NonNullable<EquipmentHistoryDevicesState['associationIssues']> = { total: 0, byReason: {} };
       for (const record of records) {
-        const ids = matches.get(getRecordId(record))?.assetIds;
+        const association = matches.get(getRecordId(record));
+        const { assetIds: ids, issue } = association ?? {};
+        if (issue) {
+          associationIssues.total += 1;
+          associationIssues.byReason[issue] = (associationIssues.byReason[issue] ?? 0) + 1;
+        }
         if (!ids?.length) continue;
         const history = mapEquipmentRepair(record);
         for (const id of ids) {
@@ -232,8 +250,8 @@ export class EquipmentHistoryService {
               a.faultAt || a.startedAt || '',
             ) || b.repairNumber.localeCompare(a.repairNumber),
         );
-      this.cache = { key, items };
+      this.cache = { key, items, associationIssues };
     }
-    return this.cache.items;
+    return this.cache;
   }
 }

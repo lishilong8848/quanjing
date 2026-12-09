@@ -38,6 +38,9 @@
   gap: 1rem;
   padding-block: 0.25rem 0.75rem;
 }
+.equipment-repair-totals.has-closure-count {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
 .equipment-repair-totals .equipment-repair-stat {
   --repair-tone: var(--el-blue);
   display: grid;
@@ -62,7 +65,8 @@
 .equipment-repair-totals .is-completed {
   --repair-tone: var(--el-success);
 }
-.equipment-repair-totals .is-pending {
+.equipment-repair-totals .is-pending,
+.equipment-repair-totals .is-closure {
   --repair-tone: var(--el-warning);
 }
 .equipment-repair-totals .equipment-repair-stat:hover:not(:disabled) {
@@ -102,6 +106,27 @@
 .equipment-repair-card p {
   color: var(--el-muted);
   font-size: 0.8125rem;
+}
+.equipment-repair-association-issues {
+  border: 1px solid var(--el-border);
+  border-radius: var(--el-radius);
+  padding: 0.5rem 0.75rem;
+  margin-bottom: 0.75rem;
+  color: var(--el-warning);
+  font-size: 0.8125rem;
+}
+.equipment-repair-association-issues summary {
+  cursor: pointer;
+}
+.equipment-repair-association-issues dl {
+  margin: 0.375rem 0 0;
+  color: var(--el-muted);
+}
+.equipment-repair-association-issues dl div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 0.5rem;
 }
 .equipment-repair-filters {
   display: grid;
@@ -248,7 +273,8 @@
 .equipment-repair-device-status .is-completed {
   color: hsl(162 43% 35%);
 }
-.equipment-repair-device-status .is-pending {
+.equipment-repair-device-status .is-pending,
+.equipment-repair-device-status .is-closure {
   color: var(--el-warning);
 }
 @media (max-width: 640px) {
@@ -291,6 +317,9 @@
   }
   .equipment-repair-totals {
     gap: 0.5rem;
+  }
+  .equipment-repair-totals.has-closure-count {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .equipment-repair-totals .equipment-repair-stat {
     padding: 0.75rem 0.625rem;

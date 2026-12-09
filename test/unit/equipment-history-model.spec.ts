@@ -23,9 +23,9 @@ const repair = (patch: Record<string, unknown> = {}) => ({
     维修单号: '20261002-1',
     设备编号: 'A-311-CRAH-01',
     '设备编号-L': 'A-311-CRAH-01',
-    设备名称: '水冷型精密空调',
-    '所属数据中心/楼栋-使用': '南通A楼',
-    流程: '维修完成',
+    '设备名称-L': '水冷型精密空调',
+    '所属数据中心/楼栋-使用-L': '南通A楼',
+    '流程-L': '维修完成',
     台账关联状态: '已关联',
     关联台账记录ID: 'recAssetA',
     ...patch,
@@ -37,7 +37,7 @@ describe('two-table equipment repair identity', () => {
     expect(
       matchEquipmentRepair(ledger(), [repair()]).get('repair-1')?.assetId,
     ).toBe('recAssetA'));
-  it.each([null, 2, 0])('rejects non-single quantity %s', (quantity) =>
+  it.each([null, 0])('rejects missing or zero quantity %s', (quantity) =>
     expect(
       matchEquipmentRepair(ledger(quantity), [repair()]).get('repair-1')
         ?.assetId,
@@ -54,10 +54,10 @@ describe('two-table equipment repair identity', () => {
   it('does not match another building', () =>
     expect(
       matchEquipmentRepair(ledger(), [
-        repair({ '所属数据中心/楼栋-使用': 'B楼' }),
+        repair({ '所属数据中心/楼栋-使用-L': 'B楼' }),
       ], false).get('repair-1')?.assetId,
     ).toBeNull());
-  it('rejects conflicting formal/legacy identity', () =>
+  it('does not select a device using the superseded number when the current number differs', () =>
     expect(
       matchEquipmentRepair(ledger(), [
         repair({ '设备编号-L': 'A-311-CRAH-02' }),
@@ -71,7 +71,7 @@ describe('two-table equipment repair identity', () => {
     ).toBeNull());
   it('rejects a conflicting equipment name', () =>
     expect(
-      matchEquipmentRepair(ledger(), [repair({ 设备名称: '风扇' })], false).get(
+      matchEquipmentRepair(ledger(), [repair({ '设备名称-L': '风扇' })], false).get(
         'repair-1',
       )?.assetId,
     ).toBeNull());
@@ -81,12 +81,12 @@ describe('two-table equipment repair identity', () => {
         repair({ '故障发生现象描述-L': 'A-312-CRAH-01压力表故障' }),
       ], false).get('repair-1')?.assetId,
     ).toBeNull());
-  it('also rejects contradictions in the current fault field', () =>
+  it('does not use the superseded fault description to infer a match', () =>
     expect(
       matchEquipmentRepair(ledger(), [
         repair({ 故障发生现象描述: 'A-312-CRAH-01压力表故障' }),
       ], false).get('repair-1')?.assetId,
-    ).toBeNull());
+    ).toBe('recAssetA'));
   it('does not require CMDB or follow-up records', () =>
     expect(
       matchEquipmentRepair(ledger(), [
@@ -109,7 +109,7 @@ describe('two-table equipment repair identity', () => {
       设备编号: '',
       '设备编号-L': '',
       设备名称: '旧称',
-      '所属数据中心/楼栋-使用': '',
+      '所属数据中心/楼栋-使用-L': '',
       关联台账记录ID: 'recAssetB',
     })];
     expect(matchEquipmentRepair([asset, other], rows).get('repair-1')?.assetId).toBe('recAssetB');
@@ -147,12 +147,12 @@ describe('two-table equipment repair identity', () => {
       ).get('repair-1')?.assetId,
     ).toBe('recAssetA'));
   it('keeps not-started distinct from completed maintenance', () =>
-    expect(mapEquipmentRepair(repair({ 流程: '未开始' })).status).toBe(
+    expect(mapEquipmentRepair(repair({ 流程: '维修完成', '流程-L': '未开始' })).status).toBe(
       '未开始',
     ));
   it('does not promote a missing current status from the legacy status', () =>
     expect(
-      mapEquipmentRepair(repair({ 流程: undefined, '流程-L': '维修完成' }))
+      mapEquipmentRepair(repair({ 流程: '维修完成', '流程-L': undefined }))
         .status,
     ).toBe('待确认'));
   it('does not invent a date from record creation time', () =>

@@ -15,8 +15,28 @@ export interface RepairAssociation {
   assetId: string | null;
   assetIds?: string[];
   reason: string;
+  issue?: string;
 }
 export const EQUIPMENT_HISTORY_RECORD_ID = /^rec[A-Za-z0-9_]{1,124}$/u;
+export const REPAIR_INSPECTION_FIELD = '设备检修关联-L';
+export const INSPECTION_REPAIR_FIELD = '维修汇总记录ID-L';
+
+export function equipmentRepairTextCell(value: unknown): string | null {
+  if (value == null) return '';
+  const parts = Array.isArray(value) ? value : [value];
+  let result = '';
+  for (const part of parts) {
+    if (typeof part === 'string') result += part;
+    else if (part && typeof part === 'object' && (part.type === undefined || part.type === 'text') &&
+      typeof part.text === 'string' && Object.keys(part).every(key => key === 'text' || key === 'type')) result += part.text;
+    else return null;
+  }
+  return result.trim();
+}
+
+export function equipmentRepairText(value: unknown): string {
+  return equipmentRepairTextCell(value) ?? extractDisplayText(value, '').trim();
+}
 
 export function equipmentRepairAssetIds(value: unknown): string[] | null {
   if (value == null) return [];
@@ -43,21 +63,17 @@ export function equipmentRepairAssetIds(value: unknown): string[] | null {
 }
 
 export function equipmentRepairInspectionIds(value: unknown): string[] | null {
-  if (value == null) return [];
-  if (!Array.isArray(value)) return null;
-  const ids = value.map(item => typeof item === 'string' ? item : (item as { id?: unknown } | null)?.id);
-  if (ids.some(id => typeof id !== 'string' || !EQUIPMENT_HISTORY_RECORD_ID.test(id))) return null;
-  return [...new Set(ids as string[])];
+  return equipmentRepairAssetIds(value);
 }
 
-const text = (v: unknown) => extractDisplayText(v).trim();
+const text = equipmentRepairText;
 const norm = (v: unknown) =>
   text(v)
     .normalize('NFKC')
     .toUpperCase()
     .replace(/[‐‑–—]/gu, '-');
 const floor = (v: unknown) =>
-  norm(v).match(/^(?:南通)?([A-E])(?:楼|机楼)?$/u)?.[1] || '';
+  norm(v).match(/^(?:南通)?([A-E])(?:楼|机楼|栋)?$/u)?.[1] || '';
 const compound = (v: string) => /[,，、;；\n]|\d+#.*\d+#/u.test(v);
 
 function family(v: unknown): string {
@@ -108,15 +124,18 @@ function matchConfirmedRepairBindings(
   return new Map(records.map((record) => {
     const fields = record.fields || {};
     const ids = equipmentRepairAssetIds(fields['关联台账记录ID']);
-    if (text(fields['台账关联状态']) !== '已关联' || !ids?.length) return [getRecordId(record), {
-      assetId: null, assetIds: [], reason: ids === null ? '关联台账记录ID格式无效' : '关联待确认或未填写台账记录ID',
-    }];
+    if (!ids?.length || text(fields['台账关联状态']) !== '已关联') {
+      const issue = ids === null ? '关联台账记录ID格式无效' : ids?.length ? '已填设备ID但关联状态未确认' : undefined;
+      return [getRecordId(record), { assetId: null, assetIds: [], reason: issue || '关联待确认或未填写台账记录ID', issue }];
+    }
     const found = ids.flatMap(id => {
       const asset = byId.get(id);
-      return asset && floor(asset.building) && asset.kind === 'detail' && asset.quantity === 1 ? [id] : [];
+      // An existing binding to a grouped equipment record belongs to that row, not to invented individual devices.
+      return asset && floor(asset.building) && asset.kind === 'detail' && (asset.quantity ?? 0) > 0 ? [id] : [];
     });
-    return [getRecordId(record), { assetId: found[0] ?? null, assetIds: found,
-      reason: found.length ? '' : ids.some(id => byId.get(id)) ? '关联对象不是有效的单台设备' : '关联台账记录不存在或不唯一' }];
+    const issue = found.length === ids.length ? undefined : found.length ? '部分关联设备未进入机历'
+      : ids.some(id => byId.get(id)) ? '关联对象不是有效的设备明细' : '关联台账记录不存在或不唯一';
+    return [getRecordId(record), { assetId: found[0] ?? null, assetIds: found, reason: found.length ? '' : issue!, issue }];
   }));
 }
 
@@ -139,29 +158,15 @@ export function matchEquipmentRepair(
   const result = new Map<string, RepairAssociation>();
   for (const record of records) {
     const f = record.fields || {};
-    const primaryFloor = text(f['所属数据中心/楼栋-使用']);
-    const legacyFloor = text(f['所属数据中心/楼栋-使用-L']);
-    const b = floor(primaryFloor || legacyFloor);
-    const code = text(f['设备编号']) || text(f['设备编号-L']);
-    const name = text(f['设备名称']) || text(f['设备名称-L']);
+    const b = floor(f['所属数据中心/楼栋-使用-L']);
+    const code = text(f['设备编号-L']);
+    const name = text(f['设备名称-L']);
     const candidates = index.get(`${b}|${norm(code)}`) || [];
     const asset = candidates.length === 1 ? candidates[0] : null;
     let reason = '';
     if (!b) reason = '楼栋异常或不属于A–E';
     else if (!code || /^(?:\/|无|未填写|待确认|未知|-|—)$/u.test(norm(code)))
       reason = '缺少完整设备编号';
-    else if (
-      (primaryFloor &&
-        legacyFloor &&
-        floor(primaryFloor) !== floor(legacyFloor)) ||
-      (text(f['设备编号']) &&
-        text(f['设备编号-L']) &&
-        norm(f['设备编号']) !== norm(f['设备编号-L'])) ||
-      (text(f['设备名称']) &&
-        text(f['设备名称-L']) &&
-        !compatible(f['设备名称'], f['设备名称-L']))
-    )
-      reason = '维修身份字段冲突';
     else if ((numbers.get(text(f['维修单号'])) || 0) > 1)
       reason = '维修单号重复';
     else if (compound(code) || compound(name))
@@ -177,9 +182,7 @@ export function matchEquipmentRepair(
     else if (!compatible(name, asset.name))
       reason = '设备名称或类别不能确认一致';
     else {
-      const descriptions = [f['故障发生现象描述'], f['故障发生现象描述-L']]
-        .map(norm)
-        .join('\n');
+      const descriptions = norm(f['故障发生现象描述-L']);
       const tags = [
         ...descriptions.matchAll(
           /([A-E])\s*-\s*(\d{3})\s*-\s*(HVDC|UPS|CRAH|CRAC|GPS|TRB|AD|AH|SVG|CWP|SCHWP|PCHWP|CFE|CHL)\s*-\s*(\d+)/gu,
@@ -200,23 +203,24 @@ export function mapEquipmentRepair(
   record: BitableRecordItem,
 ): EquipmentRepairHistory {
   const f = record.fields || {};
-  const value = (...keys: string[]) =>
-    keys.map((k) => text(f[k])).find(Boolean) || '';
-  const date = (...keys: string[]) =>
-    keys.map((k) => extractDateTimeIso(f[k])).find(Boolean) || null;
-  const inspectionIds = equipmentRepairInspectionIds(f['设备检修关联']);
+  const status = text(f['流程-L']) || '待确认';
+  const startedAt = extractDateTimeIso(f['维修开始时间-L']);
+  const rawEnd = extractDateTimeIso(f['维修结束时间（2026）-L']);
+  const endedAt = rawEnd && Date.parse(rawEnd) > 0 && (!startedAt || Date.parse(rawEnd) >= Date.parse(startedAt)) ? rawEnd : null;
+  const inspectionIds = equipmentRepairInspectionIds(f[REPAIR_INSPECTION_FIELD]);
   return {
     id: getRecordId(record),
-    repairNumber: value('维修单号'),
-    status: value('流程') || '待确认',
-    faultAt: date('故障发生时间-L'),
-    startedAt: date('维修开始时间-L', '维修开始时间'),
-    endedAt: date('维修结束时间（2026）-L', '维修结束时间', '维修结束时间（2026）'),
-    fault: value('故障发生现象描述-L', '故障发生现象描述'),
-    cause: value('故障维修原因-L', '故障维修原因'),
-    result: value('维修进展描述-L', '维修进展描述'),
-    parts: value('更换备件名称-L', '更换备件名称'),
-    actions: value('后续整改措施-L', '后续整改措施'),
+    repairNumber: text(f['维修单号']),
+    status,
+    faultAt: extractDateTimeIso(f['故障发生时间-L']),
+    startedAt,
+    endedAt,
+    fault: text(f['故障发生现象描述-L']),
+    cause: text(f['故障维修原因-L']),
+    result: text(f['维修进展描述-L']),
+    parts: text(f['更换备件名称-L']),
+    actions: text(f['后续整改措施-L']),
+    ...(endedAt && status !== '维修完成' ? { needsClosure: true } : {}),
     ...(inspectionIds?.length ? { inspectionIds } : {}),
   };
 }
@@ -224,13 +228,18 @@ export function mapEquipmentRepair(
 export function readCompletedEquipmentInspection(record: BitableRecordItem) {
   const f = record.fields || {};
   const id = getRecordId(record);
-  const title = extractDisplayText(f['名称（标题）'], '').trim() || extractDisplayText(f['检修概述'], '').trim();
+  const title = text(f['名称（标题）']);
   const startedAt = extractDateTimeIso(f['实际开始时间']);
   const endedAt = extractDateTimeIso(f['实际结束时间']);
-  const buildings = [...new Set(extractDisplayValues(f['楼栋']).map(normalizeLedgerBuilding))];
+  const buildings = [...new Set(extractDisplayValues(f['楼栋']).flatMap(value =>
+    value.split(/[\/+、,，和及\s]+/u).filter(Boolean).map(name => {
+      const place = name.normalize('NFKC').toUpperCase();
+      return floor(place) ? `${floor(place)}楼` : normalizeLedgerBuilding(place);
+    })))];
   if (!EQUIPMENT_HISTORY_RECORD_ID.test(id) || !title || text(f['检修状态']) !== '结束' || !startedAt || !endedAt ||
       Date.parse(startedAt) <= 0 || endedAt < startedAt || !buildings.length || buildings.some(building => !/^[A-E]楼$/u.test(building))) return null;
-  return { id, title, startedAt, endedAt, buildings, specialty: extractDisplayValues(f['专业']) };
+  const reverse = equipmentRepairInspectionIds(f[INSPECTION_REPAIR_FIELD]);
+  return { id, title, startedAt, endedAt, buildings, specialty: extractDisplayValues(f['专业']), repairId: reverse?.length === 1 ? reverse[0] : '' };
 }
 
 export function withCompletedEquipmentInspections(history: EquipmentRepairHistory, details: readonly EquipmentRepairInspection[]): EquipmentRepairHistory {
@@ -239,8 +248,7 @@ export function withCompletedEquipmentInspections(history: EquipmentRepairHistor
   const inspections = [...new Map(details.filter(detail => linked.has(detail.id)).map(({ id, title, startedAt, endedAt }) =>
     [id, { id, title, startedAt, endedAt }])).values()].sort((a, b) => b.endedAt.localeCompare(a.endedAt) || a.id.localeCompare(b.id));
   if (!inspections.length) return history;
-  // A notice proves the work ended. It does not advance or replace Feishu's Stage field.
+  // A notice can prove the work ended, but only the repair workflow can say it was closed.
   const allEnded = inspections.length === linked.size;
-  const status = allEnded && ['未开始', '维修中'].includes(history.status) ? '维修完成' : history.status;
-  return { ...history, status, inspections };
+  return { ...history, inspections, ...(allEnded && history.status !== '维修完成' ? { needsClosure: true } : {}) };
 }

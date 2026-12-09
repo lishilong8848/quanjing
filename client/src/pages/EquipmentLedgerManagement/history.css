@@ -110,6 +110,10 @@
   background: hsl(162 32% 38% / 0.08);
   color: var(--history-green);
 }
+.equipment-history-status.is-closure {
+  background: hsl(35 65% 35% / 0.1);
+  color: var(--el-warning);
+}
 .equipment-history-card .equipment-history-toggle {
   color: var(--history-muted);
   width: 0.875rem;

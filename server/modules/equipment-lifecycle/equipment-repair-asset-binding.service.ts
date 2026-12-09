@@ -7,8 +7,8 @@ import {
   EQUIPMENT_REPAIR_ASSET_BINDING_LIMIT,
   type EquipmentRepairAssetBindingResult, type EquipmentRepairAssetCandidatePage, type EquipmentUnboundRepair, type EquipmentUnboundRepairPage,
 } from '../../../shared/equipment-history.interface';
-import { extractDisplayText, extractDisplayValues, getRecordId, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
-import { EQUIPMENT_HISTORY_RECORD_ID, equipmentRepairAssetIds, mapEquipmentRepair, matchEquipmentRepair, type HistoryLedgerAsset } from './equipment-history.model';
+import { getRecordId, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
+import { EQUIPMENT_HISTORY_RECORD_ID, equipmentRepairAssetIds, equipmentRepairText, equipmentRepairTextCell, mapEquipmentRepair, matchEquipmentRepair, type HistoryLedgerAsset } from './equipment-history.model';
 import { normalizeLedgerBuilding } from './equipment-ledger.model';
 import { EquipmentLedgerService } from './equipment-ledger.service';
 import { EquipmentRepairLinkGateway } from './equipment-repair-link.gateway';
@@ -19,12 +19,12 @@ const bindingFields = ['台账关联状态', '关联台账记录ID', '台账关�
 const pageSize = 20;
 const campusFloors = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'];
 const campusBuilding = /^[A-E]楼$/u;
-const text = (field: unknown) => extractDisplayText(field).trim();
+const text = equipmentRepairText;
 const searchText = (value: string) => value.normalize('NFKC').trim().toLowerCase();
 const codeKey = (value: string) => searchText(value).replace(/[‐‑–—]/gu, '-');
-const buildingKey = (value: string) => normalizeLedgerBuilding(value.normalize('NFKC').toUpperCase());
+const buildingKey = (value: string) => normalizeLedgerBuilding(value.normalize('NFKC').toUpperCase().replace(/栋$/u, '楼'));
 const codeIndexKey = (building: string, code: string) => building + ':' + codeKey(code);
-const sourceCode = (record: BitableRecordItem) => text(record.fields?.['设备编号']) || text(record.fields?.['设备编号-L']);
+const sourceCode = (record: BitableRecordItem) => text(record.fields?.['设备编号-L']);
 
 function recordId(value: unknown): string {
   if (typeof value !== 'string' || !EQUIPMENT_HISTORY_RECORD_ID.test(value)) {
@@ -58,21 +58,9 @@ function blankTextCell(value: unknown): boolean {
 }
 
 function sourceLocation(record: BitableRecordItem) {
-  const values = ['所属数据中心/楼栋-使用', '所属数据中心/楼栋-使用-L'].map(name => record.fields?.[name]);
-  const buildings = new Set<string>();
-  let unreadable = false;
-  const collect = (value: unknown) => {
-    if (blankTextCell(value)) return;
-    if (Array.isArray(value)) {
-      value.forEach(collect);
-      return;
-    }
-    const parsed = extractDisplayValues(value).map(buildingKey);
-    if (!parsed.length) unreadable = true;
-    for (const building of parsed) buildings.add(building);
-  };
-  values.forEach(collect);
-  const names = [...buildings];
+  const source = equipmentRepairTextCell(record.fields?.['所属数据中心/楼栋-使用-L']);
+  const names = [...new Set((source ?? '').split(/[\/、,，+和及\s]+/u).filter(Boolean).map(buildingKey))];
+  const unreadable = source === null;
   const outOfScope = unreadable || names.some(building => !campusBuilding.test(building));
   return { names, outOfScope, label: outOfScope
     ? '楼栋范围外' + (names.length ? ' · ' + names.join(' / ') : '')
@@ -135,9 +123,10 @@ export class EquipmentRepairAssetBindingService {
       const repair = mapEquipmentRepair(record);
       const row = {
         id, repairNumber: repair.repairNumber, status: repair.status, faultAt: repair.faultAt, fault: repair.fault,
-        deviceName: text(record.fields?.['设备名称']) || text(record.fields?.['设备名称-L']),
+        deviceName: text(record.fields?.['设备名称-L']),
         deviceCode: sourceCode(record),
         building: allowed.place.label,
+        ...(repair.needsClosure ? { needsClosure: true } : {}),
       };
       if (!search || searchText([row.repairNumber, row.deviceCode, row.deviceName, row.fault, row.building].join(' ')).includes(search)) items.push(row);
     }

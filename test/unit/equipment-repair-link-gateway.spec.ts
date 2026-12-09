@@ -1,8 +1,10 @@
 import { BadRequestException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import {
   fetchBitableRecords,
+  fetchBitableRecordsByIds,
   getTenantAccessToken,
   invalidateBitableRecordCache,
+  resolveBitableAppToken,
 } from '../../server/common/feishu/bitable-direct-read';
 import {
   EQUIPMENT_INSPECTION_FIELDS,
@@ -16,12 +18,15 @@ import {
 jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
   ...jest.requireActual('../../server/common/feishu/bitable-direct-read'),
   fetchBitableRecords: jest.fn(),
+  fetchBitableRecordsByIds: jest.fn(),
   getTenantAccessToken: jest.fn(),
   invalidateBitableRecordCache: jest.fn(),
+  resolveBitableAppToken: jest.fn(),
 }));
 
 const repairId = 'recRepairOne';
 const inspectionId = 'recInspectionOne';
+const inspectionApp = 'official-inspection-base';
 const readEnvelope = (id: string, fieldNames: readonly string[], cells: Record<string, unknown>) => ({
   data: {
     code: 0,
@@ -40,6 +45,7 @@ describe('equipment repair link gateway', () => {
   beforeEach(() => {
     jest.resetAllMocks();
     jest.mocked(getTenantAccessToken).mockResolvedValue('test-tenant');
+    jest.mocked(resolveBitableAppToken).mockResolvedValue(inspectionApp);
   });
 
   it('projects inspection records and returns only completed candidates', async () => {
@@ -51,7 +57,7 @@ describe('equipment repair link gateway', () => {
       { record_id: inspectionId, fields: { 检修状态: '结束' } },
     ]);
     expect(fetchBitableRecords).toHaveBeenCalledWith(http, expect.objectContaining({
-      appToken: EQUIPMENT_REPAIR_BASE,
+      appToken: inspectionApp,
       tableId: EQUIPMENT_INSPECTION_TABLE,
       fieldNames: EQUIPMENT_INSPECTION_FIELDS,
       strict: true,
@@ -59,23 +65,35 @@ describe('equipment repair link gateway', () => {
     }));
   });
 
-  it('reads exact v3 rows including the formal workflow and native relation', async () => {
+  it('rejects a configured legacy table without reading it', async () => {
+    const old = process.env.TODAY_OPERATIONS_OVERVIEW_INSPECTION_URL;
+    process.env.TODAY_OPERATIONS_OVERVIEW_INSPECTION_URL = 'https://vnet.feishu.cn/wiki/example?table=tblSA9euoote8aCA';
+    try {
+      await expect(gateway.listInspections()).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(resolveBitableAppToken).not.toHaveBeenCalled();
+      expect(fetchBitableRecords).not.toHaveBeenCalled();
+    } finally {
+      if (old === undefined) delete process.env.TODAY_OPERATIONS_OVERVIEW_INSPECTION_URL;
+      else process.env.TODAY_OPERATIONS_OVERVIEW_INSPECTION_URL = old;
+    }
+  });
+
+  it('reads the canonical workflow and exact text IDs across the two current sources', async () => {
     http.axiosRef.post
       .mockResolvedValueOnce(readEnvelope(repairId, EQUIPMENT_REPAIR_FIELDS, {
-        流程: '维修中',
-        设备检修关联: [{ id: inspectionId }],
-      }))
-      .mockResolvedValueOnce(readEnvelope(inspectionId, EQUIPMENT_INSPECTION_FIELDS, {
-        '名称（标题）': '模拟检修',
-        检修状态: '结束',
+        '流程-L': '维修中',
+        '设备检修关联-L': [{ text: inspectionId, type: 'text' }],
       }));
+    jest.mocked(fetchBitableRecordsByIds).mockResolvedValueOnce([{ record_id: inspectionId,
+      fields: { '名称（标题）': '模拟检修', 检修状态: '结束', '维修汇总记录ID-L': [{ text: repairId, type: 'text' }] },
+    }]);
     await expect(gateway.readRepair(repairId)).resolves.toMatchObject({
       record_id: repairId,
-      fields: { 流程: '维修中', 设备检修关联: [{ id: inspectionId }] },
+      fields: { '流程-L': '维修中', '设备检修关联-L': [{ text: inspectionId, type: 'text' }] },
     });
     await expect(gateway.readInspection(inspectionId)).resolves.toMatchObject({
       record_id: inspectionId,
-      fields: { '名称（标题）': '模拟检修', 检修状态: '结束' },
+      fields: { '名称（标题）': '模拟检修', 检修状态: '结束', '维修汇总记录ID-L': [{ text: repairId, type: 'text' }] },
     });
     expect(http.axiosRef.post).toHaveBeenNthCalledWith(
       1,
@@ -83,12 +101,10 @@ describe('equipment repair link gateway', () => {
       { record_id_list: [repairId], select_fields: EQUIPMENT_REPAIR_FIELDS },
       expect.objectContaining({ maxRedirects: 0 }),
     );
-    expect(http.axiosRef.post).toHaveBeenNthCalledWith(
-      2,
-      expect.stringContaining(`/tables/${EQUIPMENT_INSPECTION_TABLE}/records/batch_get`),
-      { record_id_list: [inspectionId], select_fields: EQUIPMENT_INSPECTION_FIELDS },
-      expect.anything(),
-    );
+    expect(fetchBitableRecordsByIds).toHaveBeenCalledWith(http,
+      expect.objectContaining({ appToken: inspectionApp, tableId: EQUIPMENT_INSPECTION_TABLE }), [inspectionId]);
+    expect(EQUIPMENT_REPAIR_FIELDS).not.toContain('流程');
+    expect(EQUIPMENT_REPAIR_FIELDS).not.toContain('设备检修关联');
   });
 
   it('distinguishes a missing row from invalid or mislabeled response data', async () => {
@@ -99,9 +115,9 @@ describe('equipment repair link gateway', () => {
     await expect(gateway.readRepair(repairId)).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
-  it('updates the existing relation and writable cells with the v1 native-link wire shape', async () => {
+  it('writes the forward and reverse IDs as text to the respective current tables', async () => {
     const fields = {
-      设备检修关联: [inspectionId],
+      '设备检修关联-L': inspectionId,
       '维修结束时间（2026）-L': Date.parse('2026-11-30T18:00:00+08:00'),
       '维修进展描述-L': '模拟更换损坏的模块',
     };
@@ -113,7 +129,15 @@ describe('equipment repair link gateway', () => {
       expect.objectContaining({ maxRedirects: 0 }),
     );
     expect(invalidateBitableRecordCache).toHaveBeenCalledWith({
-      appToken: EQUIPMENT_REPAIR_BASE,
+      appToken: EQUIPMENT_REPAIR_BASE, tableId: EQUIPMENT_REPAIR_TABLE, deletePersisted: true,
+    });
+    await gateway.updateInspectionRepair(inspectionId, repairId);
+    expect(http.axiosRef.put).toHaveBeenLastCalledWith(
+      expect.stringContaining(`/v1/apps/${inspectionApp}/tables/${EQUIPMENT_INSPECTION_TABLE}/records/${inspectionId}`),
+      { fields: { '维修汇总记录ID-L': repairId } }, expect.objectContaining({ maxRedirects: 0 }),
+    );
+    expect(invalidateBitableRecordCache).toHaveBeenCalledWith({
+      appToken: inspectionApp,
       tableId: EQUIPMENT_INSPECTION_TABLE,
       deletePersisted: true,
     });
@@ -143,9 +167,12 @@ describe('equipment repair link gateway', () => {
 
   it.each([
     { 流程: '维修完成' },
+    { '流程-L': '维修完成' },
     { 台账关联状态: '已关联' },
     { 设备检修关联: [{ id: inspectionId }] },
-    { '维修开始时间-L': '2026-11-30' },
+    { '设备检修关联-L': [inspectionId] },
+    { '维修开始时间-L': Date.parse('2026-11-30') },
+    { '设备检修关联-L': inspectionId, '维修开始时间-L': '2026-11-30' },
   ])('refuses unsupported writable cells before contacting Feishu (%j)', async fields => {
     await expect(gateway.updateRepair(repairId, fields)).rejects.toBeInstanceOf(BadRequestException);
     expect(getTenantAccessToken).not.toHaveBeenCalled();

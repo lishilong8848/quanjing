@@ -21,6 +21,7 @@ export interface EquipmentRepairHistory {
   actions: string;
   inspectionIds?: string[];
   inspections?: EquipmentRepairInspection[];
+  needsClosure?: boolean;
 }
 
 export interface EquipmentRepairInspectionCandidate extends EquipmentRepairInspection {
@@ -56,6 +57,7 @@ export interface EquipmentUnboundRepair {
   deviceCode: string;
   building: string;
   fault: string;
+  needsClosure?: boolean;
 }
 
 export interface EquipmentUnboundRepairPage {
@@ -100,8 +102,15 @@ export interface EquipmentHistoryDevice {
   count: number;
   completed: number;
   pending: number;
+  needsClosure?: number;
   lastFaultAt: string | null;
   latestFault: string;
+}
+
+export interface EquipmentRepairCounts {
+  completed: number;
+  pending: number;
+  needsClosure?: number;
 }
 
 export interface EquipmentHistoryDevicesState {
@@ -111,9 +120,10 @@ export interface EquipmentHistoryDevicesState {
   updatedAt: string | null;
   devices: EquipmentHistoryDevice[];
   repairCounts?: {
-    all: { completed: number; pending: number };
-    byBuilding: Record<string, { completed: number; pending: number }>;
+    all: EquipmentRepairCounts;
+    byBuilding: Record<string, EquipmentRepairCounts>;
   };
+  associationIssues?: { total: number; byReason: Record<string, number> };
   error: string;
 }
 

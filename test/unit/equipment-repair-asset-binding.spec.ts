@@ -15,7 +15,7 @@ const buildingAdmin = { role: 'building_admin', purchaseBuilding: 'A楼' } as Ac
 const engineer = { role: 'professional_engineer', purchaseBuilding: 'A楼', specialties: ['电气'] } as AccessPrincipal;
 const admin = { role: 'admin' } as AccessPrincipal;
 const fields = (overrides: Record<string, unknown> = {}) => ({
-  维修单号: '维修-012', 流程: '维修中', '所属数据中心/楼栋-使用': '南通A机楼', 设备名称: 'UPS', 设备编号: asset.sourceCode,
+  维修单号: '维修-012', '流程-L': '维修中', '所属数据中心/楼栋-使用-L': '南通A机楼', '设备名称-L': 'UPS', '设备编号-L': asset.sourceCode,
   '故障发生现象描述-L': '风扇异响', '故障发生时间-L': Date.parse('2026-11-28T18:00+08:00'), 台账关联状态: '待确认', ...overrides,
 });
 const repair = (overrides: Record<string, unknown> = {}, id = 'recFixtureRepair'): BitableRecordItem => ({ record_id: id, fields: fields(overrides) });
@@ -47,12 +47,12 @@ describe('manual association of previously unbound repairs', () => {
   it('lists same-building unbound repairs only, across normalized aliases and search', async () => {
     const { service, gateway } = make([
       repair(),
-      repair({ 设备编号: '', 台账关联状态: null, '所属数据中心/楼栋-使用': null, '所属数据中心/楼栋-使用-L': [{ text: 'Ａ楼' }] }, 'recMissingCode'),
+      repair({ '设备编号-L': '', 台账关联状态: null, '所属数据中心/楼栋-使用': 'B楼', '所属数据中心/楼栋-使用-L': [{ text: 'Ａ楼' }] }, 'recMissingCode'),
       repair({ 台账关联状态: '已关联', 关联台账记录ID: asset.id }, 'recAlreadyBound'),
       repair({ 关联台账记录ID: { id: 'recUnknownShape' } }, 'recConflictingMetadata'),
-      repair({ '所属数据中心/楼栋-使用': 'B楼' }, 'recOtherBuilding'),
+      repair({ '所属数据中心/楼栋-使用-L': 'B楼' }, 'recOtherBuilding'),
       repair({ '所属数据中心/楼栋-使用-L': 'B楼' }, 'recConflictingBuilding'),
-      repair({ '所属数据中心/楼栋-使用': '' }, 'recNoBuilding'),
+      repair({ '所属数据中心/楼栋-使用-L': '' }, 'recNoBuilding'),
     ]);
     const result = await service.list(buildingAdmin, { ...query, page: '5', search: 'UPS' });
     expect(result).toMatchObject({ page: 1, total: 2, totalPages: 1, items: [
@@ -96,7 +96,7 @@ describe('manual association of previously unbound repairs', () => {
 
   it('lists by building and searches permitted single-device candidates with exact codes suggested first', async () => {
     const { service, gateway, ledger } = make([
-      repair(), repair({ '所属数据中心/楼栋-使用': 'B楼' }, 'recBuildingB'),
+      repair(), repair({ '所属数据中心/楼栋-使用-L': 'B楼' }, 'recBuildingB'),
       repair({ 关联台账记录ID: asset.id }, 'recAlreadyBound'),
     ]);
     const fixture = await ledger.getHistoryAssets();
@@ -130,11 +130,11 @@ describe('manual association of previously unbound repairs', () => {
 
   it('shows missing or conflicting floors only to a full administrator and restricts binding accordingly', async () => {
     const { service, gateway, ledger } = make([
-      repair({ '所属数据中心/楼栋-使用': '' }, 'recMissingFloor'),
-      repair({ '所属数据中心/楼栋-使用-L': 'B楼' }, 'recFloorConflict'),
-      repair({ '所属数据中心/楼栋-使用': '110站' }, 'recOutOfCampus'),
-      repair({ '所属数据中心/楼栋-使用': { unknown: 'B楼' } }, 'recMalformedFloor'),
-      repair({ '所属数据中心/楼栋-使用': ['A楼', { unknown: 'B楼' }] }, 'recMixedFloor'),
+      repair({ '所属数据中心/楼栋-使用-L': '' }, 'recMissingFloor'),
+      repair({ '所属数据中心/楼栋-使用-L': 'A楼 / B楼' }, 'recFloorConflict'),
+      repair({ '所属数据中心/楼栋-使用-L': '110站' }, 'recOutOfCampus'),
+      repair({ '所属数据中心/楼栋-使用-L': { unknown: 'B楼' } }, 'recMalformedFloor'),
+      repair({ '所属数据中心/楼栋-使用-L': ['A楼', { unknown: 'B楼' }] }, 'recMixedFloor'),
     ]);
     const fixture = await ledger.getHistoryAssets();
     ledger.getHistoryAssets.mockResolvedValue({ stale: false, assets: [
@@ -163,7 +163,7 @@ describe('manual association of previously unbound repairs', () => {
   });
 
   it('protects both authorization surfaces and keeps records from other buildings unreadable and uneditable', async () => {
-    const { service, source, gateway } = make([repair({ '所属数据中心/楼栋-使用': 'B楼' })]);
+    const { service, source, gateway } = make([repair({ '所属数据中心/楼栋-使用-L': 'B楼' })]);
     await expect(service.list({ ...buildingAdmin, purchaseBuilding: 'B楼' }, query)).rejects.toMatchObject({ status: 403 });
     expect(source.getState).not.toHaveBeenCalled();
     await expect(service.bind(undefined, input)).rejects.toMatchObject({ status: 403 });
@@ -174,7 +174,7 @@ describe('manual association of previously unbound repairs', () => {
 
   it('requires a matching single-device identity before showing a source with unknown specialty to an engineer', async () => {
     const { service, ledger, gateway } = make([
-      repair(), repair({ 设备名称: '水冷冷水机组' }, 'recDifferentSpecialty'), repair({ 设备编号: '' }, 'recNoCode'),
+      repair(), repair({ '设备名称-L': '水冷冷水机组' }, 'recDifferentSpecialty'), repair({ '设备编号-L': '' }, 'recNoCode'),
     ]);
     await expect(service.list(engineer, query)).resolves.toMatchObject({ total: 1, items: [{ id: input.repairId }] });
     await expect(service.list(engineer, {})).resolves.toMatchObject({ total: 1, items: [{ id: input.repairId }] });
@@ -189,7 +189,7 @@ describe('manual association of previously unbound repairs', () => {
 
   it('adds multiple repair records to one device without changing the repair business fields', async () => {
     const otherId = 'recSecondRepair';
-    const { service, gateway, source, seeded } = make([repair({ 设备检修关联: ['recNotice'] }), repair({}, otherId)]);
+    const { service, gateway, source, seeded } = make([repair({ '设备检修关联-L': 'recNotice' }), repair({}, otherId)]);
     const first = await service.bind(buildingAdmin, input);
     const second = await service.bind(buildingAdmin, { ...input, repairId: otherId });
     expect(first).toMatchObject({ alreadyLinked: false, repair: { id: input.repairId, inspectionIds: ['recNotice'] } });
@@ -197,7 +197,7 @@ describe('manual association of previously unbound repairs', () => {
     expect(gateway.updateRepair).toHaveBeenNthCalledWith(1, input.repairId, {
       台账关联状态: '已关联', 关联台账记录ID: asset.id, 台账关联说明: '设备台账前端人工确认',
     });
-    expect(seeded.get(input.repairId)?.fields).toMatchObject({ 设备检修关联: ['recNotice'], 流程: '维修中' });
+    expect(seeded.get(input.repairId)?.fields).toMatchObject({ '设备检修关联-L': 'recNotice', '流程-L': '维修中' });
     expect(seeded.get(otherId)?.fields?.['关联台账记录ID']).toBe(asset.id);
     expect([...matchEquipmentRepair([asset], [...seeded.values()]).values()].map(row => row.assetId)).toEqual([asset.id, asset.id]);
     expect(source.applyConfirmedRepair).toHaveBeenCalledTimes(2);
@@ -205,7 +205,7 @@ describe('manual association of previously unbound repairs', () => {
   });
 
   it('binds both devices on the original repair row and treats reordered retries as the same binding', async () => {
-    const { service, gateway, source, seeded } = make([repair({ 设备检修关联: ['recNotice'] })]);
+    const { service, gateway, source, seeded } = make([repair({ '设备检修关联-L': 'recNotice' })]);
     const results = await Promise.all([
       service.bind(buildingAdmin, { ...bulk, assetIds: [...bulkIds].reverse() }),
       service.bind(buildingAdmin, bulk),
@@ -218,7 +218,7 @@ describe('manual association of previously unbound repairs', () => {
     expect(gateway.updateRepair).toHaveBeenCalledWith(bulk.repairId, {
       台账关联状态: '已关联', 关联台账记录ID: bulkIds.join(','), 台账关联说明: '设备台账前端人工确认',
     });
-    expect(seeded.get(bulk.repairId)?.fields).toMatchObject({ 设备检修关联: ['recNotice'], 流程: '维修中' });
+    expect(seeded.get(bulk.repairId)?.fields).toMatchObject({ '设备检修关联-L': 'recNotice', '流程-L': '维修中' });
     expect(source.applyConfirmedRepair).toHaveBeenCalledTimes(2);
     await expect(service.list(buildingAdmin, {})).resolves.toMatchObject({ total: 0 });
     await expect(service.bind(buildingAdmin, input)).rejects.toMatchObject({ status: 409 });
@@ -237,7 +237,7 @@ describe('manual association of previously unbound repairs', () => {
   });
 
   it('rejects invalid lists and does not save any part of an unauthorized or cross-building list', async () => {
-    const { service, gateway, ledger } = make([repair(), repair({ '所属数据中心/楼栋-使用': '' }, 'recUnspecifiedFloor')]);
+    const { service, gateway, ledger } = make([repair(), repair({ '所属数据中心/楼栋-使用-L': '' }, 'recUnspecifiedFloor')]);
     for (const invalid of [
       { ...bulk, assetIds: [] },
       { ...bulk, assetIds: [asset.id, asset.id] },

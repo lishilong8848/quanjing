@@ -12,7 +12,7 @@ root = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(root / 'scripts/weekly-report'))
 import nantong_weekly_report as report
 
-source = Path('D:/ai/codex/随心记/.superpowers/brainstorm/nantong-weekly-template-20261008/content/weekly-report-template-v3.html')
+source = root / 'client/public/meeting-templates/nantong-weekly-v3.html'
 out = root / 'output/weekly-template-type-validation-20261009'
 out.mkdir(parents=True, exist_ok=True)
 data = report.NantongWeeklyData(title='南通运维周报 · v3模拟验收', start_date='2026-10-01', end_date='2026-10-07', week_number=41,
@@ -20,6 +20,19 @@ data = report.NantongWeeklyData(title='南通运维周报 · v3模拟验收', st
     meeting_todos=['模拟：复核冷机维保安排（责任人：张工）'],
     professional_line='电气专业线\n- 模拟：复核母联开关\n暖通专业线\n- 模拟：核对冷机水温\n弱电专业线\n- 模拟：检查动环采集\nEHS&消防专业线\n- 模拟：复核消防整改',
     operation_line='成本支出：模拟维保费用审批\n模拟：跟进采购审批',
+    h_monthly={
+        '2026-09': {
+            'drills': dict(plans=4, company_ali=None, plan_total=12, plan_done=11,
+                           surprise_total=2, surprise_done=2, scenes=['模拟：冷机故障演练'],
+                           problems=['模拟：通告补齐设备编号']),
+            'training': (6, None, '100%'), 'maintenance': (5, 5),
+        },
+        '2026-10': {
+            'drills': dict(plans=3, company_ali=None, plan_total=8, plan_done=2,
+                           surprise_total=1, surprise_done=0, scenes=[]),
+            'training': (8, None, '25%'), 'maintenance': (4, 2),
+        },
+    },
     sources={'drill_source_enabled': True},
     drills=[
         {'source_drill': True, 'building': 'A楼', 'scenario': '模拟：失电演练', 'in_month': True, 'in_week': True, 'completed': True, 'pending_approval': True},
@@ -34,10 +47,12 @@ headings = [''.join(node.itertext()) for node in tree.iter() if re.fullmatch('h[
 for value in ['一、本周待办', '二、本周周会内容', '三、专业线', '四、运营线']:
     assert value in headings
 assert headings.count('二、效率（变更、维护、演练）') == 6
+assert headings.index('110站:') < headings.index('H楼:') < headings.index('三、专业线')
 assert '马进宇' in xml and '2026-10-14' in xml
 assert '本月已完成1/3项' in xml and '其中待审批1项' in xml
 assert '演练楼栋待核对：1项' in xml
-assert xml.count('<column width-ratio="0.5">') == 4
+professional = xml.split('三、专业线', 1)[1].split('四、运营线', 1)[0]
+assert '<grid>' not in professional and '<column' not in professional
 assert '<h2>成本支出</h2>' in xml
 style = re.search(r'<style>(.*?)</style>', source.read_text(encoding='utf-8'), re.S).group(1)
 typography_path = root / 'client/public/meeting-templates/weekly-template.css'
@@ -72,7 +87,7 @@ def render(node):
         if tag == 'h4':
             attributes = ' class="weekly-topic-heading"'
         if ''.join(node.itertext()) != '南通运维周报':
-            tag = 'h' + str(min(int(tag[1]) + 1, 5))
+            tag = 'h' + str(int(tag[1]) + 1)
     body = html.escape(node.text or '') + ''.join(render(child) + html.escape(child.tail or '') for child in node)
     if tag == 'hr':
         return '<hr>'

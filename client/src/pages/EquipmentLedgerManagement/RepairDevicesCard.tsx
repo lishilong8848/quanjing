@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, CheckCheck, Clock3, Wrench } from 'lucide-react';
+import { ArrowUpRight, CheckCheck, ClipboardList, Clock3, Wrench } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -32,6 +32,7 @@ import {
   formatRepairFaultDate,
   getRepairDeviceView,
   getRepairDevicePage,
+  REPAIR_CLOSURE_LABEL,
   type RepairDeviceStatus,
 } from './repair-device-view';
 import './repair-devices.css';
@@ -140,47 +141,22 @@ export function RepairDevicesCard({
   const counts = building ? repairCounts?.byBuilding[building] : repairCounts?.all;
   const completed = counts?.completed ?? devices.reduce((n, d) => n + d.completed, 0);
   const pending = counts?.pending ?? devices.reduce((n, d) => n + d.pending, 0);
+  const needsClosure = counts?.needsClosure ?? devices.reduce((n, d) => n + (d.needsClosure ?? 0), 0);
+  const hasClosureCounts = repairCounts?.all.needsClosure !== undefined || devices.some((d) => d.needsClosure !== undefined);
+  const associationIssues = !building ? query.data?.associationIssues : undefined;
   const ready = query.data?.status === 'ready';
   const updatedAt = query.data?.updatedAt;
   const error =
     query.error ||
     query.data?.error ||
     (expired ? '维修设备更新超时，请重试' : '');
-  const views = useMemo(
-    () => ({
-      all: getRepairDeviceView(devices, {
-        floor,
-        family,
-        search,
-        status: 'all',
-      }),
-      completed: getRepairDeviceView(devices, {
-        floor,
-        family,
-        search,
-        status: 'completed',
-      }),
-      pending: getRepairDeviceView(devices, {
-        floor,
-        family,
-        search,
-        status: 'pending',
-      }),
-    }),
-    [devices, floor, family, search],
+  const { groups, deviceCount, recordCount } = useMemo(
+    () => getRepairDeviceView(devices, { floor, family, search, status }),
+    [devices, floor, family, search, status],
   );
-  const { groups, deviceCount, recordCount } = views[status];
-  const pagedViews = useMemo(
-    () => ({
-      all: getRepairDevicePage(views.all.groups, page),
-      completed: getRepairDevicePage(views.completed.groups, page),
-      pending: getRepairDevicePage(views.pending.groups, page),
-    }),
-    [views, page],
-  );
-  const paged = pagedViews[status];
-  const deviceTables = useMemo(() => {
-    const renderTable = (pageView: ReturnType<typeof getRepairDevicePage>) => (
+  const paged = useMemo(() => getRepairDevicePage(groups, page), [groups, page]);
+  const deviceTable = useMemo(
+    () => (
       <Table className="equipment-repair-table" aria-label="维修设备清单">
         <TableHeader>
           <TableRow>
@@ -199,7 +175,7 @@ export function RepairDevicesCard({
           </TableRow>
         </TableHeader>
         <TableBody>
-          {pageView.groups
+          {paged.groups
             .flatMap(([, rows]) => rows)
             .map((device) => {
               const kind = classifyLedgerAsset(device.asset).family;
@@ -241,6 +217,9 @@ export function RepairDevicesCard({
                     <span className="equipment-repair-device-group">
                       <strong>{device.asset.building}</strong>
                       <span>{kind}</span>
+                      {device.asset.quantity > 1 && (
+                        <span>台账数量 {device.asset.quantity}</span>
+                      )}
                     </span>
                   </TableCell>
                   <TableCell className="equipment-repair-desktop-column">
@@ -275,6 +254,11 @@ export function RepairDevicesCard({
                           待维修 {device.pending}
                         </span>
                       ) : null}
+                      {device.needsClosure ? (
+                        <span className="is-closure">
+                          待结案 {device.needsClosure}
+                        </span>
+                      ) : null}
                     </span>
                   </TableCell>
                 </TableRow>
@@ -282,13 +266,9 @@ export function RepairDevicesCard({
             })}
         </TableBody>
       </Table>
-    );
-    return {
-      all: renderTable(pagedViews.all),
-      completed: renderTable(pagedViews.completed),
-      pending: renderTable(pagedViews.pending),
-    };
-  }, [pagedViews, changeOpen, onAsset]);
+    ),
+    [paged, changeOpen, onAsset],
+  );
 
   useEffect(() => {
     if (deviceList.current) deviceList.current.scrollTop = 0;
@@ -325,20 +305,20 @@ export function RepairDevicesCard({
           </Button>
         </CardHeader>
         <CardContent data-slot="card-content">
-          <div className="equipment-repair-totals">
+          <div className={'equipment-repair-totals' + (hasClosureCounts ? ' has-closure-count' : '')}>
             <Button
               variant="ghost"
               className="equipment-repair-stat is-all"
               disabled={!ready}
               aria-haspopup="dialog"
-              aria-label={`查看全部维修设备，共${ready ? devices.length : '—'}台`}
+              aria-label={'查看全部维修设备，共' + (ready ? devices.length : '—') + '条设备台账'}
               onClick={(event) => openDetails('all', event.currentTarget)}
             >
               <Wrench aria-hidden="true" />
               <span>有维修记录设备</span>
               <strong>
                 {ready ? devices.length : '—'}
-                <small>台</small>
+                <small>条台账</small>
               </strong>
               <ArrowUpRight
                 className="equipment-repair-stat-arrow"
@@ -383,7 +363,32 @@ export function RepairDevicesCard({
                 aria-hidden="true"
               />
             </Button>
+            {hasClosureCounts && (
+              <Button
+                variant="ghost"
+                className="equipment-repair-stat is-closure"
+                disabled={!ready}
+                aria-haspopup="dialog"
+                aria-label={REPAIR_CLOSURE_LABEL + '，共' + (ready ? needsClosure : '—') + '条'}
+                onClick={(event) => openDetails('needsClosure', event.currentTarget)}
+              >
+                <ClipboardList aria-hidden="true" />
+                <span>待结案记录</span>
+                <strong>{ready ? needsClosure : '—'}<small>条</small></strong>
+                <ArrowUpRight className="equipment-repair-stat-arrow" aria-hidden="true" />
+              </Button>
+            )}
           </div>
+          {ready && associationIssues && associationIssues.total > 0 ? (
+            <details className="equipment-repair-association-issues">
+              <summary>已填设备 ID 但未进入机历 · {associationIssues.total} 条</summary>
+              <dl>
+                {Object.entries(associationIssues.byReason).map(([reason, total]) => (
+                  <div key={reason}><dt>{reason}</dt><dd>{total} 条</dd></div>
+                ))}
+              </dl>
+            </details>
+          ) : null}
           {error ? (
             <p role="alert">
               {error}
@@ -482,7 +487,8 @@ export function RepairDevicesCard({
                 if (
                   value === 'all' ||
                   value === 'completed' ||
-                  value === 'pending'
+                  value === 'pending' ||
+                  value === 'needsClosure'
                 ) {
                   setStatus(value);
                   setPage(1);
@@ -491,15 +497,23 @@ export function RepairDevicesCard({
             >
               <NativeSelectOption value="completed">已维修</NativeSelectOption>
               <NativeSelectOption value="pending">待维修</NativeSelectOption>
+              {(hasClosureCounts || status === 'needsClosure') && (
+                <NativeSelectOption value="needsClosure">待结案</NativeSelectOption>
+              )}
               <NativeSelectOption value="all">全部记录</NativeSelectOption>
             </NativeSelect>
           </div>
           {ready ? (
-            <p className="equipment-repair-result-count">
-              <strong>{deviceCount}</strong>台设备
-              <span>·</span>
-              <strong>{recordCount}</strong>条机历记录
-            </p>
+            <>
+              {status === 'needsClosure' && (
+                <p className="equipment-repair-result-count">{REPAIR_CLOSURE_LABEL}，不计入待维修。</p>
+              )}
+              <p className="equipment-repair-result-count">
+                <strong>{deviceCount}</strong>条设备台账
+                <span>·</span>
+                <strong>{recordCount}</strong>条设备机历
+              </p>
+            </>
           ) : null}
           <div ref={deviceList} className="equipment-repair-device-list">
             {error ? (
@@ -515,7 +529,7 @@ export function RepairDevicesCard({
                 <p role="status">正在读取维修设备…</p>
               )
             ) : groups.length ? (
-              deviceTables[status]
+              deviceTable
             ) : (
               <p className="equipment-ledger-empty">暂无匹配设备</p>
             )}

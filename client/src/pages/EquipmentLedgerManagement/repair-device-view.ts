@@ -1,7 +1,9 @@
 import type { EquipmentHistoryDevice } from '@shared/equipment-history.interface';
 import { classifyLedgerAsset } from '@shared/equipment-ledger-classification';
 
-export type RepairDeviceStatus = 'all' | 'completed' | 'pending';
+export type RepairDeviceStatus = 'all' | 'completed' | 'pending' | 'needsClosure';
+
+export const REPAIR_CLOSURE_LABEL = '有结束时间但未结案';
 
 const faultDateFormatter = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai',
@@ -60,7 +62,9 @@ export function getRepairDeviceView(
         ? device.completed
         : filters.status === 'pending'
           ? device.pending
-          : device.count;
+          : filters.status === 'needsClosure'
+            ? device.needsClosure ?? 0
+            : device.count;
     if (
       !records ||
       (filters.floor && device.asset.building !== filters.floor) ||
@@ -80,7 +84,9 @@ export function getRepairDeviceView(
       .toLocaleLowerCase();
     if (term && !searchable.includes(term)) continue;
     const key = `${device.asset.building} · ${kind}`;
-    groups.set(key, [...(groups.get(key) || []), device]);
+    const group = groups.get(key);
+    if (group) group.push(device);
+    else groups.set(key, [device]);
     deviceCount++;
     recordCount += records;
   }

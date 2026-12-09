@@ -297,15 +297,22 @@ export function AssetDetail({
               </>
             ) : null}
             {detailTab === 'history' && asset.kind === 'detail' ? (
-              <EquipmentHistoryCard
-                key={`${historySnapshotId}:${asset.id}`}
-                assetId={asset.id}
-                assetLabel={[asset.building, asset.name, asset.code].filter(Boolean).join(' · ')}
-                cache={historyCache}
-                snapshotId={historySnapshotId}
-                canLinkInspection={canLinkInspection}
-                onInspectionLinked={onInspectionLinked}
-              />
+              <>
+                {asset.quantity > 1 && (
+                  <p className="equipment-history-message">
+                    台账数量 {asset.quantity}，仅查看已有维修记录。
+                  </p>
+                )}
+                <EquipmentHistoryCard
+                  key={`${historySnapshotId}:${asset.id}`}
+                  assetId={asset.id}
+                  assetLabel={[asset.building, asset.name, asset.code].filter(Boolean).join(' · ')}
+                  cache={historyCache}
+                  snapshotId={historySnapshotId}
+                  canLinkInspection={asset.quantity === 1 && canLinkInspection}
+                  onInspectionLinked={onInspectionLinked}
+                />
+              </>
             ) : null}
             {detailTab === 'history' && asset.kind === 'collection' ? (
               <p className="equipment-ledger-empty">集合记录无单台机历</p>

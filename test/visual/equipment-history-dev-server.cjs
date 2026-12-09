@@ -93,7 +93,7 @@ async function start() {
   ).records;
   const repairFixture = (id, key, status, date) => ({
     record_id: `recRepair${id}`, fields: {
-      维修单号: `隔离维修-${id}`, 流程: status, '故障发生现象描述-L': `隔离故障-${id}`,
+      维修单号: `隔离维修-${id}`, '流程-L': status, '故障发生现象描述-L': `隔离故障-${id}`,
       '故障发生时间-L': Date.parse(date), '所属数据中心/楼栋-使用': `${key}楼`, 设备编号: `${key}-TEST-UPS`,
       设备名称: '测试UPS', 台账关联状态: '已关联', 关联台账记录ID: `recAsset${key}`,
     },
@@ -189,10 +189,10 @@ async function start() {
       if (!repair || !notice) return json({ message: '检修通告不存在' }, 404);
       const alreadyLinked = repair.inspectionIds?.includes(notice.id) || false;
       if (!alreadyLinked) {
-        repair = { ...repair, status: '维修完成', inspectionIds: [...(repair.inspectionIds || []), notice.id], inspections: [notice, ...(repair.inspections || [])] };
+        repair = { ...repair, ...(repair.status === '维修完成' ? {} : { needsClosure: true }), inspectionIds: [notice.id], inspections: [notice] };
         items[items.findIndex((row) => row.id === repairId)] = repair;
       }
-      return json({ repair, alreadyLinked, repairUrl: '', fieldsWritten: alreadyLinked ? [] : ['设备检修关联'] });
+      return json({ repair, alreadyLinked, repairUrl: '', fieldsWritten: alreadyLinked ? [] : ['设备检修关联-L', '维修汇总记录ID-L'] });
     }
     if (url.pathname === '/api/equipment-ledger/history') {
       const id = url.searchParams.get('assetId'),

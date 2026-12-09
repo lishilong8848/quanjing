@@ -5,6 +5,7 @@ import type {
   EquipmentRepairAssetBindingRequest,
   EquipmentRepairAssetBindingResult,
   EquipmentRepairAssetCandidatePage,
+  EquipmentRepairCounts,
   EquipmentRepairHistory,
   EquipmentRepairInspectionPage,
   EquipmentRepairInspectionResult,
@@ -167,10 +168,17 @@ export async function getEquipmentHistoryState(
 
 function validHistoryRow(item: EquipmentRepairHistory | null | undefined): item is EquipmentRepairHistory {
   return Boolean(item && typeof item.id === 'string' && item.id && typeof item.status === 'string' && typeof item.fault === 'string' &&
+    (item.needsClosure === undefined || typeof item.needsClosure === 'boolean') &&
     (item.inspections === undefined || (Array.isArray(item.inspections) && item.inspections.every((notice) =>
       notice && typeof notice.id === 'string' && typeof notice.title === 'string' &&
       typeof notice.startedAt === 'string' && typeof notice.endedAt === 'string'))));
 }
+
+const validCount = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+const validCounts = (counts: EquipmentRepairCounts | null | undefined) => Boolean(counts &&
+  validCount(counts.completed) && validCount(counts.pending) &&
+  (counts.needsClosure === undefined || validCount(counts.needsClosure)));
 
 export async function getEquipmentHistoryDevices(
   refresh: boolean,
@@ -181,16 +189,19 @@ export async function getEquipmentHistoryDevices(
     refresh ? { refresh: '1' } : {},
     signal,
   );
-  const validCounts = (counts: { completed: number; pending: number } | null | undefined) => !!counts &&
-    [counts.completed, counts.pending].every(count => Number.isSafeInteger(count) && count >= 0);
   const totals = value.repairCounts;
+  const issues = value.associationIssues;
   if (
     !['loading', 'ready', 'error'].includes(value.status) ||
     !Array.isArray(value.devices) ||
+    value.devices.some((item) => !item || (item.needsClosure !== undefined && !validCount(item.needsClosure))) ||
     typeof value.refreshing !== 'boolean' ||
     (totals !== undefined && (!validCounts(totals?.all) || !totals?.byBuilding ||
       typeof totals.byBuilding !== 'object' || Array.isArray(totals.byBuilding) ||
-      Object.values(totals.byBuilding).some(counts => !validCounts(counts))))
+      Object.values(totals.byBuilding).some(counts => !validCounts(counts)))) ||
+    (issues !== undefined && (!validCount(issues?.total) || !issues?.byReason ||
+      typeof issues.byReason !== 'object' || Array.isArray(issues.byReason) ||
+      Object.values(issues.byReason).some(count => !validCount(count))))
   )
     throw new Error('维修设备读取失败，请重试');
   return value;
@@ -258,6 +269,7 @@ export async function getUnboundRepairs(
     value.items.some((item) => !item?.id ||
       [item.id, item.repairNumber, item.status, item.deviceName, item.deviceCode, item.building, item.fault]
         .some((field) => typeof field !== 'string') ||
+      (item.needsClosure !== undefined && typeof item.needsClosure !== 'boolean') ||
       (item.faultAt !== null && typeof item.faultAt !== 'string'))
   ) throw new Error('待关联维修单返回异常，请重试');
   return value;

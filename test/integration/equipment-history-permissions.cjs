@@ -28,6 +28,7 @@ let repairReads = 0;
 let lifecycleReads = 0;
 let bindingWrites = 0;
 let inspectionWrites = 0;
+let inspectionReverseWrites = 0;
 const fixtureAssetId = (index) => `recFixtureAsset${index}`;
 const multiDevice = process.argv.includes('--multi-device');
 const extraDeviceId = 'recFixtureAssetB2';
@@ -53,12 +54,13 @@ const repairs = floors.map((b, i) => ({
   record_id: `repair-${i}`,
   fields: {
     维修单号: `单-${i}`,
-    '所属数据中心/楼栋-使用': b,
-    设备编号: `${b[0]}-311-UPS-01`,
-    设备名称: 'UPS',
+    '所属数据中心/楼栋-使用-L': b,
+    '设备编号-L': `${b[0]}-311-UPS-01`,
+    '设备名称-L': 'UPS',
     台账关联状态: '已关联',
     关联台账记录ID: fixtureAssetId(i),
-    流程: i ? '维修完成' : '未开始',
+    流程: '未开始',
+    '流程-L': i ? '维修完成' : '未开始',
     '故障发生现象描述-L': `${b}故障`,
   },
 }));
@@ -66,7 +68,7 @@ for (const [index, id] of [[0, 'recFixturePendingA'], [1, 'recFixturePendingB']]
   repairs.push({
     record_id: id,
     fields: { ...repairs[index].fields, 维修单号: `待确认单-${index}`,
-      ...(multiDevice && index === 1 ? { 流程: '维修中' } : {}),
+      ...(multiDevice && index === 1 ? { '流程-L': '维修中' } : {}),
       台账关联状态: index ? '待确认' : '已关联', 关联台账记录ID: index ? null : [{ type: 'text', text: '  ' }] },
   });
 }
@@ -217,9 +219,14 @@ for (const [method, route, action] of [
       readInspection: async (id) => multiDevice && id === inspection.record_id ? structuredClone(inspection) : null,
       readRepair: async (id) => structuredClone(repairs.find((row) => row.record_id === id)),
       updateRepair: async (id, fields) => {
-        if (Object.hasOwn(fields, '设备检修关联')) ++inspectionWrites;
+        if (Object.hasOwn(fields, '设备检修关联-L')) ++inspectionWrites;
         else ++bindingWrites;
         Object.assign(repairs.find((row) => row.record_id === id).fields, fields);
+      },
+      updateInspectionRepair: async (id, repairId) => {
+        assert.equal(id, inspection.record_id);
+        inspectionReverseWrites += 1;
+        inspection.fields['维修汇总记录ID-L'] = repairId;
       },
     })
     .overrideProvider(EquipmentLifecycleService)
@@ -474,26 +481,31 @@ for (const [method, route, action] of [
         check(read.body.items.filter(row => row.id === repairId), [saved.body.repair]);
       }
       const summary = (await endpoint('supervisor-1', 'history-devices')).body;
-      check(summary.repairCounts.all, { completed: 1, pending: 1 });
-      check(summary.repairCounts.byBuilding['B楼'], { completed: 1, pending: 1 });
+      check(summary.repairCounts.all, { completed: 1, pending: 1, needsClosure: 0 });
+      check(summary.repairCounts.byBuilding['B楼'], { completed: 1, pending: 1, needsClosure: 0 });
+      check(summary.associationIssues, undefined);
+      check((await endpoint('admin', 'history-devices')).body.associationIssues.total, 1);
       check(summary.devices.map(row => row.pending), [1, 1]);
       const link = await endpoint('supervisor-1', 'repair-inspection', '', 'POST', {
         repairId, assetId: extraDeviceId, inspectionId: inspection.record_id,
       });
       check(link.status, 201);
       check(inspectionWrites, 1);
+      check(inspectionReverseWrites, 1);
       check(changed.fields['关联台账记录ID'], pair.join(','));
-      check(changed.fields['设备检修关联'], [inspection.record_id]);
-      check(changed.fields['流程'], '维修中');
+      check(changed.fields['设备检修关联-L'], inspection.record_id);
+      check(inspection.fields['维修汇总记录ID-L'], repairId);
+      check(changed.fields['流程-L'], '维修中');
       for (const id of pair) {
         const row = (await get('supervisor-1', id)).body.items.find(item => item.id === repairId);
-        check(row.status, '维修完成');
+        check(row.status, '维修中');
+        check(row.needsClosure, true);
         check(row.result, '隔离检修完成');
         check(row.inspections[0].endedAt, '2026-12-08T03:00:00.000Z');
       }
       const completedSummary = (await endpoint('supervisor-1', 'history-devices')).body;
-      check(completedSummary.repairCounts.all, { completed: 2, pending: 0 });
-      check(completedSummary.devices.map(row => row.completed), [2, 1]);
+      check(completedSummary.repairCounts.all, { completed: 1, pending: 0, needsClosure: 1 });
+      check(completedSummary.devices.map(row => row.needsClosure), [1, 1]);
     }
     let inventoryChecks = 0;
     for (const token of process.argv.includes('--equipment-only') ? [] : [

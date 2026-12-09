@@ -208,6 +208,35 @@
 
 .file-publication__source-presets { margin-bottom: .5rem; }
 
+.file-publication__source-search {
+  position: relative;
+  margin-bottom: .5rem;
+}
+.file-publication__source-search > svg {
+  position: absolute;
+  top: 50%;
+  left: .75rem;
+  width: 1rem;
+  height: 1rem;
+  color: var(--fp-muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.file-publication__source-search input { padding-inline: 2.3rem; }
+.file-publication__source-search input::-webkit-search-cancel-button { appearance: none; }
+.file-publication__source-search > button {
+  position: absolute;
+  top: 50%;
+  right: .25rem;
+  transform: translateY(-50%);
+}
+.file-publication__source-matches {
+  margin: 0 0 .5rem;
+  color: var(--fp-muted);
+  font-size: .8rem;
+  overflow-wrap: anywhere;
+}
+
 .file-publication__source-ready {
   display: flex;
   flex-wrap: wrap;
