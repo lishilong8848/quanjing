@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowDown, Bookmark, Check, CheckCircle2, Clock3, CloudUpload, Download, FileText, History, Link2,
+  ArrowDown, Bookmark, Check, CheckCircle2, ChevronDown, Clock3, CloudUpload, Download, FileText, History, Link2,
   Loader2, Megaphone, Pencil, Search, Send, ShieldCheck, Table2, Upload, X,
 } from 'lucide-react';
 import { useAccess } from '@/access/AccessProvider';
@@ -16,18 +16,21 @@ import {
   lookupPublicationSubmission, parsePublication, publicationError, publicationResultUncertain, publicationSchemaChanged,
   publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
   type PublicationBatch, type PublicationDelivery, type PublicationFile, type PublicationGroup, type PublicationPreview,
-  type PublicationOptions, type PublicationSubmissionMode,
+  type PublicationOptions, type PublicationRecipientPerson, type PublicationSubmissionMode,
 } from './api';
 import PresetManager from './PresetManager';
 import PublicationSourcePicker from './PublicationSourcePicker';
+import RecipientPeoplePicker from './RecipientPeoplePicker';
 import RecordManager from './RecordManager';
-import { readPublicationDraft, updatePublicationDraft, type PublicationDraft } from './publication-draft';
+import {
+  PUBLICATION_GROUP_ID, publicationRecipientLines, readPublicationDraft, restorePublicationRecipients,
+  updatePublicationDraft, type PublicationDraft,
+} from './publication-draft';
 import './styles.css';
 import './delivery-layout.css';
 
 const DEFAULT_LIMITS = { maxFiles: 10, maxFileBytes: 20 * 1024 ** 2, maxTotalBytes: 50 * 1024 ** 2 };
 const MAX_RECIPIENTS = 20;
-const MAX_RECIPIENT_LENGTH = 128;
 const PUBLICATION_UUID = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const EXTENSIONS = [
   '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.ppt', '.pptx', '.txt', '.md',
@@ -137,6 +140,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const canUsePublication = canReadPublication || canPublish;
   const canManageRecords = options.data?.canManageRecords === true;
   const picker = useRef<HTMLInputElement>(null);
+  const noticePreview = useRef<HTMLDetailsElement>(null);
   const parseRequest = useRef<AbortController>(null);
   const submitInFlight = useRef(false);
   const hadVisibleDraft = useRef(false);
@@ -147,6 +151,8 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const [files, setFiles] = useState<File[]>([]);
   const [groupIds, setGroupIds] = useState<string[]>([]);
   const [recipientText, setRecipientText] = useState('');
+  const [recipientPeople, setRecipientPeople] = useState<PublicationRecipientPerson[]>([]);
+  const [legacyRecipientInputs, setLegacyRecipientInputs] = useState<string[]>([]);
   const [preview, setPreview] = useState<PublicationPreview | null>(null);
   const [fieldEdits, setFieldEdits] = useState<Record<string, { name: string; value: string }>>({});
   const [editing, setEditing] = useState(false);
@@ -212,14 +218,22 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     !sources.some(source => source.url === preview.sourceUrl);
   const limits = options.data?.limits || DEFAULT_LIMITS;
   const totalSize = files.reduce((sum, file) => sum + file.size, 0);
-  const chosenGroups = groups.filter(group => groupIds.includes(group.id));
-  const recipientInputs = [...new Set(recipientText.split(/\r?\n/u).map(value => value.trim()).filter(Boolean))];
-  const recipientError = recipientInputs.length > MAX_RECIPIENTS
-    ? `手动填写最多 ${MAX_RECIPIENTS} 个接收对象。`
-    : recipientInputs.some(value => Array.from(value).length > MAX_RECIPIENT_LENGTH)
-      ? `每个联系人姓名或 ID 最多 ${MAX_RECIPIENT_LENGTH} 个字符。`
+  const manualGroupIds = publicationRecipientLines(recipientText);
+  const recipientInputs = [...new Set([...recipientPeople.map(person => person.openId), ...legacyRecipientInputs, ...manualGroupIds])];
+  const recipientCount = new Set([...groupIds, ...recipientInputs]).size;
+  const groupError = !submitUncertain && manualGroupIds.some(value => !PUBLICATION_GROUP_ID.test(value));
+  const recipientError = groupError
+    ? '群会话 ID 须以 oc_ 开头，每行填写一个。'
+    : !submitUncertain && groupIds.some(id => !groups.some(group => group.id === id))
+      ? '原草稿有已取消配置的通知群，请移除后重新填写群会话 ID。'
+      : !submitUncertain && (recipientCount > MAX_RECIPIENTS || recipientInputs.length > MAX_RECIPIENTS)
+      ? `每批最多通知 ${MAX_RECIPIENTS} 个不同人员或群。`
       : '';
-  const hasRecipients = chosenGroups.length > 0 || recipientInputs.length > 0;
+  const groupName = (id: string) => groups.find(group => group.id === id)?.name ?? id;
+  const recipientNames = [...recipientPeople.map(person => person.building ? `${person.name}（${person.building}）` : person.name),
+    ...legacyRecipientInputs.filter(id => !recipientPeople.some(person => person.openId === id)),
+    ...[...new Set([...groupIds, ...manualGroupIds])].map(groupName)];
+  const hasRecipients = recipientCount > 0;
   const metadata = Object.fromEntries((preview?.fields || []).map(field => [field.key, fieldEdits[field.key]?.value ?? field.value]));
   const oldEdits = preview
     ? Object.entries(fieldEdits).filter(([key]) => !Object.prototype.hasOwnProperty.call(metadata, key))
@@ -241,7 +255,10 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     setLink(draft.link);
     setFiles(draft.files);
     setGroupIds(draft.groupIds);
-    setRecipientText(draft.recipientText);
+    const recipients = restorePublicationRecipients(draft);
+    setRecipientText(recipients.groupText);
+    setRecipientPeople(recipients.people);
+    setLegacyRecipientInputs(recipients.legacy);
     setPreview(draft.preview);
     setFieldEdits(draft.fieldEdits);
     setSchemaStale(draft.schemaStale);
@@ -268,13 +285,14 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
 
   useEffect(() => {
     if (!canPublish || !draftAccount || !draftReady || locked) return;
-    const hasDraft = link || files.length || recipientText || groupIds.length;
+    const hasDraft = link || files.length || recipientText || groupIds.length || recipientPeople.length || legacyRecipientInputs.length;
     if (!hasDraft && !hadVisibleDraft.current) return;
     hadVisibleDraft.current = !!hasDraft;
     setDraftSaved(false);
     let active = true;
     void updatePublicationDraft(draftAccount, hasDraft ? {
-      link, files, groupIds, recipientText, preview, fieldEdits, schemaStale: schemaStale || parsing, pendingRequestId: null,
+      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits,
+      schemaStale: schemaStale || parsing, pendingRequestId: null,
     } : null).then(result => {
       if (!active) return;
       if (result.saved === false && result.draft) restoreDraft(result.draft);
@@ -286,16 +304,20 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
       if (active) setDraftIssue('草稿暂未保存，请释放浏览器存储空间后重试。');
     });
     return () => { active = false; };
-  }, [canPublish, draftAccount, draftReady, locked, link, files, groupIds, recipientText, preview, fieldEdits, schemaStale, parsing, restoreDraft]);
+  }, [canPublish, draftAccount, draftReady, locked, link, files, groupIds, recipientText, recipientPeople,
+    legacyRecipientInputs, preview, fieldEdits, schemaStale, parsing, restoreDraft]);
 
   const clearDraftState = useCallback(() => {
     parseRequest.current?.abort();
+    noticePreview.current?.removeAttribute('open');
     hadVisibleDraft.current = false;
     requestId.current = null;
     setLink('');
     setFiles([]);
     setGroupIds([]);
     setRecipientText('');
+    setRecipientPeople([]);
+    setLegacyRecipientInputs([]);
     setFieldEdits({});
     setPendingRequestId(null);
     setPendingMode('release');
@@ -440,9 +462,11 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     addFiles(event.dataTransfer.files);
   }
 
-  function toggleGroup(id: string, checked: boolean) {
+  function toggleRecipientPerson(person: PublicationRecipientPerson) {
+    if (locked || (recipientCount >= MAX_RECIPIENTS && !recipientPeople.some(entry => entry.openId === person.openId))) return;
     requestId.current = null;
-    setGroupIds(current => checked ? [...current, id] : current.filter(value => value !== id));
+    setRecipientPeople(current => current.some(entry => entry.openId === person.openId)
+      ? current.filter(entry => entry.openId !== person.openId) : [...current, person]);
   }
 
   async function clearDraft() {
@@ -477,7 +501,8 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     const id = requestId.current ?? createPublicationRequestId();
     requestId.current = id;
     const draft: PublicationDraft = {
-      link, files, groupIds, recipientText, preview, fieldEdits, schemaStale, pendingRequestId: id, pendingMode: mode,
+      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits,
+      schemaStale, pendingRequestId: id, pendingMode: mode,
     };
     try {
       if (draftAccount) {
@@ -562,7 +587,6 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
       )}
       {canUsePublication && <TabsContent value="publication" forceMount className="file-publication__tab-content">
       <div className="file-publication__layout">
-        <div className="file-publication__workspace" data-preview={canPublish}>
         {(canPublish || !options.isSuccess) && <section className="file-publication__panel">
           <h2 className="file-publication__heading"><CloudUpload aria-hidden="true" />新建发布</h2>
           {options.isPending && <p className="file-publication__state" role="status">正在读取发布配置…</p>}
@@ -578,93 +602,140 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
               {draftNotice && <p className="file-publication__state" role="status">{draftNotice}</p>}
               {draftSaved && !draftNotice && !submitUncertain &&
                 <p className="file-publication__state" role="status">草稿已保存在此浏览器</p>}
-              <fieldset disabled={locked}>
-                 <legend className="file-publication__label">上传文件 <span>同批文件合并为一条发布记录</span></legend>
-                <input
-                  ref={picker} type="file" aria-label="选择上传文件" className="sr-only" tabIndex={-1}
-                  accept={EXTENSIONS.join(',')} multiple
-                  onChange={event => { addFiles(event.currentTarget.files); event.currentTarget.value = ''; }}
-                />
-                <button
-                  type="button" className="file-publication__drop" data-dragging={dragging}
-                  onClick={() => picker.current?.click()} onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }}
-                  onDragLeave={() => setDragging(false)} onDrop={dropFiles}
-                >
-                  <CloudUpload aria-hidden="true" />
-                   <span className="file-publication__drop-copy">
-                     <strong>{files.length ? '添加文件' : '选择文件或拖放到这里'}</strong>
-                     <span>PDF、Word、Excel、图片或压缩包</span>
-                     <span>最多 {limits.maxFiles} 个 · 单个 {formatSize(limits.maxFileBytes)} · 合计 {formatSize(limits.maxTotalBytes)}</span>
-                   </span>
-                </button>
-                {files.length > 0 && (
-                   <>
-                   <p className="file-publication__file-total">已选 {files.length} 个文件 · 共 {formatSize(totalSize)}</p>
-                  <ul className="file-publication__files" aria-label="本批次文件">
-                    {files.map(file => (
-                      <li key={fileKey(file)}>
-                        <FileText aria-hidden="true" />
-                        <span>{file.name}</span><small>{formatSize(file.size)}</small>
-                        <Button type="button" variant="ghost" size="icon-sm" aria-label={`移除 ${file.name}`}
-                          onClick={() => replaceFiles(files.filter(item => item !== file))}><X aria-hidden="true" /></Button>
-                      </li>
-                    ))}
-                  </ul>
-                   </>
-                )}
-              </fieldset>
-
-              <fieldset disabled={locked} className="file-publication__source">
-                <label className="file-publication__label" htmlFor="publication-bitable">台账多维表 <span>用于保存发布记录</span></label>
-                {sources.length > 0 && (
-                  <PublicationSourcePicker key={scope} sources={sources} favoriteUrls={favoriteUrls} selectedUrl={selectedPresetUrl}
-                    onSelect={url => { if (url !== link) changeLink(url); void parse(url); }}>
-                    {draftAccount && selectedSource && (
-                      <Button type="button" variant="outline" disabled={parsing} onClick={toggleFavorite}>
-                        <Bookmark aria-hidden="true" fill={favoriteUrls.includes(selectedSource.url) ? 'currentColor' : 'none'} />
-                        {favoriteUrls.includes(selectedSource.url) ? '移出常用' : '加入常用'}
-                      </Button>
+              <div className="file-publication__form-columns">
+                <div className="file-publication__form-stack">
+                  <fieldset disabled={locked}>
+                     <legend className="file-publication__label">上传文件 <span>同批文件合并为一条发布记录</span></legend>
+                    <input
+                      ref={picker} type="file" aria-label="选择上传文件" className="sr-only" tabIndex={-1}
+                      accept={EXTENSIONS.join(',')} multiple
+                      onChange={event => { addFiles(event.currentTarget.files); event.currentTarget.value = ''; }}
+                    />
+                    <button
+                      type="button" className="file-publication__drop" data-dragging={dragging}
+                      onClick={() => picker.current?.click()} onDragOver={event => { event.preventDefault(); if (!locked) setDragging(true); }}
+                      onDragLeave={() => setDragging(false)} onDrop={dropFiles}
+                    >
+                      <CloudUpload aria-hidden="true" />
+                       <span className="file-publication__drop-copy">
+                         <strong>{files.length ? '添加文件' : '选择文件或拖放到这里'}</strong>
+                         <span>PDF、Word、Excel、图片或压缩包</span>
+                         <span>最多 {limits.maxFiles} 个 · 单个 {formatSize(limits.maxFileBytes)} · 合计 {formatSize(limits.maxTotalBytes)}</span>
+                       </span>
+                    </button>
+                    {files.length > 0 && (
+                       <>
+                       <p className="file-publication__file-total">已选 {files.length} 个文件 · 共 {formatSize(totalSize)}</p>
+                      <ul className="file-publication__files" aria-label="本批次文件">
+                        {files.map(file => (
+                          <li key={fileKey(file)}>
+                            <FileText aria-hidden="true" />
+                            <span>{file.name}</span><small>{formatSize(file.size)}</small>
+                            <Button type="button" variant="ghost" size="icon-sm" aria-label={`移除 ${file.name}`}
+                              onClick={() => replaceFiles(files.filter(item => item !== file))}><X aria-hidden="true" /></Button>
+                          </li>
+                        ))}
+                      </ul>
+                       </>
                     )}
-                  </PublicationSourcePicker>
-                )}
-                <div className="file-publication__source-input">
-                  <Input
-                     id="publication-bitable" type="url" value={link}
-                    placeholder="粘贴飞书多维表链接" maxLength={1000}
-                    onChange={event => changeLink(event.target.value)}
-                    onPaste={event => {
-                      const target = event.clipboardData.getData('text').trim();
-                      if (locked || target.length > 1000 || !isFeishuLink(target)) return;
-                      event.preventDefault();
-                      changeLink(target);
-                      void parse(target);
-                    }}
-                    onKeyDown={event => {
-                      if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                        event.preventDefault();
-                        if (!parsing) void parse();
-                      }
-                    }}
-                  />
-                  <Button type="button" variant="outline" disabled={!link.trim() || parsing} onClick={() => void parse()}>
-                    {parsing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Link2 aria-hidden="true" />}
-                    {parsing ? '解析中' : schemaStale ? '重新解析' : '解析链接'}
-                  </Button>
+                  </fieldset>
+
+                  <fieldset disabled={locked} className="file-publication__source">
+                    <label className="file-publication__label" htmlFor="publication-bitable">台账多维表 <span>用于保存发布记录</span></label>
+                    {sources.length > 0 && (
+                      <PublicationSourcePicker key={scope} sources={sources} favoriteUrls={favoriteUrls} selectedUrl={selectedPresetUrl}
+                        onSelect={url => { if (url !== link) changeLink(url); void parse(url); }}>
+                        {draftAccount && selectedSource && (
+                          <Button type="button" variant="outline" disabled={parsing} onClick={toggleFavorite}>
+                            <Bookmark aria-hidden="true" fill={favoriteUrls.includes(selectedSource.url) ? 'currentColor' : 'none'} />
+                            {favoriteUrls.includes(selectedSource.url) ? '移出常用' : '加入常用'}
+                          </Button>
+                        )}
+                      </PublicationSourcePicker>
+                    )}
+                    <div className="file-publication__source-input">
+                      <Input
+                         id="publication-bitable" type="url" value={link}
+                        placeholder="粘贴飞书多维表链接" maxLength={1000}
+                        onChange={event => changeLink(event.target.value)}
+                        onPaste={event => {
+                          const target = event.clipboardData.getData('text').trim();
+                          if (locked || target.length > 1000 || !isFeishuLink(target)) return;
+                          event.preventDefault();
+                          changeLink(target);
+                          void parse(target);
+                        }}
+                        onKeyDown={event => {
+                          if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                            event.preventDefault();
+                            if (!parsing) void parse();
+                          }
+                        }}
+                      />
+                      <Button type="button" variant="outline" disabled={!link.trim() || parsing} onClick={() => void parse()}>
+                        {parsing ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+                        {parsing ? '解析中' : schemaStale ? '重新解析' : '解析链接'}
+                      </Button>
+                    </div>
+                    <div role="status">
+                      {favoriteFeedback && <p className="file-publication__state">{favoriteFeedback}</p>}
+                      {parsing ? <p className="file-publication__state">正在核对台账字段…</p> : preview && !schemaStale && !sourceUnavailable && (
+                        <p className="file-publication__source-ready">
+                          <CheckCircle2 aria-hidden="true" /><span>已解析 {preview.tableName}</span>
+                          {isFeishuLink(preview.sourceUrl) && <a href={preview.sourceUrl} target="_blank" rel="noreferrer">打开飞书台账</a>}
+                        </p>
+                      )}
+                    </div>
+                    {sourceUnavailable && <p className="file-publication__alert" role="alert">
+                      当前台账已从共享预存列表移除。链接和附件仍保留，请选择或粘贴其他已获准的台账。
+                    </p>}
+                    {schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
+                  </fieldset>
                 </div>
-                <div role="status">
-                  {favoriteFeedback && <p className="file-publication__state">{favoriteFeedback}</p>}
-                  {parsing ? <p className="file-publication__state">正在核对台账字段…</p> : preview && !schemaStale && !sourceUnavailable && (
-                    <p className="file-publication__source-ready">
-                      <CheckCircle2 aria-hidden="true" /><span>已解析 {preview.tableName}</span>
-                      {isFeishuLink(preview.sourceUrl) && <a href={preview.sourceUrl} target="_blank" rel="noreferrer">打开飞书台账</a>}
-                    </p>
-                  )}
+                <div className="file-publication__form-stack">
+                  <fieldset disabled={locked}>
+                    <legend className="file-publication__label">通知对象 <span>{hasRecipients ? `已选 ${recipientCount}/${MAX_RECIPIENTS}` : '可选'}</span></legend>
+                    <RecipientPeoplePicker scope={scope} enabled={visibleTab === 'publication' && !locked}
+                      selected={recipientPeople} atLimit={recipientCount >= MAX_RECIPIENTS} onToggle={toggleRecipientPerson} />
+                    {(groupIds.length > 0 || legacyRecipientInputs.length > 0) && <div className="file-publication__recipient-chips" aria-label="原草稿通知对象">
+                      {groupIds.map(id => <button type="button" key={id} aria-label={`移除${groupName(id)}`} onClick={() => {
+                        requestId.current = null;
+                        setGroupIds(current => current.filter(value => value !== id));
+                      }}>{groupName(id)}<X aria-hidden="true" /></button>)}
+                      {legacyRecipientInputs.map(input => <button type="button" key={input} aria-label={`移除原有通知对象${input}`} onClick={() => {
+                        requestId.current = null;
+                        setLegacyRecipientInputs(current => current.filter(value => value !== input));
+                      }}>{input}<X aria-hidden="true" /></button>)}
+                    </div>}
+                    <div className="file-publication__recipient-input">
+                      <label htmlFor="publication-recipients">手动填写群会话 ID</label>
+                      <Textarea id="publication-recipients" rows={2} value={recipientText} autoComplete="off"
+                        placeholder="oc_ 开头，每行一个" maxLength={MAX_RECIPIENTS * 129 - 1}
+                        aria-invalid={groupError} aria-describedby={recipientError ? 'publication-recipient-error' : undefined}
+                        onChange={event => { requestId.current = null; setRecipientText(event.target.value); }} />
+                      {recipientError && <p id="publication-recipient-error" className="file-publication__alert" role="alert">{recipientError}</p>}
+                    </div>
+                  </fieldset>
+                  <details ref={noticePreview} className="file-publication__preview-disclosure">
+                    <summary id="publication-preview-title">
+                      <FileText aria-hidden="true" />通知卡片预览<ChevronDown aria-hidden="true" />
+                    </summary>
+                    <div className="file-publication__preview">
+                      <h3><Megaphone aria-hidden="true" />文件发布通知</h3>
+                      <dl>
+                        {!parsing && !schemaStale && !sourceUnavailable && preview?.fields.length ? preview.fields.map(field => (
+                          <div key={field.key}><dt>{field.name}</dt><dd>{metadata[field.key] || '—'}</dd></div>
+                        )) : <div><dt>资料信息</dt><dd>{sourceUnavailable ? '台账已移除' : parsing ? '解析中' : schemaStale ? '待重新解析' : '待解析'}</dd></div>}
+                        <div><dt>通知对象</dt><dd>{hasRecipients ? recipientNames.join('、') : '未选择，不发送通知'}</dd></div>
+                        {!parsing && !schemaStale && !sourceUnavailable && preview?.attachmentField && <div><dt>附件写入字段</dt><dd>{preview.attachmentField.name}</dd></div>}
+                        <div><dt>附件</dt><dd>{files.length ? `${files.length} 个 · ${formatSize(totalSize)}` : '未选文件'}</dd></div>
+                      </dl>
+                      {files.length > 0 && <ul aria-label="通知所含文件">{files.map(file => <li key={fileKey(file)}>{file.name}</li>)}</ul>}
+                      {hasRecipients && <p><Download aria-hidden="true" />审核通过后，收件人可从卡片进入发布记录</p>}
+                    </div>
+                  </details>
                 </div>
-                {sourceUnavailable && <p className="file-publication__alert" role="alert">
-                  当前台账已从共享预存列表移除。链接和附件仍保留，请选择或粘贴其他已获准的台账。
-                </p>}
-                {schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
-              </fieldset>
+              </div>
 
               {preview && !parsing && !sourceUnavailable && (
                 <fieldset disabled={locked}>
@@ -721,29 +792,6 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
                 </fieldset>
               )}
 
-              <fieldset disabled={locked}>
-                <legend className="file-publication__label">通知对象 <span>可选</span></legend>
-                {groups.length > 0 && <div className="file-publication__groups">
-                  {groups.map(group => (
-                    <label key={group.id}>
-                      <input type="checkbox" checked={groupIds.includes(group.id)} onChange={event => toggleGroup(group.id, event.target.checked)} />
-                      <span>{group.name}</span>
-                    </label>
-                  ))}
-                </div>}
-                <div className="file-publication__recipient-input">
-                  <label htmlFor="publication-recipients">手动填写人员或群会话 ID</label>
-                  <Textarea id="publication-recipients" rows={3} value={recipientText} autoComplete="off"
-                    placeholder="每行一个姓名或飞书 ID" maxLength={MAX_RECIPIENTS * (MAX_RECIPIENT_LENGTH * 2 + 1) - 1}
-                    aria-invalid={!!recipientError} aria-describedby={recipientError ? 'publication-recipient-error' : 'publication-recipient-help'}
-                    onChange={event => { requestId.current = null; setRecipientText(event.target.value); }} />
-                  <p id="publication-recipient-help" className="file-publication__state">
-                    人员请填在职姓名或本应用的 Open ID（ou_ 开头），群会话 ID 以 oc_ 开头。提交时核对，留空且未选群组时不发通知。
-                  </p>
-                  {recipientError && <p id="publication-recipient-error" className="file-publication__alert" role="alert">{recipientError}</p>}
-                </div>
-              </fieldset>
-
               {!schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
               {draftIssue && !formError && <p className="file-publication__alert" role="alert">{draftIssue}</p>}
               {feedback && <p className="file-publication__success" role="status">{feedback}</p>}
@@ -760,7 +808,6 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
               <div className="file-publication__footer">
                  <span>
                    <ShieldCheck aria-hidden="true" />{hasRecipients ? '审核通过后向通知对象发送汇总卡片' : '本批次未选择通知对象'}
-                   {hasRecipients && files.length > 0 && <a className="file-publication__preview-link" href="#publication-preview-title">预览通知</a>}
                  </span>
                 <div>
                   <Button type="button" variant="outline" disabled={locked} onClick={() => { void clearDraft(); setFeedback(''); }}>重置</Button>
@@ -779,26 +826,6 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
             </form>
           )}
         </section>}
-
-        {canPublish && (
-          <section className="file-publication__panel file-publication__preview-panel" aria-labelledby="publication-preview-title">
-            <h2 id="publication-preview-title" className="file-publication__heading"><FileText aria-hidden="true" />通知卡片预览</h2>
-            <div className="file-publication__preview">
-              <h3><Megaphone aria-hidden="true" />文件发布通知</h3>
-              <dl>
-                {!parsing && !schemaStale && !sourceUnavailable && preview?.fields.length ? preview.fields.map(field => (
-                  <div key={field.key}><dt>{field.name}</dt><dd>{metadata[field.key] || '—'}</dd></div>
-                )) : <div><dt>资料信息</dt><dd>{sourceUnavailable ? '台账已移除' : parsing ? '解析中' : schemaStale ? '待重新解析' : '待解析'}</dd></div>}
-                <div><dt>通知对象</dt><dd>{hasRecipients ? [...chosenGroups.map(group => group.name), ...recipientInputs].join('、') : '未选择，不发送通知'}</dd></div>
-                {!parsing && !schemaStale && !sourceUnavailable && preview?.attachmentField && <div><dt>附件写入字段</dt><dd>{preview.attachmentField.name}</dd></div>}
-                <div><dt>附件</dt><dd>{files.length ? `${files.length} 个 · ${formatSize(totalSize)}` : '未选文件'}</dd></div>
-              </dl>
-              {files.length > 0 && <ul aria-label="通知所含文件">{files.map(file => <li key={fileKey(file)}>{file.name}</li>)}</ul>}
-              {hasRecipients && <p><Download aria-hidden="true" />审核通过后，收件人可从卡片进入发布记录</p>}
-            </div>
-          </section>
-        )}
-        </div>
 
         {canReadPublication && <section className="file-publication__panel" aria-labelledby="publication-history-title">
           <div className="file-publication__history-heading">

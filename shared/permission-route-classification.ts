@@ -23,6 +23,10 @@ export interface PermissionRouteDefinition {
 
 /** Reviewed literal controller routes. No runtime prefix inference or implicit write permission. */
 export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinition[] = [
+  {method:'GET',path:'/api/immersive-sandbox/scenes',kind:'auxiliary',protection:'immersive-sandbox-page-read',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#list'},
+  {method:'GET',path:'/api/immersive-sandbox/scenes/:id/document',kind:'auxiliary',protection:'immersive-sandbox-page-read',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#document'},
+  {method:'POST',path:'/api/immersive-sandbox/scenes',kind:'admin',protection:'immersive-sandbox-admin-upload',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#upload'},
+  {method:'DELETE',path:'/api/immersive-sandbox/scenes/:id',kind:'admin',protection:'immersive-sandbox-admin-delete',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#remove'},
   {method:'GET',path:'/api/ali-monthly-report/email-settings',kind:'admin',protection:'native-administrator-email-settings-no-secret-response',source:'server/modules/ali-monthly-report/ali-monthly-report.controller.ts#getEmailSettings'},
   {method:'POST',path:'/api/ali-monthly-report/email-settings',kind:'admin',protection:'native-administrator-same-origin-versioned-email-settings',source:'server/modules/ali-monthly-report/ali-monthly-report.controller.ts#saveEmailSettings'},
   {method:'GET',path:'/api/access/personal/archive',kind:'protocol',protection:'authenticated-self-stable-personnel-identity-only',source:'server/common/access/personnel-account.controller.ts#archive'},
@@ -94,6 +98,7 @@ export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinitio
   {"method":"GET","path":"/api/access/feishu/callback","kind":"protocol","protection":"authentication-session-handler","source":"server/common/access/unified-access.controller.ts#feishuCallback"},
   {"method":"GET","path":"/api/ali-monthly-report/config","kind":"business","permission":{"module":"monthly_reports","action":"read"},"source":"server/modules/ali-monthly-report/ali-monthly-report.controller.ts#getConfig"},
   {method:'GET',path:'/api/file-publication/options',kind:'business',permission:{module:'file_publication',action:'read'},selectorPermissions:[{module:'file_publication',action:'read'},{module:'file_publication',action:'create'},{module:'file_publication_table',action:'read'}],source:'server/modules/file-publication/file-publication.controller.ts#getOptions'},
+  {method:'GET',path:'/api/file-publication/recipient-people',kind:'business',permission:{module:'file_publication',action:'create'},source:'server/modules/file-publication/file-publication.controller.ts#searchRecipientPeople'},
   {method:'POST',path:'/api/file-publication/presets',kind:'admin',protection:'native-administrator-same-origin-versioned-publication-presets',source:'server/modules/file-publication/file-publication.controller.ts#changePresets'},
   {method:'POST',path:'/api/file-publication/parse',kind:'business',permission:{module:'file_publication',action:'create'},source:'server/modules/file-publication/file-publication.controller.ts#parse'},
   {method:'GET',path:'/api/file-publication/batches',kind:'business',permission:{module:'file_publication',action:'read'},source:'server/modules/file-publication/file-publication.controller.ts#list'},

@@ -10,6 +10,13 @@ export interface PublicationGroup {
   kind?: 'person' | 'group';
 }
 
+export interface PublicationRecipientPerson {
+  openId: string;
+  name: string;
+  building: string;
+  position: string;
+}
+
 export interface PublicationSource {
   label: string;
   url: string;
@@ -148,6 +155,13 @@ function csrfHeaders() {
 export async function loadPublicationOptions(signal?: AbortSignal) {
   const { data } = await axiosForBackend<PublicationOptions>({ url: `${ROOT}/options`, timeout: 15_000, signal });
   return data;
+}
+
+export async function searchPublicationRecipientPeople(q: string, signal?: AbortSignal) {
+  const { data } = await axiosForBackend<{ people: PublicationRecipientPerson[] }>({
+    url: `${ROOT}/recipient-people`, params: { q }, timeout: 8_000, signal,
+  });
+  return data.people;
 }
 
 export async function changePublicationPreset(change: PublicationPresetChange) {

@@ -6,10 +6,12 @@ import {
   ForbiddenException,
   Injectable,
 } from '@nestjs/common';
-import { effectivePagePaths, pageApiBinding } from '../../../shared/page-access';
+import { canReadPage, effectivePagePaths, pageApiBinding } from '../../../shared/page-access';
 import { isSiteMemberSessionAccountId, SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../../shared/site-member-backup';
-import { businessModuleDefinition, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
+import { businessModuleDefinition, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
 import { classifyBusinessRequest } from '../../../shared/business-request-permission';
+import { IMMERSIVE_SANDBOX_PAGE } from '../../../shared/immersive-sandbox';
+import { canManageImmersiveSandbox, isImmersiveSandboxWriteOrigin } from './immersive-sandbox-access';
 import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import { Reflector } from '@nestjs/core';
 import type { Request, Response } from 'express';
@@ -212,7 +214,10 @@ export class UnifiedAccessGuard implements CanActivate {
     if (initialSession?.principal.requiresPasswordChange && !isPasswordSetupRoute(path, request.method)) {
       throw new ForbiddenException({ code: 'PASSWORD_CHANGE_REQUIRED', message: '首次登录请先修改初始密码' });
     }
-    if (!this.access.isAccessControlEnabled() && !path.startsWith('/api/access/configuration')) {
+    const sandboxRequest = path.startsWith('/api/immersive-sandbox/');
+    const accessEnabled = this.access.isAccessControlEnabled();
+    if (!accessEnabled && sandboxRequest) return false;
+    if (!accessEnabled && !path.startsWith('/api/access/configuration')) {
       request.accessPrincipal = { role: 'admin', purchaseBuilding: null };
       request.accessPrincipalFingerprint =
         this.access.getUnrestrictedPrincipalFingerprint();
@@ -235,6 +240,18 @@ export class UnifiedAccessGuard implements CanActivate {
     request.accessPrincipal = principal;
     request.accessPrincipalFingerprint = renewed?.principalFingerprint;
     request.accessRole = principal.role;
+
+    if (sandboxRequest) {
+      if (cookie.diagnostic || !renewed?.principalFingerprint || !isSignedInBusinessPrincipal(principal) ||
+          principal.effectiveAuthorization && !validEffectiveAuthorization(principal.effectiveAuthorization, principal.role === 'admin')) return false;
+      const protection = classifyBusinessRequest(path, request.method).route?.protection;
+      if (protection === 'immersive-sandbox-admin-upload' || protection === 'immersive-sandbox-admin-delete') {
+        return canManageImmersiveSandbox(principal) && isImmersiveSandboxWriteOrigin(request);
+      }
+      if (protection !== 'immersive-sandbox-page-read') return false;
+      const inherited = this.access.pagePermissions(principal.role, principal.accountId, principal.authorizationVersion).paths;
+      return canReadPage(principal.role, IMMERSIVE_SANDBOX_PAGE, personalPermissionPagePaths(principal, inherited));
+    }
 
     if (path.startsWith('/api/access/configuration')) return principal.role === 'admin' && !principal.impersonation;
 

@@ -14078,7 +14078,7 @@ function MonthlySchedulePageContent() {
       </Dialog>
       <Dialog open={correctionDialogOpen && canOpenCorrectionRequests} onOpenChange={setCorrectionDialogOpen}>
         <DialogContent
-          className="flex max-h-[calc(100dvh-1rem)] max-w-6xl flex-col gap-0 overflow-hidden rounded-2xl p-0"
+          className="flex max-h-[calc(100dvh-1rem)] max-w-[46rem] flex-col gap-0 overflow-hidden rounded-xl p-0 max-sm:max-w-[calc(100%-1rem)]"
           onCloseAutoFocus={(event) => {
             if (commonToolsTriggerRef.current) {
               event.preventDefault();
@@ -14088,14 +14088,14 @@ function MonthlySchedulePageContent() {
           }}
           onPointerDownOutside={(event) => event.preventDefault()}
         >
-          <DialogHeader className="shrink-0 border-b border-blue-100 px-4 py-3 pr-12 text-left sm:px-5 sm:pr-12">
+          <DialogHeader className="shrink-0 gap-1 border-b border-blue-100 px-3.5 py-2.5 pr-12 text-left sm:px-4 sm:pr-12">
             <DialogTitle className="flex items-center gap-2 text-base font-semibold text-slate-900">
               <ClipboardPlus className="size-5 text-blue-700" aria-hidden="true" />
               考勤补卡
             </DialogTitle>
             <DialogDescription className="text-xs text-slate-600">也可在飞书应用私聊发送「补卡」发起申请。</DialogDescription>
           </DialogHeader>
-          <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain bg-slate-50 p-3 sm:p-5">
+          <div className="min-h-0 space-y-2 overflow-y-auto overscroll-contain bg-slate-50 p-2.5 sm:p-3">
             <ErrorBoundary fallback={<p className="text-sm text-rose-800" role="alert">补卡界面加载失败，请刷新页面后重试。</p>}>
               <React.Suspense fallback={<p className="text-sm text-slate-600" role="status">正在打开考勤补卡…</p>}>
                 <LazyEmbeddedAttendanceCorrections />

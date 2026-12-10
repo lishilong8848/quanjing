@@ -92,7 +92,7 @@ export function buildAttendanceCorrectionReminderValue(hint: AttendanceCorrectio
 }
 
 export function buildAttendanceCorrectionEntryCard(): Card {
-  return card('考勤补卡', [text('请选择需要补卡的日期和打卡点，填写实际打卡时间及原因。'), buildAttendanceCorrectionOpenButton()]);
+  return card('考勤补卡', [text('选择排班日期和打卡点，再填写实际打卡时间和补卡原因。'), buildAttendanceCorrectionOpenButton()]);
 }
 
 export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrectionCardContext): Card {
@@ -101,9 +101,10 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
   const dateOptions = options(context.dateOptions, isDate);
   const pointOptions = options(context.pointOptions, isPoint);
   const punchTime = localDisplayTime(context.expectedAt);
-  if (date) items.push(text(`排班日期 ${date}`));
+  const selected = [date && `排班日期 ${date}`, context.point && `打卡点 ${clip(context.pointLabel || '已选择', 120)}`,
+    context.point && punchTime && `计划打卡 ${punchTime}（北京时间）`].filter(Boolean);
+  if (selected.length) items.push(text(selected.join('\n')));
   if (context.detail) items.push(text(clip(context.detail, REASON_LIMIT)));
-  if (context.point) items.push(text(`打卡点 ${clip(context.pointLabel || '已选择', 120)}`));
 
   if (!date) {
     items.push(...options(context.quickDates, isDate).slice(0, 2).map(option =>
@@ -114,7 +115,7 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
       selector(FIELD.date, '选择其他排班日期', dateOptions), formButton(context, 'pick_date', '查找卡点'),
     ]) : text('没有查到可申请补卡的日期。可以重试打开，或到平台核对排班。'));
     if (!dateOptions.length) items.push(buildAttendanceCorrectionOpenButton());
-    return card('考勤补卡 · 选择日期', items);
+    return card('考勤补卡 · 1/3 选择日期', items);
   }
   if (!context.point) {
     items.push(pointOptions.length ? form('correction_point_form', [
@@ -123,25 +124,27 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
     if (dateOptions.length > 1) items.push(form('correction_change_date_form', [
       selector(FIELD.date, '改选排班日期', dateOptions), formButton(context, 'pick_date', '更改日期'),
     ]));
-    return card('考勤补卡 · 选择打卡点', items);
+    return card('考勤补卡 · 2/3 选择打卡点', items);
   }
 
   const count = countEvidence(context.evidenceCount);
   const approvers = options(context.approverChoices?.options.map(person => ({ value: person.accountId, label: person.name })), isAccountId);
   const defaultApprovers = context.approverChoices?.defaults.map(person => person.name) ?? [];
   const defaultLabel = defaultApprovers.length ? `默认审批：${defaultApprovers.join(' 或 ')}` : '默认审批人未配置';
-  if (punchTime) items.push(text(`卡点时间 ${punchTime}（北京时间）`));
-  items.push(text(count ? `已收到 ${count} 张举证照片。` : '如需举证，长按回复本卡发送照片。'));
-  if (context.approverChoices) items.push(text(defaultApprovers.length > 1 ? `${defaultLabel}（任一人审批）` : defaultLabel));
+  items.push(text([
+    count ? `已收到 ${count} 张举证照片，最多可添加 3 张。` : '需举证时，长按此卡片回复照片（最多 3 张）。',
+    context.approverChoices && (defaultApprovers.length > 1 ? `${defaultLabel}（任一人审批）` : defaultLabel),
+    '提交后先走审批，审批通过后才同步钉钉考勤。',
+  ].filter(Boolean).join('\n')));
   items.push(form('correction_submit_form', [
-    input(FIELD.actualAt, '实际打卡时间（北京时间）', punchTime ? `填 09:00 即按 ${punchTime.slice(0, 10)}；也可填完整日期和时间` : '填写日期和时间，例如 2026-12-09 09:00', 16,
+    input(FIELD.actualAt, '实际打卡时间（北京时间）', punchTime ? `只填时分时按 ${punchTime.slice(0, 10)}；也可填完整日期和时间` : '填写日期和时间，例如 2026-12-09 09:00', 16,
       localDisplayTime(context.actualAt)?.replace(' ', 'T'), false),
     input(FIELD.reason, '补卡原因', '请说明实际出勤情况和补卡原因', REASON_LIMIT, context.reason),
     ...(approvers.length ? [{ ...selector(FIELD.approver, '审批人（可改选一人）', [
       { value: DEFAULT_APPROVAL, label: '使用默认审批人' }, ...approvers.slice(0, MAX_OPTIONS - 1),
     ]), initial_option: DEFAULT_APPROVAL, required: false }] : []),
     ...(context.dingTalkTodoEnabled ? [{ ...selector(FIELD.todo, '是否同时发钉钉审批待办（可选）', [
-      { value: 'yes', label: '同时发钉钉待办' }, { value: 'no', label: '只走飞书或全景' },
+      { value: 'yes', label: '同时发钉钉待办' }, { value: 'no', label: '不发钉钉待办' },
     ]), required: false }] : []),
     formButton(context, 'submit', LABEL.submit),
   ]));
@@ -152,7 +155,7 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
   if (dateOptions.length > 1) items.push(form('correction_change_date_form', [
     selector(FIELD.date, '改选排班日期', dateOptions), formButton(context, 'pick_date', '更改日期'),
   ]));
-  return card('考勤补卡 · 填写申请', items);
+  return card('考勤补卡 · 3/3 填写申请', items);
 }
 
 export function buildAttendanceCorrectionApprovalCard(context: AttendanceCorrectionCardContext): Card {
@@ -160,10 +163,14 @@ export function buildAttendanceCorrectionApprovalCard(context: AttendanceCorrect
   const evidenceUrl = safeOriginalUrl(context.evidenceUrl);
   const original = safeOriginalUrl(context.originalUrl);
   return card(context.nativeOriginal ? '钉钉补卡原单 · 待审批' : '考勤补卡 · 待审批', [
-    ...summary(context),
+    ...summary(context, false),
+    ...(context.reason ? [text(`补卡原因\n${clip(context.reason, REASON_LIMIT)}`)] : []),
     ...imageKeys.map((key, index) => ({ tag: 'img', img_key: key, alt: plain(`补卡凭证 ${index + 1}`) })),
     ...(evidenceUrl ? [{ tag: 'button', type: 'default', text: plain('查看补卡举证'),
       behaviors: [{ type: 'open_url', default_url: evidenceUrl }] }] : []),
+    { tag: 'hr' },
+    text(context.nativeOriginal ? '同意或驳回会提交给钉钉原审批流程。'
+      : '同意后进入钉钉考勤同步，核对成功后才显示补卡生效。'),
     actionButton(LABEL.approve, 'primary_filled', {
       module: MODULE, action: ACTION.approve, draftId: context.draftId, version: context.version,
     }),
@@ -330,7 +337,7 @@ function card(title: string, elements: Card[]): Card {
     body: { direction: 'vertical', padding: '12px', vertical_spacing: '8px', elements } };
 }
 
-function summary(context: CorrectionSummary): Card[] {
+function summary(context: CorrectionSummary, includeReason = true): Card[] {
   const date = context.workDate ?? context.date;
   const applicant = [context.applicantName, context.building].filter(Boolean).join(' · ');
   const expectedAt = localDisplayTime(context.expectedAt);
@@ -338,7 +345,7 @@ function summary(context: CorrectionSummary): Card[] {
   const lines = [applicant && `申请人 ${clip(applicant, 120)}`, date && `排班日期 ${clip(date, 40)}`,
     context.pointLabel && `打卡点 ${clip(context.pointLabel, 120)}`,
     expectedAt && `计划打卡 ${expectedAt}（北京时间）`, actualAt && `实际打卡 ${actualAt}（北京时间）`,
-    context.reason && `补卡原因 ${clip(context.reason, REASON_LIMIT)}`,
+    includeReason && context.reason && `补卡原因 ${clip(context.reason, REASON_LIMIT)}`,
     context.evidenceCount !== undefined && `照片凭证 ${countEvidence(context.evidenceCount)} 张`,
   ].filter(line => typeof line === 'string' && line.length > 0);
   return lines.length ? [text(lines.join('\n'))] : [];

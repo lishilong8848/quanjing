@@ -139,7 +139,7 @@ describe('new personnel login automatically synchronizes missing credentials', (
   });
 });
 
-it('bounds one login wait at eight seconds without cancelling the shared synchronization', async () => {
+it('bounds one login sync wait at one second without cancelling the shared synchronization', async () => {
   jest.useFakeTimers();
   let finish!: (value: unknown) => void;
   const synchronization = new Promise<unknown>(resolve => { finish = resolve; });
@@ -153,7 +153,7 @@ it('bounds one login wait at eight seconds without cancelling the shared synchro
   try {
     const waiting = service.refreshForLogin();
     const rejected = expect(waiting).rejects.toThrow('人员登录资料正在同步');
-    await jest.advanceTimersByTimeAsync(8_000);
+    await jest.advanceTimersByTimeAsync(1_000);
     await rejected;
     expect(configuration.synchronizePersonnel).not.toHaveBeenCalled();
     finish({ personnelComplete: true });

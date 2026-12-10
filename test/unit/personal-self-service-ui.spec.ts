@@ -165,12 +165,14 @@ describe('personal self-service real callbacks and safe retries', () => {
   });
   it('keeps a failed permission application and mutation id, and does not claim success before acceptance', async () => {
     const props = { catalog: createPermissionCatalog(), onSubmitted: jest.fn() };
+    const persisted = { ...row, administratorNotice: 'pending' as const };
     const show = () => render(() => PermissionRequestForm(props));
     let tree = show(); button(tree, '添加申请项').props.onClick(); nodes(show()).find(node => node.type === 'textarea')!.props.onChange(event('合成工作需要'));
-    (createPermissionRequest as jest.Mock).mockRejectedValueOnce(new Error('暂时失败')).mockResolvedValueOnce(row);
+    (createPermissionRequest as jest.Mock).mockRejectedValueOnce(new Error('暂时失败')).mockResolvedValueOnce(persisted);
     submit(show()); await flush(); tree = show(); expect(words(tree)).toContain('暂时失败'); expect(nodes(tree).find(node => node.type === 'textarea')!.props.value).toBe('合成工作需要'); expect(props.onSubmitted).not.toHaveBeenCalled();
-    submit(tree); await flush(); expect((createPermissionRequest as jest.Mock).mock.calls[0][0]).toEqual((createPermissionRequest as jest.Mock).mock.calls[1][0]); expect(props.onSubmitted).toHaveBeenCalledWith(row);
-    expect(words(show())).toContain('申请已提交');
+    submit(tree); await flush(); expect((createPermissionRequest as jest.Mock).mock.calls[0][0]).toEqual((createPermissionRequest as jest.Mock).mock.calls[1][0]); expect(props.onSubmitted).toHaveBeenCalledWith(persisted);
+    expect(words(show())).toContain('申请已登记');
+    expect(words(show())).toContain('飞书通知待送达');
   });
   it('deduplicates requested grants and enforces the 20-item cap', () => {
     const current = [{ kind: 'page' as const, path: '/nantong-base' }]; expect(addRequestedPermission(current, current[0])).toBe(current);

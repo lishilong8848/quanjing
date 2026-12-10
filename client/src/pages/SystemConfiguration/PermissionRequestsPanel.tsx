@@ -56,7 +56,9 @@ export function PermissionRequestsPanel({ revision, onEditAccount, onPendingCoun
       setComments(current => { const next = { ...current }; delete next[result.id]; return next; }); mutations.current.delete(result.id);
       setConfirmedVersions(current => { const next = { ...current }; delete next[result.id]; return next; });
       // A replay may discover an earlier completed grant even after a rejection click.
-      if (submittedFeedbackEpoch === feedbackEpoch.current) setNotice(result.status === 'approved' ? '申请已授权。实际办理仍须符合审批职责和单据状态。' : '申请已驳回，未新增权限。');
+      if (submittedFeedbackEpoch === feedbackEpoch.current) setNotice(result.status === 'approved'
+        ? ['申请已授权。实际办理仍须符合审批职责和单据状态。', ...(result.entryWarnings || [])].join(' ')
+        : '申请已驳回，未新增权限。');
       if (result.status === 'approved') {
         try { await onGranted?.(result); }
         catch { if (alive.current && submittedFeedbackEpoch === feedbackEpoch.current) setError('授权结果已保存，最新配置读取失败，请刷新配置后查看。'); }

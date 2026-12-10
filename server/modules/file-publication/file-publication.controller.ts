@@ -37,6 +37,12 @@ export class FilePublicationController {
     return this.service.getOptions(request.accessPrincipal, canManagePublicationPresets(this.presetAdministrator(request)));
   }
 
+  @Get('recipient-people')
+  @Header('Cache-Control', 'private, no-store')
+  searchRecipientPeople(@Req() request: AccessRequest, @Query('q') query: unknown) {
+    return this.service.searchRecipientPeople(request.accessPrincipal, query);
+  }
+
   @AdminOnly()
   @Post('presets')
   @Header('Cache-Control', 'private, no-store')

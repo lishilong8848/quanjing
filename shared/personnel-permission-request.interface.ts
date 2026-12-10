@@ -1,5 +1,5 @@
-import { BUILDING_ADMIN_BUILDINGS, type BuildingAdminBuilding } from './access-control.interface';
-import { BUSINESS_PERMISSION_CATALOG, businessModuleDefinition, configurableBusinessActions, type BusinessAction, type BusinessModule } from './business-permissions';
+import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal, type BuildingAdminBuilding } from './access-control.interface';
+import { BUSINESS_ACTION_LABELS, BUSINESS_PERMISSION_CATALOG, businessModuleDefinition, configurableBusinessActions, createBusinessPermissionEvaluator, personalPermissionPagePaths, type BusinessAction, type BusinessModule, type PersonalPermissionRule } from './business-permissions';
 import { createPermissionCatalog } from './permission-catalog';
 import { RETIRED_EXHAUST_VALVE_PAGE } from './page-access';
 import { PROFESSIONAL_SPECIALTIES, type ProfessionalSpecialty } from './professional-access';
@@ -55,6 +55,9 @@ export interface PersonnelPermissionRequest {
   reviewerName?: string;
   comment?: string;
   verifiedConfigurationRevision?: number;
+  administratorNotice?: 'pending' | 'sent' | 'attention';
+  /** Advisory only. Missing read access must be requested or explicitly assigned, never inferred. */
+  entryWarnings?: string[];
   /** Read-only current permission check; does not imply approval duties or document-state eligibility. */
   currentEffect?: 'current' | 'partial' | 'none' | 'unavailable';
   currentEffectRevision?: number | null;
@@ -63,6 +66,54 @@ export interface PersonnelPermissionRequest {
 const catalogPages = createPermissionCatalog().pages;
 const requestablePages = new Set<string>(catalogPages.map(page => page.path));
 const localPages = new Set<string>(catalogPages.filter(page => page.kind !== 'external').map(page => page.path));
+export const isScopedPermissionRequestPage = (path: string) => BUSINESS_PERMISSION_CATALOG.some(item => item.page === path && item.scoped);
+
+/** Preview selected view grants without adding them to an account or widening an operation's scope. */
+export function permissionRequestEntryWarnings(principal: AccessPrincipal, permissions: RequestedPermission[], preview = false, inherited: readonly string[] = []): string[] {
+  const relevant = permissions.filter(permission => permission.kind === 'page'
+    ? isScopedPermissionRequestPage(permission.path)
+    // The procurement application has its own create-only route.
+    : businessModuleDefinition(permission.module).scoped && permission.action !== 'read' &&
+      !(permission.module === 'purchase' && permission.action === 'create'));
+  if (!relevant.length) return [];
+  const profile = principal.effectiveAuthorization;
+  let effective = principal;
+  if (preview) {
+    const rules = [...(profile?.overrides.rules || principal.personalRules || [])];
+    for (const permission of permissions) {
+      if (permission.kind === 'action' && permission.action === 'read' && rules.length < 100) {
+        let id = `request-preview-${rules.length}`;
+        while (rules.some(rule => rule.id === id)) id += '-r';
+        const { module, buildings, specialties } = permission;
+        const rule: PersonalPermissionRule = { id, module, actions: ['read'], buildings, specialties, effect: 'allow' };
+        rules.push(rule);
+      }
+    }
+    effective = { ...principal, personalRules: rules,
+      ...(profile ? { effectiveAuthorization: { ...profile, overrides: { ...profile.overrides, rules } } } : {}) };
+  }
+  let pages: string[] | undefined;
+  const hasPage = (path: string) => (pages ??= personalPermissionPagePaths(effective, inherited)).includes(path);
+  const evaluate = createBusinessPermissionEvaluator(effective);
+  const warnings = new Set<string>();
+  for (const permission of relevant) {
+    if (permission.kind === 'page') {
+      if (!hasPage(permission.path)) {
+        const label = catalogPages.find(page => page.path === permission.path)?.label || '该页面';
+        warnings.add(`${label}缺少可查看的数据范围。请选择实际需要的楼栋和专业，并一并申请对应功能的「查看」。`);
+      }
+      continue;
+    }
+    const { module, action } = permission;
+    const definition = businessModuleDefinition(module);
+    const missing = (permission.buildings ?? BUILDING_ADMIN_BUILDINGS).some(building => (permission.specialties ?? PROFESSIONAL_SPECIALTIES)
+      .some(specialty => !evaluate({ module, action: 'read', building, specialty }).allowed));
+    if (missing || !hasPage(definition.page)) {
+      warnings.add(`${definition.label}的「${BUSINESS_ACTION_LABELS[action]}」缺少同范围的「查看」权限。缺少查看权限的楼栋或专业无法从页面办理。`);
+    }
+  }
+  return [...warnings];
+}
 function selection(value: unknown, options: readonly string[]): boolean {
   return value === null || (Array.isArray(value) && value.length > 0 && value.length <= options.length &&
     value.every(item => typeof item === 'string' && options.includes(item)) && new Set(value).size === value.length);

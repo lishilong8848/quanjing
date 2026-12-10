@@ -2,9 +2,12 @@ import { Agent, createServer, get, type IncomingMessage } from 'node:http';
 import { Duplex, PassThrough } from 'node:stream';
 import type { Socket } from 'node:net';
 import type { Request } from 'express';
-import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { businessAuthorizationIdentityKey, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal } from '../../../shared/business-permissions';
-import { canAccessBuilding } from '../../../shared/building-access';
+import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal } from '../../../shared/access-control.interface';
+import { businessAuthorizationIdentityKey, businessModuleDefinition, businessModulesForPage, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal, personalPermissionPagePaths } from '../../../shared/business-permissions';
+import { accessBuildings } from '../../../shared/building-access';
+import { classifyBusinessRequest } from '../../../shared/business-request-permission';
+import { canReadPage, pageApiBinding } from '../../../shared/page-access';
+import { normalizeProfessionalScope, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES, type NantongAssistantBusinessSource } from '../../../shared/nantong-assistant-business-sources';
 import type { NantongAssistantBusinessQuery, NantongAssistantSourceResult } from '../../../shared/nantong-assistant.interface';
 import { FIRST_PARTY_ACCESS_COOKIE_NAME, readAccessCookie } from '../../common/access/unified-access.guard';
@@ -41,6 +44,47 @@ function validIdentity(session: GuardIdentity, cookie: string, access: UnifiedAc
 
 export function hasVerifiedAssistantIdentity(request: Request & GuardIdentity, access: UnifiedAccessService): boolean {
   return validIdentity(request, request.headers?.cookie || '', access);
+}
+
+/** Catalog visibility is necessary, not sufficient. The original guarded GET still authorizes every read. */
+export function assistantSourceAuthorizer(request: Request & GuardIdentity, access: UnifiedAccessService): (source: Source) => boolean {
+  if (!hasVerifiedAssistantIdentity(request, access)) return () => false;
+  const principal = request.accessPrincipal!;
+  const inherited = access.pagePermissions(principal.role, principal.accountId, principal.authorizationVersion);
+  const pages = personalPermissionPagePaths(principal, inherited.paths);
+  return source => {
+    if (!source.read) return false;
+    const target = source.read.path.replace(/:year\b/g, '2026').replace(/:[\w-]+/g, '1');
+    if (!readRouteMatches(target, source)) return false;
+    if (principal.role === 'admin') return true;
+    const definition = businessModuleDefinition(source.module);
+    const context = { module: source.module, action: 'read' as const };
+    const canReadModule = hasBusinessPermissionSomewhere(principal, context);
+    const canReadSourcePage = [definition.page, source.pagePath, ...(pageApiBinding(target)?.pages ?? [])]
+      .some(page => canReadPage(principal.role, page.split('?')[0], pages));
+    if (target === '/api/attendance/corrections') {
+      return !principal.impersonation && principal.role !== 'guest' && !!principal.accountId &&
+        (canReadSourcePage || !inherited.configured);
+    }
+    if (principal.role === 'site_member' && source.pagePath === '/risk-inspection-dashboard/cross') {
+      return pages.includes(source.pagePath);
+    }
+    if (principal.effectiveAuthorization || isProfessionalBusinessPrincipal(principal) ||
+        ['organization_profile','personnel_profile','personnel_time_insights','schedule_diagnostics','file_publication_table'].includes(source.module)) {
+      return canReadModule && canReadSourcePage;
+    }
+    // Legacy explicit page grants can stand for a module only when that page uniquely identifies it.
+    return canReadSourcePage && (canReadModule || inherited.configured &&
+      businessModulesForPage(definition.page).length === 1 && canReadPage(principal.role, definition.page, pages));
+  };
+}
+
+function readRouteMatches(path: string, source: Source): boolean {
+  const route = classifyBusinessRequest(path, 'GET');
+  return route.kind === 'business' && route.declared &&
+    route.permission?.action === 'read' && route.permission.module === source.module &&
+    (route.permissions ?? []).every(permission => permission.action === 'read') &&
+    (route.candidatePermissions ?? []).every(permission => permission.action === 'read');
 }
 
 function sessionHeaders(request: Request, access: UnifiedAccessService): Record<string, string> {
@@ -108,8 +152,44 @@ function appGet(path: string, parent: Request, headers: Record<string, string>):
 const codes = ['sku', 'requestCode', 'orderNo', 'purchaseNo', 'materialCode', 'equipmentCode', 'deviceCode', 'assetCode',
   'toolCode', 'changeNo', 'eventNo', 'planCode', 'code', 'number', 'serial', 'sourceCode', 'inventorySku', '物品类别号', '采购单号', '设备编号', '工单编号'];
 const buildings = ['building', 'buildingName', 'buildingText', 'buildings', 'participantBuildings', 'sourceBuilding', 'destinationBuilding', 'area', '楼栋', '机楼'];
+const resolvedBuildings = (row: ObjectRow) => [...new Set(buildings.flatMap(key => {
+  const value = valueText(row[key]).normalize('NFKC');
+  return [...value.matchAll(/([ABCDEH])\s*[楼栋]|110\s*(?:kV)?\s*(?:变电)?站/gi)]
+    .map(match => match[1] ? match[1].toUpperCase() + '楼' : '110站');
+}))];
+
+function rowScope(source: Source, principal: AccessPrincipal) {
+  // Participant-owned corrections and the personal cross-inspection handler filter with a stronger identity than a building label.
+  if (principal.role === 'admin' || source.id === 'attendance-corrections' ||
+      principal.role === 'site_member' && source.pagePath === '/risk-inspection-dashboard/cross') return undefined;
+  const nativeBuildings = accessBuildings({ ...principal, permissionContext: { module: source.module, action: 'read' } });
+  const definition = businessModuleDefinition(source.module);
+  if (!definition.scoped) return nativeBuildings
+    ? (row: ObjectRow) => { const values = resolvedBuildings(row); return values.length > 0 && values.every(value => nativeBuildings.some(building => building === value)); }
+    : undefined;
+  if (!nativeBuildings && !principal.effectiveAuthorization &&
+      !isProfessionalBusinessPrincipal({ ...principal, permissionContext: { module: source.module, action: 'read' } })) return undefined;
+  const policy = createBusinessPermissionEvaluator(principal);
+  const context = { module: source.module, action: 'read' as const };
+  const everySpecialty = (building: typeof BUILDING_ADMIN_BUILDINGS[number]) =>
+    PROFESSIONAL_SPECIALTIES.every(specialty => policy({ ...context, building, specialty }).allowed);
+  if (BUILDING_ADMIN_BUILDINGS.every(everySpecialty) && (!nativeBuildings || principal.effectiveAuthorization)) return undefined;
+  return (row: ObjectRow) => {
+    const rowPlaces = resolvedBuildings(row);
+    const sourceSpecialties = ['specialty','specialties','discipline','professional','profession','专业','所属专业'].flatMap(key => valueText(row[key]).split(/[、,，;；/\s]+/)).filter(Boolean);
+    const specialties = normalizeProfessionalScope(sourceSpecialties);
+    const identified = specialties.length > 0 && sourceSpecialties.every(value => normalizeProfessionalScope(value).length === 1);
+    return rowPlaces.length > 0 && rowPlaces.every(place => {
+      const building = BUILDING_ADMIN_BUILDINGS.find(value => value === place);
+      if (!building) return false;
+      return identified
+        ? specialties.every(specialty => policy({ ...context, building, specialty }).allowed)
+        : everySpecialty(building);
+    });
+  };
+}
 const dates = ['date', 'scheduleDate', 'dutyDate', 'businessDate', 'occurredAt', 'requestDate', 'trainingDate', 'startDate', 'startTime', 'startAt',
-  'plannedDate', 'inspectionDate', 'faultAt', 'startedAt', 'month', '日期', '排班日期', '业务日期'];
+  'plannedDate', 'inspectionDate', 'faultAt', 'startedAt', 'workDate', 'month', '日期', '排班日期', '业务日期'];
 const labels: Record<string, string> = {
   ...assistantBusinessFieldLabels,
   sku: '物品类别号', requestCode: '采购单号', code: '编号', number: '编号', orderNo: '单号', purchaseNo: '采购单号',
@@ -163,9 +243,17 @@ function unwrapResponse(raw: unknown) {
   if (isObject(raw) && raw.success === false) throw unavailable();
   return isObject(raw) && raw.success === true && Object.hasOwn(raw, 'data') ? raw.data : raw;
 }
-function formatResult(source: Source, query: Query, actual: Map<string,string>, raw: unknown, detail = false) {
+function formatResult(source: Source, query: Query, actual: Map<string,string>, raw: unknown, detail: boolean, scope?: (row: ObjectRow) => boolean) {
   const schema = source.read!.result;
   let data = unwrapResponse(raw);
+  if (source.id === 'attendance-corrections' && isObject(data) && Array.isArray(data.records)) {
+    const statuses: Record<string, string> = {
+      validating: '校验中', pending: '待审批', processing: '处理中', approved_sync: '已审批，考勤同步中',
+      completed: '已完成', rejected: '已驳回', cancelled: '已撤回', review: '待核对', invalid: '未提交',
+    };
+    data = {records: data.records.filter(isObject).map(({applicantName, workDate, pointLabel, expectedAt, actualAt, status, statusLabel}) =>
+      ({applicantName, workDate, pointLabel, expectedAt, actualAt, status: typeof status === 'string' ? statuses[status] ?? status : undefined, statusLabel}))};
+  }
   data = projectAssistantBusinessDetails(data, source.id) ?? data;
   if (!isObject(data) && !Array.isArray(data)) throw unavailable();
   if (isObject(data) && [data.status, data.sourceStatus].some(v => ['error','unavailable','loading'].includes(String(v)))) throw unavailable();
@@ -174,20 +262,24 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
     return {text: note, notes:[note]};
   }
   const lists = schema.rows.map(key => at(data, key)).filter(Array.isArray);
-  const summary = at(data, schema.summary);
+  const repairStats = source.id === 'equipment-repair-status' && !query.keyword && !query.date && !query.month && !query.start && !query.end && !query.year;
+  // This specific endpoint deduplicates repair IDs after applying the original user's asset permission in the service.
+  const summary = repairStats && query.building ? at(data, 'repairCounts.byBuilding.' + query.building) : at(data, schema.summary);
   if (!lists.length && !isObject(summary)) throw unavailable();
   const items: ObjectRow[] = [];
   let count = 0;
   for (const list of new Set(lists)) {
     count += list.length;
     for (const row of list) {
-      if (isObject(row)) items.push(source.id === 'equipment-history-directory' && isObject(row.asset) ? {...row.asset, ...row} : row);
+      if (isObject(row)) items.push(['equipment-history-directory','equipment-repair-status'].includes(source.id) && isObject(row.asset) ? {...row.asset, ...row} : row);
     }
   }
-  const total = at(data, schema.total);
-  const more = at(data, schema.more);
+  const total = scope ? undefined : at(data, schema.total);
+  const more = scope ? undefined : at(data, schema.more);
   const range: string[] = [];
   const notes: string[] = [];
+  if (scope) notes.push(repairStats ? '明细仅列出已核实范围，维修单统计按当前来源权限去重' :
+    '只列出已核实权限范围的记录，不提供来源全量统计');
   const reportedRange = at(data, 'range');
   if (actual.has('start') && actual.has('end')) {
     const value = isObject(reportedRange) ? reportedRange : {};
@@ -228,14 +320,15 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
   if (actual.has('date') && (query.month || query.start || query.end) && !query.date) notes.push('所选接口仅返回该时段内的一天');
   if (query.start && query.end && query.start.slice(0, 7) !== query.end.slice(0, 7) &&
       (actual.has('month') || actual.has('monthNumber')) && !actual.has('end')) notes.push('跨月范围仅核对了首月');
-  const local = localKeyword || localBuilding || localDate || Boolean(query.status);
+  const local = localKeyword || localBuilding || localDate || Boolean(query.status && !repairStats);
   let missingFilterData = false;
   let wrongServerBuilding = false;
   const matches = items.filter(row => {
+    if (scope && !scope(row)) return false;
     if (localBuilding) {
-      const values = buildings.map(key => valueText(row[key])).filter(Boolean);
+      const values = resolvedBuildings(row);
       if (!values.length) missingFilterData = true;
-      if (!values.some(v => v.normalize('NFKC').split(/[、,，;；/\s]+/).some(b => b.replace(/^南通(?:机房)?/,'') === query.building))) {
+      if (!values.includes(query.building!)) {
         if (actual.has('building')) wrongServerBuilding = true;
         return false;
       }
@@ -247,7 +340,7 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
       if (query.date && day !== query.date || query.month && !day.startsWith(query.month) || query.year && !day.startsWith(String(query.year)) ||
           query.start && day < query.start || query.end && day > query.end) return false;
     }
-    if (query.status) {
+    if (query.status && !repairStats) {
       const match = matchesAssistantStatus(source.id, query.status, row);
       if (match === undefined) missingFilterData = true;
       if (!match) return false;
@@ -275,9 +368,9 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
   if (typeof updated === 'string' && /^\d{4}-\d\d-\d\d(?:[ T][\d:.+Z-]+)?$/i.test(updated) && businessDay(updated)) lines.push('来源更新时间 ' + updated);
   let displayed = matches;
   if (lists.length) {
-    const returned = localBuilding && (!actual.has('building') || wrongServerBuilding) ? '' :
+    const returned = scope || localBuilding && (!actual.has('building') || wrongServerBuilding) ? '' :
       (lists.length > 1 ? '接口各集合合计返回 ' : '接口返回 ') + count + ' 条';
-    const matched = local ? `本次筛选匹配 ${matches.length} 条` : '';
+    const matched = local || scope ? `本次筛选匹配 ${matches.length} 条` : '';
     const scopeVerified = !query.status && !localKeyword && !localDate && !wrongServerBuilding &&
       (!localBuilding || actual.has('building') && items.length > 0 && items.length === count);
     const reported = scopeVerified && typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 && total !== count ?
@@ -288,7 +381,7 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
       // Native APIs paginate the source before applying any extra assistant filters.
       const pageMeta = isObject(data) && isObject(data.page) ? data.page : data;
       const size = positiveInt(at(pageMeta,'pageSize')) ?? Math.max(maxDisplay,count);
-      const knownPages = wrongServerBuilding ? undefined : positiveInt(at(pageMeta,'totalPages')) ??
+      const knownPages = scope || wrongServerBuilding ? undefined : positiveInt(at(pageMeta,'totalPages')) ??
         (typeof total === 'number' && Number.isSafeInteger(total) && total >= 0 ? Math.max(1,Math.ceil(total/size)) : undefined);
       const reportedPage = positiveInt(at(pageMeta,'page'));
       if (reportedPage && reportedPage !== wantedPage || knownPages && wantedPage > knownPages) {
@@ -297,7 +390,7 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
         return {text:note,notes:[note]};
       }
       if (count > 100 || count > size) throw unavailable();
-      const canContinue = knownPages ? wantedPage < knownPages : more === true || more !== false && count === size;
+      const canContinue = !scope && (knownPages ? wantedPage < knownPages : more === true || more !== false && count === size);
       const moreThanThisPage = wantedPage > 1 || canContinue;
       lines.push(`来源第 ${wantedPage} 页` + (knownPages ? ` / 共 ${knownPages} 页` : '') +
         (canContinue ? '，可查询下一页。' : '。'));
@@ -316,9 +409,10 @@ function formatResult(source: Source, query: Query, actual: Map<string,string>, 
       if (more === true || typeof total === 'number' && total > count) notes.push('当前接口未返回全部记录');
     }
   }
-  if (!local && isObject(summary)) {
+  if (isObject(summary) && (repairStats || !scope && !local)) {
     const values = prioritizeAssistantFields(fieldPairs(summary), query.question, labels);
-    if (values.length) lines.push(values.slice(0,10).map(([k,v]) => (labels[k] ?? k) + ' ' + v).join('，').slice(0,720));
+    if (values.length) lines.push(values.slice(0,10).map(([k,v]) =>
+      (repairStats && k === 'pending' ? '待维修' : labels[k] ?? k) + ' ' + v).join('，').slice(0,720));
     else if (!lists.length) notes.push('无可安全展示的汇总字段');
   }
   const perRow = Math.min(1200,Math.floor((3600 - lines.join('\n').length - displayed.length) / Math.max(1,displayed.length)));
@@ -412,11 +506,13 @@ export async function readAssistantBusinessSource(source: Source, query: Query, 
   if (!registered?.read) return result('unavailable', registered?.reason || '此项业务数据暂无可用的只读接口。');
   try {
     const headers = sessionHeaders(request, access);
-    if (!validIdentity(request, headers.cookie, access)) return denied();
+    if (!assistantSourceAuthorizer(request, access)(registered)) return denied();
     const callerKey = businessAuthorizationIdentityKey(request.accessPrincipal!);
-    if (query.building && registered.module === 'inventory' && request.accessPrincipal &&
-        ['building_admin','inventory_admin'].includes(request.accessPrincipal.role) &&
-        !isProfessionalBusinessPrincipal(request.accessPrincipal) && !canAccessBuilding(request.accessPrincipal, query.building)) return denied();
+    const scope = rowScope(registered, request.accessPrincipal!);
+    if (query.building && scope && !scope({ building: query.building })) {
+      // A scoped professional may have a grant for this building and specific specialties only.
+      if (!PROFESSIONAL_SPECIALTIES.some(specialty => scope({ building: query.building, specialty }))) return denied();
+    }
     const prefix = (process.env.CLIENT_BASE_PATH || '').trim().replace(/^\/+|\/+$/g, '');
     if (prefix && !/^[\w-]+(?:\/[\w-]+)*$/.test(prefix)) throw unavailable();
     const forbidden = Symbol('denied');
@@ -436,7 +532,7 @@ export async function readAssistantBusinessSource(source: Source, query: Query, 
       const lookup = requestTarget(directory, query);
       const rawDirectory = await authorizedGet(lookup.path);
       if (rawDirectory === forbidden) return denied();
-      const target = resolveAssistantDetailTarget(registered.id, unwrapResponse(rawDirectory), query);
+      const target = resolveAssistantDetailTarget(registered.id, unwrapResponse(rawDirectory), query, scope);
       if ('note' in target) return result('partial', target.note, target.note);
       const pattern = registered.id === 'equipment-history' ? /^\/api\/equipment-ledger\/history\?assetId=[\w-]{1,128}$/ :
         /^\/api\/bitable\/organization-person-profile\/organization\/[\w-]{1,128}$/;
@@ -444,6 +540,7 @@ export async function readAssistantBusinessSource(source: Source, query: Query, 
       path = target.path;
       actual = new Map([['keyword',query.keyword!], ...(query.building ? [['building',query.building] as [string,string]] : [])]);
     } else ({ path, actual } = requestTarget(registered, query));
+    if (!readRouteMatches(path, registered)) return denied();
     const body = await authorizedGet(path);
     if (body === forbidden) return denied();
     if (directory) {
@@ -452,7 +549,9 @@ export async function readAssistantBusinessSource(source: Source, query: Query, 
       const returnedId = registered.id === 'equipment-history' ? at(detail,'assetId') : at(detail,'profile.recordId');
       if (!expected || returnedId !== expected) throw unavailable();
     }
-    const { text, notes } = formatResult(registered, query, actual, body, Boolean(directory));
+    // Child rows do not repeat their parent asset's building. The verified directory row and
+    // returned parent ID above establish their scope before they can be formatted.
+    const { text, notes } = formatResult(registered, query, actual, body, Boolean(directory), directory ? undefined : scope);
     return result(notes.length ? 'partial' : 'ok', text, notes.length ? notes.join('；') : undefined);
   } catch {
     return result('unavailable', '业务接口未返回可核对的数据。');

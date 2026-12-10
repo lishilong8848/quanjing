@@ -1,11 +1,17 @@
 import { BUSINESS_ACTION_LABELS, createBusinessPermissionEvaluator, personalPermissionPagePaths, type BusinessAction, type BusinessModule } from '@shared/business-permissions';
 import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal } from '@shared/access-control.interface';
 import { PROFESSIONAL_SPECIALTIES } from '@shared/professional-access';
-import type { RequestedPermission } from '@shared/personnel-permission-request.interface';
+import type { PersonnelPermissionRequest, RequestedPermission } from '@shared/personnel-permission-request.interface';
 import type { PersonalPermissionCatalog } from '@/api/personal-access';
 import { PAGE_ACCESS_CATALOG } from '@shared/page-access';
 
 const registeredPages = new Set<string>(PAGE_ACCESS_CATALOG.map(page => page.path));
+
+export function administratorNoticeText(status: PersonnelPermissionRequest['administratorNotice']): string {
+  if (status === 'pending') return '飞书通知待送达，管理员仍可在平台审核，无需重复提交。';
+  if (status === 'attention') return '飞书通知未能确认，请联系管理员在平台审核，无需重复提交。';
+  return status === 'sent' ? '已通过飞书通知管理员。' : '';
+}
 
 /** The request directory is the full configurable catalog, never the user's granted set. */
 export function requestablePermissionPages(catalog: PersonalPermissionCatalog, query = '') {

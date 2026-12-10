@@ -49,6 +49,7 @@ import { PermissionComparison, PersonnelPreviewPanel, permissionTemplateSummary 
 import { PersonnelRecordSelect } from '../../client/src/pages/SystemConfiguration/PersonnelRecordSelect';
 import { loadPersonnelPreview, previewAccountAuthorization, saveAccount } from '../../client/src/pages/SystemConfiguration/api';
 import { buildPermissionMatrix } from '../../shared/permission-matrix';
+import { accountAssignmentLabel, accountDirectoryUnconfirmed, isExternalFeishuAccount } from '../../client/src/pages/SystemConfiguration/configuration-helpers';
 
 function nodes(node: ReactNode): ReactElement<any>[] {
   if (Array.isArray(node)) return node.flatMap(nodes);
@@ -150,7 +151,7 @@ describe('unified configuration editor safety boundaries', () => {
   ])('preserves name, scope, permissions and mutation identity after HTTP %i without closing', async (status, message) => {
     const props = { ...fixture(), external: true };
     const authorization = original(); authorization.templateId = 'builtin-professional_engineer'; authorization.baseline.nativeRole = 'professional_engineer';
-    props.account = { ...props.account, role: 'professional_engineer', building: 'A楼', buildings: ['A楼'], specialties: ['电气'], effectiveAuthorization: authorization };
+    props.account = { ...props.account, external: true, role: 'professional_engineer', building: 'A楼', buildings: ['A楼'], specialties: ['电气'], effectiveAuthorization: authorization };
     props.data = { ...props.data, accounts: [props.account] };
     props.roles = { ...props.roles, roles: props.roles.roles.map((role, index) => index === 0 ? { ...role, id: authorization.templateId!, builtin: true, policy: authorization.baseline } : role) };
     let tree = render(() => AccountEditor(props));
@@ -163,14 +164,10 @@ describe('unified configuration editor safety boundaries', () => {
     selectScope('任职楼栋', 'B楼'); selectScope('任职专业', '暖通');
     const draft: EffectiveAuthorization = { ...editor(tree).props.value, overrides: { ...empty(), denyPages: ['/meeting-management'], rules: [{ id: 'synthetic-draft-permission', module: 'inventory', actions: ['update'], effect: 'deny', buildings: ['B楼'], specialties: ['暖通'] }] } };
     editor(tree).props.onChange(draft);
-    (previewAccountAuthorization as jest.Mock).mockResolvedValue({ revision: 7, accountId: props.account.id, before: authorization, after: draft, sessionWillBeRevoked: true });
     (saveAccount as jest.Mock).mockRejectedValue(Object.assign(new Error(message), { status }));
-    button(render(() => AccountEditor(props)), '核对权限').props.onClick(); await flush();
     tree = render(() => AccountEditor(props));
-    const preview = field(tree, '账号权限变更预览');
-    const check = nodes(preview).find(node => node.type === 'input' && node.props.type === 'checkbox')!;
-    check.props.onChange({ target: { checked: true } });
-    tree = render(() => AccountEditor(props));
+    expect(words(tree)).not.toContain('核对权限');
+    expect(nodes(tree).find(node => node.props.type === 'submit')!.props.disabled).toBe(false);
     nodes(tree).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
     tree = render(() => AccountEditor(props));
     expect(words(tree)).toContain(message);
@@ -184,10 +181,84 @@ describe('unified configuration editor safety boundaries', () => {
     for (const readOnlyField of ['preview', 'fingerprint', 'effectiveAuthorization', 'source', 'version', 'passwordConfigured']) expect(first).not.toHaveProperty(readOnlyField);
     nodes(tree).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
     expect(saveAccount).toHaveBeenCalledTimes(2);
+    expect(previewAccountAuthorization).not.toHaveBeenCalled();
     expect((saveAccount as jest.Mock).mock.calls[1][0]).toEqual(first);
     expect((saveAccount as jest.Mock).mock.calls[1][0].clientMutationId).toBe(first.clientMutationId);
     expect(props.onClose).not.toHaveBeenCalled(); expect(props.onSaved).not.toHaveBeenCalled();
     expect(props.account.name).toBe('合成人员'); expect(props.account.buildings).toEqual(['A楼']);
+  });
+  it('does not convert an existing account missing from the directory to external on save', async () => {
+    const props = { ...fixture(), external: true };
+    expect(isExternalFeishuAccount(props.account)).toBe(false);
+    expect(accountDirectoryUnconfirmed(props.account, new Set())).toBe(true);
+    expect(accountDirectoryUnconfirmed(props.account, new Set([props.account.openId!]))).toBe(false);
+    expect(accountAssignmentLabel(props.account)).toBe('按功能授权');
+    const tree = render(() => AccountEditor(props));
+    expect(editor(tree).props.principal.accountId).toBe(props.account.id);
+    expect(words(tree)).not.toContain('Open ID 必须来自当前飞书应用');
+    nodes(tree).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
+    expect(saveAccount).toHaveBeenCalledTimes(1);
+    expect((saveAccount as jest.Mock).mock.calls[0][0]).not.toHaveProperty('external');
+  });
+  it.each([
+    ['inventory', '/inventory-management', 'update', '操作已允许，但主页面未开放'],
+    ['purchase', '/purchase-inventory-management', 'create', '可从独立申请入口提交本人申请'],
+  ] as const)('distinguishes operation allowed without a main entry for %s', (module, path, action, expected) => {
+    const profile: EffectiveAuthorization = { mode: 'follow', templateId: 'synthetic-role-no-read', templateVersion: 1,
+      baseline: { nativeRole: null, pages: [], rules: [] }, overrides: { ...empty(), rules: [
+        { id: 'synthetic-action-only', effect: 'allow', module, actions: [action], buildings: ['B楼'], specialties: ['电气'] },
+      ] } };
+    const tree = render(() => PermissionEditor({ value: profile, principal: { role: 'guest', purchaseBuilding: null, accountId: 'synthetic-account' }, initialPage: path }));
+    const node = nodes(tree).find(item => item.props.module?.id === module)!;
+    mockSlots.length = 0;
+    expect(words(render(() => (node.type as (props: any) => ReactNode)(node.props)))).toContain(expected);
+  });
+  it('requires an explicit choice for several roles of the same type and labels duplicate names', () => {
+    const props = fixture();
+    props.roles.roles[1].name = props.roles.roles[0].name;
+    let tree = render(() => AccountEditor(props));
+    button(tree, '转为独立配置').props.onClick();
+    tree = render(() => AccountEditor(props));
+    button(tree, '跟随角色').props.onClick();
+    tree = render(() => AccountEditor(props));
+    expect(editor(tree).props.value.mode).toBe('independent');
+    expect(words(tree)).toContain('同类型有多个角色');
+    expect(words(field(tree, '选择角色模板'))).toContain('synthetic-role-a');
+    expect(words(field(tree, '选择角色模板'))).toContain('synthetic-role-b');
+  });
+  it('deletes only the saved account and never sends an unsaved identity or permission edit', async () => {
+    const props = fixture();
+    props.account.external = true;
+    let tree = render(() => AccountEditor(props));
+    nodes(tree).find(node => node.props.id === 'config-account-name')!.props.onChange({ target: { value: '' } });
+    editor(tree).props.onChange({ ...props.account.effectiveAuthorization, overrides: { ...empty(), denyPages: ['/operations-kb'] } });
+    tree = render(() => AccountEditor(props));
+    button(tree, '确认删除').props.onClick(); await flush();
+    expect((saveAccount as jest.Mock).mock.calls[0][0]).toMatchObject({ id: props.account.id, name: props.account.name, deleted: true, enabled: false });
+    expect((saveAccount as jest.Mock).mock.calls[0][0]).not.toHaveProperty('authorizationOverrides');
+  });
+  it('saves directly once, without a permission preview or a second manual confirmation', async () => {
+    const props = fixture();
+    let finish!: (value: typeof props.data) => void;
+    (saveAccount as jest.Mock).mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const tree = render(() => AccountEditor(props));
+    const form = nodes(tree).find(node => node.type === 'form')!;
+    form.props.onSubmit({ preventDefault: jest.fn() });
+    form.props.onSubmit({ preventDefault: jest.fn() });
+    expect(saveAccount).toHaveBeenCalledTimes(1);
+    expect(previewAccountAuthorization).not.toHaveBeenCalled();
+    expect(props.onSaved).not.toHaveBeenCalled();
+    finish(props.data); await flush();
+    expect(props.onSaved).toHaveBeenCalledWith(props.data, props.account.id);
+  });
+  it('does not restore a deleted authorization when an old record is opened', async () => {
+    const props = fixture();
+    props.account = { ...props.account, deleted: true, enabled: false };
+    props.data = { ...props.data, accounts: [props.account] };
+    const tree = render(() => AccountEditor(props));
+    expect(nodes(tree).find(node => node.props.type === 'submit')!.props.disabled).toBe(true);
+    nodes(tree).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
+    expect(saveAccount).not.toHaveBeenCalled();
   });
   it('matrix detail switching and closing leave filters and the underlying rows intact without a write', () => {
     enableMatrixEffects();
@@ -282,6 +353,18 @@ describe('unified configuration editor safety boundaries', () => {
     expect(names.length).toBeGreaterThan(0);
     expect(names.every(name => name.startsWith('合成乙'))).toBe(true);
     late(); expect(buildPermissionMatrix).toHaveBeenCalledTimes(count + 1); timeout.mockRestore();
+  });
+  it('resets the role filter between people and template views and only offers matching role types', () => {
+    const props = fixture();
+    props.data.accounts = [{ ...props.account, authorizationBinding: { mode: 'independent', policy: props.account.effectiveAuthorization!.baseline } }];
+    const draw = () => PermissionMatrixPanel({ data: props.data, templates: props.roles.roles });
+    let tree = render(draw);
+    expect(nodes(field(tree, '矩阵角色筛选')).filter(node => node.type === 'option').map(node => node.props.value)).toEqual(['all', 'independent']);
+    field(tree, '矩阵角色筛选').props.onChange({ target: { value: 'independent' } });
+    tree = render(draw); expect(field(tree, '矩阵角色筛选').props.value).toBe('independent');
+    button(tree, '角色').props.onClick();
+    tree = render(draw); expect(field(tree, '矩阵角色筛选').props.value).toBe('all');
+    expect(nodes(field(tree, '矩阵角色筛选')).filter(node => node.type === 'option').map(node => node.props.value)).toEqual(['all', 'template:synthetic-role-a', 'template:synthetic-role-b']);
   });
   it('invalidates completed rows on revision change and lets only the new account snapshot become visible', () => {
     enableMatrixEffects(); (buildPermissionMatrix as jest.Mock).mockReturnValue([]);

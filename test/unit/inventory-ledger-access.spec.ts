@@ -78,6 +78,20 @@ describe('ledger editing uses the existing inventory update permission', () => {
     expect(canEditInventoryLedger(actor, { building: B })).toBe(false);
     expect(canEditInventoryLedger(actor, { building: A })).toBe(true);
   });
+  it('lets an explicit personal exception extend a followed role to only the configured building and specialty', () => {
+    const principal: AccessPrincipal = {
+      role: 'inventory_admin', purchaseBuilding: A, buildings: [A],
+      effectiveAuthorization: {
+        mode: 'follow', baseline: { nativeRole: 'inventory_admin', pages: ['/inventory-management'], rules: [] },
+        overrides: { rules: [{ ...allow, buildings: [B], specialties: ['电气'] }, { ...deny, buildings: [A] }], allowPages: [], denyPages: [] },
+      },
+    };
+    expect(canEditInventoryLedger(principal, { building: B, specialty: '电气' })).toBe(true);
+    expect(canEditInventoryLedger(principal, { building: B, specialty: '暖通' })).toBe(false);
+    expect(canEditInventoryLedger(principal, { building: C, specialty: '电气' })).toBe(false);
+    expect(canEditInventoryLedger(principal, { building: A, specialty: '暖通' })).toBe(false);
+    expect(canEditInventoryLedger(principal, { building: A, specialty: '电气' })).toBe(true);
+  });
   it('deny on 暖通 blocks the allowed building', () => {
     const actor = {
       role: 'inventory_admin', purchaseBuilding: A, buildings: [A],

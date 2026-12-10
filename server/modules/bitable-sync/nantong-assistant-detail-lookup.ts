@@ -16,6 +16,7 @@ const incomplete = { note: '目录尚未完整载入，暂时无法定位唯一�
 /** Both directories are unpaginated. Never infer a unique match from a truncated or stale response. */
 export function resolveAssistantDetailTarget(
   sourceId: string, directory: unknown, query: Pick<NantongAssistantBusinessQuery, 'keyword' | 'building'>,
+  allowsRow?: (row: Row) => boolean,
 ): Target {
   if (!assistantDetailDirectory(sourceId)) return { note: '此业务没有按记录查看的入口。' };
   const person = sourceId === 'organization-profile-detail';
@@ -35,6 +36,7 @@ export function resolveAssistantDetailTarget(
     if (!isRow(value)) return incomplete;
     const row = person ? value : value.asset;
     if (!isRow(row)) return incomplete;
+    if (allowsRow && !allowsRow(row)) continue;
     const id = person ? row.recordId : row.id;
     const publicNames = person ? [row.supervisorText, row.code] : [row.name, row.code, row.sourceCode];
     if (!publicNames.some(name => name !== id && normalize(name) === term)) continue;

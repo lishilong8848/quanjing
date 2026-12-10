@@ -15,6 +15,7 @@ import type { CreatePersonnelPermissionRequest, RequestedPermission, ReviewPerso
 import type { PersonalPermissionRule } from '../../shared/business-permissions';
 import { createBusinessPermissionEvaluator } from '../../shared/business-permissions';
 import { permissionGrantKey } from '../../server/common/access/personnel-permission-grant';
+import { permissionNoticeFingerprint, readPermissionNotice } from '../../server/common/access/personnel-permission-notice-intent';
 
 describe('personnel permission requests grant only reviewed business permissions with durable recovery', () => {
   const appId = 'cli_permission_requests_test';
@@ -142,10 +143,42 @@ describe('personnel permission requests grant only reviewed business permissions
   });
   it('does not accept a raw page entry when the same session would hide it for lacking read permission', async () => {
     const row = await service.create(applicant, input({ permissions: [{ kind: 'page', path: '/inventory-management' }] }));
+    expect(row.entryWarnings).toEqual([expect.stringContaining('缺少可查看的数据范围')]);
     await grant([grantRule()], ['/inventory-management']);
     expect(config.pagePermissions(applicant.role, applicant.accountId, applicant.authorizationVersion).paths).toContain('/inventory-management');
-    await expect(service.review(admin, reviewInput(row.id))).rejects.toThrow('冲突');
+    await expect(service.review(admin, reviewInput(row.id))).rejects.toThrow('缺少可查看的数据范围');
     expect(ledger.read().requests[row.id].status).toBe('pending');
+  });
+  it('does not convert a page-only request into a role-wide read override', async () => {
+    const row = await service.create(applicant, input({ permissions: [{ kind: 'page', path: '/inventory-management' }] }));
+    expect(row.entryWarnings).toEqual([expect.stringContaining('缺少可查看的数据范围')]);
+    const before = JSON.stringify(configStore.read());
+    await expect(service.review(admin, reviewInput(row.id))).rejects.toThrow('缺少可查看的数据范围');
+    expect(JSON.stringify(configStore.read())).toBe(before);
+  });
+  it('flags inventory writes without same-scope read but does not silently grant more', async () => {
+    await grant([grantRule({ actions: ['read'], buildings: ['C楼'] })]);
+    const edit: RequestedPermission = { kind: 'action', module: 'inventory', action: 'update', buildings: ['B楼'], specialties: ['电气'] };
+    const row = await service.create(applicant, input({ permissions: [edit] }));
+    expect(row.entryWarnings).toEqual([expect.stringContaining('缺少同范围的「查看」权限')]);
+    expect(service.listAdmin(admin)[0].entryWarnings).toEqual(row.entryWarnings);
+    const approved = await service.review(admin, reviewInput(row.id));
+    expect(approved.entryWarnings).toEqual(row.entryWarnings);
+    const account = config.snapshot().accounts.find(item => item.id === ids[0])!;
+    const evaluate = createBusinessPermissionEvaluator(config.currentPrincipal(account.id, account.version)!);
+    expect(evaluate({ module: 'inventory', action: 'update', building: 'B楼', specialty: '电气' }).allowed).toBe(true);
+    expect(evaluate({ module: 'inventory', action: 'read', building: 'B楼', specialty: '电气' }).allowed).toBe(false);
+  });
+  it('allows requesting exactly the read and operation together and preserves create-only application paths', async () => {
+    const edit = { kind: 'action', module: 'inventory', action: 'update', buildings: ['B楼'], specialties: ['电气'] } satisfies RequestedPermission;
+    const row = await service.create(applicant, input({ permissions: [{ ...edit, action: 'read' }, edit] }));
+    expect(row.entryWarnings).toBeUndefined();
+    expect((await service.review(admin, reviewInput(row.id))).entryWarnings).toBeUndefined();
+    const current = config.snapshot().accounts.find(item => item.id === ids[0])!;
+    const create = { kind: 'action', module: 'purchase', action: 'create', buildings: ['B楼'], specialties: ['电气'] } satisfies RequestedPermission;
+    const purchase = await service.create(config.currentPrincipal(current.id, current.version)!, input({ permissions: [create] }));
+    expect(purchase.entryWarnings).toBeUndefined();
+    expect((await service.review(admin, reviewInput(purchase.id))).status).toBe('approved');
   });
   it.each([
     [{ kind: 'page', path: '/system-configuration' }],
@@ -499,14 +532,38 @@ describe('personnel permission requests grant only reviewed business permissions
       wake: jest.fn(() => { throw new Error('synthetic background wake failure'); }) };
     const notified = new PersonnelPermissionRequestsService(config, ledger, notifier as any), body = input();
     expect(notifier.enqueue).not.toHaveBeenCalled();
-    await expect(notified.create(applicant, body)).rejects.toThrow('notification disk unavailable');
+    const saved = await notified.create(applicant, body);
+    expect(saved).toMatchObject({ status: 'pending', administratorNotice: 'pending' });
+    const persisted = new PersonnelPermissionRequestsStore(ledger.filePath).read();
+    expect(Object.keys(persisted.requests[saved.id]).sort()).toEqual(['accountId','applicantIdentity','applicantName','createdAt','id','permissions','reason','status','updatedAt','version']);
+    expect(Object.keys(persisted.mutations)).toHaveLength(2);
+    expect(readPermissionNotice(persisted, saved.id, permissionNoticeFingerprint(appId))).toBe('pending');
+    expect(readPermissionNotice(persisted, saved.id, permissionNoticeFingerprint('cli_other'))).toBe('attention');
+    expect(notified.listOwn(applicant)[0]).toEqual(saved);
     const row = await notified.create(applicant, body);
+    expect(row).toEqual(saved);
     expect(notifier.enqueue).toHaveBeenCalledTimes(2);
     expect(Object.values(ledger.read().requests)).toHaveLength(1);
     expect(ledger.read().audit).toHaveLength(1);
     expect((await notified.review(admin, reviewInput(row.id))).status).toBe('approved');
-    expect(notifier.wake).toHaveBeenCalledTimes(1);
+    expect(notifier.wake).toHaveBeenCalledTimes(2);
     expect(ledger.read().audit).toHaveLength(2);
+  });
+  it('keeps the existing ledger intact when there is no capacity for both create and its notice', async () => {
+    const existing = await service.create(applicant, input());
+    const state = ledger.read();
+    for (let index = 0; index < 29_998; index++) {
+      const key = index.toString(16).padStart(64, '0');
+      state.mutations[key] = { requestId: existing.id, fingerprint: key };
+    }
+    const before = JSON.stringify(state);
+    writeFileSync(ledger.filePath, before);
+    const notifier = { enqueue: jest.fn(), wake: jest.fn() };
+    const notified = new PersonnelPermissionRequestsService(config, ledger, notifier as any);
+    const next = { kind: 'action', module: 'inventory', action: 'read', buildings: ['D楼'], specialties: ['电气'] } satisfies RequestedPermission;
+    await expect(notified.create(applicant, input({ permissions: [next] }))).rejects.toThrow('台账容量已满');
+    expect(readFileSync(ledger.filePath, 'utf8')).toBe(before);
+    expect(notifier.enqueue).not.toHaveBeenCalled();
   });
 
   it('refuses a known full request ledger before committing any configuration grant', async () => {

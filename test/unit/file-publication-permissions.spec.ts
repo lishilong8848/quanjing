@@ -22,6 +22,7 @@ describe('file publication access', () => {
     const routes = PERMISSION_ROUTE_CLASSIFICATIONS.filter(route => route.permission?.module === 'file_publication');
     expect(routes.map(route => [route.method, route.path, route.permission?.action])).toEqual([
       ['GET', '/api/file-publication/options', 'read'],
+      ['GET', '/api/file-publication/recipient-people', 'create'],
       ['POST', '/api/file-publication/parse', 'create'],
       ['GET', '/api/file-publication/batches', 'read'],
       ['GET', '/api/file-publication/submissions/:requestId', 'create'],

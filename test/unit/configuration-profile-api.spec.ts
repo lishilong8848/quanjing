@@ -18,7 +18,14 @@ describe('unified configuration API contract', () => {
   });
   it('writes identity and authorization once through accounts', async () => {
     const value = { clientMutationId: 'synthetic-account-mutation', expectedRevision: 3, kind: 'feishu' as const, name: '合成人员', openId: 'ou_synthetic', role: 'guest' as const, building: null, enabled: true, authorizationBinding: { mode: 'independent' as const, policy }, authorizationOverrides: overrides };
-    await saveAccount(value); expect(http).toHaveBeenCalledTimes(1); expect(http.mock.calls[0][0]).toMatchObject({ url: '/api/access/configuration/accounts', method: 'POST', data: value });
+    const response = { appId: 'cli_synthetic', revision: 4, accounts: [], cardRules: [], audit: [] };
+    const send = jest.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify(response)));
+    try {
+      await expect(saveAccount(value)).resolves.toEqual(response);
+      expect(http).not.toHaveBeenCalled();
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith('/api/access/configuration/accounts', expect.objectContaining({ method: 'POST', body: JSON.stringify(value) }));
+    } finally { send.mockRestore(); }
   });
   it('treats role preview timeouts as reads, not an unconfirmed write', async () => {
     http.mockRejectedValueOnce({ code: 'ECONNABORTED' });

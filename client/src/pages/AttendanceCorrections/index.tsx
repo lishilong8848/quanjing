@@ -15,6 +15,7 @@ import {
   requestNativeCorrectionSync,
 } from '@/api/attendance-corrections';
 import { Button } from '@/components/ui/button';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { CorrectionForm } from './CorrectionForm';
 import { CorrectionRecordCard } from './CorrectionRecordCard';
@@ -22,6 +23,7 @@ import { formatCorrectionTime, isCorrectionProcessing } from './presentation';
 
 const OWN_SECTION = 'my-corrections';
 const REVIEW_SECTION = 'corrections-to-review';
+const APPLY_TAB = 'apply';
 
 function showSection(id: string) {
   const heading = document.getElementById(id);
@@ -41,11 +43,12 @@ type CorrectionSettings = NativeCorrectionSyncStatus & {
 };
 
 function CorrectionList({
-  records, selectedId, onSaved,
+  records, selectedId, onSaved, section,
 }: {
   records: CorrectionRecord[];
   selectedId?: string;
   onSaved: (record: CorrectionRecord) => void;
+  section?: typeof OWN_SECTION | typeof REVIEW_SECTION;
 }) {
   if (selectedId) {
     return records[0]
@@ -63,13 +66,13 @@ function CorrectionList({
   ];
 
   return (
-    <div className="space-y-5">
-      {groups.map((group) => (
+    <div className={section ? undefined : 'space-y-5'}>
+      {groups.filter((group) => !section || group.id === section).map((group) => (
         <section key={group.id} aria-labelledby={group.id} className="min-w-0 rounded-xl border border-slate-200 bg-white shadow-sm">
-          <h2 id={group.id} tabIndex={-1} className="scroll-mt-3 border-b border-slate-100 px-4 py-3 text-base font-semibold text-slate-900 sm:px-5">
+          <h2 id={group.id} tabIndex={-1} className={section ? 'sr-only' : 'scroll-mt-3 border-b border-slate-100 px-4 py-3 text-base font-semibold text-slate-900 sm:px-5'}>
             {group.label}
           </h2>
-          <div className="space-y-3 p-4 sm:p-5">
+          <div className={section ? 'space-y-2 p-3' : 'space-y-3 p-4 sm:p-5'}>
             {group.records.length > 0
               ? group.records.map((record) => <CorrectionRecordCard key={record.id} record={record} onSaved={onSaved} />)
               : <p className="text-sm text-slate-600">{group.empty}</p>}
@@ -92,6 +95,8 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
   const [syncingNative, setSyncingNative] = useState(false);
   const [nativeFeedback, setNativeFeedback] = useState<{ text: string; error?: boolean }>();
   const [now, setNow] = useState(Date.now);
+  const [dialogTab, setDialogTab] = useState(APPLY_TAB);
+  const ownTab = useRef<HTMLButtonElement>(null);
   const nativeSyncRequest = useRef<AbortController | null>(null);
   const nativeCooldownUntil = useRef(0);
   const activity = useRef(0);
@@ -237,10 +242,28 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
     }
   }
 
+  const refreshButton = !invalidLink && (
+    <Button type="button" variant="outline" size="sm" disabled={fetching || syncingNative} onClick={refresh}
+      aria-label={selectedId ? '刷新状态' : '刷新列表'} title={selectedId ? '刷新状态' : '刷新列表'}
+      className={embedded ? 'shrink-0 px-2' : undefined}>
+      <RefreshCw aria-hidden="true" className={fetching ? 'animate-spin' : ''} />
+      <span className={embedded ? 'hidden sm:inline' : undefined}>{fetching ? '刷新中…' : selectedId ? '刷新状态' : '刷新列表'}</span>
+    </Button>
+  );
+  const form = !selectedId && settings?.enabled && (
+    <CorrectionForm compact={embedded} dingTalkTodoEnabled={settings.dingTalkTodoEnabled} evidenceRequired={settings.evidenceRequired}
+      approverChoices={settings.approverChoices} onSaved={acceptRecord} onViewRequests={() => {
+        if (!embedded) return showSection(OWN_SECTION);
+        setDialogTab(OWN_SECTION);
+        ownTab.current?.focus({ preventScroll: true });
+      }} />
+  );
+
   return (
     <>
-      <header className={embedded ? 'flex justify-end' : 'flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-white p-4 shadow-sm sm:p-5'}>
-        {!embedded && <div className="flex min-w-0 items-center gap-3">
+      {!embedded && (
+      <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-white p-4 shadow-sm sm:p-5">
+        <div className="flex min-w-0 items-center gap-3">
           <span className="flex size-11 shrink-0 items-center justify-center rounded-xl bg-blue-50 text-blue-700">
             <CalendarClock className="size-5" aria-hidden="true" />
           </span>
@@ -248,18 +271,17 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
             <p className="text-xs text-slate-500">南通全景运维平台 · 人员保障</p>
             <h1 className="text-xl font-bold text-slate-900">{selectedId || invalidLink ? '补卡申请详情' : '考勤补卡'}</h1>
           </div>
-        </div>}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
-          {!embedded && (selectedId || invalidLink || showBackToAttendance) && <Button asChild variant="outline" size="sm">
+          {(selectedId || invalidLink || showBackToAttendance) && <Button asChild variant="outline" size="sm">
             <Link to={selectedId || invalidLink ? ATTENDANCE_CORRECTION_PATH : '/monthly-schedule'}>
               <ArrowLeft aria-hidden="true" />{selectedId || invalidLink ? '查看全部补卡' : '返回考勤'}
             </Link>
           </Button>}
-          {!invalidLink && <Button type="button" variant="outline" size="sm" disabled={fetching || syncingNative} onClick={refresh}>
-            <RefreshCw aria-hidden="true" className={fetching ? 'animate-spin' : ''} />{fetching ? '刷新中…' : selectedId ? '刷新状态' : '刷新列表'}
-          </Button>}
+          {refreshButton}
         </div>
       </header>
+      )}
       {invalidLink && <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="alert">补卡申请链接无效。</p>}
       {error && <p className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800" role="alert">{error}</p>}
       {!error && !settings && fetching && (
@@ -270,6 +292,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
       {settings && !settings.enabled && (
         <p className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status">全景补卡功能当前未开启。</p>
       )}
+      {embedded && !settings?.enabled && !fetching && <div className="flex justify-end">{refreshButton}</div>}
       {settings?.enabled && (
         <>
           {pollWarning && transientKey !== '[]' && <p className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-900" role="status">有申请仍在处理中，可用「{selectedId ? '刷新状态' : '刷新列表'}」查看最新结果。</p>}
@@ -290,7 +313,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
               {nativeFeedback && <p className={`mt-2 text-sm ${nativeFeedback.error ? 'text-rose-700' : 'text-blue-700'}`} role={nativeFeedback.error ? 'alert' : 'status'}>{nativeFeedback.text}</p>}
             </section>
           )}
-          {!selectedId && (
+          {!embedded && !selectedId && (
             <nav aria-label="补卡页面快捷入口" className="flex flex-wrap gap-2 lg:hidden">
               <Button type="button" size="sm" variant="outline" onClick={() => showSection(OWN_SECTION)}>我的申请</Button>
               {records.some((record) => !record.isMine || record.canApprove) && (
@@ -300,10 +323,28 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
               )}
             </nav>
           )}
-          <div className={selectedId ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5' : 'grid items-start gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]'}>
-            {!selectedId && <CorrectionForm dingTalkTodoEnabled={settings.dingTalkTodoEnabled} evidenceRequired={settings.evidenceRequired} approverChoices={settings.approverChoices} onSaved={acceptRecord} onViewRequests={() => showSection(OWN_SECTION)} />}
-            <CorrectionList records={records} selectedId={selectedId} onSaved={acceptRecord} />
-          </div>
+          {embedded ? (
+            <Tabs value={dialogTab} onValueChange={setDialogTab} className="min-w-0 gap-2">
+              <div className="flex min-w-0 items-center justify-between gap-2">
+                <TabsList aria-label="考勤补卡操作" className="min-w-0 flex-1 sm:flex-none">
+                  <TabsTrigger value={APPLY_TAB}>申请补卡</TabsTrigger>
+                  <TabsTrigger value={OWN_SECTION} ref={ownTab}>我的申请</TabsTrigger>
+                  <TabsTrigger value={REVIEW_SECTION}>审批记录{pendingApprovals > 0 && (
+                    <span className="text-xs tabular-nums text-blue-700">{pendingApprovals}</span>
+                  )}</TabsTrigger>
+                </TabsList>
+                {refreshButton}
+              </div>
+              <TabsContent value={APPLY_TAB} forceMount className="data-[state=inactive]:hidden">{form}</TabsContent>
+              <TabsContent value={OWN_SECTION}><CorrectionList records={records} section={OWN_SECTION} onSaved={acceptRecord} /></TabsContent>
+              <TabsContent value={REVIEW_SECTION}><CorrectionList records={records} section={REVIEW_SECTION} onSaved={acceptRecord} /></TabsContent>
+            </Tabs>
+          ) : (
+            <div className={selectedId ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5' : 'grid items-start gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]'}>
+              {form}
+              <CorrectionList records={records} selectedId={selectedId} onSaved={acceptRecord} />
+            </div>
+          )}
         </>
       )}
     </>

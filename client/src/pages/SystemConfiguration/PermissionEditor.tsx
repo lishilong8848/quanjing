@@ -7,6 +7,8 @@ import { BUSINESS_ACTION_LABELS, businessModuleDefinition, personalPermissionPag
 import type { RequestedPermission } from '@shared/personnel-permission-request.interface';
 import type { EffectiveAuthorization } from '@shared/authorization-profile';
 import { createPermissionCatalog } from '@shared/permission-catalog';
+import { canReadPage } from '@shared/page-access';
+import { createOnlyApplicationPath } from '@/access/create-only-applications';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -43,6 +45,7 @@ export function PermissionEditor({ value, principal, onChange, template = false,
   const pages = useMemo(() => personalPermissionPagePaths(actor, value.baseline.pages), [actor, value.baseline.pages]);
   const visible = useMemo(() => catalog.pages.filter(page => !query.trim() || `${page.label} ${page.modules.map(module => module.label).join(' ')}`.includes(query.trim())), [query, catalog]);
   const selected = visible.find(page => page.path === path) || visible[0];
+  const pageAvailable = !!selected && canReadPage(actor.role, selected.path, pages);
   const inherited = !template && value.mode === 'follow';
   const locked = disabled || readOnly || !onChange;
   const change = (next: EffectiveAuthorization) => { setError(''); onChange?.(next); };
@@ -55,11 +58,11 @@ export function PermissionEditor({ value, principal, onChange, template = false,
     <Input aria-label={`${label}搜索`} placeholder="搜索页面或功能" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }} />
     {selected ? <>
       <label className="block space-y-2 text-sm"><span>页面 / 功能</span><select className="config-select w-full" aria-label={`${label}页面`} value={selected.path} onChange={event => setPath(event.target.value)}>{visible.map(page => <option key={page.path} value={page.path}>{page.label}</option>)}</select></label>
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3 text-sm"><span>{selected.label} · 页面入口</span><Badge variant={pages.includes(selected.path) ? 'secondary' : 'outline'}>{pages.includes(selected.path) ? '可见' : '不可见'}</Badge></div>
-      {selected.kind === 'business' && value.overrides.denyPages.includes(selected.path) && <div className="rounded-lg border border-destructive/30 p-3 text-sm"><p>此页面存在整页限制，功能允许不会解除该限制。</p>{!readOnly && <Button type="button" variant="link" disabled={locked} onClick={() => change({ ...value, overrides: { ...value.overrides, denyPages: value.overrides.denyPages.filter(item => item !== selected.path) } })}>改为按功能配置</Button>}</div>}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3 text-sm"><span>{selected.label} · 页面入口</span><Badge variant={pageAvailable ? 'secondary' : 'outline'}>{pageAvailable ? '可进入' : '不可进入'}</Badge></div>
+      {selected.kind === 'business' && value.overrides.denyPages.includes(selected.path) && <div className="rounded-lg border border-destructive/30 p-3 text-sm"><p>整页限制会覆盖此页的查看和操作，即使下面选了“允许”也不会生效。</p>{!readOnly && <Button type="button" variant="link" disabled={locked} onClick={() => change({ ...value, overrides: { ...value.overrides, denyPages: value.overrides.denyPages.filter(item => item !== selected.path) } })}>改为按功能配置</Button>}</div>}
       {selected.kind === 'business' && value.overrides.allowPages.includes(selected.path) && <p className="text-xs text-muted-foreground">此页面保留原有读取增补，当前可在下面逐项调整查看权限。</p>}
       {!!conditions.length && <div className="space-y-1 rounded-lg bg-muted/40 p-3 text-xs leading-5 text-muted-foreground" aria-label="办理条件">{conditions.map(condition => <p key={condition}>{condition}</p>)}</div>}
-      {selected.kind === 'business' && selected.modules.length ? selected.modules.map(module => <ModulePermissions key={`${selected.path}:${module.id}`} module={module} focused={module.id === focusedModule} value={value} principal={actor} template={template} inherited={inherited} locked={locked} readOnly={readOnly} onChange={change} onError={setError} />) : <div className="space-y-2 rounded-lg border p-3">
+      {selected.kind === 'business' && selected.modules.length ? selected.modules.map(module => <ModulePermissions key={`${selected.path}:${module.id}`} module={module} pageAvailable={pageAvailable} focused={module.id === focusedModule} value={value} principal={actor} template={template} inherited={inherited} locked={locked} readOnly={readOnly} onChange={change} onError={setError} />) : <div className="space-y-2 rounded-lg border p-3">
         <p className="text-sm font-medium">页面读取</p>
         {readOnly ? <p className="text-sm text-muted-foreground">{pages.includes(selected.path) ? '允许' : '限制'}</p> : <ModeSelect label={`${selected.label}读取权限`} inherited={inherited} disabled={locked} value={inherited ? authorizationPageMode(value, selected.path) : pages.includes(selected.path) ? 'allow' : 'deny'} onChange={mode => change(editAuthorizationPage(value, template, selected.path, mode))} />}
       </div>}
@@ -73,8 +76,8 @@ function ModeSelect({ label, value, onChange, disabled, inherited }: { label: st
   return <select aria-label={label} className="config-select min-w-0 w-full" value={value} disabled={disabled} onChange={event => onChange(event.target.value as PersonalPermissionMode)}>{inherited && <option value="inherit">继承角色</option>}<option value="allow">允许</option><option value="deny">限制</option><option value="mixed" disabled>所选范围配置不同</option></select>;
 }
 
-function ModulePermissions({ module, focused = false, value, principal, template, inherited, locked, readOnly, onChange, onError }: {
-  module: CatalogModule; value: EffectiveAuthorization; principal: AccessPrincipal; template: boolean; inherited: boolean; locked: boolean; readOnly: boolean;
+function ModulePermissions({ module, pageAvailable, focused = false, value, principal, template, inherited, locked, readOnly, onChange, onError }: {
+  module: CatalogModule; pageAvailable: boolean; value: EffectiveAuthorization; principal: AccessPrincipal; template: boolean; inherited: boolean; locked: boolean; readOnly: boolean;
   focused?: boolean;
   onChange: (value: EffectiveAuthorization) => void; onError: (message: string) => void;
 }) {
@@ -82,6 +85,10 @@ function ModulePermissions({ module, focused = false, value, principal, template
   const { buildings, specialties } = state.scope;
   const scope = { module: module.id, buildings: module.scoped ? buildings : null, specialties: module.scoped ? specialties : null };
   const validScope = !module.scoped || buildings?.length !== 0 && specialties?.length !== 0;
+  const readPoints = state.actions.find(item => item.action === 'read')?.points;
+  const directPath = createOnlyApplicationPath(module.id);
+  const actionWithoutEntry = state.actions.some(item => item.action !== 'read' && !(item.action === 'create' && directPath) && item.points.some(point => point.allowed &&
+    (!pageAvailable || readPoints?.some(read => read.building === point.building && read.specialty === point.specialty && !read.allowed))));
   const actions = useMemo(() => state.actions.map(({ action, points }) => {
     const decisions = points.filter(point => readOnly || !module.scoped ||
       (!buildings || !!point.building && buildings.includes(point.building)) && (!specialties || !!point.specialty && specialties.includes(point.specialty)));
@@ -105,8 +112,10 @@ function ModulePermissions({ module, focused = false, value, principal, template
   }
   return <fieldset data-permission-module={module.id} className={`min-w-0 space-y-3 rounded-lg border bg-card p-3${focused ? ' border-primary ring-1 ring-primary/20' : ''}`}>
     <legend className="px-1 text-sm font-medium">{module.label}</legend>
+    {actionWithoutEntry && <p role="status" className="rounded-md border border-amber-300 bg-amber-50 p-2 text-xs leading-5 text-amber-950">{pageAvailable ? '部分已允许的操作没有同范围的查看权限，可能无法从列表找到对应数据。' : '操作已允许，但主页面未开放，无法从列表进入。'} 如需使用页面办理，请同时配置相应的查看权限。系统不会自动增加权限。</p>}
+    {!pageAvailable && directPath && state.actions.some(item => item.action === 'create' && item.points.some(point => point.allowed)) && <p className="text-xs leading-5 text-muted-foreground">可从独立申请入口提交本人申请，无需开放主页面。</p>}
     {module.scoped && !readOnly && <div className="grid gap-3 sm:grid-cols-2"><Scope label={`${module.label}楼栋范围`} options={BUILDING_ADMIN_BUILDINGS} selected={buildings} onChange={buildings => changeScope({ ...scope, buildings })} disabled={locked} /><Scope label={`${module.label}专业范围`} options={PROFESSIONAL_SPECIALTIES} selected={specialties} onChange={specialties => changeScope({ ...scope, specialties })} disabled={locked} /></div>}
-    {module.scoped && !readOnly && <p className="text-xs text-muted-foreground">所选范围是此功能所有操作的上限，保存后生效；“全部”不代表全部已授权，各操作的实际范围如下。</p>}
+    {module.scoped && !readOnly && <p className="text-xs text-muted-foreground">所选范围是此功能所有操作的上限，范围外的个人允许也不会生效。“全部”只取消这个上限，各操作仍按下方实际授权范围执行。</p>}
     {module.scoped && template && <p className="text-xs text-muted-foreground">系统角色按所选任职范围预览，具体人员仍受其任职范围约束。</p>}
     {module.scoped && commonRanges && <div className="space-y-1 text-xs text-muted-foreground" aria-label={`${module.label}共同生效范围`}><p className="font-medium">以下操作共同生效范围</p>{commonRanges.length ? commonRanges.map(range => <p key={range}>{range}</p>) : <p>无可用楼栋及专业</p>}</div>}
     {actions.map(({ action, state, sources, ranges }) => <div key={action} className={`grid min-w-0 gap-2 border-t pt-3${readOnly ? '' : ' sm:grid-cols-[minmax(0,1fr)_11rem]'}`}>

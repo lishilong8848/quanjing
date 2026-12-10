@@ -5,6 +5,26 @@ import { emptyAuthorizationOverrides } from './authorization-editing';
 export function accountLoginLabel(account: ManagedAccount): string {
   return account.kind === 'feishu' ? account.external ? '外部飞书' : '飞书登录' : account.loginMethod === 'personnel-password' ? '姓名登录' : '共享密码入口';
 }
+export function isExternalFeishuAccount(account: ManagedAccount): boolean {
+  return account.kind === 'feishu' && account.external === true;
+}
+export function accountDirectoryUnconfirmed(account: ManagedAccount, knownOpenIds: ReadonlySet<string>): boolean {
+  return account.kind === 'feishu' && !isExternalFeishuAccount(account) && !account.siteMember && !account.personnelIdentity &&
+    (!account.openId || !knownOpenIds.has(account.openId));
+}
+export function accountAssignmentLabel(account: ManagedAccount): string {
+  const profile = account.effectiveAuthorization;
+  const assignment = [account.buildings?.join('、') || account.building, account.specialties?.join('、')].filter(Boolean).join(' · ');
+  if (account.permissionsRevoked) return '业务权限已收回';
+  const hasScopedRule = [...(account.personalRules || []), ...(profile?.baseline.rules || []), ...(profile?.overrides.rules || [])]
+    .some(rule => rule.buildings !== null || rule.specialties !== null);
+  const scopedByFeature = hasScopedRule || !!profile && profile.baseline.nativeRole === null || account.authorizationBinding?.mode === 'independent';
+  if (assignment) return scopedByFeature ? `${assignment} · 功能另有限定` : assignment;
+  return scopedByFeature ? '按功能授权' : account.role === 'guest' ? '无任职范围' : '未限定任职范围';
+}
+export function templateOptionLabel(template: AuthorizationTemplate, templates: readonly AuthorizationTemplate[]): string {
+  return `${template.name}${templates.some(item => item.id !== template.id && item.name === template.name) ? `（${template.builtin ? '系统' : '自定义'} · ${template.id}）` : ''}${template.enabled ? '' : '（停止新增分配）'}`;
+}
 export function linkedAccountKey(account: ManagedAccount, appId?: string): string {
   const application = account.kind === 'feishu' ? account.appId : account.personnelAppId;
   return account.personnelIdentity && account.siteMember && !account.external && application && (!appId || application === appId) &&

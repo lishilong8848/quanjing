@@ -52,7 +52,7 @@ describe('inventory management building access', () => {
       "canDeleteMovements={canUsePageAction(principal, 'inventory', 'delete', movementDeletionAccess.canDelete",
     );
     expect(page).toContain(
-      'movementDeletionBuilding={movementDeletionAccess.building}',
+      'movementDeletionBuilding={principal.effectiveAuthorization ? null : movementDeletionAccess.building}',
     );
     expect(movementPage).toContain(
       'item.building === movementDeletionBuilding',

@@ -35,6 +35,7 @@ function requestHistory(messages: NantongAssistantMessage[]): NantongAssistantMe
   let remaining = 8000;
   for (let index = messages.length - 1; index >= 0 && history.length < 12; index -= 1) {
     const message = messages[index];
+    if (message.role !== 'user') continue;
     const limit = index === messages.length - 1 ? MAX_QUESTION_LENGTH : 1800;
     const content = message.content.slice(0, Math.min(limit, remaining));
     if (!content) break;
@@ -166,7 +167,7 @@ export function NantongAssistant({
       const previous = [...next].reverse().find(message => message.role === 'assistant');
       const response = await askNantongAssistant({
         messages: requestHistory(next),
-        context,
+        ...(context && { periodHint: { scope: context.scope, start: context.start, end: context.end } }),
         pagePath,
         previousSourceIds: previous?.sources?.map(source => source.id),
       }, controller.signal);
@@ -340,7 +341,7 @@ export function NantongAssistant({
           <strong>想查哪项业务？</strong>
           <span>可以指定月份、楼栋或单号，查询当前账号可查看的数据。</span>
           <div className="nantong-assistant-suggestions">
-            {[context ? '本页还有多少告警待处理？' : '目前哪些物品库存不足？', '本月 D 楼的培训完成率是多少？'].map((question) =>
+            {['可以查什么？', context ? '本页还有多少告警待处理？' : '本月 D 楼的培训完成率是多少？'].map((question) =>
               <button key={question} type="button" onClick={() => void send(question)} disabled={pending}>
                 {question}
               </button>,

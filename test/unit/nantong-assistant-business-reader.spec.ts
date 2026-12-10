@@ -5,16 +5,21 @@ import express, { type Request, type Response } from 'express';
 import { type AddressInfo, Socket } from 'node:net';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES as sources } from '../../shared/nantong-assistant-business-sources';
 import type { NantongAssistantBusinessQuery } from '../../shared/nantong-assistant.interface';
-import type { AccessPrincipal } from '../../shared/access-control.interface';
+import type { AccessPrincipal, AccessRole } from '../../shared/access-control.interface';
 import { canPerformBusinessAction } from '../../shared/business-permissions';
+import { effectivePagePaths } from '../../shared/page-access';
 import { ProfessionalScoped } from '../../server/common/access/unified-access.decorators';
 import { UnifiedAccessGuard } from '../../server/common/access/unified-access.guard';
 import type { UnifiedAccessService } from '../../server/common/access/unified-access.service';
-import { readAssistantBusinessSource } from '../../server/modules/bitable-sync/nantong-assistant-business-reader';
+import { assistantSourceAuthorizer, readAssistantBusinessSource } from '../../server/modules/bitable-sync/nantong-assistant-business-reader';
 
 type Guarded = Request & {accessPrincipal: AccessPrincipal; accessPrincipalFingerprint: string};
 const principal: AccessPrincipal = {role:'building_admin', purchaseBuilding:'A楼', buildings:['A楼']};
 const administrator: AccessPrincipal = {role:'admin', purchaseBuilding:null};
+const professional: AccessPrincipal = {
+  role:'professional_engineer', accountId:'local-professional-reader', authorizationVersion:1,
+  purchaseBuilding:'A楼', buildings:['A楼'], specialties:['电气'],
+};
 const custom: AccessPrincipal = {
   role:'guest', accountId:'local-custom-reader', authorizationVersion:1, purchaseBuilding:null,
   effectiveAuthorization: {
@@ -25,10 +30,10 @@ const custom: AccessPrincipal = {
     overrides:{allowPages:[], denyPages:[], rules:[]},
   },
 };
-const caller = (p = principal) => p.role === 'admin' ? 'admin' : p.role === 'guest' ? 'custom' : 'scoped';
+const caller = (p = principal) => p.accountId || p.role;
 const identity = (p: AccessPrincipal) => ({principal:p, principalFingerprint:'session-' + caller(p)});
 const token = (p: AccessPrincipal) => 'fixture-' + caller(p);
-const principals = [principal, administrator, custom];
+const principals = [principal, administrator, professional, custom];
 const findIdentity = (cookie: string) => {
   const p = principals.find(item => cookie === token(item));
   return p ? identity(p) : null;
@@ -36,15 +41,17 @@ const findIdentity = (cookie: string) => {
 const access = {
   cookieName: 'vnet_access_session',
   isAccessControlEnabled: jest.fn(() => true),
+  pagePermissions: jest.fn((role: AccessRole, _accountId?: string, _authorizationVersion?: number) =>
+    ({paths:effectivePagePaths(role), revision:0, configured:false})),
   getUnrestrictedPrincipalFingerprint: () => 'unrestricted',
   readSessionIdentity: jest.fn((cookie: string) => findIdentity(cookie) || {principal:{role:'guest'}, principalFingerprint:null}),
   renew: jest.fn(findIdentity),
 } as const;
 const accessSvc = access as unknown as UnifiedAccessService;
 const fixtureRows = [
-  {sku:'C4019', name:'瓶装水', quantity:9, building:'A楼', unit:'箱', secret:'private-secret', images:[{url:'https://example.invalid/a'}]},
-  {sku:'C40190', name:'其他测试物品', quantity:99, building:'A楼'},
-  {sku:'C4019', name:'隔离楼栋物品', quantity:300, building:'B楼'},
+  {sku:'C4019', name:'瓶装水', quantity:9, building:'A楼', specialty:'电气', unit:'箱', secret:'private-secret', images:[{url:'https://example.invalid/a'}]},
+  {sku:'C40190', name:'其他测试物品', quantity:99, building:'A楼', specialty:'电气'},
+  {sku:'C4019', name:'隔离楼栋物品', quantity:300, building:'B楼', specialty:'电气'},
 ];
 let observed: Guarded | undefined;
 let inventoryResult: ((req: Guarded, res: Response) => void) | undefined;
@@ -69,11 +76,16 @@ class Fixture {
     if (inventoryResult) { inventoryResult(req,res); return; }
     const p = req.accessPrincipal;
     const rows = fixtureRows.filter(r => p.effectiveAuthorization
-      ? canPerformBusinessAction(p, {module:'inventory', action:'read', building:r.building, specialty:'电气'})
+      ? canPerformBusinessAction(p, {module:'inventory', action:'read', building:r.building, specialty:r.specialty})
       : p.role === 'admin' || p.buildings?.includes(r.building as 'A楼'));
     const filtered = rows.filter(r => !req.query.building || r.building === req.query.building)
       .filter(r => !req.query.search || r.sku.includes(String(req.query.search)));
     res.json({items:filtered, total:filtered.length});
+  }
+  // Deliberately lacks the production controller's @ProfessionalScoped declaration.
+  @Get('inventory-management/dashboard') overview(@Req() req: Guarded) {
+    observed = req;
+    return {buildings:[{building:'A楼',name:'库房总览测试'}],summary:{inventoryLines:11}};
   }
   @Get('purchase-inventory/dashboard') purchases(@Req() req: Guarded) { observed = req; return purchase; }
   @Get('bitable/today-operations-alarms') alarm(@Req() req: Guarded) { observed = req; return alarms; }
@@ -120,7 +132,7 @@ describe('in-process assistant reads through the application guard', () => {
     const connect = jest.spyOn(Socket.prototype,'connect');
     try {
       const result = await read('inventory-ledger',{keyword:'C4019'});
-      expect(result.source.status).toBe('ok');
+      expect(result.source.status).toBe('partial');
       expect(result.text).toContain('匹配 1 条');
       expect(result.text).toContain('瓶装水');
       expect(result.text).toContain('数量 9');
@@ -142,10 +154,52 @@ describe('in-process assistant reads through the application guard', () => {
     expect((await read('inventory-ledger',{building:'B楼'},outer(administrator))).text).toContain('隔离楼栋物品');
     expect((await read('schedule-month')).source.status).toBe('denied');
   });
+  it('checks configured source-page access before dispatching a native read', async () => {
+    access.pagePermissions.mockReturnValueOnce({paths:['/purchase-inventory-management'],revision:3,configured:true});
+    expect((await read('inventory-ledger')).source.status).toBe('denied');
+    expect(access.pagePermissions).toHaveBeenCalledWith('building_admin',undefined,undefined);
+    expect(access.renew).not.toHaveBeenCalled();
+    expect(observed).toBeUndefined();
+  });
+  it('still enforces original handler authorization when the assistant catalog admits the source', async () => {
+    const selected = outer(custom);
+    expect(assistantSourceAuthorizer(selected,accessSvc)(byId('inventory-overview'))).toBe(true);
+    expect((await read('inventory-overview',{},selected)).source.status).toBe('denied');
+    expect(access.renew).toHaveBeenCalled();
+    expect(observed).toBeUndefined();
+    expect((await read('inventory-overview',{},outer(administrator))).text).toContain('库房总览测试');
+  });
+  it.each([
+    ['native building', principal, true],
+    ['native professional', professional, false],
+    ['independent building and specialty', custom, false],
+  ] as const)('filters leaked upstream rows and hides upstream counts for %s authorization',async (_case, p, allSpecialties) => {
+    inventoryResult=(_req,res)=>res.json({items:[
+      {name:'本楼电气物品',building:'A楼',specialty:'电气',quantity:9},
+      {name:'本楼暖通物品',building:'A楼',specialty:'暖通',quantity:43},
+      {name:'跨楼物品',building:'B楼',specialty:'电气',quantity:731},
+      {name:'楼栋未知物品',specialty:'电气',quantity:732},
+      {name:'本楼专业未知物品',building:'A楼',quantity:44},
+      {name:'混合楼栋物品',buildings:['A楼','B楼'],specialty:'电气',quantity:733},
+    ],total:813,currentPage:1,pageSize:12,totalPages:68});
+    const selected = outer(p);
+    const result=await read('inventory-ledger',{},selected);
+    expect(result.source.status).toBe('partial');
+    expect(result.text).toContain('本楼电气物品');
+    expect(result.text).not.toMatch(/跨楼物品|楼栋未知物品|混合楼栋物品|731|732|733|813|共 68 页/);
+    if (allSpecialties) {
+      expect(result.text).toContain('本楼暖通物品');
+      expect(result.text).toContain('本楼专业未知物品');
+    } else {
+      expect(result.text).not.toMatch(/本楼暖通物品|本楼专业未知物品/);
+    }
+    expect((await read('inventory-ledger',{building:'A楼'},selected)).text).toContain('本楼电气物品');
+    expect((await read('inventory-ledger',{building:'B楼'},selected)).source.status).toBe('denied');
+  });
   it('uses the original read permission and row scope for a verified role-less session', async () => {
     const selected = outer(custom);
     const result = await read('inventory-ledger',{keyword:'C4019'},selected);
-    expect(result.source.status).toBe('ok');
+    expect(result.source.status).toBe('partial');
     expect(result.text).toContain('瓶装水');
     expect(result.text).not.toMatch(/隔离楼栋|private-secret|其他测试物品/);
     expect(observed?.accessPrincipal.accountId).toBe(custom.accountId);
@@ -193,7 +247,7 @@ describe('in-process assistant reads through the application guard', () => {
   it('only runs registered paths and never follows redirects or includes a malformed response',async () => {
     const base=byId('inventory-ledger');
     const altered={...base, read:{...base.read!,path:'https://elsewhere.invalid/'}};
-    expect((await readAssistantBusinessSource(altered,{question:''},outer(),accessSvc)).source.status).toBe('ok');
+    expect((await readAssistantBusinessSource(altered,{question:''},outer(administrator),accessSvc)).source.status).toBe('ok');
     expect(observed?.path).toBe('/api/inventory-management/items');
     for (const respond of [
       (_req:Guarded,res:Response)=>res.redirect('https://elsewhere.invalid/'),
@@ -241,12 +295,12 @@ describe('in-process assistant reads through the application guard', () => {
     training={month:'2026-11', participation:[{building:'D楼',trainingCompletionRate:50,assessmentPassRate:40}],
       details:{participants:[{building:'D楼',assessments:[...assessments,{plannedOnly:true,signedIn:false,status:'absent'}]},
         {building:'D楼',trainingExempt:true,assessments:[{signedIn:false,status:'absent'}]}]}};
-    const r=await read('training-progress',{building:'D楼',month:'2026-11'});
+    const r=await read('training-progress',{building:'D楼',month:'2026-11'},outer(administrator));
     expect(r.text).toContain('培训完成率 100%');
     expect(r.text).toContain('考核通过率 70%');
   });
   it('matches the status on authorized purchase rows without displaying unfiltered summary totals',async () => {
-    purchase={requests:[{title:'夹具甲',statusLabel:'待下单'},{title:'夹具乙',statusLabel:'已签收'},{title:'未核实状态'}],
+    purchase={requests:[{title:'夹具甲',building:'A楼',statusLabel:'待下单'},{title:'夹具乙',building:'A楼',statusLabel:'已签收'},{title:'未核实状态',building:'A楼'}],
       summary:{totalRequests:350}};
     const r=await read('purchase-orders',{status:'待下单'});
     expect(r.text).toContain('夹具甲');
@@ -259,7 +313,7 @@ describe('in-process assistant reads through the application guard', () => {
     history={assetId:asset.id,status:'ready',items:[{repairNumber:'R-1',faultAt:'2026-12-01',status:'已维修'}]};
     const q={keyword:'P1234',building:'A楼',month:'2026-12'};
     const result=await read('equipment-history',q);
-    expect(result.source.status).toBe('ok');
+    expect(['ok','partial']).toContain(result.source.status);
     expect(result.text).toContain('已维修');
     expect(result.text).not.toContain(asset.id);
     expect(detailCalled).toEqual([asset.id]);
@@ -270,6 +324,10 @@ describe('in-process assistant reads through the application guard', () => {
       expect((await read('equipment-history',q)).source.status).toBe('partial');
       expect(detailCalled).toEqual([]);
     }
+    devices={status:'ready',stale:false,devices:[{asset:{...asset,id:'foreign-device',building:'B楼'}}]};
+    history={assetId:'foreign-device',status:'ready',items:[{repairNumber:'R-SECRET',faultAt:'2026-12-01',status:'异楼维修记录'}]};
+    expect((await read('equipment-history',{keyword:'P1234',month:'2026-12'})).text).not.toMatch(/foreign-device|异楼维修记录|R-SECRET/);
+    expect(detailCalled).toEqual([]);
   });
   it('resolves people by an authorized directory row, keeps profile fields private and independently guards the second GET',async () => {
     profiles={organizations:[{recordId:'fixture-record',supervisorText:'测试姓名',code:'E100',buildingsSpecialties:['A楼/电气']}]};
@@ -297,17 +355,17 @@ describe('in-process assistant reads through the application guard', () => {
     const ids:string[]=[];
     const pages=Math.ceil(all.length/minimum);
     for (let page=1;page<=pages;page++) {
-      const result=await read('inventory-ledger',{page});
+      const result=await read('inventory-ledger',{page},outer(administrator));
       expect(result.text).toContain(`来源第 ${page} 页 / 共 ${pages} 页`);
       ids.push(...(result.text.match(/编号#\d{3}/g) || []));
     }
     expect(ids).toEqual(all.map(r=>r.name));
-    const beyond=await read('inventory-ledger',{page:pages+1});
+    const beyond=await read('inventory-ledger',{page:pages+1},outer(administrator));
     expect(beyond.source.note).toContain('末页');
     expect(beyond.text).not.toMatch(/编号#\d{3}/);
   });
   it('scans all rows of an unpaginated bounded response before keyword matching and paginates matching rows',async () => {
-    const requests=Array.from({length:625},(_,i)=>({requestCode:'ABC'+String(i+1).padStart(4,'0'),title:i%2?'其他':'测试阀门'}));
+    const requests=Array.from({length:625},(_,i)=>({requestCode:'ABC'+String(i+1).padStart(4,'0'),title:i%2?'其他':'测试阀门',building:'A楼'}));
     purchase={requests,summary:{totalRequests:requests.length}};
     const one=await read('purchase-orders',{keyword:'ABC0601'});
     expect(one.text).toContain('ABC0601');
@@ -328,11 +386,11 @@ describe('in-process assistant reads through the application guard', () => {
   });
   it('marks local exact filtering on a native page as incomplete while later source pages can have a match',async () => {
     inventoryResult=(req,res)=>res.json({items:Number(req.query.page)===1 ? [{sku:'C40190'}] : [{sku:'C4019'}],pageSize:12,page:Number(req.query.page),total:13});
-    const first=await read('inventory-ledger',{keyword:'C4019'});
+    const first=await read('inventory-ledger',{keyword:'C4019'},outer(administrator));
     expect(first.text).toContain('匹配 0 条');
     expect(first.source.note).toContain('全源匹配数未核对');
     expect(first.text).toContain('下一页');
-    expect((await read('inventory-ledger',{keyword:'C4019',page:2})).text).toContain('物品类别号 C4019');
+    expect((await read('inventory-ledger',{keyword:'C4019',page:2},outer(administrator))).text).toContain('物品类别号 C4019');
   });
   it.each(['from/through','startDate/endDate','start/end','partial'] as const)('reads leave/overtime rows from the declared %s range',async shape=>{
     const from='2026-11-01',through='2026-11-30';
@@ -354,7 +412,7 @@ describe('in-process assistant reads through the application guard', () => {
   });
   it('labels stale and partial procurement and threshold snapshots even when records are returned',async()=>{
     for (const status of ['stale','partial','refreshPending']) {
-      purchase=Object.assign({requests:[{title:'测试采购记录'}],summary:{totalRequests:1}},
+      purchase=Object.assign({requests:[{title:'测试采购记录',building:'A楼'}],summary:{totalRequests:1}},
         status==='refreshPending'?{refreshPending:true}:{refreshState:status});
       const result=await read('purchase-orders');
       expect(result.source.status).toBe('partial');

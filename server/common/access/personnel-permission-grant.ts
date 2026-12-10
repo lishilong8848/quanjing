@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal } from '../../../shared/access-control.interface';
 import { businessModuleDefinition, createBusinessPermissionEvaluator, personalPermissionPagePaths } from '../../../shared/business-permissions';
 import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
-import { canonicalRequestedPermissions, validRequestedPermissions, type RequestedPermission } from '../../../shared/personnel-permission-request.interface';
+import { canonicalRequestedPermissions, isScopedPermissionRequestPage, permissionRequestEntryWarnings, validRequestedPermissions, type RequestedPermission } from '../../../shared/personnel-permission-request.interface';
 import type { ConfigurationState, StoredAccount } from './access-configuration.store';
 import { accountAuthorizationChange } from './authorization-profile.configuration';
 import { authorizationPages } from './authorization-profile.policy';
@@ -84,6 +84,8 @@ export function addRequestedAuthorization(state: ConfigurationState, account: St
     if (requestedPermissionsSatisfied(current, [permission])) continue;
     if (permission.kind === 'page') {
       if (overrides.denyPages.includes(permission.path)) throw permissionGrantConflict();
+      // A raw allowPages override can read native-role scope. Scoped pages instead follow explicit data access.
+      if (isScopedPermissionRequestPage(permission.path)) continue;
       if (!overrides.allowPages.includes(permission.path)) overrides.allowPages.push(permission.path);
     } else {
       if (overrides.denyPages.includes(businessModuleDefinition(permission.module).page)) throw permissionGrantConflict();
@@ -101,7 +103,11 @@ export function addRequestedAuthorization(state: ConfigurationState, account: St
   const principal: AccessPrincipal = { accountId: next.id, displayName: next.name, authorizationVersion: next.version,
     role: next.role, purchaseBuilding: next.building, buildings: next.buildings, specialties: next.specialties,
     personalRules: next.personalRules, effectiveAuthorization: next.effectiveAuthorization };
-  if (!requestedPermissionsSatisfied(principal, permissions)) throw permissionGrantConflict();
+  if (!requestedPermissionsSatisfied(principal, permissions)) {
+    const warnings = permissionRequestEntryWarnings(principal, permissions.filter(item => item.kind === 'page'));
+    if (warnings.length) throw new ConflictException(`申请权限与查看范围冲突。 ${warnings.join(' ')} 权限尚未变更。`);
+    throw permissionGrantConflict();
+  }
   return next.version === account.version ? account : next;
 }
 function permissionGrantConflict() { return new ConflictException('申请权限与现有禁止规则或查看范围冲突，请先在权限配置中调整后重试'); }

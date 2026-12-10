@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { createPermissionCatalog } from '../../shared/permission-catalog';
 import { canReadPage, PAGE_ACCESS_ROLES } from '../../shared/page-access';
+import { IMMERSIVE_SCENE_CSP, UPS_BYPASS_SCENE } from '../../shared/immersive-sandbox';
 
 import {
   NAVIGATION_DOMAINS,
@@ -22,20 +24,35 @@ const EXPECTED_DOMAIN_LABELS = [
   '知识交付',
 ] as const;
 
-it('registers the empty training sandbox as a separately grantable knowledge-delivery page', () => {
+it('registers the training sandbox as a separately grantable knowledge-delivery page', () => {
   const path = '/immersive-sandbox';
+  const scenePath = path + '/ups-maintenance-bypass';
   expect(findNavigationPage(path)).toMatchObject({ label: '实境沙盘', domainKey: 'knowledge' });
   expect(getNavigationBrowserTitle(path)).toContain('知识交付 · 实境沙盘');
+  expect(findNavigationPage(scenePath)?.path).toBe(path);
+  expect(getNavigationBrowserTitle(scenePath)).toBe(getNavigationBrowserTitle(path));
   expect(createPermissionCatalog().pages.find((page) => page.path === path)).toMatchObject({
     label: '实境沙盘', kind: 'static', modules: [],
   });
   for (const role of PAGE_ACCESS_ROLES) {
     expect(canReadPage(role, path)).toBe(canReadPage(role, '/operations-kb'));
+    expect(canReadPage(role, scenePath)).toBe(canReadPage(role, path));
   }
+  expect(canReadPage('site_member', scenePath, [path])).toBe(true);
+  expect(canReadPage('site_member', scenePath, ['/operations-kb'])).toBe(false);
   expect(getAccessibleSwitcherPages('site_member', [path]).map((page) => page.path)).toContain(path);
   expect(getAccessibleSwitcherPages('site_member', ['/operations-kb']).map((page) => page.path)).not.toContain(path);
   const router = readFileSync(resolve(process.cwd(), 'client/src/app.tsx'), 'utf8');
   expect(router).toContain('path="/immersive-sandbox" element={<ImmersiveSandboxPage />}');
+  expect(router).toContain('path="/immersive-sandbox/:sceneId" element={<ImmersiveSandboxPage />}');
+});
+
+it('ships the byte-identical UPS simulation as an isolated static resource', () => {
+  const asset = readFileSync(resolve(process.cwd(), 'client/public', UPS_BYPASS_SCENE));
+  expect(createHash('sha256').update(asset).digest('hex')).toBe('133f1d8f819f203623e3e1def00503cd163e78f50f926c089267b0df69a27af9');
+  expect(IMMERSIVE_SCENE_CSP).toContain('sandbox allow-scripts');
+  expect(IMMERSIVE_SCENE_CSP).not.toContain('allow-same-origin');
+  expect(IMMERSIVE_SCENE_CSP).toContain('connect-src data: blob:');
 });
 
 const EXPECTED_ADMIN_PATHS = [

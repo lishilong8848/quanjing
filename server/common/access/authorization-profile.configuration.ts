@@ -7,7 +7,7 @@ import type { ConfigurationState, StoredAccount } from './access-configuration.s
 import { validAccount } from './access-configuration.validation';
 import { roleName } from './access-configuration.defaults';
 import { validAccessPasswordHash } from './access-password';
-import { authorizationChanged, authorizationPages, authorizationPolicyFingerprint, authorizationTemplateId, createAuthorizationTemplates, projectAuthorization, resolveAuthorization,
+import { authorizationChanged, authorizationPages, authorizationPolicyFingerprint, authorizationTemplateId, createAuthorizationTemplates, emptyAuthorizationOverrides, projectAuthorization, resolveAuthorization,
   validAuthorizationBinding, validAuthorizationOverrides, validAuthorizationPolicy, validAuthorizationTemplate } from './authorization-profile.policy';
 import { legacyAuthorizationOverrides, legacyAuthorizationPages, legacyAuthorizationPolicy, type LegacyMigrationCheck, type LegacyMigrationConflict } from './legacy-authorization-migration';
 
@@ -27,7 +27,8 @@ export function migrateAuthorizationState(state: ConfigurationState, defaults: R
   for (const [id, account] of Object.entries(accounts)) {
     const templateId = authorizationTemplateId(account.role);
     const { overrides } = legacyAuthorizationOverrides(account, templates[templateId].policy, state.rolePageRules);
-    accounts[id] = projectAuthorization({ ...account, authorizationBinding: { mode: 'follow', templateId }, authorizationOverrides: overrides }, templates);
+    accounts[id] = projectAuthorization({ ...account, authorizationBinding: account.deleted
+      ? { mode: 'independent', policy: templates[templateId].policy } : { mode: 'follow', templateId }, authorizationOverrides: overrides }, templates);
   }
   // A conflict above must leave even the caller's in-memory V1 snapshot unchanged.
   state.authorizationTemplates = templates;
@@ -38,23 +39,39 @@ export function migrateAuthorizationState(state: ConfigurationState, defaults: R
 export function reprojectAuthorizationState(state: ConfigurationState): void {
   if (state.schemaVersion !== 2 || !state.authorizationTemplates) return;
   for (const [id, account] of Object.entries(state.accounts)) {
+    if (account.deleted && account.authorizationBinding?.mode === 'follow') {
+      state.accounts[id] = captureIndependentAuthorization(account, state, account.effectiveAuthorization || resolveAuthorization(account, state.authorizationTemplates));
+      continue;
+    }
     let next = account;
     if (!next.authorizationBinding) next = bindUnconfiguredAuthorization(next, state);
     // Existing personnel-managed builtin roles may still change with confirmed employment data.
-    if (next.permissionSource === 'personnel' && next.authorizationBinding.mode === 'follow' && next.authorizationBinding.templateId.startsWith('builtin-') &&
-      next.role !== next.effectiveAuthorization?.baseline.nativeRole)
-      next = { ...next, authorizationBinding: { mode: 'follow', templateId: authorizationTemplateId(next.role) } };
+    if (next.permissionSource === 'personnel' && (next.authorizationBinding.mode === 'follow' && next.authorizationBinding.templateId.startsWith('builtin-') ||
+      next.authorizationBinding.mode === 'independent' && next.authorizationBinding.policy.nativeRole === null) &&
+      next.role !== (next.effectiveAuthorization?.baseline.nativeRole ?? 'guest')) {
+      const templateId = authorizationTemplateId(next.role);
+      // A demotion still has to remove earlier privileges if the lower role is closed to assignment.
+      next = state.authorizationTemplates[templateId]?.enabled ? { ...next, authorizationBinding: { mode: 'follow', templateId } }
+        : unassignedAuthorization(next, state);
+    }
     state.accounts[id] = projectAuthorization(next, state.authorizationTemplates);
   }
 }
 
 /** Newly discovered default credentials follow the current role; legacy exceptions are checked first. */
 export function bindUnconfiguredAuthorization(account: StoredAccount, state: ConfigurationState): StoredAccount {
-  const templateId = authorizationTemplateId(account.role), baseline = state.authorizationTemplates?.[templateId]?.policy;
-  if (!baseline) throw new ConflictException('绑定角色不存在或无效，请重新选择');
+  const templateId = authorizationTemplateId(account.role), template = state.authorizationTemplates?.[templateId];
+  if (!template) throw new ConflictException('绑定角色不存在或无效，请重新选择');
+  const baseline = template.policy;
+  if (!template.enabled && account.id !== SITE_MEMBER_BACKUP_ACCOUNT_ID) return unassignedAuthorization(account, state);
   const overrides = account.personalRules?.length || account.pagePaths?.length
     ? legacyAuthorizationOverrides(account, baseline, state.rolePageRules).overrides : { rules: [], allowPages: [], denyPages: [] };
   return projectAuthorization({ ...account, authorizationBinding: { mode: 'follow', templateId }, authorizationOverrides: overrides }, state.authorizationTemplates!);
+}
+
+function unassignedAuthorization(account: StoredAccount, state: ConfigurationState): StoredAccount {
+  return projectAuthorization({ ...account, authorizationBinding: { mode: 'independent', policy: { nativeRole: null, pages: [], rules: [] } },
+    authorizationOverrides: emptyAuthorizationOverrides() }, state.authorizationTemplates!);
 }
 
 export function accountAuthorizationChange(state: ConfigurationState, change: AuthorizationAccountChange): { account: StoredAccount; preview: AuthorizationAccountPreview } {
@@ -88,10 +105,13 @@ export function roleAuthorizationChange(state: ConfigurationState, request: Auth
   const role: AuthorizationTemplate = { id, name: request.name, description: request.description, enabled: request.enabled,
     version: (previous?.version || 0) + 1, builtin: previous?.builtin || false, policy: structuredClone(request.policy) };
   if (!validAuthorizationTemplate(role) || (request.deleted !== undefined && typeof request.deleted !== 'boolean')) throw new BadRequestException('角色名称、页面或业务权限无效');
+  const normalized = (name: string) => name.normalize('NFKC').toLowerCase();
+  if (!request.deleted && previous?.name !== role.name && Object.values(state.authorizationTemplates || {}).some(template =>
+    template.id !== id && normalized(template.name) === normalized(role.name))) throw new ConflictException('已存在同名权限角色，请使用不同名称');
   if (previous?.builtin && request.deleted) throw new BadRequestException('系统内置角色不能删除');
   if (previous?.builtin && previous.policy.nativeRole !== role.policy.nativeRole) throw new BadRequestException('内置角色的基础业务身份不能修改');
   if (previous?.policy.nativeRole === 'admin' && JSON.stringify({ ...role, version: previous.version }) !== JSON.stringify(previous)) throw new BadRequestException('系统管理员角色固定保护');
-  const followers = Object.values(state.accounts).filter(account => account.authorizationBinding?.mode === 'follow' && account.authorizationBinding.templateId === id);
+  const followers = Object.values(state.accounts).filter(account => !account.deleted && account.authorizationBinding?.mode === 'follow' && account.authorizationBinding.templateId === id);
   if (request.deleted && followers.length) throw new ConflictException('角色仍被账号引用，请先转移或设为独立权限');
   const templates = { ...state.authorizationTemplates, [id]: role };
   const affectedAccounts = followers.map(account => {
@@ -132,7 +152,7 @@ export function authorizationMigrationPreview(state: ConfigurationState, default
     const summary = (value: StoredAccount, before: boolean) => ({ role: value.role,
       mode: value.authorizationBinding?.mode || 'legacy', templateId: value.authorizationBinding?.mode === 'follow' ? value.authorizationBinding.templateId : null,
       pages: before && !value.effectiveAuthorization ? legacyAuthorizationPages(value, state.rolePageRules)
-        : value.effectiveAuthorization ? personalPermissionPagePaths({ role: value.role, purchaseBuilding: value.building, buildings: value.buildings,
+        : value.effectiveAuthorization ? personalPermissionPagePaths({ accountId: value.id, role: value.role, purchaseBuilding: value.building, buildings: value.buildings,
           specialties: value.specialties, personalRules: value.personalRules, effectiveAuthorization: value.effectiveAuthorization }, authorizationPages(value.effectiveAuthorization)) : [],
       scope: { building: value.building, buildings: value.buildings || [], specialties: value.specialties || [] },
       rules: structuredClone(value.effectiveAuthorization ? { baseline: value.effectiveAuthorization.baseline.rules, personal: value.effectiveAuthorization.overrides.rules }

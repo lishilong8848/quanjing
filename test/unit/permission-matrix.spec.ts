@@ -15,9 +15,9 @@ describe('权限矩阵与当前有效策略一致', () => {
     expect(matrix.find(item=>item.path==='/operations-kb')?.read).toBe('none');
     expect(matrix.find(item=>item.path==='/purchase-inventory-management')?.operations).toBe('none');
   });
-  it('角色页面增补只表示可读，不把游客变成业务操作人', () => {
+  it('角色页面增补打开入口，不把游客变成有独立数据授权的业务操作人', () => {
     const result = cell({ role: 'guest', building: null, buildings: undefined, specialties: undefined }, '/contract-management', { pageRules: { guest: ['/contract-management'] } });
-    expect(result.read).toBe('all'); expect(result.operations).toBe('none'); expect(result.approval).toBe('none');
+    expect(result).toMatchObject({ entry: 'all', read: 'none', operations: 'none', approval: 'unknown' });
   });
   it('工程师角色和个人独立规则没有楼栋专业交叉扩权', () => {
     const patch: Partial<ManagedAccount> = { personalRules: [{ id: 'extra', effect: 'allow', module: 'purchase', actions: ['update'], buildings: ['A楼'], specialties: ['暖通'] }] };
@@ -69,7 +69,9 @@ describe('权限矩阵与当前有效策略一致', () => {
   });
   it('旧业务未逐动作接入时不把宽泛角色默认规则画成全量可修改', () => {
     const result = cell({ role: 'building_admin', specialties: undefined }, '/equipment-ledger-management');
-    expect(result.read).toBe('all'); expect(result.operations).toBe('unknown');
+    expect(result).toMatchObject({ entry: 'all', read: 'partial', operations: 'unknown' });
+    expect(cell({ role: 'building_admin', specialties: undefined }, '/equipment-ledger-management', { building: 'B楼' })).toMatchObject({ entry: 'all', read: 'all' });
+    expect(cell({ role: 'building_admin', specialties: undefined }, '/equipment-ledger-management', { building: 'A楼' })).toMatchObject({ entry: 'all', read: 'none' });
   });
   it('知识库只展示真实读取入口；管理员采购操作仍受单据条件约束', () => {
     const knowledge = cell({}, '/operations-kb');
@@ -87,13 +89,13 @@ describe('权限矩阵与当前有效策略一致', () => {
   });
   it('关闭页面读取不擅自撤销原业务操作规则，两类鉴权独立展示', () => {
     const result = cell({}, '/purchase-inventory-management', { pageRules:{ professional_engineer:[] },building:'B楼',specialty:'电气' });
-    expect(result.read).toBe('none');
+    expect(result).toMatchObject({ entry: 'none', read: 'all' });
     expect(result.actions.find(item=>item.action==='update')).toMatchObject({ state: 'conditional', allowed: [{ building: 'B楼', specialty: '电气' }] });
     expect(result.notes.join('')).toContain('页面读取未开放');
   });
   it('排班入口可读不代表考勤、人员排班或私人资料等子模块可读', () => {
     const result = cell({ role: 'guest', effectiveAuthorization: readProfile([{ id: 'schedule-read', module: 'monthly_schedule', effect: 'allow', actions: ['read'], buildings: null, specialties: null }]) }, '/monthly-schedule');
-    expect(result.read).toBe('all');
+    expect(result).toMatchObject({ entry: 'all', read: 'partial' });
     expect(result.readDetails.find(item => item.module === 'monthly_schedule')).toMatchObject({ action: 'read', state: 'all', sources: ['角色默认'] });
     for (const module of ['attendance', 'personnel_profile', 'personnel_schedule', 'change_documents', 'personnel_time_insights']) {
       expect(result.readDetails.find(item => item.module === module)).toMatchObject({ action: 'read', state: 'none', allowed: [] });
@@ -123,5 +125,12 @@ describe('权限矩阵与当前有效策略一致', () => {
     expect(result.actions).toEqual([]); expect(result.operations).toBe('none');
     const disabled = cell({ role: 'admin', enabled: false }, '/monthly-schedule');
     expect(disabled.readDetails.length).toBeGreaterThan(1); expect(disabled.readDetails.every(item => item.state === 'disabled')).toBe(true);
+  });
+  it('飞书卡片未接入矩阵时不会误标为无审批或通知', () => {
+    for (const path of ['/attendance-corrections', '/monthly-schedule', '/threshold-management', '/file-publication']) {
+      const result = cell({}, path);
+      expect(result).toMatchObject({ approval: 'unknown', notification: 'unknown' });
+      expect(result.approvalNote).toContain('未纳入矩阵');
+    }
   });
 });

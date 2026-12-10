@@ -41,8 +41,11 @@ describe('小助手业务问句', () => {
     expect(ask(['可以查询哪些业务数据']).kind).toBe('directory');
     expect(ask(['帮我删除采购单']).kind).toBe('clarify');
     const search = ask(['全项目搜索“矿泉水”']);
-    expect(search).toMatchObject({ kind: 'read', coverage: expect.stringContaining('关键词'), query: { keyword: '矿泉水' } });
+    expect(search).toMatchObject({ kind: 'read', coverage: expect.stringContaining('不代表全量'), query: { keyword: '矿泉水' } });
     expect(search.kind === 'read' && search.sources.every(s => s.read?.params.keyword)).toBe(true);
+    const later = ask(['全项目查矿泉水 第 15 组']);
+    expect(later).toMatchObject({kind:'read', coverage:expect.stringContaining('第 15/'), query:{keyword:'矿泉水'}});
+    expect(later.kind === 'read' && later.sources.some(source => !source.read?.params.keyword)).toBe(true);
     expect(planAssistantBusinessQuery([{ role:'user',content:'本页数据' }], sources, [], '/not-a-page').kind).toBe('clarify');
   });
   it('filters actual statuses and keeps a people-list question separate from a name search', () => {

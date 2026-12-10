@@ -221,6 +221,16 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  async searchRecipientPeople(principal: AccessPrincipal | undefined, input: unknown) {
+    requirePermission(principal, 'create');
+    if (input === undefined) return { people: [] };
+    if (typeof input !== 'string' || input.length > 64 || /[\u0000-\u001f\u007f]/u.test(input)) {
+      throw new BadRequestException('通知人员搜索词无效');
+    }
+    const query = input.trim().normalize('NFC').toLowerCase();
+    return { people: query ? await this.gateway.searchRecipientPeople(query) : [] };
+  }
+
   async changePresets(principal: AccessPrincipal | undefined, input: unknown) {
     if (!canManagePublicationPresets(principal)) throw new ForbiddenException('只有平台管理员可以维护共享预存台账');
     const change = await this.gateway.planPresetChange(input);

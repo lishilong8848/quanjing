@@ -1,34 +1,16 @@
 import { AccessLoginNamesService } from '../../server/common/access/access-login-names.service';
-import { readLatestPersistedBitableRecordSnapshot } from '../../server/common/feishu/bitable-direct-read';
 import { UnifiedAccessController } from '../../server/common/access/unified-access.controller';
 import { PublicAccessMetadataKey } from '../../server/common/access/unified-access.decorators';
 
-jest.mock('../../server/common/feishu/bitable-direct-read', () => ({
-  ...jest.requireActual('../../server/common/feishu/bitable-direct-read'),
-  readLatestPersistedBitableRecordSnapshot: jest.fn(),
-}));
-
 describe('login name suggestions', () => {
-  afterEach(() => jest.clearAllMocks());
-  it('reads the active-personnel snapshot and exposes names only, including people without Open IDs', async () => {
-    (readLatestPersistedBitableRecordSnapshot as jest.Mock).mockResolvedValue({
-      fetchedAt: 123, expiresAt: 456,
-      records: [
-        { record_id: 'recA', fields: { 姓名: '验收甲', 密码: 'never-return', open_id: 'never-return' } },
-        { record_id: 'recB', fields: { 姓名: '验收乙', '离职/异动情况': true } },
-        { record_id: 'recC', fields: { 姓名: ' 验收甲 ' } },
-        { record_id: 'recD', fields: { 姓名: '验收丙' } },
-        { record_id: 'recE', fields: { 姓名: '\u202e无效' } },
-      ],
-    });
-    const result = await new AccessLoginNamesService().read();
-    expect(result).toEqual({ names: ['验收丙', '验收甲'], snapshotAt: 123 });
-    expect(JSON.stringify(result)).not.toMatch(/never-return|密码|open_id|recA/);
-    expect(readLatestPersistedBitableRecordSnapshot).toHaveBeenCalledWith(expect.objectContaining({ tableName: '在职人员', viewId: expect.any(String) }));
+  it('uses verified name credential eligibility and exposes only the name and sync time', async () => {
+    const configuration = { personnelLoginNames: jest.fn().mockReturnValue({ names: ['验收甲'], snapshotAt: 123, hash: 'never-return' }) };
+    expect(await new AccessLoginNamesService(configuration as never).read()).toEqual({ names: ['验收甲'], snapshotAt: 123 });
+    expect(configuration.personnelLoginNames).toHaveBeenCalledTimes(1);
   });
   it('fails explicitly when the synchronized snapshot is missing', async () => {
-    (readLatestPersistedBitableRecordSnapshot as jest.Mock).mockResolvedValue(null);
-    await expect(new AccessLoginNamesService().read()).rejects.toThrow('请手动输入姓名');
+    const configuration = { personnelLoginNames: () => ({ names: [], snapshotAt: null }) };
+    await expect(new AccessLoginNamesService(configuration as never).read()).rejects.toThrow('请手动输入姓名');
   });
   it('provides only the directory response before login and disables intermediary caching', async () => {
     const directory = { read: jest.fn().mockResolvedValue({ names: ['验收甲'], snapshotAt: 123 }) };

@@ -90,7 +90,8 @@ export class AccessConfigurationService implements OnModuleInit {
     await this.store.mutate(state.revision, mutationId, mutationId, current => {
       for (const account of defaults) {
         const previous = current.accounts[account.id];
-        if (previous?.role === 'professional_admin' || (previous?.authorizationBinding && previous.permissionSource === 'manual')) continue;
+        if (previous?.deleted || previous?.role === 'professional_admin' || (previous?.authorizationBinding && previous.permissionSource === 'manual') ||
+          current.authorizationTemplates?.[authorizationTemplateId('professional_admin')]?.enabled === false) continue;
         if (previous) this.preservePermission(current,previous);
         current.accounts[account.id] = { ...account, version: (previous?.version || account.version) + (previous ? 1 : 0) };
         this.audit(current, { role: 'admin', purchaseBuilding: null, displayName: '授权初始化' }, account.name, '初始化专业主管', previous ? describe(previous) : '无授权', describe(current.accounts[account.id]));
@@ -124,8 +125,8 @@ export class AccessConfigurationService implements OnModuleInit {
   authorizationRoles(state = this.store.read()): AuthorizationRoleList {
     const templates = state.authorizationTemplates || createAuthorizationTemplates(state.rolePageRules, roleName);
     const accounts = Object.values(this.accounts(state));
-    return { revision: state.revision, roles: Object.values(templates).map(role => ({ ...structuredClone(role), followerCount: accounts.filter(account =>
-      account.authorizationBinding?.mode === 'follow' ? account.authorizationBinding.templateId === role.id : !account.authorizationBinding && authorizationTemplateId(account.role) === role.id).length })) };
+    return { revision: state.revision, roles: Object.values(templates).map(role => ({ ...structuredClone(role), followerCount: accounts.filter(account => !account.deleted &&
+      (account.authorizationBinding?.mode === 'follow' ? account.authorizationBinding.templateId === role.id : !account.authorizationBinding && authorizationTemplateId(account.role) === role.id)).length })) };
   }
   effectiveAuthorization(accountId: string): AuthorizationAccountPreview {
     const state = this.store.read(), accounts=this.accounts(state);
@@ -231,6 +232,15 @@ export class AccessConfigurationService implements OnModuleInit {
     if (accounts.length !== 1) return [];
     const account = accounts[0];
     return [{ hash: account.passwordHash!, principal: toPrincipal(account) }];
+  }
+  personnelLoginNames(): { names: string[]; snapshotAt: number | null } {
+    const state = this.store.read(), counts = new Map<string, number>();
+    for (const account of Object.values(this.accounts(state))) if (account.loginMethod === 'personnel-password' && this.canAuthenticatePersonnel(account, state)) {
+      counts.set(account.name, (counts.get(account.name) || 0) + 1);
+    }
+    const names = [...counts].filter(([, count]) => count === 1).map(([name]) => name).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    const at = Date.parse(state.personnelSync?.lastSuccessAt || '');
+    return { names, snapshotAt: Number.isFinite(at) ? at : null };
   }
   /** Internal credential gateway only. Never serialize the returned account in an API. */
   getPersonnelCredentialAccount(id: string): StoredAccount | null {
@@ -401,6 +411,7 @@ export class AccessConfigurationService implements OnModuleInit {
         const existing = Object.values(this.accounts(current)).filter(account => account.loginMethod === 'personnel-password' && account.personnelAppId === appId);
         for (const id of new Set([...external.keys(), ...existing.map(account => account.id)])) {
           const previous = current.accounts[id], person = external.get(id);
+          if (previous?.deleted || (!previous && current.authorizationTemplates?.[authorizationTemplateId('guest')]?.enabled === false)) continue;
           const next: StoredAccount = { ...(previous || { id, kind: 'local', role: 'guest', building: null, enabled: true, deleted: false, source: 'configuration', version: 1, permissionSource: 'personnel' }),
             name: person?.name || previous!.name, loginMethod: 'personnel-password', personnelAppId: appId, personnelActive: !!person?.active, passwordHash: person?.passwordHash };
           if (!validAccount(next) || (next.passwordHash !== undefined && !validAccessPasswordHash(next.passwordHash)) || (next.personnelActive && !next.passwordHash)) throw new ServiceUnavailableException('外部员工快照无效，保留现有授权');
@@ -412,7 +423,8 @@ export class AccessConfigurationService implements OnModuleInit {
       }
       if (directory.activeMembers !== undefined) {
         const members=directory.activeMembers.filter(person=>current.personnelEmployment?.inactive[person.passwordAccountId] !== true && (!person.openId || current.personnelEmployment?.inactive[`feishu-${feishuIdentityFingerprint(appId,person.openId)}`] !== true));
-        for (const { before, after } of reconcileSiteMemberAccounts(this.accounts(current), appId, members,directory.activeMembersComplete !== false)) {
+        for (const { before, after } of reconcileSiteMemberAccounts(this.accounts(current), appId, members, directory.activeMembersComplete !== false,
+          role => current.authorizationTemplates?.[authorizationTemplateId(role)]?.enabled !== false)) {
           current.accounts[after.id] = after;
           this.audit(current, actor, after.name, '在职成员同步', before ? describe(before) : '无授权', describe(after)); changed++;
         }
@@ -474,10 +486,21 @@ export class AccessConfigurationService implements OnModuleInit {
       const id = request.id || (request.kind === 'feishu' && request.openId ? `feishu-${feishuIdentityFingerprint(appId, request.openId)}` : '');
       if (!id) throw new BadRequestException('请选择已有本地共享入口或填写飞书身份');
       const previous = accounts[id];
-      if (request.role === 'site_member' && id !== SITE_MEMBER_BACKUP_ACCOUNT_ID && (!previous?.siteMember || request.external || (previous.kind === 'local' && previous.loginMethod !== 'personnel-password'))) throw new BadRequestException('基地成员仅适用于在职人员视图中的实名账号');
       if (request.id && !previous) throw new BadRequestException('账号不存在，请刷新列表');
       if (!request.id && previous && !previous.deleted) throw new ConflictException('飞书授权已存在，请编辑已有账号');
       if (previous && (previous.kind !== request.kind || (request.kind === 'feishu' && request.openId && previous.identityHash !== feishuIdentityFingerprint(appId, request.openId)))) throw new BadRequestException('账号稳定身份不能修改');
+      if (request.id && previous?.deleted) throw new BadRequestException('账号授权已删除，不能通过编辑恢复');
+      if (request.deleted) {
+        if (!request.id || !previous || id === SITE_MEMBER_BACKUP_ACCOUNT_ID) throw new BadRequestException('账号不存在或为固定备用入口');
+        this.preservePermission(state, previous);
+        const retired = captureIndependentAuthorization({ ...previous, enabled: false, deleted: true, version: previous.version + 1, source: 'configuration' }, state, previous.effectiveAuthorization);
+        state.accounts[id] = retired;
+        this.assertAdministratorRemains(this.accounts(state), state);
+        state.legacySessionsRevoked = true;
+        this.audit(state, actor, previous.name, '删除授权', describe(previous), describe(retired));
+        return;
+      }
+      if (request.role === 'site_member' && id !== SITE_MEMBER_BACKUP_ACCOUNT_ID && (!previous?.siteMember || request.external || (previous.kind === 'local' && previous.loginMethod !== 'personnel-password'))) throw new BadRequestException('基地成员仅适用于在职人员视图中的实名账号');
       if (previous?.loginMethod === 'personnel-password' && (request.name !== previous.name || request.password !== undefined || (request.enabled && previous.personnelActive !== true))) throw new BadRequestException('外部员工姓名、密码和在职状态请在人员表维护');
       let next: StoredAccount = { ...previous, id, kind: request.kind, name: request.name, role: request.role, building: request.building, buildings: request.buildings ? [...request.buildings] : undefined,
         specialties: ['professional_admin', 'professional_engineer'].includes(request.role) ? request.specialties : undefined,
@@ -489,7 +512,7 @@ export class AccessConfigurationService implements OnModuleInit {
           (request.personalRules === undefined || JSON.stringify(request.personalRules) === JSON.stringify(previous.personalRules)) &&
           (request.pagePaths === undefined || JSON.stringify(request.pagePaths) === JSON.stringify(previous.pagePaths)) ? previous.permissionSource : 'manual',
         ...(request.external !== undefined ? { external: request.external } : {}),
-        enabled: request.enabled && !request.deleted, deleted: !!request.deleted, version: (previous?.version || 0) + 1, source: 'configuration',
+        enabled: request.enabled, deleted: false, version: (previous?.version || 0) + 1, source: 'configuration',
         ...(request.kind === 'feishu' ? { appId, identityHash: feishuIdentityFingerprint(appId, request.openId || previous?.openId || ''), openId: request.openId || previous?.openId } : {}) };
       if (request.kind === 'feishu' && !request.openId && previous) { next.identityHash = previous.identityHash; next.appId = previous.appId; }
       if (next.kind === 'local' && !validAccessPasswordHash(next.passwordHash)) delete next.passwordHash;
@@ -511,7 +534,11 @@ export class AccessConfigurationService implements OnModuleInit {
           building:request.building, buildings:request.buildings, specialties:request.specialties });
         next = { ...changed.account, version:(previous?.version || 0)+1 };
       } else {
-        if (!previous?.authorizationBinding || previous.role !== request.role) next.authorizationBinding={mode:'follow',templateId:authorizationTemplateId(request.role)};
+        if (!previous?.authorizationBinding || previous.deleted || previous.role !== request.role) {
+          const templateId = authorizationTemplateId(request.role), target = state.authorizationTemplates?.[templateId];
+          if (!target?.enabled) throw new BadRequestException('该角色已停止新增分配');
+          next.authorizationBinding = { mode: 'follow', templateId };
+        }
         next.authorizationOverrides={rules:request.personalRules === undefined ? previous?.authorizationOverrides?.rules || next.personalRules || [] : request.personalRules,
           allowPages:request.pagePaths === undefined ? previous?.authorizationOverrides?.allowPages || next.pagePaths || [] : request.pagePaths,
           denyPages:previous?.authorizationOverrides?.denyPages || []};
@@ -545,7 +572,7 @@ export class AccessConfigurationService implements OnModuleInit {
       }
       this.assertAdministratorRemains(this.accounts(state),state);
       state.legacySessionsRevoked = true;
-      this.audit(state, actor, next.name, next.deleted ? '删除授权' : !next.enabled ? '停用授权' : request.password !== undefined ? '设置权限及密码' : '保存授权',
+      this.audit(state, actor, next.name, !next.enabled ? '停用授权' : request.password !== undefined ? '设置权限及密码' : '保存授权',
         previous ? describe(previous) : '无授权', describe(next));
     });
     return this.snapshot();
@@ -720,7 +747,7 @@ export class AccessConfigurationService implements OnModuleInit {
     return previous?.revision;
   }
   private canAuthenticatePersonnel(account: StoredAccount, state: ConfigurationState): boolean {
-    if (account.deleted || !account.enabled || account.reactivationRequired || this.employmentInactive(account,state) || this.loginBlocked(account,state)) return false;
+    if (account.deleted || !account.enabled || account.personnelSuspended || account.reactivationRequired || this.employmentInactive(account,state) || this.loginBlocked(account,state)) return false;
     if (account.kind === 'feishu') return account.appId === process.env.FEISHU_APP_ID?.trim();
     return account.loginMethod === 'personnel-password' && account.personnelActive === true && account.personnelAppId === process.env.FEISHU_APP_ID?.trim() && validAccessPasswordHash(account.passwordHash);
   }

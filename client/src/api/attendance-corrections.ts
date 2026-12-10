@@ -1,9 +1,8 @@
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
+import { CORRECTION_IMAGE_LIMIT, CORRECTION_IMAGE_TYPES } from './attendance-correction-evidence-input';
 import { getCurrentCsrfToken } from './csrf-token';
 
 const PATH = '/api/attendance/corrections';
-export const CORRECTION_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
-export const CORRECTION_IMAGE_LIMIT = 5 * 1024 * 1024;
 
 export interface CorrectionPoint {
   id: string;
@@ -117,7 +116,9 @@ export async function getAttendanceCorrection(requestId: string, signal: AbortSi
 }
 
 export async function getCorrectionPoints(workDate: string, signal: AbortSignal) {
-  return (await get<{ points: CorrectionPoint[] }>(`${PATH}/points`, signal, { workDate })).points;
+  const response = await get<{ points: CorrectionPoint[] }>(`${PATH}/points`, signal, { workDate });
+  if (!Array.isArray(response?.points)) throw new Error('打卡点返回格式异常，请重新读取。');
+  return response.points;
 }
 
 export async function createAttendanceCorrection(data: CreateCorrection, signal?: AbortSignal) {

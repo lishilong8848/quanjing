@@ -5,16 +5,18 @@ import { extractDisplayText, type BitableRecordItem } from '../feishu/bitable-di
 import { normalizeAccessDisplayName } from './access-display-name';
 import { parsePersonnelPasswordHash } from './personnel-password';
 import { readPersonnelAuthorizationState } from './personnel-employment-state';
+import { PERSONNEL_LOGIN_METHOD_FIELDS, resolvePersonnelCredentialLoginMethod } from './personnel-login-method';
 import { DEFAULT_ACTIVE_PERSONNEL_VIEW_ID } from '../../modules/bitable-sync/active-personnel-directory';
 import { isValidIdentityNumber } from '../../modules/bitable-sync/employee-onboarding.rules';
 
 export interface ExternalEmployeeCredential { id: string; name: string; passwordHash?: string; active: boolean; }
 
-export async function buildExternalEmployeeCredentials(records: BitableRecordItem[], appId: string, appToken: string, tableId: string, onWarning?: (message: string) => void, initialCredentialRecordIds?: ReadonlySet<string>): Promise<ExternalEmployeeCredential[]> {
+export async function buildExternalEmployeeCredentials(records: BitableRecordItem[], appId: string, appToken: string, tableId: string, onWarning?: (message: string) => void, loginViewRecordIds?: ReadonlySet<string>): Promise<ExternalEmployeeCredential[]> {
   const secret = process.env.LOCAL_ACCESS_SESSION_SECRET || process.env.LOCAL_ADMIN_SESSION_SECRET || '';
   const secretBytes = Buffer.from(secret.trim(), 'base64');
   if (secretBytes.length !== 32 || secretBytes.toString('base64') !== secret.trim()) throw unavailable();
   const result: ExternalEmployeeCredential[] = [], ids = new Set<string>();
+  const loginNames = new Map<string, number>();
   const derivations: { index: number; password: string; salt: Buffer }[] = [];
   let missingName = false;
   for (const record of records) {
@@ -26,18 +28,28 @@ export async function buildExternalEmployeeCredentials(records: BitableRecordIte
     if (ids.has(id)) throw unavailable();
     ids.add(id);
     if (!name) { missingName = true; continue; }
+    const inLoginView = !loginViewRecordIds || loginViewRecordIds.has(recordId);
+    if (inLoginView) loginNames.set(name, (loginNames.get(name) || 0) + 1);
+    if (!inLoginView || loginViewRecordIds &&
+      (readPersonnelAuthorizationState(record.fields || {}) !== 'active' || resolvePersonnelCredentialLoginMethod(record.fields || {}) !== 'password')) {
+      result.push({ id, name, active: false });
+      continue;
+    }
     // Invalid nonempty values must never fall back to an initial password.
     let password = readCredentialText(record.fields?.密码);
-    if (password === '' && (!initialCredentialRecordIds || initialCredentialRecordIds.has(recordId)) &&
+    if (password === '' &&
       readPersonnelAuthorizationState(record.fields || {}) === 'active') {
       const identityNumber = readCredentialText(record.fields?.身份证号)?.trim().toUpperCase();
       if (identityNumber && isValidIdentityNumber(identityNumber)) password = identityNumber.slice(-6);
     }
     password ??= '';
     const encoded = /^[A-Za-z0-9_]+\$/u.test(password.trimStart());
-    // Credential eligibility is independent of business authorization revocation.
+    const identityNumber = readCredentialText(record.fields?.身份证号)?.trim().toUpperCase() || '';
     const active = (encoded
-      ? parsePersonnelPasswordHash(password) !== null : password.length > 0 && password.length <= 256);
+      ? parsePersonnelPasswordHash(password) !== null : password.length > 0 && (loginViewRecordIds
+        ? [...password].length <= 128 && Buffer.from(password).toString('utf8') === password &&
+          ([...password].length !== 6 || isValidIdentityNumber(identityNumber) && password.toUpperCase() === identityNumber.slice(-6))
+        : password.length <= 256));
     let passwordHash: string | undefined;
     if (active && encoded) passwordHash = password;
     else if (active) {
@@ -56,11 +68,9 @@ export async function buildExternalEmployeeCredentials(records: BitableRecordIte
       result[index].passwordHash = `scrypt$${salt.toString('base64')}$${key.toString('base64')}`;
     }
   }));
-  const names = new Map<string, number>();
-  for (const employee of result) names.set(employee.name, (names.get(employee.name) || 0) + 1);
   if (missingName) onWarning?.('部分姓名账号姓名未维护，该记录暂不启用，其他合法账号继续同步。');
-  if ([...names.values()].some(count => count > 1)) onWarning?.('部分姓名账号存在重名，该姓名登录暂不启用，请核对人员记录。');
-  return result.map(employee => ({ ...employee, active: employee.active && names.get(employee.name) === 1 }));
+  if ([...loginNames.values()].some(count => count > 1)) onWarning?.('部分在职账号存在重名，该姓名登录暂不启用，请核对人员记录。');
+  return result.map(employee => ({ ...employee, active: employee.active && loginNames.get(employee.name) === 1 }));
 }
 
 export async function readExternalEmployeeCredentials(http: HttpService, appId: string, appToken: string, tableId: string, token: string,
@@ -68,15 +78,14 @@ export async function readExternalEmployeeCredentials(http: HttpService, appId: 
   const activeViewId = process.env.FEISHU_ORG_VIEW_ID?.trim() || process.env.FEISHU_ORGANIZATION_VIEW_ID?.trim() || DEFAULT_ACTIVE_PERSONNEL_VIEW_ID;
   const activeViews = views.filter(view => view.view_id === activeViewId);
   const matches = views.filter(view => view.view_name === '外部账号人员');
-  const hasField = (name: string, type: number) => {
+  const hasField = (name: string, ...types: number[]) => {
     const matching = fields.filter(field => field.field_name === name);
-    return matching.length === 1 && matching[0].type === type;
+    return matching.length === 1 && types.includes(matching[0].type);
   };
   if (activeViews.length !== 1 || !/^vew[A-Za-z0-9]+$/.test(activeViewId) || matches.length !== 1 ||
     !/^vew[A-Za-z0-9]+$/.test(matches[0].view_id) ||
-    !['姓名', '密码'].every(name => hasField(name, 1)) || !hasField('离职/异动情况', 7)) throw unavailable();
-  const fieldNames = ['姓名', '密码', '离职/异动情况'];
-  if (hasField('身份证号', 1)) fieldNames.push('身份证号');
+    !['姓名', '密码', '身份证号'].every(name => hasField(name, 1)) || !hasField('离职/异动情况', 7) || !hasField('账号性质', 1, 3)) throw unavailable();
+  const fieldNames = ['姓名', '密码', '离职/异动情况', '身份证号', ...PERSONNEL_LOGIN_METHOD_FIELDS.filter(name => fields.some(field => field.field_name === name))];
   const records = new Map<string, BitableRecordItem>(), activeIds = new Set<string>();
   try {
     for (const viewId of new Set([activeViewId, ...matches.map(view => view.view_id)])) {
@@ -96,9 +105,9 @@ export async function readExternalEmployeeCredentials(http: HttpService, appId: 
           const record: BitableRecordItem = { record_id: recordId, fields: Object.fromEntries(fieldNames.map(name => [name,
             name === '离职/异动情况' && item.fields![name] === undefined ? false : item.fields![name],
           ])) };
-          if (viewId === activeViewId && readCredentialText(record.fields!.密码) === '') {
+          if (viewId === activeViewId && resolvePersonnelCredentialLoginMethod(record.fields!) === 'password' && readCredentialText(record.fields!.密码) === '') {
             const state = readPersonnelAuthorizationState(record.fields!);
-            if (state === 'unknown' || (state === 'active' && !hasField('身份证号', 1))) throw unavailable();
+            if (state === 'unknown') throw unavailable();
           }
           const prior = records.get(recordId);
           if (prior && credentialFingerprint(prior) !== credentialFingerprint(record)) throw unavailable();
@@ -131,8 +140,8 @@ function credentialFingerprint(record: BitableRecordItem): string {
   // Detect changes between view reads before deriving or publishing any credentials.
   return createHash('sha256').update(JSON.stringify([
     normalizeAccessDisplayName(extractDisplayText(fields.姓名, '')), text(fields.密码),
-    text(fields.身份证号), fields['离职/异动情况'],
+    text(fields.身份证号), fields['离职/异动情况'], resolvePersonnelCredentialLoginMethod(fields),
   ])).digest('hex');
 }
 
-function unavailable() { return new ServiceUnavailableException('外部员工资料读取失败，请检查在职人员、外部账号人员视图及姓名、密码、离职字段'); }
+function unavailable() { return new ServiceUnavailableException('外部员工资料读取失败，请检查在职人员、外部账号人员视图及姓名、密码、身份证号、账号性质、离职字段'); }

@@ -162,6 +162,30 @@ describe('file publication Feishu adapter', () => {
     expect(http.post.mock.calls[0][1].uuid).toBe(http.post.mock.calls[1][1].uuid);
   });
 
+  it('searches the active roster, deduplicates by Open ID and returns only picker fields', async () => {
+    const first = { name: '测试同名', openId: 'ou_first', buildings: ['A', '110'], position: '工程师', employeeNo: 'private-fixture' };
+    const roster = [
+      first, first, { ...first, openId: 'ou_second', buildings: ['H'] },
+      { ...first, openId: 'invalid' }, { ...first, name: '不匹配', openId: 'ou_other' },
+      { ...first, name: '测试别名', openId: 'ou_other' },
+      ...Array.from({ length: 24 }, (_, index) => ({ ...first, openId: `ou_extra_${index}` })),
+    ];
+    const cached = readCachedActivePersonnel as jest.Mock;
+    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: false } });
+    const people = await gateway.searchRecipientPeople('测试');
+    expect(people).toHaveLength(20);
+    expect(people.slice(0, 2)).toEqual([
+      { name: first.name, openId: first.openId, building: 'A楼、110站', position: first.position },
+      { name: first.name, openId: 'ou_second', building: 'H楼', position: first.position },
+    ]);
+    expect(people.map(person => person.openId)).not.toContain('invalid');
+    expect(people.map(person => person.openId)).not.toContain('ou_other');
+    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: true } });
+    await expect(gateway.searchRecipientPeople('测试')).rejects.toThrow('在职人员资料正在同步');
+    expect(http.get).not.toHaveBeenCalled();
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
   it('resolves a named person and a chat without sending, then uses the proper Feishu target type', async () => {
     const roster = [
       { name: '测试甲', openId: 'ou_person_one' },

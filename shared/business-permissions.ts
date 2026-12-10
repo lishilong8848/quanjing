@@ -354,10 +354,11 @@ export function businessModulesForPage(path: string): BusinessModule[] {
   return first ? BUSINESS_PERMISSION_CATALOG.filter(item => item.page === businessModuleDefinition(first).page).map(item => item.id) : [];
 }
 export function hasPersonalCrossInspectionPage(principal: AccessPrincipal): boolean {
-  const denied = principal.effectiveAuthorization?.overrides?.denyPages;
-  return principal.role === 'site_member' && !principal.requiresPasswordChange &&
-    isSiteMemberSessionAccountId(principal.accountId) && principal.accountId !== SITE_MEMBER_BACKUP_ACCOUNT_ID &&
-    !(Array.isArray(denied) && denied.includes(CROSS_INSPECTION_PAGE));
+  if (principal.role !== 'site_member' || principal.requiresPasswordChange ||
+    !isSiteMemberSessionAccountId(principal.accountId) || principal.accountId === SITE_MEMBER_BACKUP_ACCOUNT_ID) return false;
+  const profile = principal.effectiveAuthorization;
+  return !profile || validEffectiveAuthorization(profile) && !profile.overrides.denyPages.includes(CROSS_INSPECTION_PAGE) &&
+    (profile.overrides.allowPages.includes(CROSS_INSPECTION_PAGE) || profile.baseline.pages.includes(CROSS_INSPECTION_PAGE));
 }
 export function personalPermissionPagePaths(principal: AccessPrincipal, inherited: readonly string[]): string[] {
   const profile=principal.effectiveAuthorization;

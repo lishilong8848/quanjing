@@ -7,7 +7,7 @@ import {
 
 type Element = { tag: string; name?: string; elements?: Element[]; disabled?: boolean;
   behaviors?: { value?: unknown; type: string }[]; form_action_type?: string; text?: { content: string }; options?: unknown[] };
-type Card = { schema: string; body: { elements: Element[] } };
+type Card = { schema: string; header: { title: { content: string } }; body: { elements: Element[] } };
 function elements(card: Record<string, unknown>): Element[] {
   const value = card as Card;
   expect(value.schema).toBe('2.0');
@@ -91,13 +91,29 @@ describe('attendance correction Card 2.0', () => {
     expect(parseAttendanceCorrectionCardAction(callback({ ...action, form_value: { correction_actual_at: actualAt } }))).toBeNull();
   });
 
+  it('keeps the work date and next-day planned punch together and distinguishes approval from DingTalk sync', () => {
+    const expectedAt = '2026-12-04T01:00:00.000Z';
+    const card = buildAttendanceCorrectionDraftCard({ ...binding, workDate: date, point, expectedAt, pointLabel: '夜班下班',
+      dingTalkTodoEnabled: true });
+    expect((card as Card).header.title.content).toContain('3/3 填写申请');
+    expect(elements(card)[0].text?.content).toBe('排班日期 2026-12-03\n打卡点 夜班下班\n计划打卡 2026-12-04 09:00（北京时间）');
+    expect(JSON.stringify(card)).toContain('提交后先走审批，审批通过后才同步钉钉考勤');
+    expect(JSON.stringify(card)).toContain('不发钉钉待办');
+    const approval = buildAttendanceCorrectionApprovalCard({ ...binding, workDate: date, pointLabel: '夜班下班',
+      expectedAt, actualAt, reason: '交接后漏打卡', evidenceCount: 1, evidenceUrl: 'https://example.com/evidence' });
+    expect(elements(approval).some(item => item.text?.content === '补卡原因\n交接后漏打卡')).toBe(true);
+    expect(JSON.stringify(approval)).toContain('同意后进入钉钉考勤同步，核对成功后才显示补卡生效');
+    expect(elements(approval).find(item => item.text?.content === '查看补卡举证')?.behaviors)
+      .toEqual([{ type: 'open_url', default_url: 'https://example.com/evidence' }]);
+  });
+
   it('offers one-click recent dates and resolves short times against the selected overnight punch day', () => {
     const first = buildAttendanceCorrectionDraftCard({ ...binding, dateOptions, quickDates: [{ value: date, label: '昨天' }] });
     const button = elements(first).find(item => item.text?.content === '昨天');
     expect(parseAttendanceCorrectionCardAction(callback({ tag: 'button', value: button?.behaviors?.[0]?.value })))
       .toMatchObject({ ...binding, kind: 'pick_date', date });
     const form = buildAttendanceCorrectionDraftCard({ ...binding, date, point, expectedAt: '2026-12-04T01:00:00Z' });
-    expect(JSON.stringify(form)).toContain('填 09:00 即按 2026-12-04');
+    expect(JSON.stringify(form)).toContain('只填时分时按 2026-12-04');
     expect(JSON.stringify(form)).not.toContain('T01:00:00Z');
     const submit = formAction(form, 'submit', { correction_actual_at: '09:06', correction_reason: '忘记打卡' });
     expect(parseAttendanceCorrectionCardAction(callback(submit))).toMatchObject({ kind: 'submit', actualAt: '09:06' });

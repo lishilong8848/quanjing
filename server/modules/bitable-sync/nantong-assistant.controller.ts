@@ -1,4 +1,4 @@
-import { Body, Controller, Inject, Post, Req } from '@nestjs/common';
+import { Body, Controller, Header, Inject, Post, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import type { AccessPrincipal, AccessRole } from '../../../shared/access-control.interface';
 import { UnifiedAccessService } from '../../common/access/unified-access.service';
@@ -19,6 +19,7 @@ export class NantongAssistantController {
   ) {}
 
   @Post('chat')
+  @Header('Cache-Control', 'no-store')
   @GuestSubmittable()
   chat(
     @Body() body: NantongAssistantChatRequest,

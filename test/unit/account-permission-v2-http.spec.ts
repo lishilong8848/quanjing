@@ -1,4 +1,4 @@
-import { BadRequestException, type INestApplication, type NestInterceptor } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, type INestApplication, type NestInterceptor } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -17,6 +17,10 @@ import type { AccountMutation } from '../../shared/access-configuration.interfac
 import type { AuthorizationBinding, AuthorizationOverrides, AuthorizationPolicy } from '../../shared/authorization-profile';
 import { decideBusinessPermission } from '../../shared/business-permissions';
 import { authorizationModuleState, editAuthorizationScope } from '../../client/src/pages/SystemConfiguration/authorization-editing';
+import { InventoryRecordEditController } from '../../server/modules/inventory-management/inventory-record-edit.controller';
+import { InventoryRecordEditService } from '../../server/modules/inventory-management/inventory-record-edit.service';
+import { canEditInventoryLedger } from '../../shared/inventory-record-edit-access';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
 
 describe('V2 account preview and save through the actual UnifiedAccessModule HTTP middleware', () => {
   const appId = 'cli_account_save_synthetic', openId = 'ou_account_save_synthetic';
@@ -31,9 +35,22 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     id: accountId, kind: 'feishu', name: '合成权限人员', openId, role: 'guest', building: null, enabled: true, deleted: false,
     authorizationBinding: independent(), authorizationOverrides: overrides(), ...extra });
   const bytes = () => readFileSync(store.filePath);
+  const ledgerFixture: Record<string, { building: string; specialty: string }> = {
+    recSyntheticAElectric: { building: 'A楼', specialty: '电气' },
+    recSyntheticAHvac: { building: 'A楼', specialty: '暖通' },
+    recSyntheticBElectric: { building: 'B楼', specialty: '电气' },
+    recSyntheticBHvac: { building: 'B楼', specialty: '暖通' },
+    recSyntheticCElectric: { building: 'C楼', specialty: '电气' },
+  };
 
   async function openApplication() {
-    const module = await Test.createTestingModule({ imports: [UnifiedAccessModule] })
+    const module = await Test.createTestingModule({ imports: [UnifiedAccessModule], controllers: [InventoryRecordEditController], providers: [{
+      provide: InventoryRecordEditService, useValue: { getForm: (principal: AccessPrincipal, kind: string, recordId: string) => {
+        const fixture = ledgerFixture[recordId];
+        if (kind !== 'ledger' || !fixture || !canEditInventoryLedger(principal, fixture)) throw new ForbiddenException();
+        return fixture;
+      } },
+    }] })
       .overrideProvider(AccessConfigurationDirectory).useValue({
         read: async () => ({ appId, people: [{ name: '合成权限人员', openId }], snapshotAt: Date.now(), personnelComplete: true, employees: [] }),
         assertKnown: async (ids: string[]) => { if (ids.some(id => id !== openId)) throw new BadRequestException('合成目录不认识此身份'); },
@@ -105,6 +122,45 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     const restored = (await reread.json()).accounts.find((item: { id: string }) => item.id === accountId);
     expect(restored.authorizationBinding).toEqual(binding); expect(restored.authorizationOverrides).toEqual(body.authorizationOverrides); expect(restored.effectiveAuthorization).toEqual(checked.body.after);
     expect(bytes()).toEqual(persisted);
+  });
+  it('enforces personal allow and deny on a followed role in a newly issued session, without mutating the template', async () => {
+    const templateId = 'builtin-inventory_admin';
+    const templatePolicy = store.read().authorizationTemplates![templateId].policy;
+    const binding = { mode: 'follow', templateId } as const;
+    const empty = { rules: [], allowPages: [], denyPages: [] };
+    const draft = { role: 'inventory_admin', building: 'A楼', buildings: ['A楼'], authorizationBinding: binding } as const;
+    const initial = await save(payload({ ...draft, buildings: ['A楼'], authorizationOverrides: empty }));
+    expect({ status: initial.status, message: initial.body.message }).toEqual({ status: 201, message: undefined });
+    const issue = () => {
+      const service = app!.get(UnifiedAccessService), config = app!.get(AccessConfigurationService);
+      const current = config.currentPrincipal(accountId, store.read().accounts[accountId].version)!;
+      return `${service.cookieName}=${service.issueTrustedSession(current).token}`;
+    };
+    const session = (member: string) => fetch(`${url}/api/access/session`, { headers: { cookie: member } });
+    const edit = async (member: string, record: string) => (await fetch(`${url}/api/inventory-management/records/ledger/${record}/edit`, { headers: { cookie: member } })).status;
+    const original = issue();
+    expect(await edit(original, 'recSyntheticAHvac')).toBe(200);
+    expect(await edit(original, 'recSyntheticBElectric')).toBe(403);
+    const personal: AuthorizationOverrides = { ...empty, rules: [
+      { id: 'personal-B-electric-edit', effect: 'allow', module: 'inventory', actions: ['update'], buildings: ['B楼'], specialties: ['电气'] },
+      { id: 'personal-A-hvac-deny', effect: 'deny', module: 'inventory', actions: ['update'], buildings: ['A楼'], specialties: ['暖通'] },
+    ] };
+    expect((await save(payload({ ...draft, buildings: ['A楼'], authorizationOverrides: personal }))).status).toBe(201);
+    expect((await session(original)).headers.get('X-Access-Session-Cookie')).toBe('rejected');
+    expect(await edit(original, 'recSyntheticAElectric')).toBe(403);
+    await app!.close(); app = undefined;
+    store = new stores.AccessConfigurationStore(join(directory, 'configuration.json')); await openApplication();
+    const current = issue();
+    const currentSession = await session(current);
+    expect(currentSession.headers.get('X-Access-Session-Cookie')).toBe('valid');
+    expect(await currentSession.json()).toMatchObject({ accountId, pagePaths: expect.arrayContaining(['/inventory-management']),
+      effectiveAuthorization: { mode: 'follow', templateId, baseline: templatePolicy, overrides: personal } });
+    expect(await edit(current, 'recSyntheticAElectric')).toBe(200);
+    expect(await edit(current, 'recSyntheticAHvac')).toBe(403);
+    expect(await edit(current, 'recSyntheticBElectric')).toBe(200);
+    expect(await edit(current, 'recSyntheticBHvac')).toBe(403);
+    expect(await edit(current, 'recSyntheticCElectric')).toBe(403);
+    expect(store.read().authorizationTemplates?.[templateId].policy).toEqual(templatePolicy);
   });
   it('persists a scope-only editor change through preview, save, reread and service restart', async () => {
     const value = editAuthorizationScope({ mode: 'independent', baseline: { nativeRole: null, pages: [],

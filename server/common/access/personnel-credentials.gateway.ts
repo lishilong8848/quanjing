@@ -6,7 +6,7 @@ import { readEmployeeOnboardingConfig } from '../../modules/bitable-sync/employe
 import { DEFAULT_ACTIVE_PERSONNEL_VIEW_ID } from '../../modules/bitable-sync/active-personnel-directory';
 import { readPersonnelAuthorizationState } from './personnel-employment-state';
 import { parsePersonnelPasswordHash } from './personnel-password';
-import { resolvePersonnelLoginMethod } from './personnel-login-method';
+import { PERSONNEL_LOGIN_METHOD_FIELDS, resolvePersonnelCredentialLoginMethod } from './personnel-login-method';
 
 export interface PersonnelCredentialRecord {
   appId: string;
@@ -24,7 +24,7 @@ export interface PersonnelCredentialRecord {
 }
 const API = 'https://open.feishu.cn/open-apis';
 const fields = ['姓名', '身份证号', '密码', '离职/异动情况'];
-const loginFields = ['账号性质', '人员类型', '岗位', '员工姓名', '员工', '人员', '飞书 open_id', 'open_id', 'Open ID'];
+const loginFields: readonly string[] = PERSONNEL_LOGIN_METHOD_FIELDS;
 
 /** Fresh source reads only; no personnel credential or identity-number disk cache. */
 @Injectable()
@@ -150,11 +150,7 @@ function parseFields(value: unknown): { name: string; identityNumber: string; pa
   if (readPersonnelAuthorizationState({ ...source, '离职/异动情况': source['离职/异动情况'] === undefined ? false : source['离职/异动情况'] }) !== 'active') return null;
   const name = text(source.姓名), password = text(source.密码), identity = text(source.身份证号);
   if (!name || password === null || identity === null) return null;
-  let loginMethod = resolvePersonnelLoginMethod(source);
-  // Existing active personnel such as legacy external staff may have an empty
-  // nature cell. This preserves their already-provisioned name account; it does
-  // not turn a missing/invalid schema or ambiguous nonempty value into permission.
-  if (loginMethod === 'unknown' && text(source.账号性质)?.trim() === '') loginMethod = 'password';
+  const loginMethod = resolvePersonnelCredentialLoginMethod(source);
   if (loginMethod === 'unknown') return null;
   return { name: name.trim(), password, identityNumber: identity.trim().toUpperCase(), loginMethod };
 }

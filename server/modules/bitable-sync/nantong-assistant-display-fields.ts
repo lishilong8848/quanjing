@@ -34,6 +34,10 @@ export const assistantBusinessFieldLabels: Record<string, string> = {
   supervisorText: '主管', buildingsSpecialties: '楼栋及专业', systemPosition: '系统岗位',
   leaveType: '假别', disposition: '结算方式', travel: '差旅', participantCount: '参加人数', excerpt: '摘要',
   previousValue: '上期数值',
+  applicantName: '申请人', workDate: '排班日期', pointLabel: '打卡点', expectedAt: '计划打卡时间', actualAt: '实际打卡时间',
+  needsClosure: '待结案', distinctSkus: '物品种类', lowStockItems: '低库存项', negativeStockItems: '负库存项',
+  idleItems: '闲置项', expired: '已过保', categories: '类别数', models: '型号数', collections: '集合数',
+  modules: '模块数', attachments: '附件数', latestUpdatedAt: '最近更新时间',
 };
 
 const kpiUnits: Record<string, string> = {

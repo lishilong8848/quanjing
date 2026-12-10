@@ -5,7 +5,7 @@ import { ConsoleLogger, Logger, RequestMethod } from '@nestjs/common';
 import { configureApp } from '@lark-apaas/fullstack-nestjs-core';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
-import { dirname, extname, join, resolve } from 'path';
+import { dirname, extname, join, relative, resolve } from 'path';
 import { __express as hbsExpressEngine } from 'hbs';
 import compression from 'compression';
 
@@ -17,6 +17,7 @@ import { currentHotfixActivation } from './common/hotfix-runtime-activation';
 import { createHotfixActivationMiddleware } from './common/hotfix-http-activation';
 import { startHotfixActivationMonitor } from './common/hotfix-activation-monitor';
 import { readStrictCookie, type StrictCookieResult } from './common/access/unified-access.guard';
+import { IMMERSIVE_SCENE_CSP, UPS_BYPASS_SCENE } from '../shared/immersive-sandbox';
 
 const STANDALONE_CSRF_COOKIE = 'suda-csrf-token';
 export const FIRST_PARTY_CSRF_COOKIE_NAME = '__Host-suda-csrf-token';
@@ -345,6 +346,11 @@ export async function bootstrap() {
   app.useStaticAssets(clientDir, {
     index: false,
     setHeaders: (res, assetPath) => {
+      if (relative(clientDir, assetPath).replaceAll('\\', '/').toLowerCase() === UPS_BYPASS_SCENE) {
+        res.setHeader('Content-Security-Policy', IMMERSIVE_SCENE_CSP);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+      }
       res.setHeader(
         'Cache-Control',
         staticAssetCacheControl(assetPath),

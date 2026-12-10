@@ -28,6 +28,7 @@ import { ConfigurationNavigation } from './ConfigurationNavigation';
 import { AuditPanel } from './AuditPanel';
 import { permissionRequestLocation } from './permission-request-navigation';
 import { PersonnelDisplayStatus } from './PersonnelDisplayStatus';
+import { accountDirectoryUnconfirmed, isExternalFeishuAccount } from './configuration-helpers';
 
 export default function SystemConfigurationPage() {
   const location = useLocation();
@@ -44,7 +45,7 @@ export default function SystemConfigurationPage() {
   const countEpoch = useRef({ permission: 0, correction: 0 });
   const setPermissionCount = useCallback((count: number) => { countEpoch.current.permission++; setPermissionPending(count); }, []);
   const setCorrectionCount = useCallback((count: number) => { countEpoch.current.correction++; setCorrectionPending(count); }, []);
-  const refresh = useCallback(() => { setPreviewGeneration(value => value + 1); void configuration.refresh(); void roles.refresh(); }, [configuration.refresh, roles.refresh]);
+  const refresh = useCallback(() => { setPreviewGeneration(value => value + 1); void configuration.refresh(); void configuration.refreshPeople(); void roles.refresh(); }, [configuration.refresh, configuration.refreshPeople, roles.refresh]);
   const changeTab = useCallback((next: string) => { setVisited(current => new Set([...current, next])); setTab(next); }, []);
   useEffect(() => { if (requestLocation) changeTab(requestLocation.tab); }, [requestLocation, location.key, changeTab]);
   const permissionGranted = useCallback(async () => {
@@ -52,12 +53,14 @@ export default function SystemConfigurationPage() {
     await Promise.all([configuration.refresh(), roles.refresh(), refreshSession()]);
   }, [configuration.refresh, roles.refresh, refreshSession]);
   const groupedAccounts = useMemo(() => {
-    const accounts = configuration.data?.accounts || [], known = new Set(configuration.people.map(person => person.openId));
-    const external = accounts.filter(account => account.kind === 'feishu' && (account.external || (!account.siteMember && !account.personnelIdentity && configuration.peopleReady && !configuration.peopleError && account.openId && !known.has(account.openId))));
-    const ids = new Set(external.map(account => account.id));
-    return { internal: accounts.filter(account => !ids.has(account.id) && account.loginMethod !== 'personnel-password'), external, employees: accounts.filter(account => account.loginMethod === 'personnel-password') };
-  }, [configuration.data?.accounts, configuration.people, configuration.peopleReady, configuration.peopleError]);
-  const editAccount = useCallback((account?: ManagedAccount) => setEditor({ account, external: !!account && groupedAccounts.external.some(item => item.id === account.id) }), [groupedAccounts.external]);
+    const accounts = configuration.data?.accounts || [];
+    return { internal: accounts.filter(account => !isExternalFeishuAccount(account) && account.loginMethod !== 'personnel-password'), external: accounts.filter(isExternalFeishuAccount), employees: accounts.filter(account => account.loginMethod === 'personnel-password') };
+  }, [configuration.data?.accounts]);
+  const directoryUnconfirmedIds = useMemo(() => {
+    const known = new Set(configuration.people.map(person => person.openId));
+    return new Set(groupedAccounts.internal.filter(account => accountDirectoryUnconfirmed(account, known)).map(account => account.id));
+  }, [groupedAccounts.internal, configuration.people]);
+  const editAccount = useCallback((account?: ManagedAccount) => setEditor({ account }), []);
   const editExternal = useCallback((account?: ManagedAccount) => setEditor({ account, external: true }), []);
   const showAccounts = useCallback(() => changeTab('accounts'), [changeTab]);
   const showSource = useCallback(() => changeTab('source'), [changeTab]);
@@ -80,7 +83,7 @@ export default function SystemConfigurationPage() {
     void getAdminArchiveCorrectionSummary().then(value => { if (alive && correctionEpoch === countEpoch.current.correction) { setCorrectionPending(value.pending); setCorrectionCapacity(value.capacity); } }, () => {});
     return () => { alive = false; };
   }, [accountId, configuration.data?.revision, previewGeneration]);
-  useEffect(() => { const handler = () => { setPreviewGeneration(value => value + 1); void configuration.refresh(); }; window.addEventListener('configuration-refresh-request', handler); return () => window.removeEventListener('configuration-refresh-request', handler); }, [configuration.refresh]);
+  useEffect(() => { window.addEventListener('configuration-refresh-request', refresh); return () => window.removeEventListener('configuration-refresh-request', refresh); }, [refresh]);
   const saved = useCallback((result: AccessConfigurationResponse, editedId?: string) => {
     configuration.commit(result); setEditor(undefined); toast.success('配置已保存');
     const current = result.accounts.find(account => account.id === accountId);
@@ -96,9 +99,9 @@ export default function SystemConfigurationPage() {
       {configuration.peopleLoading ? <p className="text-xs text-muted-foreground" role="status">人员资料正在更新，现有配置可继续编辑。</p> : configuration.peopleError && <div className="flex flex-wrap items-center gap-2 text-xs text-destructive" role="alert"><span>人员资料加载失败，现有配置保留。{configuration.peopleError}</span><Button variant="link" size="sm" className="h-auto p-0" onClick={() => void configuration.refreshPeople()}>重试</Button></div>}
       <PersonnelDisplayStatus cache={configuration.peopleCache} onRetry={() => void configuration.refreshPeople()} />
       <TabsContent value="profile-changes" forceMount className="data-[state=inactive]:hidden">{visited.has('profile-changes') && <ProfileChanges admin focusRequestId={requestLocation?.tab === 'profile-changes' ? requestLocation.requestId : undefined} focusNavigationKey={location.key} />}</TabsContent>
-      <TabsContent value="permission-requests" forceMount className="data-[state=inactive]:hidden">{visited.has('permission-requests') && <PermissionRequestsPanel key={accountId || 'legacy'} revision={configuration.data.revision} onPendingCount={setPermissionCount} focusRequestId={requestLocation?.tab === 'permission-requests' ? requestLocation.requestId : undefined} focusNavigationKey={location.key} onGranted={permissionGranted} onEditAccount={(id, requestContext) => { const account = configuration.data?.accounts.find(item => item.id === id); if (!account) return false; setEditor({ account, requestContext, external: groupedAccounts.external.some(item => item.id === id) }); return true; }} />}</TabsContent>
-      <TabsContent value="accounts" forceMount className="data-[state=inactive]:hidden"><AccountPanel accounts={groupedAccounts.internal} allAccounts={configuration.data.accounts} appId={configuration.data.appId} templates={roles.data?.roles} onEdit={editAccount} /></TabsContent>
-      <TabsContent value="external" forceMount className="data-[state=inactive]:hidden">{visited.has('external') && <>{(!configuration.peopleReady || configuration.peopleError) && <p className="mb-3 text-xs text-muted-foreground">人员目录尚未确认，未分组的已有账号暂保留在账号权限中。</p>}<AccountPanel accounts={groupedAccounts.external} allAccounts={configuration.data.accounts} appId={configuration.data.appId} templates={roles.data?.roles} external onEdit={editExternal} /></>}</TabsContent>
+      <TabsContent value="permission-requests" forceMount className="data-[state=inactive]:hidden">{visited.has('permission-requests') && <PermissionRequestsPanel key={accountId || 'legacy'} revision={configuration.data.revision} onPendingCount={setPermissionCount} focusRequestId={requestLocation?.tab === 'permission-requests' ? requestLocation.requestId : undefined} focusNavigationKey={location.key} onGranted={permissionGranted} onEditAccount={(id, requestContext) => { const account = configuration.data?.accounts.find(item => item.id === id); if (!account) return false; setEditor({ account, requestContext }); return true; }} />}</TabsContent>
+      <TabsContent value="accounts" forceMount className="data-[state=inactive]:hidden"><AccountPanel accounts={groupedAccounts.internal} allAccounts={configuration.data.accounts} appId={configuration.data.appId} templates={roles.data?.roles} directoryUnconfirmedIds={directoryUnconfirmedIds} onEdit={editAccount} /></TabsContent>
+      <TabsContent value="external" forceMount className="data-[state=inactive]:hidden">{visited.has('external') && <AccountPanel accounts={groupedAccounts.external} allAccounts={configuration.data.accounts} appId={configuration.data.appId} templates={roles.data?.roles} external onEdit={editExternal} />}</TabsContent>
       <TabsContent value="external-employees" forceMount className="data-[state=inactive]:hidden">{visited.has('external-employees') && <AccountPanel accounts={groupedAccounts.employees} allAccounts={configuration.data.accounts} appId={configuration.data.appId} templates={roles.data?.roles} personnelPassword onEdit={editAccount} />}</TabsContent>
       <TabsContent value="cards" forceMount className="data-[state=inactive]:hidden">{visited.has('cards') && <CardPanel key={accountId || 'legacy'} refreshGeneration={previewGeneration} data={configuration.data} people={configuration.people} onSaved={cardsSaved} onAccounts={showAccounts} onSource={showSource} />}</TabsContent>
       <TabsContent value="roles" forceMount className="data-[state=inactive]:hidden">{visited.has('roles') && <RolesPanel roles={roles.data} accounts={configuration.data.accounts} revision={configuration.data.revision} loading={roles.loading} error={roles.error} onRefresh={refresh} onSaved={result => { configuration.commit(result); void roles.refresh(); void refreshSession(); toast.success('角色已保存'); }} />}</TabsContent>

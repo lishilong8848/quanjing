@@ -88,6 +88,6 @@ function RoleEditor({ original, copy, current, accounts, revision, directoryRevi
 
 function RoleImpact({ impact, account }: { impact: AuthorizationRolePreview['affectedAccounts'][number]; account?: ManagedAccount }) {
   const [open, setOpen] = useState(false);
-  const principal = useMemo(() => ({ role: account?.role || 'guest' as const, purchaseBuilding: account?.building || null, buildings: account?.buildings, specialties: account?.specialties }), [account]);
+  const principal = useMemo(() => ({ role: account?.role || 'guest' as const, purchaseBuilding: account?.building || null, buildings: account?.buildings, specialties: account?.specialties, accountId: account?.id, authorizationVersion: account?.version }), [account]);
   return <details className="rounded-md border p-3" onToggle={event => setOpen(event.currentTarget.open)}><summary className="cursor-pointer text-sm">{impact.name}{impact.sessionWillBeRevoked ? ' · 需重新登录' : ' · 登录保持'}</summary>{open && <div className="mt-3 space-y-4">{account ? <><PermissionEditor label={`${impact.name}变更前`} principal={principal} value={impact.before} readOnly /><PermissionEditor label={`${impact.name}变更后`} principal={principal} value={impact.after} readOnly /></> : <p role="status" className="text-sm text-muted-foreground">人员范围尚未取得，请刷新配置后核对。</p>}</div>}</details>;
 }

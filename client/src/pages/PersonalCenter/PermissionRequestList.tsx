@@ -4,7 +4,7 @@ import { cancelPermissionRequest, updatePermissionRequest, type PersonalPermissi
 import { createPersonalMutationIdentity } from '@/access/personal-password.logic';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { permissionRequestLabel } from './permission-request.logic';
+import { administratorNoticeText, permissionRequestLabel } from './permission-request.logic';
 
 export const PERMISSION_REQUEST_STATUS_LABELS = { pending: '待审核', approved: '审核通过', rejected: '已驳回', cancelled: '已撤回' } as const;
 export function PermissionRequestList({ requests, catalog, admin = false, actions, onUpdated, readOnly = false, externallyFiltered = false, filterKey }: { requests: PersonnelPermissionRequest[]; catalog: PersonalPermissionCatalog; admin?: boolean; actions?: (request: PersonnelPermissionRequest) => ReactNode; onUpdated?: (request: PersonnelPermissionRequest) => void; readOnly?: boolean; externallyFiltered?: boolean; filterKey?: string }) {
@@ -17,6 +17,8 @@ export function PermissionRequestList({ requests, catalog, admin = false, action
     {filtered.slice(safePage * 20, safePage * 20 + 20).map(request => <article key={request.id} className="space-y-3 rounded-lg border bg-card p-4">
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-medium">{admin ? request.applicantName : '权限申请'}<span className="ml-2 font-normal text-muted-foreground">{new Date(request.createdAt).toLocaleString('zh-CN', { hour12: false })}</span></h3><Badge variant={request.status === 'pending' ? 'secondary' : 'outline'}>{PERMISSION_REQUEST_STATUS_LABELS[request.status]}</Badge></div>
     <ul className="space-y-2 text-sm">{request.permissions.map((permission, index) => <li key={index} className="break-words">{permissionRequestLabel(permission, catalog)}</li>)}</ul>
+    {request.administratorNotice && request.status === 'pending' && <p className="text-xs leading-5 text-muted-foreground">{administratorNoticeText(request.administratorNotice)}</p>}
+    {!!request.entryWarnings?.length && <div className="space-y-1 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs leading-5 text-amber-900">{request.entryWarnings.map(warning => <p key={warning}>{warning}</p>)}</div>}
     <p className="whitespace-pre-wrap break-words text-sm leading-6"><span className="text-muted-foreground">申请理由：</span>{request.reason}</p>
     {request.comment && <p className="whitespace-pre-wrap break-words text-sm leading-6"><span className="text-muted-foreground">审核说明：</span>{request.comment}</p>}
     {request.reviewerName && <p className="text-xs text-muted-foreground">{request.reviewerName} · {new Date(request.updatedAt).toLocaleString('zh-CN', { hour12: false })}</p>}

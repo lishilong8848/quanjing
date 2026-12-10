@@ -1,30 +1,17 @@
 import { LockKeyhole, ShieldCheck } from 'lucide-react';
 import * as React from 'react';
-import { hasBusinessPermissionSomewhere } from '@shared/business-permissions';
-import type { AccessPrincipal } from '@shared/access-control.interface';
 import { Navigate, Outlet, useLocation } from 'react-router-dom';
 
 import { Button } from '@/components/ui/button';
 import { isPurchaseApplicationDirectPath } from '@/navigation/purchase-application-route';
 import { useAccess } from './AccessProvider';
+import { CREATE_ONLY_APPLICATIONS, canAccessCreateOnlyPage } from './create-only-applications';
 import {
   canAccessPage,
   getPostLoginPath,
   hasAuthenticatedAccessIdentity,
   isControlledScreenshotPageRequest,
 } from './access-policy';
-
-const CREATE_ONLY_APPLICATIONS = [
-  { path: '/monthly-schedule/apply/leave', module: 'leave_requests' },
-  { path: '/monthly-schedule/apply/overtime', module: 'overtime_requests' },
-  { path: '/purchase-inventory-management/apply/new', module: 'purchase' },
-] as const;
-
-function canAccessCreateOnlyPage(access: AccessPrincipal, pathname: string): boolean {
-  const entry = CREATE_ONLY_APPLICATIONS.find(item => item.path === pathname.toLowerCase().replace(/\/+$/, ''));
-  return !!access.effectiveAuthorization && !!entry &&
-    hasBusinessPermissionSomewhere(access, { module: entry.module, action: 'create' });
-}
 
 export default function RouteAccessGuard() {
   const location = useLocation();

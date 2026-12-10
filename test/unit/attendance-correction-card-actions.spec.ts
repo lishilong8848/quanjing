@@ -225,17 +225,23 @@ describe('attendance correction Feishu callback integration (isolated SQLite)', 
     expect(feishu.send).toHaveBeenCalledTimes(2);
   });
 
-  it('looks up overnight checkout under the actual date only if the original date had no exact time', async () => {
+  it.each([false, true])('looks up the actual checkout date if the work date lacks a matching checkout (same-time check-in: %s)', async (sameTimeCheckIn) => {
     const workDate = shanghaiDate(Date.now() - 2 * day);
     const checkoutDate = shanghaiDate(Date.now() - day);
     const expectedAt = checkoutDate + 'T09:00:00+08:00';
-    ding.listPunchPoints.mockResolvedValueOnce([fixturePunch(workDate, 'prior-night-start', workDate + 'T18:00:00+08:00')])
+    ding.listPunchPoints.mockResolvedValueOnce([
+      fixturePunch(workDate, 'prior-night-start', workDate + 'T18:00:00+08:00'),
+      ...(sameTimeCheckIn ? [fixturePunch(workDate, 'same-time-check-in', expectedAt, 'OnDuty')] : []),
+    ])
       .mockResolvedValueOnce([fixturePunch(checkoutDate, 'actual-night-end', expectedAt, 'OffDuty')]);
     await expect(router.handle(cardAction('evt_reminder_night', reminderAction(workDate, expectedAt, 'OffDuty'))))
       .resolves.toMatchObject({ toast: { type: 'info' } });
     await immediate();
     expect(ding.listPunchPoints.mock.calls).toEqual([[owner.dingId, workDate], [owner.dingId, checkoutDate]]);
-    expect(ledger.draftByMessage(personalCard)).toMatchObject({ workDate: checkoutDate, pointId: 'actual-night-end' });
+    expect(ledger.draftByMessage(personalCard)).toMatchObject({
+      workDate: checkoutDate, pointId: 'actual-night-end', points: [{ id: 'actual-night-end', label: '下班卡' }],
+    });
+    expect(ding.writeApprovedCorrection).not.toHaveBeenCalled();
     expect(JSON.stringify(sentTo(owner))).toContain(checkoutDate + ' 09:00');
   });
 

@@ -524,13 +524,13 @@ export default function InventoryManagementPage() {
             searchQuery=""
             canConfirmOutbound={
               canUsePageAction(principal, 'inventory', 'confirm', (isProfessionalBusinessPrincipal(principal) ? hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'confirm' }) : role === 'admin') ||
-              ((role === 'inventory_admin' || role === 'building_admin') && Boolean(purchaseBuilding)))
+                ((role === 'inventory_admin' || role === 'building_admin') && Boolean(purchaseBuilding)))
             }
             canDeleteMovements={canUsePageAction(principal, 'inventory', 'delete', movementDeletionAccess.canDelete && (!isProfessionalBusinessPrincipal(principal) || hasBusinessPermissionSomewhere(principal, { module: 'inventory', action: 'delete' })))}
-            movementDeletionBuilding={movementDeletionAccess.building}
+            movementDeletionBuilding={principal.effectiveAuthorization ? null : movementDeletionAccess.building}
             outboundConfirmationAccessReady={!accessLoading}
             outboundConfirmationBuilding={
-              scope?.length === 1 ? scope[0] : null
+              !principal.effectiveAuthorization && scope?.length === 1 ? scope[0] : null
             }
             purchaseExecutionRecordId={
               searchParams.get('purchase') ?? undefined

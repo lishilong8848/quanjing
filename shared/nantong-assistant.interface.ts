@@ -16,6 +16,7 @@ export interface NantongAssistantContext {
 
 export interface NantongAssistantChatRequest {
   messages: NantongAssistantMessage[];
+  periodHint?: Pick<NantongAssistantContext, 'scope' | 'start' | 'end'>;
   context?: NantongAssistantContext;
   pagePath?: string;
   previousSourceIds?: string[];

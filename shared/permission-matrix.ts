@@ -18,7 +18,7 @@ export interface MatrixAction {
 export interface MatrixCardDuty { name: string; building: BuildingAdminBuilding | null; version: number; code?:CardRoleCode; source?:EffectiveCardDuty['source']; sourceStatus?:EffectiveCardDuty['sourceStatus']; }
 export interface MatrixCell {
   path: string; label: string; group: string; module?: BusinessModule;
-  read: MatrixState; readDetails: MatrixAction[]; operations: MatrixState; actions: MatrixAction[];
+  entry: MatrixState; read: MatrixState; readDetails: MatrixAction[]; operations: MatrixState; actions: MatrixAction[];
   approval: MatrixState; notification: MatrixState;
   approvalNote?: string; notificationNote?: string;
   cardDuties: MatrixCardDuty[]; notes: string[];
@@ -38,7 +38,8 @@ export function matrixAccountSubject(account: ManagedAccount): MatrixSubject {
   if (account.permissionsRevoked) return { id:account.id,name:account.name,account:{...account,pagePaths:undefined},
     enabled:account.guestLoginAllowed === true && !account.deleted,
     principal:{role:'guest',purchaseBuilding:null,accountId:account.id,authorizationVersion:account.version} };
-  return { id: account.id, name: account.name, account, enabled: account.enabled && !account.deleted && account.personnelActive !== false,
+  return { id: account.id, name: account.name, account, enabled: account.enabled && !account.deleted && account.personnelActive !== false &&
+      !(account.loginMethod === 'personnel-password' && account.passwordConfigured === false),
     principal: { role: account.role, purchaseBuilding: account.building, buildings: account.buildings,
       specialties: account.specialties, personalRules: account.personalRules, effectiveAuthorization:account.effectiveAuthorization, accountId: account.id, authorizationVersion: account.version } };
 }
@@ -53,6 +54,7 @@ const cardCodes: Partial<Record<BusinessModule,{ approval: CardRoleCode[]; notif
   stocktake: { approval: ['warehouse_responsible'], notification: ['warehouse_notify'], execution: [] },
   contracts: { approval: [], notification: ['contract_notify'], execution: [] },
 };
+const untrackedCards = { state: 'unknown' as const, duties: [], note: '此类卡片未纳入矩阵，按实际流程判断。' };
 const scopedCardCodes = new Set<CardRoleCode>(['building_executor','warehouse_responsible','warehouse_notify']);
 function cardinality(allowed: number, total: number): MatrixState { return allowed === 0 ? 'none' : allowed === total ? 'all' : 'partial'; }
 function cardState(subject: MatrixSubject, codes: readonly CardRoleCode[], options: MatrixOptions): { state: MatrixState; duties: MatrixCardDuty[]; note?:string } {
@@ -100,10 +102,7 @@ export function buildPermissionMatrix(subject: MatrixSubject, options: MatrixOpt
     if (subject.account?.pagePaths?.includes(page.path)) notes.push('个人页面读取增补');
     if (subject.account?.permissionsRevoked) notes.push(subject.account.guestLoginAllowed ? '业务权限已收回，仅保留游客登录和公开页面读取。' : '业务权限已收回，账号登录已停用。');
     const readable = canReadPage(principal.role,page.path,paths);
-    let read: MatrixState = subject.enabled ? readable ? 'all' : 'none' : 'disabled';
-    if (subject.enabled && readable && definition?.scoped && isProfessionalBusinessPrincipal({ ...principal,permissionContext:{ module:definition.id,action:'read' } })) {
-      read = subject.roleOnly ? 'conditional' : cardinality(targets.filter(target => definitions.some(module => decide({ module:module.id,action:'read',...target }).allowed)).length,targets.length);
-    }
+    const entry: MatrixState = subject.enabled ? readable ? 'all' : 'none' : 'disabled';
     if (!subject.enabled) notes.push('账号已停用；既有卡片是否已撤销需单独核对或交接。');
     const details = definitions.flatMap(module => configurableBusinessActions(module.id).map<MatrixAction>(action => {
       if (!subject.enabled) return { module:module.id,action,state:'disabled',allowed:[],denied:[],sources:[] };
@@ -124,6 +123,8 @@ export function buildPermissionMatrix(subject: MatrixSubject, options: MatrixOpt
         sources:[...new Set(evaluations.map(item => sourceLabels[item.decision.source]))].filter(label => label !== '无授权') };
     }));
     const readDetails = details.filter(item => item.action === 'read');
+    const read = !subject.enabled ? 'disabled' : readDetails.length ? actionSummary(readDetails) : readable && page.group !== 'platform' ? 'unknown' : 'none';
+    if (read === 'unknown' && !readDetails.length) notes.push('尚未纳入统一数据权限目录，请按具体业务规则核对。');
     const actions = details.filter(item => item.action !== 'read');
     let operations = actionSummary(actions);
     if (!readable && actions.some(action => action.state === 'all' || action.state === 'partial' || action.state === 'conditional')) notes.push('页面读取未开放；业务操作仍按原角色、楼栋、专业和个人规则判断。');
@@ -136,13 +137,14 @@ export function buildPermissionMatrix(subject: MatrixSubject, options: MatrixOpt
     }
     if (subject.roleOnly && definitions.some(module => module.scoped) && actions.some(action => action.state === 'conditional')) notes.push('该角色需要结合任职楼栋和专业，不能直接视为全基地权限。');
     const codes = definition ? cardCodes[definition.id] : undefined;
-    const approval = cardState(subject,codes?.approval || [],options), notification = cardState(subject,codes?.notification || [],options);
+    const approval = page.group !== 'platform' && !codes?.approval.length ? untrackedCards : cardState(subject,codes?.approval || [],options);
+    const notification = page.group !== 'platform' && !codes?.notification.length ? untrackedCards : cardState(subject,codes?.notification || [],options);
     const execution = cardState(subject,codes?.execution || [],options);
     if (execution.note && (execution.state==='unknown'||execution.state==='partial')) notes.push(`执行职责：${execution.note}`);
     const cardDuties = [...approval.duties,...notification.duties,...execution.duties];
     if (cardDuties.length) notes.push('此处展示新流程职责；既有单据仍需核对其人员快照和当前阶段。');
     if (execution.duties.length) notes.push('卡片执行职责独立配置，网页操作仍受业务规则约束。');
-    return { path:page.path,label:page.label,group:page.group,module:definition?.id,read,readDetails,operations,actions,
+    return { path:page.path,label:page.label,group:page.group,module:definition?.id,entry,read,readDetails,operations,actions,
       approval:page.group === 'platform' ? 'none' : subject.enabled ? approval.state : 'disabled', notification:page.group === 'platform' ? 'none' : subject.enabled ? notification.state : 'disabled',
       approvalNote:approval.note,notificationNote:notification.note,cardDuties,notes:[...new Set(notes)] };
   });

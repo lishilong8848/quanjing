@@ -336,6 +336,7 @@ const RoutesComponent = () => {
                 />
                 <Route path="/file-publication" element={<FilePublicationPage />} />
                 <Route path="/immersive-sandbox" element={<ImmersiveSandboxPage />} />
+                <Route path="/immersive-sandbox/:sceneId" element={<ImmersiveSandboxPage />} />
                 {/* 组织架构页面 */}
                 <Route path="/organization" element={<OrganizationPage />} />
                 {/* 值班人员修正页面 */}

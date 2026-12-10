@@ -4,16 +4,18 @@ import { BUILDING_ADMIN_BUILDINGS, type AccessPrincipal } from '../../../shared/
 import type { ManagedAccount } from '../../../shared/access-configuration.interface';
 import { businessModuleDefinition, createBusinessPermissionEvaluator, personalPermissionPagePaths } from '../../../shared/business-permissions';
 import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
-import { canonicalRequestedPermissions, validRequestedPermissions, type CreatePersonnelPermissionRequest, type PersonnelPermissionRequest, type RequestedPermission, type ReviewPersonnelPermissionRequest, type UpdatePersonnelPermissionRequest, type CancelPersonnelPermissionRequest, type PersonnelPermissionRequestSummary } from '../../../shared/personnel-permission-request.interface';
+import { canonicalRequestedPermissions, permissionRequestEntryWarnings, validRequestedPermissions, type CreatePersonnelPermissionRequest, type PersonnelPermissionRequest, type RequestedPermission, type ReviewPersonnelPermissionRequest, type UpdatePersonnelPermissionRequest, type CancelPersonnelPermissionRequest, type PersonnelPermissionRequestSummary } from '../../../shared/personnel-permission-request.interface';
 import { AccessConfigurationService } from './access-configuration.service';
 import { getPersonnelPermissionRequestsStore, PersonnelPermissionRequestsStore, type PermissionRequestsState, type StoredPermissionRequest } from './personnel-permission-requests.store';
 import type { VerifiedPermissionGrantReceipt } from './personnel-permission-grant';
 import { PersonnelPermissionNotificationsService } from './personnel-permission-notifications.service';
+import { permissionNoticeApplication, permissionNoticeFingerprint, readPermissionNotice, reservePermissionNotice, type PermissionNoticeIntent } from './personnel-permission-notice-intent';
 
 const MUTATION_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{7,127}$/u;
 type VerifiedAccount = { account: ManagedAccount; principal: AccessPrincipal; identity: string; revision: number };
 type PermissionCounter = (permissions: RequestedPermission[]) => { allowed: number; total: number };
-type EffectReader = { identity: string; revision: number; count: PermissionCounter | null };
+type EffectReader = { identity: string; revision: number; count: PermissionCounter | null; entryWarnings?: (permissions: RequestedPermission[], preview: boolean) => string[] };
+type DeliveryStatuses = ReadonlyMap<string, NonNullable<PersonnelPermissionRequest['administratorNotice']>>;
 
 @Injectable()
 export class PersonnelPermissionRequestsService {
@@ -25,18 +27,22 @@ export class PersonnelPermissionRequestsService {
 
   listOwn(principal: AccessPrincipal): PersonnelPermissionRequest[] {
     const owner = this.verify(principal, true);
-    const readers = new Map<string, EffectReader | null>();
-    const rows = Object.values(this.store.read().requests).filter(row => row.applicantIdentity === owner.identity);
-    const receipts = this.configuration.permissionRequestGrantReceipts(rows.filter(row => row.status === 'pending'));
-    return rows.map(row => this.present(row, readers, receipts)).sort(newestFirst);
+    const state = this.store.read();
+    return this.presentRows(Object.values(state.requests).filter(row => row.applicantIdentity === owner.identity), state);
   }
 
   listAdmin(actor: AccessPrincipal): PersonnelPermissionRequest[] {
     this.verifyAdministrator(actor);
+    const state = this.store.read();
+    return this.presentRows(Object.values(state.requests), state);
+  }
+  private presentRows(rows: StoredPermissionRequest[], state: PermissionRequestsState): PersonnelPermissionRequest[] {
     const readers = new Map<string, EffectReader | null>();
-    const rows = Object.values(this.store.read().requests);
     const receipts = this.configuration.permissionRequestGrantReceipts(rows.filter(row => row.status === 'pending'));
-    return rows.map(row => this.present(row, readers, receipts)).sort(newestFirst);
+    const deliveries = this.deliveryStatuses();
+    const app = permissionNoticeApplication(), fingerprint = app ? permissionNoticeFingerprint(app) : undefined;
+    return rows.map(row => this.present(row, readers, receipts, deliveries,
+      row.status === 'pending' ? readPermissionNotice(state, row.id, fingerprint) : undefined)).sort(newestFirst);
   }
 
   summaryOwn(principal: AccessPrincipal): PersonnelPermissionRequestSummary {
@@ -65,10 +71,13 @@ export class PersonnelPermissionRequestsService {
     if (!record(input) || !exactKeys(input, ['clientMutationId', 'requestId', 'expectedRequestVersion', ...(action === 'update' ? ['reason'] : [])]) ||
       !validMutationId(input.clientMutationId) || !validRequestIdentity(input)) throw new BadRequestException('权限申请变更内容无效');
     const reason = action === 'update' ? cleanText((input as UpdatePersonnelPermissionRequest).reason, true, '申请原因') : undefined;
+    const app = permissionNoticeApplication();
+    let notice: PermissionNoticeIntent;
     const result = await this.store.mutate(state => {
       const owner = this.verify(principal, true);
       const request = Object.hasOwn(state.requests, input.requestId) ? state.requests[input.requestId] : undefined;
       if (!request || request.applicantIdentity !== owner.identity) throw new ForbiddenException('只能变更本人的权限申请');
+      notice = readPermissionNotice(state, request.id, app ? permissionNoticeFingerprint(app) : undefined);
       const key = hash([action, owner.account.id, input.clientMutationId]);
       const fingerprint = hash({ requestId: input.requestId, expectedRequestVersion: input.expectedRequestVersion, reason });
       const previous = replay(state, key, fingerprint);
@@ -86,7 +95,7 @@ export class PersonnelPermissionRequestsService {
       return request;
     });
     this.wakeNotifications();
-    return this.present(result);
+    return this.present(result, undefined, undefined, undefined, notice);
   }
 
   async create(principal: AccessPrincipal, input: CreatePersonnelPermissionRequest): Promise<PersonnelPermissionRequest> {
@@ -95,17 +104,24 @@ export class PersonnelPermissionRequestsService {
     }
     const reason = cleanText(input.reason, true, '申请原因');
     const permissions = canonicalRequestedPermissions(input.permissions);
+    const appId = permissionNoticeApplication(), fingerprintApp = appId ? permissionNoticeFingerprint(appId) : undefined;
+    let notice: PermissionNoticeIntent;
     const result = await this.store.mutate(state => {
       const owner = this.verify(principal, true);
       const key = hash(['create', owner.account.id, input.clientMutationId]);
       const fingerprint = hash({ permissions, reason });
       const previous = replay(state, key, fingerprint);
-      if (previous) { this.recoverGrantedRequest(state, previous); return previous; }
+      if (previous) {
+        this.recoverGrantedRequest(state, previous);
+        notice = readPermissionNotice(state, previous.id, fingerprintApp);
+        return previous;
+      }
       if (this.satisfied(owner, permissions)) throw new BadRequestException('所申请的权限已经具备，无需重复申请');
       const pending = Object.values(state.requests).filter(row => row.applicantIdentity === owner.identity && this.committedView(row).status === 'pending');
       const duplicate = pending.find(row => JSON.stringify(row.permissions) === JSON.stringify(permissions));
       if (duplicate) {
         state.mutations[key] = { fingerprint, requestId: duplicate.id };
+        notice = readPermissionNotice(state, duplicate.id, fingerprintApp);
         return duplicate;
       }
       if (pending.length >= 10) throw new BadRequestException('已有较多待处理申请，请等待管理员审核');
@@ -116,12 +132,19 @@ export class PersonnelPermissionRequestsService {
       };
       state.requests[request.id] = request;
       state.mutations[key] = { fingerprint, requestId: request.id };
+      if (this.notifications) {
+        reservePermissionNotice(state, request.id, appId);
+        notice = appId ? 'pending' : 'attention';
+      }
       state.audit.push({ requestId: request.id, actorId: owner.account.id, action: 'create', at: now, version: 1 });
       return request;
     });
-    // This await is a bounded local durable enqueue. Network delivery belongs to the background notifier.
-    await this.notifications?.enqueue(result);
-    return this.present(result);
+    // The intent is committed with the application. A failed enqueue is recoverable without a resubmission.
+    if (notice === 'pending' && result.status === 'pending') {
+      try { await this.notifications?.enqueue(result, appId); }
+      catch { this.wakeNotifications(); }
+    }
+    return this.present(result, undefined, undefined, undefined, notice);
   }
 
   async review(actor: AccessPrincipal, input: ReviewPersonnelPermissionRequest): Promise<PersonnelPermissionRequest> {
@@ -212,25 +235,37 @@ export class PersonnelPermissionRequestsService {
     state.audit.push({ requestId: row.id, actorId: receipt.reviewerAccountId, action: 'approve', at: receipt.reviewedAt, version: row.version });
   }
 
-  private present(row: StoredPermissionRequest, readers = new Map<string, EffectReader | null>(), receipts?: ReadonlyMap<string, VerifiedPermissionGrantReceipt>): PersonnelPermissionRequest {
+  private deliveryStatuses(): DeliveryStatuses {
+    try { return this.notifications?.deliveryStatuses?.() ?? new Map(); }
+    catch { return new Map(); }
+  }
+
+  private present(row: StoredPermissionRequest, readers = new Map<string, EffectReader | null>(), receipts?: ReadonlyMap<string, VerifiedPermissionGrantReceipt>, deliveries = this.deliveryStatuses(), notice?: PermissionNoticeIntent): PersonnelPermissionRequest {
     row = this.committedView(row, receipts);
     const result = publicRequest(row);
-    if (row.status !== 'approved') return result;
+    if (row.status === 'pending') {
+      const status = deliveries.get(row.id) ?? notice;
+      if (status) result.administratorNotice = status;
+    } else if (row.status !== 'approved') return result;
     try {
       if (!readers.has(row.accountId)) {
         try {
           const recorded = this.targetRecord(row.accountId), account = recorded.account;
           const disabled = !account.enabled || account.deleted || account.reactivationRequired || account.permissionsRevoked || account.personnelActive === false;
           const target = disabled ? undefined : this.verifyTarget(row.accountId);
-          readers.set(row.accountId, { identity: target?.identity ?? recorded.identity, revision: target?.revision ?? recorded.revision, count: target ? this.permissionReader(target) : null });
+          readers.set(row.accountId, { identity: target?.identity ?? recorded.identity, revision: target?.revision ?? recorded.revision,
+            count: null, ...(target ? this.permissionReader(target) : {}) });
         } catch { readers.set(row.accountId, null); }
       }
       const reader = readers.get(row.accountId);
       if (!reader || reader.identity !== row.applicantIdentity) throw new Error('identity changed');
+      const warnings = reader.entryWarnings?.(row.permissions, row.status === 'pending');
+      if (warnings?.length) result.entryWarnings = warnings;
+      if (row.status === 'pending') return result;
       if (!reader.count) return { ...result, currentEffect: 'none', currentEffectRevision: reader.revision };
       const { allowed, total } = reader.count(row.permissions);
       return { ...result, currentEffect: allowed === total ? 'current' : allowed > 0 ? 'partial' : 'none', currentEffectRevision: reader.revision };
-    } catch { return { ...result, currentEffect: 'unavailable', currentEffectRevision: null }; }
+    } catch { return row.status === 'pending' ? result : { ...result, currentEffect: 'unavailable', currentEffectRevision: null }; }
   }
 
   private verify(principal: AccessPrincipal, personal: boolean): VerifiedAccount {
@@ -274,14 +309,14 @@ export class PersonnelPermissionRequestsService {
     return allowed === total;
   }
   private permissionCounts(target: VerifiedAccount, permissions: RequestedPermission[]): { allowed: number; total: number } {
-    return this.permissionReader(target)(permissions);
+    return this.permissionReader(target).count(permissions);
   }
-  private permissionReader(target: VerifiedAccount): PermissionCounter {
+  private permissionReader(target: VerifiedAccount): { count: PermissionCounter; entryWarnings: NonNullable<EffectReader['entryWarnings']> } {
     const paths = this.configuration.pagePermissions(target.principal.role, target.account.id, target.account.version);
     if (paths.revision !== target.revision) throw new ConflictException('权限配置已变化，请重新核对');
     const effectivePages = personalPermissionPagePaths(target.principal, paths.paths);
     const evaluate = createBusinessPermissionEvaluator(target.principal);
-    return permissions => {
+    const count: PermissionCounter = permissions => {
     let allowed = 0, total = 0;
     const count = (value: boolean) => { total++; if (value) allowed++; };
     for (const permission of permissions) {
@@ -294,6 +329,7 @@ export class PersonnelPermissionRequestsService {
     }
     return { allowed, total };
     };
+    return { count, entryWarnings: (permissions, preview) => permissionRequestEntryWarnings(target.principal, permissions, preview, paths.paths) };
   }
 }
 

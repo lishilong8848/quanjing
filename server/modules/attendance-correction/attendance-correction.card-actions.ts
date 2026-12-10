@@ -230,14 +230,15 @@ export class AttendanceCorrectionCardActions {
     let points: CorrectionPoint[];
     const punchDay = hint.expectedAt.slice(0, 10);
     const expectedEpoch = Date.parse(hint.expectedAt);
-    const sameClock = (point: CorrectionPoint) => punchEpoch(point.expectedAt) === expectedEpoch;
+    const label = hint.direction === 'OnDuty' ? '上班卡' : '下班卡';
+    const matchesPoint = (point: CorrectionPoint, workDate: string) => point.workDate === workDate &&
+      point.label === label && punchEpoch(point.expectedAt) === expectedEpoch;
     let date = hint.workDate;
     try {
       points = await this.service.points(member, date, false, true);
       // A cross-midnight checkout may be keyed to either date in DingTalk.
-      // Only request the actual checkout date if the first response has no
-      // punch at the prompted time at all.
-      if (punchDay !== date && !points.some(sameClock)) {
+      // An existing exact point, even ineligible, prevents a second lookup.
+      if (punchDay !== date && !points.some(point => matchesPoint(point, date))) {
         date = punchDay;
         points = await this.service.points(member, date, false, true);
       }
@@ -249,8 +250,7 @@ export class AttendanceCorrectionCardActions {
     }
     const current = this.service.feishuMember(openId);
     this.verifyReminderRecipient(current, hint);
-    const label = hint.direction === 'OnDuty' ? '上班卡' : '下班卡';
-    const candidates = points.filter(point => point.workDate === date && point.label === label && sameClock(point));
+    const candidates = points.filter(point => matchesPoint(point, date));
     if (candidates.length !== 1 || candidates[0].eligibleForCorrection !== true) {
       await this.reminderNotice(openId, id, 'unavailable', '当前未找到唯一可补的对应卡点，请核对考勤或联系管理员，未提交补卡申请。');
       return;

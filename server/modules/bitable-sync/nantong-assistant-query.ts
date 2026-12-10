@@ -9,6 +9,7 @@ type Plan =
   | { kind: 'read'; sources: Source[]; query: NantongAssistantBusinessQuery; coverage?: string };
 
 const followUp = /^(?:那|再看|再查|换成|换到|改看|只看|其中|继续|上一页|下一页|第\s*\d+\s*页)|呢[?？]?$|上一笔|刚才|上面的/u;
+const GLOBAL_SOURCE_LIMIT = 5;
 const buildingPattern = /(?:南通)?([A-Ha-hＡ-Ｈａ-ｈ])\s*[楼栋]|110\s*(?:[kK][vV])?\s*(?:变电)?站/gu;
 const recordNumber = /\b(?:CG\d{6}-\d+|[A-Z]{2,8}[-一][A-Z\d]+(?:[-一][A-Z\d]+)*|[A-Z]\d{3,})\b/iu;
 const timePattern = /(?<![A-Za-z\d-])(?:(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})|(\d{1,2})\s*[月/]\s*(\d{1,2}))(?!\d)(?:日|号)?/gu;
@@ -145,9 +146,19 @@ export function planAssistantBusinessQuery(
   }
   const globalKeyword = /(?:全项目|全平台|全局|跨模块).{0,8}(?:搜|查)|(?:搜索|查找)[“「"]/u.test(question);
   const globalTerm = globalKeyword ? extractKeyword(question, []) ||
-    question.match(/(?:全项目|全平台|全局|跨模块)\s*(?:搜索|查找|查询|查)\s*([^？?。，]{1,80})/u)?.[1]?.trim() : undefined;
+    question.match(/(?:全项目|全平台|全局|跨模块)\s*(?:搜索|查找|查询|查)\s*([^？?。，]{1,80})/u)?.[1]
+      ?.replace(/\s*第\s*\d{1,4}\s*组.*$/u, '').trim() : undefined;
+  let coverage: string | undefined;
   if (globalTerm) {
-    matches = sources.filter(s => s.read?.params?.keyword);
+    const candidates = sources.filter(s => s.read && s.read.result.rows.length);
+    const prioritized = [...candidates.filter(s => s.read!.params.keyword), ...candidates.filter(s => !s.read!.params.keyword)];
+    const group = Number(question.match(/第\s*(\d{1,4})\s*组/u)?.[1] || 1);
+    const groups = Math.ceil(prioritized.length / GLOBAL_SOURCE_LIMIT);
+    if (groups && (group < 1 || group > groups)) {
+      return { kind: 'clarify', text: `检索分组范围是第 1 至 ${groups} 组。` };
+    }
+    matches = prioritized.slice((group - 1) * GLOBAL_SOURCE_LIMIT, group * GLOBAL_SOURCE_LIMIT);
+    if (matches.length) coverage = `跨业务检索第 ${group}/${groups} 组，本组核对 ${matches.length} 个授权数据源的当前返回范围，不代表全量。查询其他组时，在原问题后加“第 ${group < groups ? group + 1 : 1} 组”。`;
   }
   if (!matches.length && suggestedIds) matches = sources.filter(s => suggestedIds.includes(s.id));
   if (!matches.length) {
@@ -180,7 +191,7 @@ export function planAssistantBusinessQuery(
   const { date, month, year, start, end } = previousQuery || {};
   const inheritedTime = Object.keys(time).length || /所有时间|全部时间|不限时间/u.test(question) ? {} : { date, month, year, start, end };
   return { kind: 'read', sources: matches,
-    ...(globalTerm && { coverage: '已查询支持关键词检索的 ' + matches.length + ' 个数据源。其他业务可以指定模块名称查询。' }),
+    ...(coverage && { coverage }),
     query: {
     question, ...inheritedTime, ...time,
     ...(building ? { building } : {}), ...(keyword ? { keyword } : {}), ...(status ? { status } : {}), ...(page ? { page } : {}),

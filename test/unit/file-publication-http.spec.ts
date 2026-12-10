@@ -33,6 +33,8 @@ describe('file publication HTTP flow', () => {
       };
       const manualGroup = { id: 'oc_custom', name: '测试定向群', kind: 'group' };
       const person = { id: 'ou_person', name: '测试收件人', kind: 'person' };
+      const people = [{ openId: person.id, name: person.name, building: 'B楼', position: '值班员' }];
+      const searchRecipientPeople = jest.fn(async () => people);
       const resolveManualRecipients = jest.fn(async () => [manualGroup, person, groups[0]]);
       const prepareBatch = jest.fn(async () => ({ ...preview, title: '巡检指引（新版）' }));
       const commitBatch = jest.fn(async () => 'recPublication');
@@ -41,7 +43,7 @@ describe('file publication HTTP flow', () => {
         .overrideProvider(FilePublicationGateway).useValue({
           tables: () => [{ link, label: preview.tableName }], groups: () => groups, parse: async () => preview,
           recordSources: () => [{ url: link, label: preview.tableName }],
-          prepareBatch, commitBatch, notifyRecipient, resolveManualRecipients,
+          prepareBatch, commitBatch, notifyRecipient, resolveManualRecipients, searchRecipientPeople,
         }).compile();
       app = module.createNestApplication();
       app.use((request: Request, _response: Response, next: NextFunction) => {
@@ -64,6 +66,15 @@ describe('file publication HTTP flow', () => {
       });
 
       expect((await send('/options')).status).toBe(403);
+      const search = `/recipient-people?q=${encodeURIComponent(' 测试 ')}`;
+      expect((await send(search)).status).toBe(403);
+      expect(await (await send('/recipient-people', 'publisher')).json()).toEqual({ people: [] });
+      expect((await send('/recipient-people?q=one&q=two', 'publisher')).status).toBe(400);
+      expect(searchRecipientPeople).not.toHaveBeenCalled();
+      const candidates = await send(search, 'publisher');
+      expect(candidates.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(await candidates.json()).toEqual({ people });
+      expect(searchRecipientPeople).toHaveBeenCalledWith('测试');
       const parsed = await send('/parse', 'publisher', JSON.stringify({ link, files: [{ name: '巡检.pdf', size: 8 }] }));
       expect(await parsed.json()).toMatchObject({ fields });
 
@@ -74,7 +85,7 @@ describe('file publication HTTP flow', () => {
         data.set('link', link);
         data.set('metadata', JSON.stringify({ fldTitle: '巡检指引（新版）' }));
         data.set('groupIds', JSON.stringify(groups.map(group => group.id)));
-        data.set('recipientInputs', JSON.stringify(['测试收件人', 'oc_custom', groups[0].id]));
+        data.set('recipientInputs', JSON.stringify([people[0].openId, 'oc_custom', groups[0].id]));
         data.set('schemaVersion', version);
         data.append('files', new Blob(['file one']), '巡检.pdf');
         data.append('files', new Blob(['file two']), '记录.xlsx');

@@ -119,6 +119,82 @@ describe('authorization profiles V2 durable configuration', () => {
     const builtin=service.authorizationRoles().roles.find(item=>item.id==='builtin-editor')!;
     await expect(service.saveAuthorizationRole(roleRequest({id:builtin.id,name:builtin.name,description:builtin.description,policy:builtin.policy,deleted:true}),actor)).rejects.toThrow('内置角色不能删除');
   });
+  it('deletes a followed login without changing the linked login, then releases its role while retaining the old policy', async () => {
+    const role = await createRole();
+    const personnelId = 'local-external-' + 'b'.repeat(64);
+    const members = { appId, snapshotAt: Date.now(), people: [], employees: [], personnelComplete: true,
+      activeMembers: [{ name: '合成人员甲', openId, passwordAccountId: personnelId }],
+      externalEmployees: [{ id: personnelId, name: '合成人员甲', active: true, passwordHash: hashAccessPassword('synthetic-linked-name') }] };
+    await service.synchronizePersonnel(members);
+    await follow(role.id);
+    const before = store.read(), prior = service.feishuPrincipal(openId, appId)!;
+    const token = access.issueTrustedSession(prior);
+    const remove = accountRequest(accountId, { deleted: true, enabled: false, authorizationBinding: before.accounts[accountId].authorizationBinding,
+      authorizationOverrides: before.accounts[accountId].authorizationOverrides });
+    await service.saveAccount(remove, actor);
+    await service.saveAccount(remove, actor);
+    expect(store.read().accounts[personnelId]).toEqual(before.accounts[personnelId]);
+    expect(store.read().accounts[accountId]).toMatchObject({ enabled: false, deleted: true, version: prior.authorizationVersion! + 1,
+      authorizationBinding: { mode: 'independent', policy: before.accounts[accountId].effectiveAuthorization!.baseline } });
+    expect(access.renew(token.token)).toBeNull();
+    await expect(service.saveAccount(accountRequest(accountId, { enabled: true }), actor)).rejects.toThrow('不能通过编辑恢复');
+    expect(service.authorizationRoles().roles.find(item => item.id === role.id)?.followerCount).toBe(1);
+    await service.saveAccount(accountRequest(personnelId, detachAuthorization(service.effectiveAuthorization(personnelId).after)), actor);
+    await service.saveAuthorizationRole(roleRequest({ id: role.id, deleted: true }), actor);
+    expect(store.read().accounts[accountId].effectiveAuthorization!.baseline).toEqual(before.accounts[accountId].effectiveAuthorization!.baseline);
+  });
+  it('blocks both direct and automatic new assignments to a stopped builtin role, then assigns on the next enabled sync', async () => {
+    await createRole();
+    const siteMember = service.authorizationRoles().roles.find(item => item.id === 'builtin-site_member')!;
+    const change = ({ id, name, description, policy }: typeof siteMember, enabled: boolean) => roleRequest({ id, name, description, policy, enabled });
+    const newOpenId = 'ou_synthetic_unassigned', newId = 'feishu-' + feishuIdentityFingerprint(appId, newOpenId);
+    const directory = { appId, snapshotAt: Date.now(), people: [], employees: [], personnelComplete: true, activeMembers: [
+      { name: '合成新增人员', openId: newOpenId, passwordAccountId: 'local-external-' + 'a'.repeat(64) }] };
+    await service.saveAuthorizationRole(change(siteMember, false), actor);
+    await service.synchronizePersonnel(directory);
+    expect(store.read().accounts[newId]).toBeUndefined();
+    await expect(service.saveAccount(accountRequest(accountId, { role: 'purchase_admin' }), actor)).resolves.toBeDefined();
+    const stopped = service.authorizationRoles().roles.find(item => item.id === 'builtin-editor')!;
+    await service.saveAuthorizationRole(change(stopped, false), actor);
+    await expect(service.saveAccount(accountRequest(accountId, { role: 'editor' }), actor)).rejects.toThrow('停止新增分配');
+    await service.saveAuthorizationRole(change(siteMember, true), actor);
+    await service.synchronizePersonnel(directory);
+    expect(service.feishuPrincipal(newOpenId, appId)?.role).toBe('site_member');
+  });
+  it('does not retain engineer privileges after a verified demotion even while assignment of the lower role is stopped', async () => {
+    const memberOpenId = 'ou_synthetic_demoted', id = 'feishu-' + feishuIdentityFingerprint(appId, memberOpenId);
+    const member = { name: '合成转岗人员', openId: memberOpenId, passwordAccountId: 'local-external-' + 'a'.repeat(64) };
+    const sync = (activeMembers: typeof member[]) => service.synchronizePersonnel({ appId, snapshotAt: Date.now(), people: [], employees: [], personnelComplete: true, activeMembers });
+    const engineer = { ...member, engineerScope: { buildings: ['A楼' as const], specialties: ['暖通' as const] } };
+    await sync([engineer]);
+    expect(service.feishuPrincipal(memberOpenId, appId)?.role).toBe('professional_engineer');
+    const { id: templateId, name, description, policy } = service.authorizationRoles().roles.find(item => item.id === 'builtin-site_member')!;
+    await service.saveAuthorizationRole(roleRequest({ id: templateId, name, description, policy, enabled: false }), actor);
+    await sync([member]);
+    expect(store.read().accounts[id]).toMatchObject({ role: 'guest', authorizationBinding: { mode: 'independent', policy: { nativeRole: null, pages: [], rules: [] } } });
+    await service.saveAuthorizationRole(roleRequest({ id: templateId, name, description, policy, enabled: true }), actor);
+    await sync([member]);
+    expect(service.feishuPrincipal(memberOpenId, appId)?.role).toBe('site_member');
+  });
+  it('rejects duplicate and width/case-equivalent role labels', async () => {
+    const role = await createRole();
+    await expect(service.saveAuthorizationRole(roleRequest({ name: role.name }), actor)).rejects.toThrow('同名权限角色');
+    await service.saveAuthorizationRole(roleRequest({ id: role.id, name: 'Ops' }), actor);
+    await expect(service.saveAuthorizationRole(roleRequest({ name: 'ＯＰＳ' }), actor)).rejects.toThrow('同名权限角色');
+  });
+  it('only suggests unique usable name-login accounts and removes a name immediately after administrative disablement', async () => {
+    const hash = hashAccessPassword('synthetic-directory-login');
+    const [valid, ineligible, duplicateA, duplicateB] = ['a', 'b', 'c', 'd'].map(letter => 'local-external-' + letter.repeat(64));
+    const rows = [{ id: valid, name: '合成可用', active: true, passwordHash: hash },
+      { id: ineligible, name: '合成飞书入口', active: false },
+      { id: duplicateA, name: '合成同名', active: true, passwordHash: hash },
+      { id: duplicateB, name: '合成同名', active: true, passwordHash: hash }];
+    expect(service.personnelLoginNames()).toEqual({ names: [], snapshotAt: null });
+    await service.synchronizePersonnel({ appId, snapshotAt: Date.now(), people: [], employees: [], personnelComplete: true, externalEmployees: rows });
+    expect(service.personnelLoginNames()).toEqual({ names: ['合成可用'], snapshotAt: expect.any(Number) });
+    await service.saveAccount(accountRequest(valid, { enabled: false }), actor);
+    expect(service.personnelLoginNames().names).toEqual([]);
+  });
   it('custom templates cannot import an implicit native administrator identity',async()=>{
     await expect(service.saveAuthorizationRole(roleRequest({policy:{...policy(),nativeRole:'admin'}}),actor)).rejects.toThrow();
     expect(existsSync(store.filePath)).toBe(false);

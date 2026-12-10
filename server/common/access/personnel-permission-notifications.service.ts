@@ -3,6 +3,7 @@ import { Injectable, Logger, ServiceUnavailableException, type OnModuleDestroy, 
 import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { ManagedAccount } from '../../../shared/access-configuration.interface';
+import type { PersonnelPermissionRequest } from '../../../shared/personnel-permission-request.interface';
 import { AccessConfigurationService } from './access-configuration.service';
 import { AccessConfigurationDirectory } from './access-configuration.directory';
 import { getPersonnelPermissionRequestsStore, type StoredPermissionRequest } from './personnel-permission-requests.store';
@@ -11,6 +12,7 @@ import { PersonnelPermissionNotificationStore, type PermissionNotificationJob, t
 import { permissionRequestNotificationCard, permissionRequestReviewUrl } from './personnel-permission-notification.card';
 import { observedCardPatch, observedCardPost } from '../feishu-card-copy/transport';
 import { cancelHotfixInitialization, runHotfixInitialization } from '../hotfix-runtime-activation';
+import { permissionNoticeApplication, permissionNoticeFingerprint, readPermissionNotice } from './personnel-permission-notice-intent';
 
 const API = 'https://open.feishu.cn/open-apis';
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -31,11 +33,6 @@ export class PersonnelPermissionNotificationsService implements OnModuleInit, On
 
   async onModuleInit(): Promise<void> {
     if (!enabled()) return;
-    const configurationFile = process.env.ACCESS_CONFIGURATION_FILE || join(process.cwd(), '.runtime', 'access-configuration.json');
-    try {
-      this.store = new PersonnelPermissionNotificationStore(join(dirname(configurationFile), 'personnel-permission-notifications.json'));
-      this.store.read();
-    } catch { this.store = undefined; this.diagnostic(); return; }
     await runHotfixInitialization(this, () => {
       this.stopped = false;
       this.timer = setInterval(() => this.wake(), 30_000); this.timer.unref?.();
@@ -46,23 +43,44 @@ export class PersonnelPermissionNotificationsService implements OnModuleInit, On
     this.stopped = true; if (this.timer) clearInterval(this.timer); if (this.wakeTimer) clearTimeout(this.wakeTimer);
     await cancelHotfixInitialization(this); this.token = undefined;
   }
-  async enqueue(request: StoredPermissionRequest): Promise<void> {
+  async enqueue(request: StoredPermissionRequest, expectedAppId = permissionNoticeApplication()): Promise<void> {
     if (!enabled()) return;
-    if (this.stopped || !this.store) throw new ServiceUnavailableException('管理员通知暂未登记，请保留申请并重试');
+    if (this.stopped) throw new ServiceUnavailableException('管理员通知服务暂不可用');
     if (request.status !== 'pending') { this.wake(); return; }
-    const appId = process.env.FEISHU_APP_ID?.trim() || '';
-    const recipients = this.configuration.snapshot().accounts.filter(account => this.isAdministrator(account, appId) &&
-      account.id !== request.accountId && permissionApplicantIdentity(account, appId) !== request.applicantIdentity);
-    if (!recipients.length) throw new ServiceUnavailableException('未找到可接收通知的飞书管理员，申请已保留，请联系管理员核对');
-    this.store.update(state => {
-      if (state.jobs[request.id]) return;
-      state.jobs[request.id] = { requestId: request.id, appId, createdAt: Date.now(),
-        recipientAccountIds: recipients.map(account => account.id), recipientsResolved: false, deliveries: [] };
-    });
+    const appId = permissionNoticeApplication();
+    if (!appId || appId !== expectedAppId) return;
+    const store = this.jobStore();
+    if (!store.read().jobs[request.id]) this.registerJobs(store, appId, [request]);
     this.wake();
   }
+  deliveryStatuses(): ReadonlyMap<string, NonNullable<PersonnelPermissionRequest['administratorNotice']>> {
+    const status = new Map<string, NonNullable<PersonnelPermissionRequest['administratorNotice']>>();
+    if (this.stopped || !enabled()) return status;
+    const appId = process.env.FEISHU_APP_ID?.trim();
+    for (const job of Object.values(this.jobStore().read().jobs)) {
+      if (job.appId !== appId) { status.set(job.requestId, 'attention'); continue; }
+      const live = job.deliveries.filter(row => row.status !== 'cancelled');
+      status.set(job.requestId, !job.recipientsResolved || live.some(row => ['queued', 'sending'].includes(row.status)) ? 'pending'
+        : !live.length || live.some(row => row.status === 'attention') ? 'attention' : 'sent');
+    }
+    return status;
+  }
+  private jobStore(): PersonnelPermissionNotificationStore {
+    const configurationFile = process.env.ACCESS_CONFIGURATION_FILE || join(process.cwd(), '.runtime', 'access-configuration.json');
+    return this.store ??= new PersonnelPermissionNotificationStore(join(dirname(configurationFile), 'personnel-permission-notifications.json'));
+  }
+  private registerJobs(store: PersonnelPermissionNotificationStore, appId: string, requests: StoredPermissionRequest[]): void {
+    const admins = this.configuration.snapshot().accounts.filter(account => this.isAdministrator(account, appId));
+    store.update(state => {
+      for (const request of requests) {
+        if (state.jobs[request.id]) continue;
+        state.jobs[request.id] = { requestId: request.id, appId, createdAt: Date.now(),
+          recipientAccountIds: this.excludeApplicant(admins, request, appId).map(account => account.id), recipientsResolved: false, deliveries: [] };
+      }
+    });
+  }
   wake(): void {
-    if (this.stopped || !enabled() || !this.store || this.wakeTimer) return;
+    if (this.stopped || !enabled() || this.wakeTimer) return;
     this.wakeTimer = setTimeout(() => { this.wakeTimer = undefined; void this.flush(); }, 0); this.wakeTimer.unref?.();
   }
   private isAdministrator(account: ManagedAccount | undefined, appId: string): account is ManagedAccount {
@@ -70,10 +88,21 @@ export class PersonnelPermissionNotificationsService implements OnModuleInit, On
       !account.deleted && !account.reactivationRequired && !account.permissionsRevoked && account.personnelActive !== false &&
       this.configuration.currentPrincipal(account.id, account.version)?.role === 'admin';
   }
-  private async resolveRecipients(job: PermissionNotificationJob): Promise<void> {
+  private excludeApplicant(accounts: ManagedAccount[], request: StoredPermissionRequest, appId: string): ManagedAccount[] {
+    return accounts.filter(account => account.id !== request.accountId && permissionApplicantIdentity(account, appId) !== request.applicantIdentity);
+  }
+  private async resolveRecipients(job: PermissionNotificationJob, request: StoredPermissionRequest): Promise<void> {
     if (job.recipientsResolved || !this.store || (job.nextResolveAt || 0) > Date.now()) return;
-    let accounts = this.configuration.snapshot().accounts.filter(account => job.recipientAccountIds.includes(account.id) && this.isAdministrator(account, job.appId));
-    if (!accounts.length) { this.store.update(state => { const current = state.jobs[job.requestId]; if (current) current.recipientsResolved = true; }); return; }
+    const firstAssignment = !job.recipientAccountIds.length;
+    if (firstAssignment && request.status !== 'pending') return;
+    let accounts = this.configuration.snapshot().accounts.filter(account =>
+      (firstAssignment || job.recipientAccountIds.includes(account.id)) && this.isAdministrator(account, job.appId));
+    accounts = this.excludeApplicant(accounts, request, job.appId);
+    if (firstAssignment && !accounts.length) {
+      this.store.update(state => { const current = state.jobs[job.requestId]; if (current && !current.recipientAccountIds.length) current.nextResolveAt = Date.now() + 60_000; });
+      return;
+    }
+    const eligibleIds = accounts.map(account => account.id);
     if (accounts.some(account => !account.openId)) {
       let timeout: NodeJS.Timeout | undefined;
       try {
@@ -91,6 +120,8 @@ export class PersonnelPermissionNotificationsService implements OnModuleInit, On
     const recipients = [...new Map(resolved.map(account => [account.openId!, account])).values()];
     this.store.update(state => {
       const current = state.jobs[job.requestId]; if (!current || current.recipientsResolved) return;
+      if (firstAssignment && current.recipientAccountIds.length) return;
+      if (firstAssignment) current.recipientAccountIds = eligibleIds;
       const existing = new Set(current.deliveries.map(row => row.openId));
       current.deliveries.push(...recipients.filter(account => !existing.has(account.openId!)).map(account => ({ accountId: account.id, openId: account.openId!,
         uuid: digest(`permission-request\0${job.appId}\0${job.requestId}\0${account.openId}`).slice(0, 40),
@@ -99,33 +130,44 @@ export class PersonnelPermissionNotificationsService implements OnModuleInit, On
       current.nextResolveAt = current.recipientsResolved ? 0 : Date.now() + 60_000;
     });
   }
-  /** Background work has no permission-grant capability. Only registered notification jobs are processed. */
+  /** Background work has no permission-grant capability and never starts notifications from legacy requests. */
   async flush(): Promise<void> {
-    if (this.running || this.stopped || !enabled() || !this.store) return;
+    if (this.running || this.stopped || !enabled()) return;
     this.running = true;
     try {
-      const appId = process.env.FEISHU_APP_ID?.trim() || '';
-      const snapshot = this.store.read();
-      if (!Object.keys(snapshot.jobs).length) return;
-      const requests = getPersonnelPermissionRequestsStore().read().requests;
-      const receipts = this.configuration.permissionRequestGrantReceipts(Object.values(snapshot.jobs)
-        .map(job => requests[job.requestId]).filter(request => request?.status === 'pending'));
+      const appId = permissionNoticeApplication();
+      if (!appId) return;
+      const store = this.jobStore();
+      let snapshot = store.read();
+      const requestState = getPersonnelPermissionRequestsStore().read(), { requests } = requestState;
+      const fingerprint = permissionNoticeFingerprint(appId);
+      const candidates = Object.values(requests).filter(request => request.status === 'pending' &&
+        !snapshot.jobs[request.id] && readPermissionNotice(requestState, request.id, fingerprint) === 'pending');
+      const pendingRegistered = Object.values(snapshot.jobs).filter(job => job.appId === appId)
+        .map(job => requests[job.requestId]).filter(request => request?.status === 'pending');
+      if (!candidates.length && !Object.keys(snapshot.jobs).length) return;
+      const receipts = this.configuration.permissionRequestGrantReceipts([...pendingRegistered, ...candidates]);
+      const missing = candidates.filter(request => !receipts.has(request.id)).slice(0, 20);
+      if (missing.length) {
+        this.registerJobs(store, appId, missing);
+        snapshot = store.read();
+      }
       let work = 0;
       for (const initial of Object.values(snapshot.jobs)) {
         if (this.stopped || work >= 20) break;
         if (initial.appId !== appId) continue;
         try {
-          let job = initial;
-          if (!job.recipientsResolved && (job.nextResolveAt || 0) <= Date.now()) {
-            work++; await this.resolveRecipients(job); job = this.store.read().jobs[initial.requestId];
-          }
-          const raw = requests[job.requestId]; if (!raw) continue;
+          const raw = requests[initial.requestId]; if (!raw) continue;
           const request = this.currentRequest(raw, receipts);
+          let job = initial;
+          if (!job.recipientsResolved && (job.nextResolveAt || 0) <= Date.now() && (job.recipientAccountIds.length || request.status === 'pending')) {
+            work++; await this.resolveRecipients(job, request); job = store.read().jobs[initial.requestId];
+          }
           for (const entry of job.deliveries) {
             if (this.stopped || work >= 20) break;
             if (!request || ['attention','cancelled'].includes(entry.status) || entry.nextAttemptAt > Date.now() || entry.syncedVersion === request.version) continue;
             work++;
-            await this.store.withDeliveryLock(job.requestId, entry.uuid, () => this.deliver(job.requestId, entry.uuid));
+            await store.withDeliveryLock(job.requestId, entry.uuid, () => this.deliver(job.requestId, entry.uuid));
           }
         } catch { this.diagnostic(); }
       }

@@ -21,7 +21,7 @@ describe('基地成员基础权限', () => {
     expect(capabilitiesForRole('site_member')).toEqual({ canEdit: false, canDelete: false, canForceRefresh: false, canAccessContracts: false });
     expect(getAccessRoleLabel('site_member', null)).toBe('基地成员');
     expect(effectivePagePaths('site_member', { site_member: ['/nantong-base'] })).toEqual(['/nantong-base']);
-    expect(effectivePagePaths('site_member', { guest: ['/mbti-assessment'] })).toEqual(['/mbti-assessment', '/monthly-schedule', '/today-operations-panorama', CROSS_INSPECTION_PAGE]);
+    expect(effectivePagePaths('site_member', { guest: ['/mbti-assessment'] })).toEqual(['/mbti-assessment', '/monthly-schedule', '/today-operations-panorama', CROSS_INSPECTION_PAGE, '/attendance-corrections']);
   });
   it('两种稳定身份都获得同一角色，不靠同名串联', () => {
     const unrelated = { ...local, id: `local-external-${'2'.repeat(64)}` };

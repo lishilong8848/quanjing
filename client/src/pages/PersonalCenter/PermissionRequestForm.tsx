@@ -3,11 +3,11 @@ import { Loader2, Plus, X } from 'lucide-react';
 import { BUILDING_ADMIN_BUILDINGS, type BuildingAdminBuilding } from '@shared/access-control.interface';
 import { BUSINESS_ACTION_LABELS, type BusinessAction } from '@shared/business-permissions';
 import { PROFESSIONAL_SPECIALTIES, type ProfessionalSpecialty } from '@shared/professional-access';
-import type { PersonnelPermissionRequest, RequestedPermission } from '@shared/personnel-permission-request.interface';
+import { permissionRequestEntryWarnings, type PersonnelPermissionRequest, type RequestedPermission } from '@shared/personnel-permission-request.interface';
 import { createPermissionRequest, type PersonalPermissionCatalog } from '@/api/personal-access';
 import { createPersonalMutationIdentity } from '@/access/personal-password.logic';
 import { Button } from '@/components/ui/button';
-import { addRequestedPermission, alreadyOwnsPermission, personalActionCoverage, personalReadablePages, permissionRequestLabel, requestablePermissionPages, type PersonalPermissionPrincipal } from './permission-request.logic';
+import { addRequestedPermission, administratorNoticeText, alreadyOwnsPermission, personalActionCoverage, personalReadablePages, permissionRequestLabel, requestablePermissionPages, type PersonalPermissionPrincipal } from './permission-request.logic';
 
 export interface PermissionRequestPrefill { key: number; permission: RequestedPermission }
 
@@ -27,6 +27,7 @@ export function PermissionRequestForm({ catalog, onSubmitted, principal, suggest
   const selectedAction = selectedModule?.actions.find(value => value === action) || selectedModule?.actions[0];
   const ownedCoverage = useMemo(() => principal && selectedModule && selectedAction ? personalActionCoverage(principal, selectedModule.id, selectedAction, selectedModule.scoped) : null, [principal, selectedModule, selectedAction]);
   const ownsPage = principal && selectedPage ? personalReadablePages(principal).includes(selectedPage.path) : false;
+  const warnings = useMemo(() => principal && permissions.length ? permissionRequestEntryWarnings(principal, permissions, true, principal.pagePaths) : [], [principal, permissions]);
   function resetScope() { setBuildings([...(suggestedScopes?.buildings || [])]); setSpecialties([...(suggestedScopes?.specialties || [])]); }
   useEffect(() => {
     if (!prefill) return;
@@ -62,7 +63,8 @@ export function PermissionRequestForm({ catalog, onSubmitted, principal, suggest
       const result = await createPermissionRequest({ ...body, clientMutationId: identity.current.forPayload(body) });
       if (!alive.current) return;
       onSubmitted(result); setPermissions([]); setReason(''); identity.current.clear();
-      setSuccess(result.status === 'approved' ? '此申请已授权，请刷新权限查看最新结果。' : result.status === 'rejected' ? '此申请已被驳回，请在申请记录查看审核意见。' : result.status === 'cancelled' ? '此申请已撤回，请在申请记录查看。' : '申请已提交，等待管理员审核。授权完成前现有权限保持不变。');
+      const receipt = result.status === 'approved' ? '此申请已授权，请刷新权限查看最新结果。' : result.status === 'rejected' ? '此申请已被驳回，请在申请记录查看审核意见。' : result.status === 'cancelled' ? '此申请已撤回，请在申请记录查看。' : `申请已登记，等待管理员审核。${administratorNoticeText(result.administratorNotice)}`;
+      setSuccess([receipt, ...(result.entryWarnings || [])].join(' '));
     } catch (failure) { if (alive.current) setError((failure as Error).message); }
     finally { pending.current = false; if (alive.current) setBusy(false); }
   }
@@ -80,11 +82,12 @@ export function PermissionRequestForm({ catalog, onSubmitted, principal, suggest
         <label className="grid gap-2 text-sm"><span>操作</span><select className="config-select min-w-0 w-full" value={selectedAction} onChange={event => setAction(event.target.value as BusinessAction)}>{selectedModule.actions.map(value => <option key={value} value={value}>{BUSINESS_ACTION_LABELS[value]}</option>)}</select></label></div>
         {selectedModule.scoped && <div className="grid gap-4 md:grid-cols-2"><ScopeSelection title="楼栋范围" options={BUILDING_ADMIN_BUILDINGS} value={buildings} onChange={setBuildings} /><ScopeSelection title="专业范围" options={PROFESSIONAL_SPECIALTIES} value={specialties} onChange={setSpecialties} /></div>}
         {selectedModule.scoped && <p className="text-xs leading-5 text-muted-foreground">任职范围只是建议，可按工作需要选择其他楼栋或专业；没有建议时须自行选择。“全部”表示明确申请全部范围。</p>}
-        <p className="text-xs leading-5 text-muted-foreground">操作申请不会自动开放整页数据；如需查看页面，请单独添加页面查看申请。审批和办理仍受本人职责、单据状态限制。</p>
+        <p className="text-xs leading-5 text-muted-foreground">操作申请不会自动添加查看权限。需要在页面办理时，请同时申请对应功能的「查看」并选定必要范围。审批和办理仍受本人职责、单据状态限制。</p>
       </>}
       <Button type="button" variant="outline" onClick={add} disabled={!selectedPage || permissions.length >= 20}><Plus className="size-4" />添加申请项</Button>
     </fieldset>
     {!!permissions.length && <ul className="divide-y rounded-lg border">{permissions.map((permission, index) => <li key={JSON.stringify(permission)} className="flex items-center justify-between gap-3 p-3 text-sm"><span className="min-w-0 break-words">{permissionRequestLabel(permission, catalog)}</span><Button type="button" variant="ghost" size="icon" disabled={busy} className="shrink-0" aria-label={`移除第 ${index + 1} 项权限`} onClick={() => setPermissions(current => current.filter((_, at) => at !== index))}><X className="size-4" /></Button></li>)}</ul>}
+    {!!warnings.length && <div role="status" className="space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{warnings.map(warning => <p key={warning}>{warning}</p>)}</div>}
     <form className="space-y-4" onSubmit={event => { event.preventDefault(); void submit(); }}>
       <label className="grid gap-2 text-sm"><span>申请理由 <span className="text-destructive">*</span></span><textarea className="config-select min-h-24 w-full resize-y" value={reason} onChange={event => setReason(event.target.value)} maxLength={500} disabled={busy} placeholder="说明需要这些权限的工作内容（最多 500 字）" /></label>
       {error && <p role="alert" className="rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-sm text-destructive">{error}</p>}

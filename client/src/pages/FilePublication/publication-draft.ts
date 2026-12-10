@@ -1,16 +1,36 @@
-import type { PublicationPreview, PublicationSubmissionMode } from './api';
+import type { PublicationPreview, PublicationRecipientPerson, PublicationSubmissionMode } from './api';
 
 export type PublicationDraft = {
   link: string;
   files: File[];
   groupIds: string[];
   recipientText: string;
+  recipientPeople?: PublicationRecipientPerson[];
+  legacyRecipientInputs?: string[];
   preview: PublicationPreview | null;
   fieldEdits: Record<string, { name: string; value: string }>;
   schemaStale: boolean;
   pendingRequestId: string | null;
   pendingMode?: PublicationSubmissionMode;
 };
+
+export const PUBLICATION_GROUP_ID = /^oc_[A-Za-z0-9_-]{1,125}$/u;
+
+export function publicationRecipientLines(text: string) {
+  return [...new Set(text.split(/\r?\n/u).map(value => value.trim()).filter(Boolean))];
+}
+
+export function restorePublicationRecipients(draft: PublicationDraft) {
+  if (draft.recipientPeople) return {
+    groupText: draft.recipientText, people: draft.recipientPeople, legacy: draft.legacyRecipientInputs ?? [],
+  };
+  // Keep the same recipient inputs on retries, even when an old draft used names or manual Open IDs.
+  const lines = publicationRecipientLines(draft.recipientText ?? '');
+  return {
+    groupText: lines.filter(value => /^oc_/iu.test(value)).join('\n'),
+    people: [], legacy: lines.filter(value => !/^oc_/iu.test(value)),
+  };
+}
 
 type StoredDraft = Omit<PublicationDraft, 'files'> & {
   files: Array<{ blob: Blob; name: string; lastModified: number }>;

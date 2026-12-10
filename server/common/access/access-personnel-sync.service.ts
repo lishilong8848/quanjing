@@ -50,7 +50,7 @@ export class AccessPersonnelSyncService implements OnModuleInit, OnModuleDestroy
       await this.run(now);
     } catch { this.logger.warn('人员权限同步失败，现有授权保留'); }
   }
-  /** Missing credentials may belong to a new employee added after the daily sync. */
+  /** Let fast refreshes finish on the first try. A slow source continues the shared sync after login returns. */
   async refreshForLogin(): Promise<void> {
     const now = Date.now();
     if (!this.pending && now < this.nextLoginRefreshAt) return;
@@ -61,7 +61,7 @@ export class AccessPersonnelSyncService implements OnModuleInit, OnModuleDestroy
       const result = await Promise.race([
         pending,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new ServiceUnavailableException('人员登录资料正在同步，请稍后重试')), 8_000);
+          timer = setTimeout(() => reject(new ServiceUnavailableException('人员登录资料正在同步，请稍后重试')), 1_000);
         }),
       ]);
       if (result.personnelSync?.status === 'error') throw new ServiceUnavailableException('人员登录资料暂时无法同步，请稍后重试');

@@ -1,4 +1,5 @@
 export type PersonnelLoginMethod = 'feishu' | 'password' | 'unknown';
+export const PERSONNEL_LOGIN_METHOD_FIELDS = ['账号性质', '人员类型', '岗位', '员工姓名', '员工', '人员', '飞书 open_id', 'open_id', 'Open ID'] as const;
 
 const OPEN_ID = /^ou_[A-Za-z0-9_-]+$/;
 const DUTY_LABEL = '值班账号';
@@ -49,4 +50,13 @@ export function resolvePersonnelLoginMethod(
   const nature = singleText(fields.账号性质);
   if (!nature) return 'unknown';
   return nature.toUpperCase() === 'VNET' ? 'feishu' : 'password';
+}
+
+/** Used only after the personnel credential readers verify the account-nature field schema. */
+export function resolvePersonnelCredentialLoginMethod(fields: Readonly<Record<string, unknown>>): PersonnelLoginMethod {
+  const kind = resolvePersonnelLoginMethod(fields), nature = fields.账号性质;
+  const blank = nature == null || typeof nature === 'string' && !nature.trim() ||
+    Array.isArray(nature) && nature.every(item => item && typeof item.text === 'string') && !nature.map(item => item.text).join('').trim();
+  // A verified schema with a blank legacy account-nature cell permits password login; conflicting nonblank values do not.
+  return kind === 'unknown' && blank ? 'password' : kind;
 }

@@ -1,0 +1,33 @@
+// Preserve the standalone document byte for byte: the app build rewrites .html templates.
+export const UPS_BYPASS_SCENE = 'immersive-scenarios/ups-maintenance-bypass.133f1d8f.htm';
+export const UPS_BYPASS_SCENE_ID = 'ups-maintenance-bypass';
+export const IMMERSIVE_SANDBOX_PAGE = '/immersive-sandbox';
+export const IMMERSIVE_SANDBOX_API = '/api/immersive-sandbox/scenes';
+export const IMMERSIVE_SCENE_MAX_MB = 100;
+export const IMMERSIVE_SCENE_MAX_BYTES = IMMERSIVE_SCENE_MAX_MB * 1024 * 1024;
+
+export interface ImmersiveSandboxScene {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+}
+
+export interface ImmersiveSandboxCatalog {
+  scenes: ImmersiveSandboxScene[];
+  canUpload: boolean;
+  builtInRemoved?: boolean;
+}
+
+// The model uses inline JS and local blob textures, never platform APIs or remote resources.
+export const IMMERSIVE_SCENE_CONTENT_CSP = [
+  "default-src 'none'", "script-src 'unsafe-inline' blob: data:",
+  "style-src 'unsafe-inline' data: blob:", 'img-src data: blob:', 'connect-src data: blob:',
+  'font-src data: blob:', 'media-src data: blob:', 'worker-src blob:', "form-action 'none'", "base-uri 'none'",
+].join('; ');
+export const IMMERSIVE_SCENE_CSP = `sandbox allow-scripts; ${IMMERSIVE_SCENE_CONTENT_CSP}; frame-ancestors 'self'`;
+// srcDoc does not inherit the response headers of the fetched source.
+export const IMMERSIVE_SCENE_DOCUMENT_PREFIX =
+  '<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="' +
+  IMMERSIVE_SCENE_CONTENT_CSP.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') +
+  '">\n';

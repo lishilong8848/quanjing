@@ -606,6 +606,25 @@ export class FilePublicationGateway {
     return row.record_id;
   }
 
+  private async recipientRoster() {
+    const directory = await readCachedActivePersonnel();
+    if (!directory || directory.snapshot.stale) throw new ServiceUnavailableException('在职人员资料正在同步，请稍后重试');
+    return directory.selectablePersonnel ?? directory.personnel;
+  }
+
+  async searchRecipientPeople(query: string) {
+    const seen = new Set<string>();
+    const people: Array<{ openId: string; name: string; building: string; position: string }> = [];
+    for (const { openId, name, buildings, position } of await this.recipientRoster()) {
+      if (!OPEN_ID.test(openId) || seen.has(openId)) continue;
+      seen.add(openId);
+      if (!name.normalize('NFC').toLowerCase().includes(query)) continue;
+      people.push({ openId, name, building: buildings.map(value => value === '110' ? '110站' : `${value}楼`).join('、'), position });
+      if (people.length === 20) break;
+    }
+    return people;
+  }
+
   async resolveManualRecipients(inputs: readonly string[]): Promise<FilePublicationGroup[]> {
     if (inputs.some(input => /^o[cu]_/iu.test(input) && !CHAT_ID.test(input) && !OPEN_ID.test(input))) {
       throw new BadRequestException('请核对通知对象中的飞书人员 Open ID 或群会话 ID');
@@ -614,9 +633,7 @@ export class FilePublicationGateway {
     const peopleInputs = inputs.filter(input => !CHAT_ID.test(input));
     const people = new Map<string, FilePublicationGroup>();
     if (peopleInputs.length) {
-      const directory = await readCachedActivePersonnel();
-      if (!directory || directory.snapshot.stale) throw new ServiceUnavailableException('在职人员资料正在同步，请稍后重试');
-      const roster = directory.selectablePersonnel ?? directory.personnel;
+      const roster = await this.recipientRoster();
       for (const input of peopleInputs) {
         const directId = OPEN_ID.test(input);
         const matches = roster.filter(person => directId

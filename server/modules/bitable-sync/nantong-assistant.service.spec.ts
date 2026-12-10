@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import type { UnifiedAccessService } from '../../common/access/unified-access.service';
+import { effectivePagePaths } from '../../../shared/page-access';
 import { NantongAssistantService } from './nantong-assistant.service';
 import * as businessReader from './nantong-assistant-business-reader';
 
@@ -21,6 +22,19 @@ const request = {
     review: { state: 'ready', reviewed: 10, total: 10 },
   },
 };
+const generic = { ...request, messages: [{ role: 'user' as const, content: '什么是交流电？' }] };
+function signed(principal: AccessPrincipal = { role:'admin', accountId:'test-admin', purchaseBuilding:null }) {
+  const identity = { principal, principalFingerprint:'test-session', expiresAt:Date.now()+60_000 };
+  return {
+    req: { headers:{cookie:'vnet_access_session=test-cookie'}, accessPrincipal:principal, accessPrincipalFingerprint:'test-session' } as unknown as Request,
+    access: {
+      cookieName:'vnet_access_session', isAccessControlEnabled:()=>true,
+      getUnrestrictedPrincipalFingerprint:()=> 'unrestricted',
+      readSessionIdentity:(token:string)=>token === 'test-cookie' ? identity : { principal:{role:'guest', purchaseBuilding:null} },
+      pagePermissions:()=> ({paths:effectivePagePaths(principal.role), configured:false}),
+    } as unknown as UnifiedAccessService,
+  };
+}
 
 describe('NantongAssistantService', () => {
   const originalDirectory = process.cwd();
@@ -55,28 +69,27 @@ describe('NantongAssistantService', () => {
     else process.env.TODAY_OPERATIONS_ALARM_AI_MODEL = previousModel;
   });
 
-  it('uses the server configuration and current page summary for a response', async () => {
-    await expect(service.chat(request, 'user-one', 'guest')).resolves.toEqual({ answer: 'A楼有 4 条告警。' });
+  it('uses server configuration for generic questions without trusting browser metrics', async () => {
+    await expect(service.chat(request, 'guest-data', 'guest')).resolves.toEqual({ answer: '请登录后按当前账号权限查询业务数据。' });
+    expect(post).not.toHaveBeenCalled();
+    await expect(service.chat(generic, 'user-one', 'guest')).resolves.toEqual({ answer: 'A楼有 4 条告警。' });
     expect(post).toHaveBeenCalledWith(
       'https://example.test/v1/chat/completions',
       expect.objectContaining({
         model: 'test-model',
         messages: expect.arrayContaining([
-          expect.objectContaining({ role: 'system', content: expect.stringContaining('当前身份是游客') }),
-          expect.objectContaining({ role: 'system', content: expect.stringContaining('"total":10') }),
+          expect.objectContaining({ role: 'system', content: expect.stringContaining('通用知识') }),
+          expect.objectContaining({ role: 'user', content: '什么是交流电？' }),
         ]),
       }),
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer test-only-placeholder' }) }),
     );
+    expect(JSON.stringify(post.mock.calls[0][1])).not.toContain('"total":10');
   });
 
   it('uses a different policy after login without accepting a role from the request body', async () => {
-    await service.chat(request, 'admin-one', 'admin');
-    const messages = post.mock.calls[0][1].messages as Array<{ role: string; content: string }>;
-    expect(messages).toEqual(expect.arrayContaining([
-      expect.objectContaining({ role: 'system', content: expect.stringContaining('当前身份已登录') }),
-    ]));
-    expect(messages.some((message) => message.content.includes('当前身份是游客'))).toBe(false);
+    await expect(service.chat(request, 'admin-one', 'admin')).resolves.toEqual({answer:'请登录后按当前账号权限查询业务数据。'});
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('uses the assistant profile as a unit and never borrows a credential for a partial profile', async () => {
@@ -84,13 +97,13 @@ describe('NantongAssistantService', () => {
     process.env = { ...original, NANTONG_ASSISTANT_AI_BASE_URL: 'https://assistant.example/v1',
       NANTONG_ASSISTANT_AI_MODEL: 'assistant-fixture', NANTONG_ASSISTANT_AI_API_KEY: 'assistant-test-only' };
     try {
-      await service.chat(request, 'assistant-profile', 'guest');
+      await service.chat(generic, 'assistant-profile', 'guest');
       expect(post).toHaveBeenCalledWith('https://assistant.example/v1/chat/completions',
         expect.objectContaining({ model: 'assistant-fixture' }),
         expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer assistant-test-only' }), maxRedirects: 0 }));
       post.mockClear();
       delete process.env.NANTONG_ASSISTANT_AI_API_KEY;
-      await expect(service.chat(request, 'partial-profile', 'guest')).rejects.toThrow('AI 尚未启用');
+      await expect(service.chat(generic, 'partial-profile', 'guest')).rejects.toThrow('AI 尚未启用');
       expect(post).not.toHaveBeenCalled();
     } finally {
       process.env = original;
@@ -101,6 +114,8 @@ describe('NantongAssistantService', () => {
     await expect(service.chat({ messages: [{ role: 'assistant', content: 'hello' }] }, 'user-two', 'guest')).rejects.toThrow('请先输入问题');
     await expect(service.chat({ ...request, context: { ...request.context, total: -1 } }, 'user-two', 'guest')).rejects.toThrow('页面数据无效');
     await expect(service.chat({ ...request, context: { ...request.context, scope: 'private' as 'today' } }, 'user-two', 'guest')).rejects.toThrow('页面数据无效');
+    await expect(service.chat({ ...generic, periodHint:{scope:'monthly',start:'2026-11-31',end:'2026-12-01'} },
+      'user-two', 'guest')).rejects.toThrow('页面时间范围无效');
     expect(post).not.toHaveBeenCalled();
   });
 
@@ -113,12 +128,12 @@ describe('NantongAssistantService', () => {
       const profile = '.runtime/nantong-assistant-model.json';
       writeFileSync(profile, JSON.stringify({ apiKey: 'fixture-only', model: 'private-fixture',
         baseUrl: 'https://private.example/v1/chat/completions' }));
-      await service.chat(request, 'private-profile', 'guest');
+      await service.chat(generic, 'private-profile', 'guest');
       expect(post).toHaveBeenCalledWith('https://private.example/v1/chat/completions',
         expect.objectContaining({ model: 'private-fixture' }), expect.any(Object));
       post.mockClear();
       writeFileSync(profile, '{');
-      await expect(service.chat(request, 'invalid-profile', 'guest')).rejects.toThrow('AI 尚未启用');
+      await expect(service.chat(generic, 'invalid-profile', 'guest')).rejects.toThrow('AI 尚未启用');
       expect(post).not.toHaveBeenCalled();
     } finally {
       process.chdir(root);
@@ -128,7 +143,7 @@ describe('NantongAssistantService', () => {
 
   it('returns an actionable error when the provider fails', async () => {
     post.mockRejectedValueOnce(new Error('provider failure'));
-    await expect(service.chat(request, 'user-three', 'guest')).rejects.toThrow('小帮手暂时无法回答，请重试');
+    await expect(service.chat(generic, 'user-three', 'guest')).rejects.toThrow('小帮手暂时无法回答，请重试');
   });
 
   it('renders business sources locally and never forwards a prior business reply to the chat provider', async () => {
@@ -136,15 +151,17 @@ describe('NantongAssistantService', () => {
       text: '隔离台账内容，余量 9 箱', source: { id: 'inventory-ledger', title: '库存台账', pagePath: '/inventory-management', status: 'ok', readAt: '2026-12-02T12:00:00Z' },
     });
     try {
-      const first = await service.chat({ messages: [{ role: 'user', content: 'H楼 C4019 库存' }] }, 'business-one', 'inventory_admin', {} as never, {} as never);
+      const {req,access} = signed({role:'inventory_admin', accountId:'inventory-H', purchaseBuilding:'H楼'});
+      const first = await service.chat({ messages: [{ role: 'user', content: 'H楼 C4019 库存台账' }] }, 'business-one', 'inventory_admin', req, access);
       expect(first.answer).toContain('余量 9 箱');
       expect(read).toHaveBeenCalledTimes(1);
       expect(post).not.toHaveBeenCalled();
       await service.chat({ messages: [
         { role: 'user', content: 'H楼 C4019 库存' }, { role: 'assistant', content: first.answer }, { role: 'user', content: '什么是交流电？' },
-      ] }, 'business-one', 'inventory_admin', {} as never, {} as never);
+      ] }, 'business-one', 'inventory_admin', req, access);
       expect(post).toHaveBeenCalledTimes(1);
       expect(JSON.stringify(post.mock.calls[0][1])).not.toContain('隔离台账内容');
+      expect(JSON.stringify(post.mock.calls[0][1])).not.toContain('C4019');
     } finally { read.mockRestore(); }
   });
 
@@ -163,6 +180,7 @@ describe('NantongAssistantService', () => {
     const access = {
       cookieName:'vnet_access_session', isAccessControlEnabled:()=>true,
       getUnrestrictedPrincipalFingerprint:()=> 'unrestricted',
+      pagePermissions:()=>({paths:[],configured:false}),
       readSessionIdentity:(token:string)=>token === 'verified-cookie'
         ? session : { principal:{role:'guest', purchaseBuilding:null}, principalFingerprint:null, expiresAt:null },
     } as unknown as UnifiedAccessService;
@@ -192,21 +210,24 @@ describe('NantongAssistantService', () => {
     } finally { read.mockRestore(); }
   });
 
-  it('rejects unregistered source suggestions and ignores a model-provided URL or keyword absent from the question', async () => {
+  it('limits the directory and routing to the account and never asks the provider to resolve business queries', async () => {
     const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
       text: '本次未能核实', source: { id: 'inventory-ledger', title: '台账', pagePath: '/inventory-management', status: 'partial', readAt: '2026-12-02T12:00:00Z' },
     });
     try {
-      post.mockResolvedValueOnce({ data: { choices: [{ message: { content: '{"ids":["/api/private/write"],"keyword":"x"}' } }] } });
-      const q = { messages: [{ role: 'user' as const, content: '帮我查蓝色瓶子' }] };
-      const no = await service.chat(q, 'business-two', 'admin', {} as never, {} as never);
-      expect(no.answer).toContain('写明');
+      const {req,access} = signed({role:'inventory_admin', accountId:'inventory-H', purchaseBuilding:'H楼'});
+      const ask = (content:string,previousSourceIds?:string[]) => service.chat({messages:[{role:'user',content}],previousSourceIds},'inventory-directory','admin',req,access);
+      const directory = await ask('小帮手可以查什么');
+      expect(directory.answer).toContain('库存');
+      expect(directory.answer).not.toContain('人员画像');
+      expect(directory.answer).not.toContain('采购管理');
+      const restricted = await ask('采购单 CG261120-601',['purchase-orders']);
+      expect(restricted.answer).toContain('当前账号没有');
+      expect(restricted.sources).toBeUndefined();
+      const unknown = await ask('帮我查蓝色瓶子');
+      expect(unknown.answer).toContain('写明');
       expect(read).not.toHaveBeenCalled();
-      post.mockResolvedValueOnce({ data: { choices: [{ message: { content: '{"ids":["inventory-ledger"],"path":"https://example.test/other","keyword":"用户没有说的词"}' } }] } });
-      const yes = await service.chat(q, 'business-two', 'admin', {} as never, {} as never);
-      expect(yes.sources?.[0].status).toBe('partial');
-      expect(read.mock.calls[0][0].read?.path).toBe('/api/inventory-management/items');
-      expect(read.mock.calls[0][1].keyword).not.toBe('用户没有说的词');
+      expect(post).not.toHaveBeenCalled();
     } finally { read.mockRestore(); }
   });
 
@@ -215,8 +236,10 @@ describe('NantongAssistantService', () => {
       text:'无匹配记录', source:{ id:'monthly-alarm-details', title:'告警明细', pagePath:'/monthly-operations', status:'ok', readAt:'2026-12-02T12:00:00Z' },
     });
     try {
-      await service.chat({ ...request, context: { ...request.context, scope:'monthly' }, pagePath:'/monthly-operations' },
-        'business-monthly', 'admin', {} as never, {} as never);
+      const { req, access } = signed();
+      await service.chat({ messages:request.messages,
+        periodHint:{scope:'monthly',start:request.context.start,end:request.context.end}, pagePath:'/monthly-operations' },
+        'business-monthly', 'admin', req, access);
       expect(read.mock.calls[0][0].id).toBe('monthly-alarm-details');
       expect(read.mock.calls[0][1]).toMatchObject({ start:request.context.start, end:request.context.end, building:'A楼' });
       expect(post).not.toHaveBeenCalled();
@@ -225,12 +248,12 @@ describe('NantongAssistantService', () => {
 
   it('distinguishes provider timeout from other failures', async () => {
     post.mockRejectedValueOnce(Object.assign(new Error('timeout'), { code: 'ECONNABORTED' }));
-    await expect(service.chat(request, 'user-timeout', 'guest')).rejects.toThrow('模型响应超时，请重试');
+    await expect(service.chat(generic, 'user-timeout', 'guest')).rejects.toThrow('模型响应超时，请重试');
   });
 
   it('limits repeated questions by the same principal', async () => {
-    for (let index = 0; index < 8; index += 1) await service.chat(request, 'user-four', 'guest');
-    await expect(service.chat(request, 'user-four', 'guest')).rejects.toThrow('提问过于频繁');
+    for (let index = 0; index < 8; index += 1) await service.chat(generic, 'user-four', 'guest');
+    await expect(service.chat(generic, 'user-four', 'guest')).rejects.toThrow('提问过于频繁');
     expect(post).toHaveBeenCalledTimes(8);
   });
 });

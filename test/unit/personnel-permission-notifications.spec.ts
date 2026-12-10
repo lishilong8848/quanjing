@@ -5,11 +5,12 @@ import { createHash } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { PersonnelPermissionNotificationsService } from '../../server/common/access/personnel-permission-notifications.service';
 import { PersonnelPermissionNotificationStore } from '../../server/common/access/personnel-permission-notification.store';
-import type { StoredPermissionRequest } from '../../server/common/access/personnel-permission-requests.store';
+import type { PermissionRequestsState, StoredPermissionRequest } from '../../server/common/access/personnel-permission-requests.store';
+import { reservePermissionNotice } from '../../server/common/access/personnel-permission-notice-intent';
 
 let requests: Record<string, StoredPermissionRequest> = {};
-let mockRequests: Record<string, StoredPermissionRequest> = {};
-jest.mock('../../server/common/access/personnel-permission-requests.store', () => ({ getPersonnelPermissionRequestsStore: () => ({ read: () => ({ requests: mockRequests }) }) }));
+let mockState: PermissionRequestsState;
+jest.mock('../../server/common/access/personnel-permission-requests.store', () => ({ getPersonnelPermissionRequestsStore: () => ({ read: () => mockState }) }));
 jest.mock('../../server/common/hotfix-runtime-activation', () => ({ runHotfixInitialization: async (_owner: unknown, start: () => void) => start(), cancelHotfixInitialization: async () => undefined }));
 const APP = 'cli_test_notification', REQUEST = '11111111-2222-3333-4444-555555555555';
 const hash = (v: string) => createHash('sha256').update(v).digest('hex');
@@ -31,7 +32,7 @@ describe('permission notification outbox with synthetic recipients only', () => 
     committedReceipt = undefined;
     requests = { [REQUEST]: { id: REQUEST, version: 1, accountId: 'synthetic-owner', applicantIdentity: 'synthetic-owner', applicantName: '合成人员',
       permissions: [{ kind: 'page', path: '/inventory-management' }], reason: '合成测试', status: 'pending', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() } };
-    mockRequests = requests;
+    mockState = { schemaVersion: 2, revision: 1, requests, mutations: {}, audit: [] };
     let serial = 0;
     http = { axiosRef: { post: jest.fn(async (url: string) => ({ status: 200, data: url.endsWith('/internal') ? { code: 0, tenant_access_token: 'synthetic-token' } : { code: 0, data: { message_id: 'om_test' + ++serial } } })),
       patch: jest.fn(async () => ({ status: 200, data: { code: 0 } })) } };
@@ -49,6 +50,19 @@ describe('permission notification outbox with synthetic recipients only', () => 
   const posts = (http: any) => http.axiosRef.post.mock.calls.filter((row: any[]) => row[0].endsWith('/messages'));
   it('does not scan or replay historic requests on startup', async () => {
     await service.flush(); expect(http.axiosRef.post).not.toHaveBeenCalled(); expect(Object.keys(store.read().jobs)).toEqual([]);
+  });
+  it('recovers committed notice intent after a restart without enrolling legacy rows or another application', async () => {
+    reservePermissionNotice(mockState, REQUEST, APP);
+    const otherId = 'aaaaaaaa-0000-4000-8000-000000000001';
+    requests[otherId] = { ...requests[REQUEST], id: otherId };
+    reservePermissionNotice(mockState, otherId, 'cli_other_app');
+    await service.onModuleDestroy();
+    service = makeService(); await service.onModuleInit();
+    await service.flush();
+    expect(Object.keys(store.read().jobs)).toEqual([REQUEST]);
+    expect(posts(http)).toHaveLength(2);
+    expect(service.deliveryStatuses().get(REQUEST)).toBe('sent');
+    await service.flush(); expect(posts(http)).toHaveLength(2);
   });
   it('durably enqueues quickly, resolves hashed admin identity, and sends each administrator once', async () => {
     await service.enqueue(requests[REQUEST]); expect(http.axiosRef.post).not.toHaveBeenCalled();
@@ -101,9 +115,16 @@ describe('permission notification outbox with synthetic recipients only', () => 
     await expect(service.onModuleInit()).resolves.toBeUndefined();
     await expect(service.enqueue(requests[REQUEST])).rejects.toThrow('通知暂未登记'); expect(readFileSync(file,'utf8')).toBe('{broken'); expect(http.axiosRef.post).not.toHaveBeenCalled();
   });
-  it('retains the request and reports unavailable administrator delivery routing', async () => {
-    accounts = [account('viewer', 'guest')]; await expect(service.enqueue(requests[REQUEST])).rejects.toThrow('未找到');
-    expect(requests[REQUEST].status).toBe('pending'); expect(http.axiosRef.post).not.toHaveBeenCalled();
+  it('retains a pending delivery and sends once a valid administrator becomes available', async () => {
+    accounts = [account('viewer', 'guest')]; await service.enqueue(requests[REQUEST]);
+    await service.flush(); expect(http.axiosRef.post).not.toHaveBeenCalled();
+    expect(requests[REQUEST].status).toBe('pending'); expect(service.deliveryStatuses().get(REQUEST)).toBe('pending');
+    expect(store.read().jobs[REQUEST].recipientAccountIds).toEqual([]);
+    accounts.push(account('admin1')); jest.setSystemTime(Date.now() + 61000);
+    await service.flush();
+    expect(posts(http).map((row: any[]) => row[1].receive_id)).toEqual(['ou_admin1']);
+    expect(service.deliveryStatuses().get(REQUEST)).toBe('sent');
+    await service.flush(); expect(posts(http)).toHaveLength(1);
   });
   it('projects a durable grant receipt into the terminal card without granting or modifying the raw request again', async () => {
     accounts = [account('admin1')]; await service.enqueue(requests[REQUEST]); await service.flush();

@@ -10,7 +10,7 @@ const activeViewId = 'vewrQcypV4';
 const externalViewId = 'vewSyntheticExternal';
 const metadata = [
   { field_name: '姓名', type: 1 }, { field_name: '密码', type: 1 },
-  { field_name: '离职/异动情况', type: 7 }, { field_name: '身份证号', type: 1 },
+  { field_name: '离职/异动情况', type: 7 }, { field_name: '身份证号', type: 1 }, { field_name: '账号性质', type: 3 }, { field_name: '岗位', type: 3 },
 ];
 const views = [{ view_id: activeViewId, view_name: '在职人员' }, { view_id: externalViewId, view_name: '外部账号人员' }];
 const row = (fields: Record<string, unknown> = {}, recordId = 'recSyntheticInitial'): BitableRecordItem => ({
@@ -100,14 +100,15 @@ describe('在职新人初始姓名凭据', () => {
     return { post, read };
   }
 
-  it('在职视图中新人不必进入外部账号视图；外部视图原密码同时保留', async () => {
+  it('只有正式姓名登录视图中的在职密码身份可用，不使用外部视图独有记录的旧密码', async () => {
     const { post, read } = source([row()], [row({ 姓名: '合成已有员工', 密码: 'synthetic-existing' }, 'recSyntheticExisting')]);
     const credentials = await read();
     expect(credentials).toHaveLength(2);
     expect(await matchesAccessPassword(identity.slice(-6), credentials[0].passwordHash!)).toBe(true);
-    expect(await matchesAccessPassword('synthetic-existing', credentials[1].passwordHash!)).toBe(true);
+    expect(credentials[1]).toMatchObject({ active: false });
+    expect(credentials[1].passwordHash).toBeUndefined();
     expect(post.mock.calls.map(call => call[1])).toEqual(views.map(view => ({
-      view_id: view.view_id, field_names: ['姓名', '密码', '离职/异动情况', '身份证号'],
+      view_id: view.view_id, field_names: ['姓名', '密码', '离职/异动情况', '身份证号', '账号性质', '岗位'],
     })));
     expect(post).toHaveBeenCalledTimes(2);
   });
@@ -115,6 +116,12 @@ describe('在职新人初始姓名凭据', () => {
   it('外部视图单独出现的空密码人员不扩展为初始登录资格', async () => {
     expect(await source([], [row()]).read()).toEqual([expect.objectContaining({ active: false })]);
   });
+  it.each([{ 账号性质: 'VNET' }, { 岗位: '值班账号' }, { '离职/异动情况': true }, { 账号性质: ['VNET', '外部账号'] }])(
+    '正式视图状态 %j 不得发布为姓名登录账号', async fields => {
+      const [credential] = await source([row({ 密码: 'synthetic-existing', ...fields })]).read();
+      expect(credential).toMatchObject({ active: false });
+      expect(credential.passwordHash).toBeUndefined();
+    });
 
   it('两视图同记录相同值只生成一个账号，可信checkbox省略代表未勾选', async () => {
     const result = await source([row({ '离职/异动情况': undefined })], [row()]).read();
@@ -135,12 +142,8 @@ describe('在职新人初始姓名凭据', () => {
   });
 
   it.each([metadata.filter(field => field.field_name !== '身份证号'), metadata.map(field => field.field_name === '身份证号' ? { ...field, type: 2 } : field)].map(fieldList => [fieldList]))(
-    '身份证字段缺失或类型不可信不影响纯显式密码账号，但需要初始密码时拒绝半批目录', async fieldList => {
-      const { post, read } = source([row({ 密码: 'synthetic-existing' })]);
-      const credentials = await read(fieldList);
-      expect(credentials[0].active).toBe(true);
-      expect(await matchesAccessPassword('synthetic-existing', credentials[0].passwordHash!)).toBe(true);
-      expect(post.mock.calls[0][1].field_names).not.toContain('身份证号');
+    '与真实登录相同，身份证字段缺失或类型不可信时不发布半批目录', async fieldList => {
+      await expect(source([row({ 密码: 'synthetic-existing' })]).read(fieldList)).rejects.toThrow('外部员工资料读取失败');
       await expect(source([row(), row({ 姓名: '合成原账号', 密码: 'synthetic-existing' }, 'recSyntheticExisting')]).read(fieldList))
         .rejects.toThrow('外部员工资料读取失败');
     },

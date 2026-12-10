@@ -42,6 +42,9 @@ describe('configured business guard direct API checks',()=>{
   it('admits shared publication choices for explicit create while keeping history and admin writes separate',()=>{
     const principal=actor([rule('file_publication',['create'])]);
     expect(request(principal,'/api/file-publication/options')).toBe(true);
+    expect(request(principal,'/api/file-publication/recipient-people?q=fixture')).toBe(true);
+    expect(request(actor([rule('file_publication',['read'])]),'/api/file-publication/recipient-people?q=fixture')).toBe(false);
+    expect(request(actor([rule('file_publication_table',['read'])]),'/api/file-publication/recipient-people?q=fixture')).toBe(false);
     expect(request(principal,'/api/file-publication/parse','POST')).toBe(true);
     expect(request(principal,'/api/file-publication/batches')).toBe(false);
     expect(request(principal,'/api/file-publication/presets','POST')).toBe(false);
@@ -118,6 +121,7 @@ describe('cross-inspection management admission for individual site members',()=
   const member=(rules:PersonalPermissionRule[]=[]):AccessPrincipal=>{
     const principal=actor(rules);
     principal.effectiveAuthorization!.baseline.nativeRole='site_member';
+    principal.effectiveAuthorization!.baseline.pages=[CROSS_INSPECTION_PAGE];
     return {...principal,role:'site_member',accountId};
   };
   const entries=[
@@ -146,7 +150,7 @@ describe('cross-inspection management admission for individual site members',()=
 
   it('admits all four with current page read and confers no global update permission',()=>{
     const principal=member();
-    principal.effectiveAuthorization!.baseline.pages=[page];
+    principal.effectiveAuthorization!.baseline.pages.push(page);
     for(const [method,path] of entries){
       const checked=checkedRequest(principal,path,method);
       expect(checked.allowed).toBe(true);
@@ -161,7 +165,7 @@ describe('cross-inspection management admission for individual site members',()=
     const principal=member([rule('risk',['update'])]);
     principal.effectiveAuthorization!.overrides.denyPages=[CROSS_INSPECTION_PAGE];
     for(const [method,path] of routes) expect(checkedRequest(principal,path,method,[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
-    principal.effectiveAuthorization!.baseline.pages=[page];
+    principal.effectiveAuthorization!.baseline.pages.push(page);
     for(const [method,path] of routes) expect(checkedRequest(principal,path,method,[page]).allowed).toBe(false);
     principal.effectiveAuthorization!.overrides.denyPages=[page];
     for(const [method,path] of views) expect(request(principal,path,method)).toBe(true);
@@ -169,14 +173,16 @@ describe('cross-inspection management admission for individual site members',()=
     expect(request(principal,'/api/risk-inspection/ali')).toBe(false);
   });
 
-  it('adds the cross-only page to an unchanged individual member template without granting the general risk APIs',()=>{
+  it('honors removal from the followed role and personal restoration without granting the general risk APIs',()=>{
     const principal=member();
     principal.effectiveAuthorization!.baseline.pages=['/monthly-schedule'];
     for(const [method,path] of routes){
-      expect(checkedRequest(principal,path,method,['/monthly-schedule']).allowed).toBe(true);
-      expect(checkedRequest(principal,path,method,null).allowed).toBe(true);
+      expect(checkedRequest(principal,path,method,[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
+      expect(checkedRequest(principal,path,method,null).allowed).toBe(false);
       expect(checkedRequest(member(),path,method,[]).allowed).toBe(true);
     }
+    principal.effectiveAuthorization!.overrides.allowPages=[CROSS_INSPECTION_PAGE];
+    for(const [method,path] of routes) expect(request(principal,path,method)).toBe(true);
     expect(checkedRequest(principal,'/api/risk-inspection/ali','GET',[CROSS_INSPECTION_PAGE]).allowed).toBe(false);
     expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'read'})).toBe(false);
     expect(hasBusinessPermissionSomewhere(principal,{module:'risk',action:'update'})).toBe(false);
@@ -184,7 +190,7 @@ describe('cross-inspection management admission for individual site members',()=
 
   it.each(['baseline','overrides'] as const)('uses the dedicated page with a generic risk read deny in %s',source=>{
     const principal=member([rule('risk',['read'])]);
-    principal.effectiveAuthorization!.baseline.pages=['/monthly-schedule'];
+    principal.effectiveAuthorization!.baseline.pages.push('/monthly-schedule');
     principal.effectiveAuthorization![source].rules=[{...rule('risk',['read']),effect:'deny'}];
     for(const [method,path] of routes) expect(request(principal,path,method)).toBe(true);
     expect(request(principal,'/api/risk-inspection/ali')).toBe(false);

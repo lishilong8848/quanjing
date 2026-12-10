@@ -49,7 +49,7 @@ describe('个人页面增补只授予读取',()=>{
     const current=store.read().accounts[chief.id],archive=capturePersonnelPermission(current,undefined,store.read().revision)!;
     expect(archive.template.pagePaths).toContain('/contract-management');
     const cell=buildPermissionMatrix(matrixAccountSubject(current)).find(item=>item.path === '/contract-management')!;
-    expect(cell.read).toBe('all'); expect(cell.operations).toBe('none');
+    expect(cell).toMatchObject({ entry: 'all', read: 'none', operations: 'none' });
   });
   it('管理员可保存或清除个人增补，版本更新使旧会话失效',async()=>{
     const change={clientMutationId:'synthetic-page-change',expectedRevision:store.read().revision,id:chief.id,kind:'feishu' as const,name:chief.name,role:chief.role,building:null,enabled:true,pagePaths:['/operations-kb']};
