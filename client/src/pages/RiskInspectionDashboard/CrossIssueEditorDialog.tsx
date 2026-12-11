@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ClipboardPenLine, LoaderCircle, X } from 'lucide-react';
-import type { CrossIssueEditField, CrossIssueEditor, CrossIssueFieldValue, CrossIssueKind, CrossIssueSaveInput } from '@shared/risk-inspection.interface';
+import type { AliRiskIssue, CrossInspectionIssue, CrossIssueEditField, CrossIssueEditor, CrossIssueFieldValue, CrossIssueKind, CrossIssueSaveInput } from '@shared/risk-inspection.interface';
 
-import { getRiskCrossIssueEditor, riskCrossIssueError, saveRiskCrossIssue } from '@/api/risk-cross-issues';
+import { getRiskCrossIssueEditor, getRiskCrossRegistrationEditor, registerRiskCrossIssue, riskCrossIssueError, updateRiskCrossIssue, type ExistingRiskIssueEditor } from '@/api/risk-cross-issues';
+import { getRiskAliIssueEditor, updateRiskAliIssue } from '@/api/risk-ali-issues';
 import { useAccess } from '@/access/AccessProvider';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -10,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 
-import type { CrossIssueEditTarget } from './detail-model';
+import type { RiskIssueEditorTarget } from './detail-model';
 import { readCrossIssueRegistrationDraft, saveCrossIssueRegistrationDraft } from './cross-issue-registration-draft';
 
 const KIND_LABELS: Record<CrossIssueKind, string> = { drill: '演练', other: '其他', change: '变更' };
@@ -26,7 +27,7 @@ function missingValue(value: CrossIssueFieldValue | undefined) {
   return value == null || (typeof value === 'string' && !value.trim()) || (Array.isArray(value) && !value.length);
 }
 
-function compatibleDraft(editor: CrossIssueEditor, candidate: Draft): Draft {
+function compatibleDraft(editor: Pick<CrossIssueEditor, 'fields'>, candidate: Draft): Draft {
   return Object.fromEntries(editor.fields.flatMap((field) => {
     const value = candidate[field.key];
     if (value === undefined) return [];
@@ -52,7 +53,9 @@ function MultipleChoiceField({ field, id, value, disabled, onChange }: {
   const selected = Array.isArray(value) ? value : [];
   const choices = field.options || [];
   const needle = query.trim().toLowerCase();
-  const visible = choices.filter(({ label, value: option }) => selected.includes(option) || label.toLowerCase().includes(needle));
+  const chosen = choices.filter(({ value: option }) => selected.includes(option));
+  const matches = choices.filter(({ label, value: option }) => !selected.includes(option) && label.toLowerCase().includes(needle));
+  const visible = [...chosen, ...(field.type === 'person' ? matches.slice(0, 40) : matches)];
   return (
     <fieldset className="risk-issue-choice-field" disabled={disabled}>
       <legend id={`${id}-label`}>{field.label}{field.required && <span aria-hidden="true"> *</span>}</legend>
@@ -71,6 +74,7 @@ function MultipleChoiceField({ field, id, value, disabled, onChange }: {
           </label>
         )) : <span className="risk-issue-editor-hint">{needle ? '没有匹配选项' : '暂无可选项'}</span>}
       </div>
+      {field.type === 'person' && matches.length > 40 && <p className="risk-issue-editor-hint">还有 {matches.length - 40} 项，请搜索姓名缩小范围。</p>}
     </fieldset>
   );
 }
@@ -118,88 +122,188 @@ function EditorField({ field, value, disabled, onChange }: {
   );
 }
 
+type RiskIssueSaveOutcome =
+  | { mode: 'edit-ali'; issue: AliRiskIssue }
+  | { mode: 'edit-cross' | 'create-cross'; issue: CrossInspectionIssue };
+
 type CrossIssueEditorDialogProps = {
-  target?: CrossIssueEditTarget;
+  target: RiskIssueEditorTarget;
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (outcome: RiskIssueSaveOutcome) => void;
 };
 
+type IssueEditor = CrossIssueEditor | ExistingRiskIssueEditor;
+const descriptionField: CrossIssueEditField = { key: 'description', label: '问题描述', type: 'textarea' };
+const rectificationField: CrossIssueEditField = { key: 'rectification', label: '整改措施', type: 'textarea' };
+const siteDateFields: CrossIssueEditField[] = [
+  { key: 'dueAt', label: '截止日期', type: 'date' },
+  { key: 'closedAt', label: '实际关闭日期', type: 'date' },
+];
+function riskIssueQuickFields(target: RiskIssueEditorTarget): CrossIssueEditField[] {
+  if (target.mode === 'create-cross') return [];
+  if (target.mode === 'edit-ali') return [descriptionField, ...siteDateFields];
+  return target.issue.canDraftRectification ? [descriptionField, rectificationField] : [descriptionField];
+}
+const originalIssueUnavailable = (status: number | undefined) => status === 401 || status === 403 || status === 404;
+const originalIssueUnavailableHint = '当前无法编辑这条原记录。请关闭窗口并刷新列表，确认记录及编辑权限。';
+
+export function riskIssueQuickDraft(target: RiskIssueEditorTarget): Draft {
+  if (target.mode === 'create-cross') return {};
+  if (target.mode === 'edit-ali') return { description: target.issue.description, dueAt: target.issue.dueAt || '', closedAt: target.issue.closedAt || '' };
+  return target.issue.canDraftRectification ? { description: target.issue.description, rectification: target.issue.rectification } : { description: target.issue.description };
+}
+
+export function mergeRiskIssueEditDraft(editor: Pick<IssueEditor, 'fields' | 'values'>, draft: Draft, touched: readonly string[]): Draft {
+  const inProgress = Object.fromEntries(touched.flatMap(key => draft[key] !== undefined ? [[key, draft[key]]] : []));
+  return { ...editor.values, ...compatibleDraft(editor, inProgress) };
+}
+
 export function CrossIssueEditorDialog(props: CrossIssueEditorDialogProps) {
-  const { principalFingerprint } = useAccess();
-  const registrationKey = !props.target && principalFingerprint ? `vnet-cross-issue-registration:${principalFingerprint}` : undefined;
-  return <CrossIssueEditorForm key={`${principalFingerprint}:${props.target?.id || 'create'}`} {...props} registrationKey={registrationKey} />;
+  const { principalFingerprint, authorizationVersion } = useAccess();
+  const identity = props.target.mode === 'create-cross' ? props.target.mode : [props.target.mode, props.target.issue.id];
+  const registrationKey = props.target.mode === 'create-cross' && principalFingerprint ? `vnet-cross-issue-registration:${principalFingerprint}` : undefined;
+  return <CrossIssueEditorForm key={JSON.stringify([principalFingerprint, authorizationVersion, identity])} {...props} registrationKey={registrationKey} />;
 }
 
 function CrossIssueEditorForm({ target, onClose, onSaved, registrationKey }: CrossIssueEditorDialogProps & {
   registrationKey: string | undefined;
 }) {
+  const create = target.mode === 'create-cross';
+  const record = create ? undefined : target.issue;
+  const recordId = record?.id;
+  const originalKind = target.mode === 'edit-cross' ? target.kind : undefined;
+  const ali = target.mode === 'edit-ali';
   const [restored] = useState(() => {
     try { return registrationKey ? readCrossIssueRegistrationDraft(sessionStorage, registrationKey) : undefined; }
     catch { return undefined; }
   });
-  const [kind, setKind] = useState<CrossIssueKind | ''>(target?.kind || restored?.kind || '');
-  const [editor, setEditor] = useState<CrossIssueEditor | null>(null);
-  const [draft, setDraft] = useState<Draft>(restored?.input.values || {});
+  const [kind, setKind] = useState<CrossIssueKind | ''>(originalKind || restored?.kind || '');
+  const [editor, setEditor] = useState<IssueEditor | null>(null);
+  const [draft, setDraft] = useState<Draft>(() => restored?.input.values || riskIssueQuickDraft(target));
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [loadError, setLoadError] = useState('');
   const [saveError, setSaveError] = useState(restored ? '上次登记结果待确认，请用原请求重试。' : '');
+  const [conflict, setConflict] = useState(false);
+  const [editUnavailable, setEditUnavailable] = useState(false);
   const [saving, setSaving] = useState(false);
   const [pending, setPending] = useState<CrossIssueSaveInput | null>(restored?.input || null);
+  const [peopleOptions, setPeopleOptions] = useState<CrossIssueEditField['options']>();
+  const [peopleLoading, setPeopleLoading] = useState(false);
+  const [peopleError, setPeopleError] = useState('');
+  const peopleRead = useRef<AbortController | undefined>(undefined);
   const inFlight = useRef(false);
   const savedDrafts = useRef<Partial<Record<CrossIssueKind, Draft>>>({});
   const carriedDraft = useRef<Draft>(restored?.input.values || {});
-  const recordId = target?.id;
-  const originalKind = target?.kind;
-  const moving = Boolean(originalKind && kind && kind !== originalKind);
+  const touched = useRef(new Set<string>());
 
   useEffect(() => {
-    if (!kind) return;
+    if (create && !kind) return;
     const controller = new AbortController();
     setEditor(null);
     setLoadError('');
-    void getRiskCrossIssueEditor(originalKind || kind, recordId, controller.signal, moving ? kind : undefined).then((result) => {
+    setPeopleOptions(undefined);
+    setPeopleLoading(false);
+    setPeopleError('');
+    const promise = ali ? getRiskAliIssueEditor(recordId ?? '', controller.signal)
+      : originalKind ? getRiskCrossIssueEditor(originalKind, recordId ?? '', controller.signal)
+      : getRiskCrossRegistrationEditor(kind as CrossIssueKind, controller.signal);
+    void promise.then(result => {
       if (controller.signal.aborted) return;
       setEditor(result);
-      setDraft({ ...result.values, ...compatibleDraft(result, { ...savedDrafts.current[kind], ...carriedDraft.current }) });
+      if (create && kind) {
+        setDraft({ ...result.values, ...compatibleDraft(result, { ...savedDrafts.current[kind], ...carriedDraft.current }) });
+      } else {
+        const keys = [...touched.current];
+        const allowed = new Set(result.fields.map(field => field.key));
+        const unavailable = keys.filter(key => !allowed.has(key));
+        if (unavailable.length) {
+          for (const key of unavailable) touched.current.delete(key);
+          setSaveError('原记录已变化，部分字段已不可编辑，不能保存这些字段。');
+        }
+        setDraft(current => mergeRiskIssueEditDraft(result, current, keys));
+      }
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setLoadError(riskCrossIssueError(error, '读取问题字段失败，请重试').message);
+      if (controller.signal.aborted) return;
+      const failure = riskCrossIssueError(error, create ? '读取登记字段失败，请重试' : '核对原记录失败，尚不能保存。');
+      const unavailable = !create && originalIssueUnavailable(failure.status);
+      setEditUnavailable(unavailable);
+      setLoadError(unavailable ? originalIssueUnavailableHint : failure.message);
     });
-    return () => controller.abort();
-  }, [kind, loadAttempt, moving, originalKind, recordId]);
+    return () => {
+      controller.abort();
+      peopleRead.current?.abort();
+      peopleRead.current = undefined;
+    };
+  }, [ali, create, kind, loadAttempt, originalKind, recordId]);
 
-  const currentEditor = editor?.kind === kind ? editor : null;
+  const currentEditor = create && editor && (!('kind' in editor) || editor.kind !== kind) ? null : editor;
+  const fields = currentEditor ? currentEditor.fields : riskIssueQuickFields(target);
   const changes = currentEditor ? Object.fromEntries(currentEditor.fields.flatMap(({ key }) => {
     const value = draft[key] ?? null;
-    return !sameFieldValue(value, currentEditor.values[key] ?? null) ? [[key, value] as const] : [];
+    return (create || touched.current.has(key)) && !sameFieldValue(value, currentEditor.values[key] ?? null) ? [[key, value] as const] : [];
   })) : {};
-  const hasChanges = !recordId || moving || Object.keys(changes).length > 0;
-  const locked = saving || Boolean(pending);
-  const title = recordId ? '编辑问题与整改' : '问题登记';
+  const hasChanges = create || Object.keys(changes).length > 0;
+  const locked = saving || Boolean(pending) || editUnavailable;
+  const title = create ? '问题登记' : ali ? '编辑现场风险问题' : '编辑问题与整改';
+  const warning = currentEditor && 'warning' in currentEditor && currentEditor.warning;
 
-  const clearRegistration = () => {
+  async function loadPeople() {
+    if (!originalKind || !recordId || !currentEditor?.revision || peopleRead.current || conflict || locked) return;
+    const controller = new AbortController();
+    peopleRead.current = controller;
+    setPeopleLoading(true);
+    setPeopleError('');
+    try {
+      const result = await getRiskCrossIssueEditor(originalKind, recordId, controller.signal, true);
+      if (controller.signal.aborted) return;
+      if (result.revision !== currentEditor.revision) {
+        setConflict(true);
+        setSaveError('原记录已变化，请重新核对后再保存。');
+        return;
+      }
+      setPeopleOptions(result.fields.find(field => field.key === 'owner')?.options || []);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const failure = riskCrossIssueError(error, '读取人员失败，请重试。');
+      if (originalIssueUnavailable(failure.status)) {
+        setEditUnavailable(true);
+        setSaveError(originalIssueUnavailableHint);
+      } else setPeopleError(failure.message);
+    } finally {
+      if (!controller.signal.aborted) {
+        peopleRead.current = undefined;
+        setPeopleLoading(false);
+      }
+    }
+  }
+
+  function clearRegistration() {
     if (!registrationKey) return;
     try { sessionStorage.removeItem(registrationKey); }
     catch { /* The original request is safe to replay if browser cleanup fails. */ }
-  };
+  }
 
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!kind || inFlight.current || (!pending && (!currentEditor || !hasChanges))) return;
-    const missing = currentEditor?.fields.find(({ key, required }) => required && (!recordId || moving || key in changes) && missingValue(draft[key]));
+    if ((create && !kind) || inFlight.current || editUnavailable || (!pending && (!currentEditor || !hasChanges || conflict))) return;
+    const missing = currentEditor?.fields.find(({ key, required }) => required && (create || key in changes) && missingValue(draft[key]));
     if (!pending && missing) {
       setSaveError(`请填写${missing.label}`);
       return;
     }
     const input = pending || {
-      values: recordId ? changes : draft,
+      values: create ? draft : changes,
       revision: currentEditor?.revision,
       clientMutationId: crypto.randomUUID(),
-      ...(moving ? { targetKind: kind } : {}),
     };
-    if (!recordId && !pending) {
+    if (!create && (!recordId || typeof input.revision !== 'string' || !input.revision)) {
+      setSaveError('原记录及版本未核对，不能保存。');
+      return;
+    }
+    if (create && !pending) {
       try {
         if (!registrationKey) throw new Error('MISSING_REGISTRATION_SESSION');
-        saveCrossIssueRegistrationDraft(sessionStorage, registrationKey, { kind, input });
+        saveCrossIssueRegistrationDraft(sessionStorage, registrationKey, { kind: kind as CrossIssueKind, input });
       } catch {
         setSaveError('暂时无法保留登记请求，请稍后重试。');
         return;
@@ -209,23 +313,43 @@ function CrossIssueEditorForm({ target, onClose, onSaved, registrationKey }: Cro
     setSaving(true);
     setSaveError('');
     try {
-      await saveRiskCrossIssue(originalKind || kind, recordId, input);
-      clearRegistration();
-      onSaved();
+      if (target.mode === 'create-cross') {
+        const { issue } = await registerRiskCrossIssue(kind as CrossIssueKind, input);
+        clearRegistration();
+        onSaved({ mode: 'create-cross', issue });
+      } else if (target.mode === 'edit-ali') {
+        const { issue } = await updateRiskAliIssue(target.issue.id, { values: input.values, clientMutationId: input.clientMutationId, revision: input.revision! });
+        onSaved({ mode: 'edit-ali', issue });
+      } else {
+        const { issue } = await updateRiskCrossIssue(target.kind, target.issue.id, { values: input.values, clientMutationId: input.clientMutationId, revision: input.revision! });
+        onSaved({ mode: 'edit-cross', issue });
+      }
     } catch (error) {
       const failure = riskCrossIssueError(error, '暂时无法确认保存结果');
-      if (!failure.uncertain) clearRegistration();
+      if (create && !failure.uncertain) clearRegistration();
       setPending(failure.uncertain ? input : null);
-      setSaveError(failure.uncertain ? `${failure.message}。请用原请求重试，避免重复登记。` : failure.message);
+      setConflict(!create && failure.status === 409);
+      const unavailable = !create && originalIssueUnavailable(failure.status);
+      setEditUnavailable(unavailable);
+      setSaveError(unavailable ? originalIssueUnavailableHint : failure.uncertain
+        ? `${failure.message}。${create ? '请用原请求重试，避免重复登记。' : '重试只会更新这条原记录，不会重新登记。'}`
+        : failure.message);
     } finally {
       inFlight.current = false;
       setSaving(false);
     }
-  };
+  }
 
-  const close = () => {
+  function reload() {
+    setEditor(null);
+    setConflict(false);
+    setSaveError('');
+    setLoadAttempt(attempt => attempt + 1);
+  }
+
+  function close() {
     if (!inFlight.current) onClose();
-  };
+  }
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
@@ -234,7 +358,7 @@ function CrossIssueEditorForm({ target, onClose, onSaved, registrationKey }: Cro
           <span className="risk-detail-dialog-icon" aria-hidden="true"><ClipboardPenLine /></span>
           <div>
             <DialogTitle>{title}</DialogTitle>
-            <DialogDescription className="sr-only">交叉互查互纠问题资料</DialogDescription>
+            <DialogDescription>{record ? `原记录 ${record.id} · 楼栋 ${record.building || '未标楼栋'}` : '交叉互查互纠 · 新登记'}</DialogDescription>
           </div>
           <Button type="button" variant="ghost" size="icon" aria-label="关闭" className="risk-detail-dialog-close" disabled={saving} onClick={close}>
             <X aria-hidden="true" />
@@ -242,7 +366,7 @@ function CrossIssueEditorForm({ target, onClose, onSaved, registrationKey }: Cro
         </DialogHeader>
         <form className="risk-issue-editor-form" onSubmit={(event) => void submit(event)}>
           <div className="risk-issue-editor-body">
-            <label className="risk-issue-editor-field" htmlFor="cross-issue-kind">
+            {create && <label className="risk-issue-editor-field" htmlFor="cross-issue-kind">
               <span>问题类型</span>
               <select id="cross-issue-kind" value={kind} disabled={locked} onChange={(event) => {
                 if (kind && currentEditor) {
@@ -256,33 +380,45 @@ function CrossIssueEditorForm({ target, onClose, onSaved, registrationKey }: Cro
                 <option value="">请选择问题类型</option>
                 {Object.entries(KIND_LABELS).map(([option, label]) => <option key={option} value={option}>{label}</option>)}
               </select>
-              {moving && kind && <span className="risk-issue-editor-hint">保存后，这条问题会显示在「{KIND_LABELS[kind]}」分类中。</span>}
-            </label>
-            {kind && (loadError ? (
+            </label>}
+            {target.mode === 'edit-cross' && <p className="risk-issue-editor-hint">问题类型：{KIND_LABELS[target.kind]} · 编辑时保留原楼栋、分类与关联。</p>}
+            {target.mode === 'edit-ali' && <p className="risk-issue-editor-hint">{[target.issue.specialty, target.issue.levelLabel, target.issue.statusLabel, target.issue.owner, target.issue.dueAt && `截止 ${target.issue.dueAt}`].filter(Boolean).join(' · ')}</p>}
+            {fields.length > 0 && (
+              <div className="risk-issue-editor-grid">
+                {fields.map((field) => {
+                  const owner = !!originalKind && field.type === 'person' && field.key === 'owner';
+                  const deferred = owner && !peopleOptions;
+                  const control = <EditorField key={field.key} field={owner && peopleOptions ? { ...field, options: peopleOptions } : field} value={draft[field.key] ?? null} disabled={locked || deferred} onChange={(value) => {
+                    touched.current.add(field.key);
+                    setDraft((previous) => ({ ...previous, [field.key]: value }));
+                    if (!conflict) setSaveError('');
+                  }} />;
+                  return deferred ? <div key={field.key}>
+                    {control}
+                    <Button type="button" size="sm" variant="outline" disabled={locked || conflict || peopleLoading} onClick={() => void loadPeople()}>{peopleLoading ? '正在读取人员' : '更改提出人'}</Button>
+                    {peopleError && <p role="status" className="risk-issue-editor-hint">{peopleError}</p>}
+                  </div> : control;
+                })}
+              </div>
+            )}
+            {(record || kind) && (loadError ? (
               <div className="risk-issue-editor-status" role="alert">
                 <span>{loadError}</span>
-                <Button type="button" size="sm" variant="outline" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>重新读取</Button>
+                {!editUnavailable && <Button type="button" size="sm" variant="outline" onClick={reload}>重新读取</Button>}
               </div>
             ) : !currentEditor ? (
-              <div className="risk-issue-editor-status risk-issue-editor-hint" role="status"><LoaderCircle className="animate-spin" aria-hidden="true" />正在读取可编辑字段</div>
-            ) : (
-              <div className="risk-issue-editor-grid">
-                {currentEditor.fields.map((field) => (
-                  <EditorField key={field.key} field={field} value={draft[field.key] ?? null} disabled={locked} onChange={(value) => {
-                    setDraft((previous) => ({ ...previous, [field.key]: value }));
-                    setSaveError('');
-                  }} />
-                ))}
-              </div>
-            ))}
+              <div className="risk-issue-editor-status risk-issue-editor-hint" role="status"><LoaderCircle className="animate-spin" aria-hidden="true" />{create ? '正在读取可登记字段' : '可先编辑已显示的字段，核对原记录后即可保存。'}</div>
+            ) : null)}
+            {warning && <p role="status" className="risk-issue-editor-hint">{warning}</p>}
           </div>
           <div className="risk-issue-editor-footer">
             {saveError && <p role="alert">{saveError}</p>}
             <div className="risk-issue-editor-actions">
-              <Button type="button" variant="outline" disabled={saving} onClick={close}>{pending ? '关闭并核对台账' : '取消'}</Button>
-              <Button type="submit" disabled={saving || (!pending && (!currentEditor || !hasChanges))}>
+              {conflict && <Button type="button" variant="outline" disabled={saving} onClick={reload}>重新核对原记录</Button>}
+              <Button type="button" variant="outline" disabled={saving} onClick={close}>{pending || editUnavailable ? '关闭并核对台账' : '取消'}</Button>
+              <Button type="submit" disabled={saving || editUnavailable || (!pending && (!currentEditor || !hasChanges || conflict))}>
                 {saving && <LoaderCircle className="animate-spin" aria-hidden="true" />}
-                {saving ? '正在保存' : pending ? '用原请求重试' : '保存'}
+                {saving ? '正在保存' : pending ? '用原请求重试' : create ? '登记问题' : '保存原记录'}
               </Button>
             </div>
           </div>

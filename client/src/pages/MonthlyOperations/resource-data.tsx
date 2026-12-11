@@ -56,16 +56,16 @@ const resourcesQuery = createMonthlyQuery<MonthlyOperationsResourcesResponse>({
 const ResourceContext = createContext<
   (ResourceState & { retry: () => void }) | null
 >(null);
-export const prefetchResources = (range: { start: string; end: string }) =>
-  resourcesQuery.load(range);
 export function ResourceProvider({
   period,
   children,
+  enabled = true,
 }: {
   period: ReportPeriod;
   children: ReactNode;
+  enabled?: boolean;
 }) {
-  const query = useMonthlyQuery(resourcesQuery, period);
+  const query = useMonthlyQuery(enabled ? resourcesQuery : null, period);
   return (
     <ResourceContext.Provider
       value={{

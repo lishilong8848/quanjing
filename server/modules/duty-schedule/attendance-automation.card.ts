@@ -1,4 +1,4 @@
-import type { AttendanceAnomaly, AttendanceExpectation } from './attendance-automation.rules';
+import type { AttendanceAnomaly } from './attendance-automation.rules';
 
 export interface AttendanceAnomalyCardInput {
   date: string;
@@ -30,7 +30,6 @@ export interface AttendanceSummarySection {
   date: string;
   anomalies: AttendanceAnomaly[];
   normalCount: number;
-  pendingVerification?: AttendanceExpectation[];
 }
 
 export interface AttendanceDailySummaryCardInput {

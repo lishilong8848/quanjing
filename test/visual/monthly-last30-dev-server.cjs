@@ -1,7 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { rspack } = require('@rspack/core');
+const { rspack, DefinePlugin } = require('@rspack/core');
 const root = path.resolve(__dirname, '../..');
 const fixture = path.join(root, 'test/fixtures/monthly-last30-browser');
 const output = path.join(root, 'output/monthly-last30-check');
@@ -29,6 +29,7 @@ const compiler = rspack({
     } } },
   ] },
   experiments: { css: true },
+  plugins: [new DefinePlugin({ 'process.env.CLIENT_BASE_PATH': JSON.stringify('') })],
 });
 compiler.run((error, stats) => {
   if (error || stats.hasErrors()) {

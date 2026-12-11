@@ -133,7 +133,7 @@ describe('monthly schedule employee onboarding dialog', () => {
       ),
     ).toContain('setIdentityNumberVisible(false);');
     expect(source).toMatch(
-      /setDraftStatus\('syncing'\);\s*setIdentityNumberVisible\(false\);\s*onOpenChange\(false\);/,
+      /setDraftStatus\('syncing'\);\s*setIdentityNumberVisible\(false\);/,
     );
   });
 
@@ -195,20 +195,23 @@ describe('monthly schedule employee onboarding dialog', () => {
     expect(source).not.toContain('CERTIFICATE');
   });
 
-  it('performs begin, optimistic close, stable toast and exactly one API call in order', () => {
+  it('keeps the pending form open, prevents dismissal and sends one API call', () => {
     const source = readFileSync(dialogPath, 'utf8');
-    const begin = source.indexOf('const begin = coordinator.begin(');
-    const close = source.indexOf('onOpenChange(false);', begin);
-    const acceptedToast = source.indexOf(
-      "toast.info('新员工入职信息已受理，正在后台同步');",
-      close,
+    const submitStart = sourceBlock(
+      source,
+      'const begin = coordinator.begin(',
+      '.then((response) => {',
     );
-    const api = source.indexOf('void createEmployeeOnboarding(', acceptedToast);
-
-    expect(begin).toBeGreaterThan(-1);
-    expect(close).toBeGreaterThan(begin);
-    expect(acceptedToast).toBeGreaterThan(close);
-    expect(api).toBeGreaterThan(acceptedToast);
+    expect(submitStart).toContain('void createEmployeeOnboarding(');
+    expect(submitStart).not.toContain('onOpenChange(false)');
+    expect(source).toContain('if (!nextOpen && submitting) return;');
+    expect(source).toContain('showCloseButton={!submitting}');
+    expect(source).toContain('正在提交入职资料，请保留此页面，出现登记编号后再退出');
+    expect(source).toContain('submissionStatusRef.current?.focus()');
+    expect(source).not.toContain('新员工入职信息已受理');
+    expect(source).toContain("window.addEventListener('beforeunload', warnBeforeClosing)");
+    expect(source).toContain("window.removeEventListener('beforeunload', warnBeforeClosing)");
+    expect(source).toContain('同步编号');
     expect(source).toContain("begin.status === 'storage-error'");
     expect(source).toContain('未发送请求');
     expect(source).toContain("begin.status === 'duplicate'");
@@ -247,9 +250,11 @@ describe('monthly schedule employee onboarding dialog', () => {
       'coordinator.resolveSuccess(begin.token, response)',
     );
     expect(confirmedBlock).toContain('resetForm();');
+    expect(confirmedBlock).toContain('onOpenChange(false);');
     expect(confirmedBlock).toContain(
-      "toast.success('新员工入职信息及 MBTI 结果已同步至员工信息池')",
+      "toast.success('新员工入职信息及 MBTI 结果已同步至员工信息池'",
     );
+    expect(confirmedBlock).toContain('description: `登记编号 ${response.recordId}`');
     expect(
       source.match(/if \(resolution\.status === 'stale'\) return;/g),
     ).toHaveLength(2);
@@ -271,6 +276,7 @@ describe('monthly schedule employee onboarding dialog', () => {
     expect(source).toContain('coordinator.resolveFailure(begin.token, reason)');
     expect(recoveryBlock).toContain('setPhoto(recovery.photo);');
     expect(reopenBlock).toContain('restoreRecovery(resolution.recovery);');
+    expect(reopenBlock).toContain('setSubmissionError(message);');
     expect(reopenBlock).toContain('onOpenChange(true);');
   });
 

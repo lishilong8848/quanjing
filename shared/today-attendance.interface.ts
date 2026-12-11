@@ -3,6 +3,7 @@ export type TodayAttendanceStatus = 'normal' | 'anomaly';
 export type TodayAttendanceDisplayScope = 'today' | 'previous-day';
 export type TodayAttendanceSourceStatus =
   | 'pending'
+  | 'checking'
   | 'not-run'
   | 'running'
   | 'failed'

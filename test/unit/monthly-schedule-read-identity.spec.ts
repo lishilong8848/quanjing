@@ -1,3 +1,5 @@
+import { canApplyPagePermissionSnapshot, sessionAuthorizationScope } from '../../client/src/access/session-commit-coordinator';
+
 describe('monthly schedule reads across authorization changes', () => {
   function factory() {
     return require('../../client/src/pages/MonthlySchedule/schedule-read-cache').createScheduleReadCache;
@@ -27,6 +29,21 @@ describe('monthly schedule reads across authorization changes', () => {
     employee.cache.set('2026-10', { schedules: [{ name: 'late old response' }], fetchedAt: 2 });
     expect(guest.cache.size).toBe(0);
     expect(select('signed-person-2').cache.size).toBe(0);
+  });
+
+  it('separates stale broad rows from the same session after its permissions narrow', () => {
+    const select = factory()(jest.fn());
+    const active = { accountId: 'acct-1', principalFingerprint: 'stable-family', authorizationVersion: 3, pagePermissionsRevision: 10 };
+    const before = select(sessionAuthorizationScope(active));
+    before.cache.set('2026-10', { schedules: [{ name: 'outside the new authorization' }], fetchedAt: 1 });
+    const downgraded = { ...active, authorizationVersion: 4, pagePermissionsRevision: 11 };
+    const after = select(sessionAuthorizationScope(downgraded));
+    expect(after.cache.size).toBe(0);
+    expect(canApplyPagePermissionSnapshot(active, downgraded)).toBe(true);
+    expect(canApplyPagePermissionSnapshot(downgraded, { ...active, principalFingerprint: 'old-auth-fingerprint' })).toBe(false);
+    before.cache.set('2026-11', { schedules: [{ name: 'late old response' }], fetchedAt: 2 });
+    expect(after.cache.size).toBe(0);
+    expect(select(sessionAuthorizationScope({ ...downgraded, principalFingerprint: 'different-login' }))).not.toBe(after);
   });
 
   it('deduplicates ordinary reads for the same identity but keeps forced refresh independent', async () => {

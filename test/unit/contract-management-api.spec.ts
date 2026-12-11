@@ -39,9 +39,10 @@ describe('contract management api', () => {
     });
 
     await expect(getContractManagementDashboard()).rejects.toThrow(
-      '管理员会话已失效',
+      '当前账号无权查看此合同数据',
     );
     expect(dispatchAccessInvalidated).toHaveBeenCalledTimes(1);
+    expect(dispatchAccessInvalidated).toHaveBeenCalledWith(403);
   });
 
   it('persists no-payment-required through the contract disposition endpoint', async () => {

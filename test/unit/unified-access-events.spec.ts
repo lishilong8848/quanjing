@@ -54,6 +54,7 @@ describe('unified access response interceptor', () => {
       expect(dispatchEvent).toHaveBeenCalledTimes(1);
       expect(dispatchEvent.mock.calls[0][0]).toMatchObject({
         type: UNIFIED_ACCESS_INVALIDATED_EVENT,
+        detail: status,
       });
     },
   );

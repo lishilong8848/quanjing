@@ -27,8 +27,6 @@ const query = (kind: MaintenanceType) =>
     updating: (d) => d.status === 'stale' && d.message === '后台更新中',
   });
 const queries = { planned: query('planned'), unplanned: query('unplanned') };
-export const prefetchMaintenance = (range: { start: string; end: string }) =>
-  Promise.all(Object.values(queries).map((q) => q.load(range)));
 export function useMaintenance(kind: MaintenanceType, period: ReportPeriod) {
   return useMonthlyQuery(queries[kind], period);
 }

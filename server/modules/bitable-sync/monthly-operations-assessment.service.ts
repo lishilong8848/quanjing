@@ -251,6 +251,8 @@ export class MonthlyOperationsAssessmentService {
       const mapped = mapAssessment(key, records);
       return {
         ...mapped,
+        // An exact-day drill range cannot assign an undated plan to any one day.
+        ...(key === 'drill' ? { invalid: 0 } : {}),
         records: mapped.records.filter(
           (r) => r.date && r.date >= range.start && r.date <= range.end,
         ),

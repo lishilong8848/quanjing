@@ -63,7 +63,7 @@ export async function constructionFetch<T>(
 
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) {
-        dispatchAccessInvalidated();
+        dispatchAccessInvalidated(response.status);
       }
       throw new Error(
         getConstructionResponseMessage(data) ||

@@ -45,9 +45,13 @@ export function buildDailyOperationsPatrolCard(
         tag: 'markdown',
         content: [
           ...visibleIssues.map(
-            (item, index) =>
-              [`${index + 1}. **${escapeMarkdown(item.title)}**${item.date ? ` · ${escapeMarkdown(item.date)}` : ''}`,
-                escapeMarkdown(item.detail), ...patrolCorrectionLines(item.pueCorrection)].join('\n   '),
+            (item, index) => {
+              const corrected = patrolCorrectedLine(item);
+              return corrected
+                ? `${index + 1}. ${corrected}`
+                : [`${index + 1}. **${escapeMarkdown(item.title)}**${item.date ? ` · ${escapeMarkdown(item.date)}` : ''}`,
+                  escapeMarkdown(item.detail), ...patrolCorrectionLines(item.pueCorrection)].join('\n   ');
+            },
           ),
           ...(remaining > 0
             ? [`<font color="grey">另 ${remaining} 项请打开看板核对</font>`]
@@ -171,6 +175,12 @@ function normalizeHttpUrl(value: string | undefined): string {
   } catch {
     return '';
   }
+}
+
+export function patrolCorrectedLine(issue: DailyOperationsPatrolIssue): string | undefined {
+  const correction = issue.pueCorrection;
+  if (!correction || correction.correctedValue === undefined || !Number.isFinite(correction.correctedValue)) return;
+  return `${escapeMarkdown(issue.date)} · ${escapeMarkdown(correction.building)} PUE 已修正为 ${correction.correctedValue}`;
 }
 
 export function patrolCorrectionLines(correction: DailyOperationsPatrolIssue['pueCorrection']): string[] {

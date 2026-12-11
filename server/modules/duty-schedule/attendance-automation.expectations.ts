@@ -331,10 +331,15 @@ export function matchDingTalkResultsToExpectations(
       !detail.invalidRecordMsg,
     );
     if (candidate && !preferDetail) {
+      // Derived rows replace the original planned time with the schedule's expected time.
+      const onTime = userIds.size === 1 && candidate.timeResult === 'NotSigned' && candidate.original?.derived !== true &&
+        !candidate.procInstId && !/APPROVE/iu.test(candidate.sourceType || '') &&
+        toEpochMillis(candidate.baseCheckTime) === expectedMillis &&
+        toEpochMillis(candidate.userCheckTime) === expectedMillis;
       matched.push({
         expectationKey: expectation.key,
         timeResult:
-          expectation.status === 'overtime' && candidate.userCheckTime
+          onTime ? 'Normal' : expectation.status === 'overtime' && candidate.userCheckTime
             ? inferTimeResultFromPunch(
                 expectation.direction,
                 candidate.userCheckTime,
@@ -350,10 +355,14 @@ export function matchDingTalkResultsToExpectations(
       return;
     }
     if (detail) {
+      const onTime = userIds.size === 1 && detail.timeResult === 'NotSigned' &&
+        !detail.invalidRecordMsg && !/APPROVE/iu.test(detail.sourceType || '') &&
+        toEpochMillis(detail.baseCheckTime ?? detail.userCheckTime) === expectedMillis &&
+        toEpochMillis(detail.userCheckTime) === expectedMillis;
       matched.push({
         expectationKey: expectation.key,
         timeResult:
-          (expectation.status !== 'overtime' ? detail.timeResult : null) ||
+          (onTime ? 'Normal' : expectation.status !== 'overtime' ? detail.timeResult : null) ||
           inferTimeResultFromPunch(
             expectation.direction,
             detail.userCheckTime,

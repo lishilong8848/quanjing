@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { canAccessPage } from '@/access/access-policy';
 import { useAccess } from '@/access/AccessProvider';
+import { sessionAuthorizationScope } from '@/access/session-commit-coordinator';
 import { canUsePageAction } from '../business-action-access';
 import { businessBuildingsForAction, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { Button } from '@/components/ui/button';
@@ -97,7 +98,7 @@ export default function OperationsToolsManagementPage() {
   const dialogTrigger = useRef<HTMLElement | null>(null);
   const access = useAccess(),
     queryClient = useQueryClient();
-  const identity = `${access.principalFingerprint ?? 'none'}:${access.role}:${access.purchaseBuilding ?? ''}`;
+  const identity = `${sessionAuthorizationScope(access)}:${access.role}:${access.purchaseBuilding ?? ''}`;
   const queryKey = useMemo(() => ['operations-tools', identity], [identity]);
   const enabled =
     !access.isLoading &&

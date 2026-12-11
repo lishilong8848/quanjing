@@ -27,9 +27,10 @@ import {
 } from 'lucide-react';
 
 import type { AccessRole } from '@shared/access-control.interface';
+import { ALI_DRILL_REVIEW_PAGE, ALI_DRILL_REVIEW_TITLE } from '@shared/ali-drill-review.interface';
 import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 
-import { canAccessPage } from '../access/access-policy';
+import { canAccessPage, canAccessSessionPage } from '../access/access-policy';
 import { ATTENDANCE_CORRECTION_PATH } from './attendance-correction-route';
 
 export interface SwitcherPage {
@@ -156,7 +157,7 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     path: ATTENDANCE_CORRECTION_PATH,
     icon: ClipboardCheck,
     domainKey: 'people',
-    description: '申请补卡、审批和查看处理结果',
+    description: '提交本人补卡、查看申请进度',
   },
   {
     key: 'organization',
@@ -197,6 +198,14 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     icon: ScanSearch,
     domainKey: 'safety',
     description: '跟踪风险发现、整改与闭环',
+  },
+  {
+    key: 'ali-drill-review',
+    label: ALI_DRILL_REVIEW_TITLE,
+    path: ALI_DRILL_REVIEW_PAGE,
+    icon: ClipboardList,
+    domainKey: 'safety',
+    description: '按演练场景核对问题、对应人员和回溯资料',
   },
   {
     key: 'quality-assessment',
@@ -341,6 +350,7 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
 export function getAccessibleSwitcherPages(
   role: AccessRole,
   pagePaths?: readonly string[],
+  signedIn = role !== 'guest',
 ): readonly SwitcherPage[] {
   const hasRiskDashboard = canAccessPage(role, '/risk-inspection-dashboard', pagePaths);
   const hasScheduleCenter = canAccessPage(role, '/monthly-schedule', pagePaths);
@@ -348,15 +358,16 @@ export function getAccessibleSwitcherPages(
     (page) => !page.hiddenFromSwitcher &&
       !(page.path === CROSS_INSPECTION_PAGE && hasRiskDashboard) &&
       !(page.path === ATTENDANCE_CORRECTION_PATH && hasScheduleCenter) &&
-      canAccessPage(role, page.path, pagePaths),
+      canAccessSessionPage(role, page.path, pagePaths, signedIn),
   );
 }
 
 export function getAccessibleNavigationDomains(
   role: AccessRole,
   pagePaths?: readonly string[],
+  signedIn = role !== 'guest',
 ): readonly AccessibleNavigationDomain[] {
-  const pages = getAccessibleSwitcherPages(role, pagePaths);
+  const pages = getAccessibleSwitcherPages(role, pagePaths, signedIn);
 
   return NAVIGATION_DOMAINS.map((domain) => ({
     ...domain,

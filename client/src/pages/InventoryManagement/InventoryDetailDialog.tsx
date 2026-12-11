@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 
 import { getInventoryManagementItems } from '@/api';
+import { useAccess } from '@/access/AccessProvider';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import {
@@ -32,6 +33,8 @@ import {
 } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import { InventoryRecordEditButton, InventoryRecordManagementNote } from './InventoryRecordEditDialog';
+import { canUsePageAction } from '../business-action-access';
+import { inventoryItemReads, inventoryReadScope } from './inventory-read-cache';
 import type {
   InventoryBuildingSummary,
   InventoryCategorySummary,
@@ -107,12 +110,22 @@ export function InventoryDetailDialog({
   onEditRecord,
   onOpenChange,
 }: InventoryDetailDialogProps) {
-  const [riskTab, setRiskTab] =
-    useState<Exclude<InventoryRiskFilter, 'all'>>('low');
-  const [page, setPage] = useState(1);
-  const [items, setItems] = useState<InventoryItemsResponse>(EMPTY_ITEMS);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const principal = useAccess();
+  const scope = inventoryReadScope(principal);
+  const identityPending = principal.isLoading || principal.isChangingIdentity || principal.isConfirmingIdentity;
+  const canReadInventory = canUsePageAction(principal, 'inventory', 'read', true);
+  const canRead = !identityPending && canReadInventory;
+  const canRefresh = canUsePageAction(principal, 'inventory', 'refresh', principal.capabilities.canForceRefresh);
+  const [filters, setFilters] = useState<{
+    owner: string;
+    page: number;
+    risk: Exclude<InventoryRiskFilter, 'all'>;
+  }>();
+  const [result, setResult] = useState<{
+    key: string;
+    items?: InventoryItemsResponse;
+    error?: string;
+  }>();
   const requestRef = useRef(0);
 
   const selectionKey = selection
@@ -120,52 +133,54 @@ export function InventoryDetailDialog({
       ? `metric:${selection.metric}`
       : `building:${selection.building}`
     : '';
-  const needsItems =
-    selection?.kind === 'building' ||
-    (selection?.kind === 'metric' && selection.metric === 'risk');
+  const owner = JSON.stringify([scope, selectionKey]);
+  const riskTab = filters?.owner === owner ? filters.risk : 'low';
+  const page = filters?.owner === owner ? filters.page : 1;
+  const itemBuilding = selection?.kind === 'building' ? selection.building : null;
+  const riskDetail = selection?.kind === 'metric' && selection.metric === 'risk';
+  const needsItems = Boolean(itemBuilding || riskDetail);
+  const query = useMemo(() => canRead && (itemBuilding || riskDetail) ? ({
+    page, pageSize: PAGE_SIZE, search: '', building: itemBuilding || 'all' as const,
+    category: 'all', risk: riskDetail ? riskTab : 'all' as const, sort: 'risk' as const,
+  }) : null, [canRead, itemBuilding, page, riskDetail, riskTab]);
+  // Match the ledger's exact query key without trusting results from another account or filter.
+  const cacheKey = scope && query ? JSON.stringify([scope, query]) : null;
+  const cacheRevision = inventoryItemReads.revision;
+  const resultKey = query ? JSON.stringify([owner, query, revision, cacheRevision]) : '';
+  const activeResultKey = useRef(resultKey);
+  activeResultKey.current = resultKey;
+  const current = result?.key === resultKey ? result : undefined;
 
   useEffect(() => {
-    setRiskTab('low');
-    setPage(1);
-    setItems(EMPTY_ITEMS);
-    setError('');
-  }, [selectionKey]);
-
-  useEffect(() => {
-    if (!selection) requestRef.current += 1;
-  }, [selection]);
+    setFilters(previous => previous?.owner === owner ? previous : undefined);
+  }, [owner]);
 
   const loadItems = useCallback(
-    async (forceRefresh = false) => {
-      if (!selection || !needsItems) return;
+    async (retry = false) => {
+      if (!query) return;
       const requestId = ++requestRef.current;
-      setLoading(true);
+      const isCurrent = () => requestRef.current === requestId &&
+        activeResultKey.current === resultKey && inventoryItemReads.revision === cacheRevision;
+      setResult(undefined);
       try {
-        const response = await getInventoryManagementItems(
-          {
-            page,
-            pageSize: PAGE_SIZE,
-            building: selection.kind === 'building' ? selection.building : 'all',
-            risk: selection.kind === 'metric' ? riskTab : 'all',
-            sort: 'risk',
-          },
+        const forceRefresh = retry && canRefresh;
+        const items = await inventoryItemReads.read(
+          cacheKey,
+          () => getInventoryManagementItems(query, forceRefresh),
+          retry,
           forceRefresh,
         );
-        if (requestRef.current !== requestId) return;
-        setItems(response);
-        setError('');
+        if (isCurrent()) setResult({ key: resultKey, items });
       } catch {
-        if (requestRef.current !== requestId) return;
-        setError('库存明细读取失败，请检查网络后重试。');
-      } finally {
-        if (requestRef.current === requestId) setLoading(false);
+        if (isCurrent()) setResult({ key: resultKey, error: '库存明细读取失败，请检查网络后重试。' });
       }
-    }, [needsItems, page, riskTab, selection],
+    }, [cacheKey, cacheRevision, canRefresh, query, resultKey],
   );
 
   useEffect(() => {
-    if (needsItems) void loadItems();
-  }, [loadItems, needsItems, revision]);
+    void loadItems();
+    return () => { requestRef.current += 1; };
+  }, [loadItems]);
 
   const meta = useMemo(() => {
     if (!selection) return metricMeta.categories;
@@ -217,17 +232,14 @@ export function InventoryDetailDialog({
                 dashboard={dashboard}
                 selection={selection}
                 riskTab={riskTab}
-                items={items}
-                loading={loading}
-                error={error}
+                items={current?.items ?? EMPTY_ITEMS}
+                loading={needsItems && (identityPending || Boolean(query) && !current)}
+                error={(needsItems && !identityPending && !canReadInventory ? '当前账号无权读取库存明细。' : current?.error) ?? ''}
                 renderEdit={(item) => canEditRecord(item)
                   ? <InventoryRecordEditButton name={item.name} onEdit={() => onEditRecord(item)} />
                   : null}
-                onRiskChange={(value) => {
-                  setRiskTab(value);
-                  setPage(1);
-                }}
-                onPageChange={setPage}
+                onRiskChange={(risk) => setFilters({ owner, risk, page: 1 })}
+                onPageChange={(page) => setFilters({ owner, risk: riskTab, page })}
                 onRetry={() => void loadItems(true)}
               />
             ) : null}

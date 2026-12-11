@@ -61,8 +61,18 @@ describe('managed access authorization', () => {
     const other = configuration.getPersonnelCredentialAccount(otherId)!;
     expect(configuration.verifiedPersonnelFeishuAccountId(configuration.currentPrincipal(otherId, other.version)!)).toBeUndefined();
     expect(configuration.verifiedPersonnelFeishuAccountId({ ...principal, requiresPasswordChange: true })).toBeUndefined();
+    await configuration.saveAccount(update({ id, kind: 'local', name, role: 'guest', expectedRevision: configuration.snapshot().revision,
+      clientMutationId: 'verified-correction-binding-only', authorizationBinding: { mode: 'independent', policy: { nativeRole: null, pages: [], rules: [] } },
+      authorizationOverrides: { allowPages: [], denyPages: [], rules: [] } }), actor);
+    const memberVersion = configuration.getPersonnelCredentialAccount(id)!.version;
+    const roleless = configuration.currentPrincipal(id, memberVersion)!;
+    expect(roleless.role).toBe('guest');
+    expect(configuration.verifiedPersonnelFeishuAccountId(roleless)).toBeUndefined();
+    expect(configuration.verifiedPersonnelFeishuAccountId(roleless, { forAttendanceCorrection: true })).toBe(feishuAccountId);
+    expect(configuration.verifiedPersonnelFeishuAccountId({ ...roleless, authorizationVersion: memberVersion + 1 }, { forAttendanceCorrection: true })).toBeUndefined();
     await sync(false);
-    expect(configuration.verifiedPersonnelFeishuAccountId(principal)).toBeUndefined();
+    const current = configuration.currentPrincipal(id, configuration.getPersonnelCredentialAccount(id)!.version)!;
+    expect(configuration.verifiedPersonnelFeishuAccountId(current, { forAttendanceCorrection: true })).toBeUndefined();
   });
   it('displays directory names for configured Feishu identities without changing authorization', async () => {
     await configuration.saveAccount(update({ id: undefined, kind: 'feishu', openId: 'ou_example', name: '旧姓名', role: 'editor' }), actor);

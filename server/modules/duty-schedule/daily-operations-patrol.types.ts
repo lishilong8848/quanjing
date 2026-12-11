@@ -22,6 +22,7 @@ export interface DailyOperationsPatrolIssue {
   pueCorrection?: {
     building: TodayOperationsKpiBuilding;
     rawValue: number;
+    correctedValue?: number;
     resultNote?: string;
     inspectionNote?: string;
   };

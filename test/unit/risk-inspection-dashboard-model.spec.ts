@@ -607,10 +607,10 @@ describe('cross-inspection issue overview', () => {
     ]);
   });
 
-  it('keeps the issue count and suppresses the rate until linked details can be checked', () => {
+  it('reports the confirmed building rate and exposes the unverified count without dropping rows', () => {
     const unavailable = crossIssue('overview-unavailable', { building: 'A楼', month: '6月', status: 'unknown' });
     expect(buildCrossBuildingRectification([...issues, unavailable], '6月')[0])
-      .toEqual({ building: 'A楼', issueCount: 3, completedCount: 1, rate: null });
+      .toEqual({ building: 'A楼', issueCount: 3, completedCount: 1, unknownCount: 1, rate: 33.3 });
   });
 });
 

@@ -5,6 +5,7 @@ import {
   HttpException,
   HttpStatus,
   Injectable,
+  Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash, type Hash } from 'node:crypto';
@@ -12,7 +13,10 @@ import type {
   EmployeeOnboardingCreateRequest,
   EmployeeOnboardingCreateResponse,
 } from '../../../shared/employee-onboarding';
-import { EMPLOYEE_ONBOARDING_PHOTO_FILE_RULE } from '../../../shared/employee-onboarding';
+import {
+  EMPLOYEE_ONBOARDING_PHOTO_FILE_RULE,
+  employeeOnboardingSubmissionReference,
+} from '../../../shared/employee-onboarding';
 import { extractDisplayText } from '@server/common/feishu/bitable-direct-read';
 import {
   EmployeeOnboardingCreateIndeterminateError,
@@ -57,6 +61,7 @@ interface CompletedSubmission {
 interface RecoverableAttempt {
   fingerprint: string;
   expiresAt: number;
+  step?: 'fields' | 'attachment' | 'create' | 'readback';
   photoToken?: string;
   recordId?: string;
 }
@@ -79,6 +84,7 @@ const MIME_EXTENSIONS: Readonly<Record<string, ReadonlySet<string>>> = {
 
 @Injectable()
 export class EmployeeOnboardingService {
+  private readonly logger = new Logger(EmployeeOnboardingService.name);
   private readonly inFlightByMutation = new Map<string, InFlightSubmission>();
   private readonly completedByMutation = new Map<string, CompletedSubmission>();
   private readonly attemptsByMutation = new Map<string, RecoverableAttempt>();
@@ -117,13 +123,19 @@ export class EmployeeOnboardingService {
     const attempt = existingAttempt
       ? this.touchAttempt(mutationId, existingAttempt)
       : this.rememberAttempt(mutationId, fingerprint);
+    const reference = employeeOnboardingSubmissionReference(mutationId);
     const promise = this.runSubmission(request, normalizedFiles, attempt).then(
       (result) => {
         this.rememberCompletedResult(mutationId, fingerprint, result);
         if (this.attemptsByMutation.get(mutationId) === attempt) {
           this.attemptsByMutation.delete(mutationId);
         }
+        this.logger.log(`入职同步已确认 reference=${reference}`);
         return result;
+      },
+      (error: unknown) => {
+        this.logger.warn(`入职同步未确认 reference=${reference} step=${attempt.step} status=${error instanceof HttpException ? error.getStatus() : 500}`);
+        throw error;
       },
     );
     this.inFlightByMutation.set(mutationId, { fingerprint, promise });
@@ -141,16 +153,19 @@ export class EmployeeOnboardingService {
     files: NormalizedSubmitFiles,
     attempt: RecoverableAttempt,
   ): Promise<EmployeeOnboardingCreateResponse> {
+    attempt.step = 'fields';
     try {
       await this.gateway.fetchFieldMetas();
     } catch (error) {
       throw preserveHttpOrFallback(error, '校验新员工入职字段暂时失败');
     }
 
+    attempt.step = 'attachment';
     await this.uploadMissingAttachments(files, attempt);
     const fields = buildSubmissionFields(request, files, attempt);
 
     if (!attempt.recordId) {
+      attempt.step = 'create';
       try {
         attempt.recordId = await this.gateway.createRecord(
           fields,
@@ -168,11 +183,14 @@ export class EmployeeOnboardingService {
     }
 
     const recordId = attempt.recordId;
+    attempt.step = 'readback';
     await this.confirmExactRecord(recordId, fields);
     try {
       this.gateway.invalidateTargetCache();
     } catch {
-      throw new ServiceUnavailableException('刷新新员工入职缓存暂时失败');
+      this.logger.warn(
+        `入职已确认，但本地缓存未刷新 reference=${employeeOnboardingSubmissionReference(request.clientMutationId)}`,
+      );
     }
 
     return Object.freeze({

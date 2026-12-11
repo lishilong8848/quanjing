@@ -643,7 +643,7 @@ describe('risk inspection dashboard UI', () => {
     expect(pageSource).toContain('metricKey={crossMetricListKey}');
   });
 
-  it('provides an independent overview month, readable fixed-width tags, and a source-backed guide dialog', () => {
+  it('keeps cross-issue columns readable and provides an independent month and source-backed guide dialog', () => {
     const crossViewSource = readSource(
       'client/src/pages/RiskInspectionDashboard/CrossInspectionView.tsx',
     );
@@ -664,9 +664,12 @@ describe('risk inspection dashboard UI', () => {
     expect(crossViewSource).toContain('<CrossInspectionGuideDialog');
     expect(crossViewSource).toContain('className="risk-cross-tag-badge"');
     expect(crossViewSource).toContain('title={issue.tag}');
+    expect(crossViewSource).toContain('<CrossIssueColumns />');
+    expect(crossViewSource).toContain('<CrossIssueColumns ledger />');
     expect(styles).toMatch(
-      /\.risk-cross-tag-badge\s*\{[^}]*width:\s*84px;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
+      /\.risk-cross-cell-text\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );
+    expect(styles).toMatch(/\.risk-cross-table-wrap\s*\{[^}]*overflow:\s*auto;/s);
 
     expect(guideDialogSource).toContain('互查互纠标准与指引');
     expect(guideDialogSource).toContain('getRiskInspectionCrossGuides');

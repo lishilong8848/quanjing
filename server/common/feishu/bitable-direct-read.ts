@@ -208,6 +208,7 @@ interface BitableRecordCacheEntry {
   sourceStartedAt?: number;
   records?: BitableRecordItem[];
   promise?: Promise<BitableRecordItem[]>;
+  coldRead?: { http: HttpService; mode: string };
 }
 
 const bitableRecordCache = new Map<string, BitableRecordCacheEntry>();
@@ -522,6 +523,10 @@ export async function fetchBitableRecords(
     : projectionCacheKey;
   const cached = bitableRecordCache.get(cacheKey);
   const now = Date.now();
+  const coldRead = !options.forceRefresh && !options.auth && cacheTtlMs > 0 &&
+    !options.validateRecords && !options.requirePersisted && !options.onPersisted
+    ? { http: httpService, mode: JSON.stringify([cacheTtlMs, options.strict === true, options.allowStale !== false, options.tableName]) }
+    : undefined;
 
   if (options.forceRefresh && cached?.promise) {
     const records = await resolveSharedBitableRecordRequest(
@@ -606,6 +611,14 @@ export async function fetchBitableRecords(
         );
         return persisted.records;
       }
+    } else if (coldRead) {
+      // A same-scope request may have started while this request checked the disk.
+      const pending = bitableRecordCache.get(cacheKey);
+      if (pending?.promise && pending.coldRead?.http === coldRead.http && pending.coldRead.mode === coldRead.mode) {
+        const records = await pending.promise;
+        assertCurrentRead();
+        return records;
+      }
     }
   }
 
@@ -686,6 +699,7 @@ export async function fetchBitableRecords(
     fetchedAt: previousCache?.fetchedAt,
     records: previousCache?.records,
     promise: requestPromise,
+    coldRead,
     sourceStartedAt: now,
   });
 

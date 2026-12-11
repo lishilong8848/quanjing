@@ -100,12 +100,12 @@ describe('unified access frontend integration', () => {
       .toEqual(publicTicketPaths.sort());
     expect(routes.find(route => route.path === '*')?.element).toBe('NotFound');
     expect(routes.find(route => route.element === 'Layout')?.ancestors).toEqual(expect.arrayContaining(['RouteAccessGuard', 'GlobalAppShell']));
-    expect(guardSource).toContain('canAccessPage(role, location.pathname, pagePaths)');
+    expect(guardSource).toContain('canAccessSessionPage(role, location.pathname, pagePaths, hasSignedInSelfServiceIdentity(access))');
     expect(guardSource).toContain('requestLogin');
     expect(guardSource).toContain('window.setTimeout');
     expect(guardSource).toContain('window.clearTimeout');
     expect(guardSource).not.toContain('contract_admin');
-    expect(guardSource).toContain('<Outlet key={JSON.stringify(pagePaths)} />');
+    expect(guardSource).toContain('<Outlet key={JSON.stringify([sessionAuthorizationScope(access), role, pagePaths])} />');
     expect(appSource).toContain('function StandaloneAccessLayout()');
     expect(shellSource.match(/<GlobalNavigation \/>/g)).toHaveLength(1);
     expect(shellSource).toContain('<Outlet />');
@@ -142,7 +142,7 @@ describe('unified access frontend integration', () => {
     const guardSource = readSource('client/src/access/RouteAccessGuard.tsx');
 
     expect(guardSource).toContain(
-      "const guestAllowed = canAccessPage('guest', location.pathname);",
+      "const guestAllowed = canAccessSessionPage('guest', location.pathname, undefined, false);",
     );
     expect(guardSource).toContain(
       "(role === 'guest' && !guestAllowed || authenticated && !allowed)",
@@ -161,10 +161,10 @@ describe('unified access frontend integration', () => {
     expect(guardSource).toContain("lastAutomaticLoginRequestRef.current = '';");
   });
 
-  it('coalesces repeated authorization failures while reauthentication is pending', () => {
+  it('reconciles protected request failures silently and treats 401 differently from 403', () => {
     const providerSource = readSource('client/src/access/AccessProvider.tsx');
     const invalidationStart = providerSource.indexOf(
-      'const handleInvalidated = () => {',
+      'const handleInvalidated = (event: Event) => {',
     );
     const invalidationEnd = providerSource.indexOf(
       'window.addEventListener(',
@@ -177,12 +177,8 @@ describe('unified access frontend integration', () => {
 
     expect(invalidationStart).toBeGreaterThan(-1);
     expect(invalidationEnd).toBeGreaterThan(invalidationStart);
-    expect(invalidationSource).toContain(
-      'if (reauthenticationPendingRef.current) return;',
-    );
-    expect(
-      invalidationSource.indexOf('if (reauthenticationPendingRef.current)'),
-    ).toBeLessThan(invalidationSource.indexOf('void refreshSession();'));
+    expect(invalidationSource).toContain('.detail === 401) markReauthenticationPending();');
+    expect(invalidationSource).toContain('void refreshSession(true);');
   });
 
   it('preserves the last confirmed session when a refresh fails', () => {
@@ -544,7 +540,7 @@ describe('unified access frontend integration', () => {
   it('keeps guest-readable pages passive when a background request invalidates access', () => {
     const providerSource = readSource('client/src/access/AccessProvider.tsx');
     const invalidationStart = providerSource.indexOf(
-      'const handleInvalidated = () => {',
+      'const handleInvalidated = (event: Event) => {',
     );
     const invalidationEnd = providerSource.indexOf(
       'window.addEventListener(',
@@ -558,7 +554,7 @@ describe('unified access frontend integration', () => {
     expect(invalidationStart).toBeGreaterThan(-1);
     expect(invalidationEnd).toBeGreaterThan(invalidationStart);
     expect(invalidationSource).toContain('markReauthenticationPending();');
-    expect(invalidationSource).toContain('void refreshSession();');
+    expect(invalidationSource).toContain('void refreshSession(true);');
     expect(invalidationSource).not.toContain('requestLogin');
     expect(invalidationSource).not.toContain('setDialog');
     expect(providerSource).not.toContain('shouldRequestLoginAfterInvalidation');
@@ -569,7 +565,7 @@ describe('unified access frontend integration', () => {
     const guardSource = readSource('client/src/access/RouteAccessGuard.tsx');
 
     expect(guardSource).toContain(
-      'const allowed =\n    personalCenterAllowed || controlledScreenshotRequest || createOnlyAllowed || canAccessPage(role, location.pathname, pagePaths);',
+      'const allowed =\n    personalCenterAllowed || controlledScreenshotRequest || createOnlyAllowed || canAccessSessionPage(role, location.pathname, pagePaths, hasSignedInSelfServiceIdentity(access));',
     );
     expect(guardSource).toContain("const personalCenterAllowed = authenticated && location.pathname.toLowerCase().replace(/\\/+$/, '') === '/personal-center';");
     expect(guardSource).toContain('const createOnlyAllowed = canAccessCreateOnlyPage(access, location.pathname);');

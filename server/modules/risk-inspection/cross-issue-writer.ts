@@ -5,22 +5,25 @@ import { createHash } from 'node:crypto';
 import type { AccessPrincipal, BuildingAdminBuilding } from '../../../shared/access-control.interface';
 import { canPerformBusinessAction, decideBusinessPermission, hasBusinessPermissionSomewhere, isSignedInBusinessPrincipal, type BusinessPermissionTarget } from '../../../shared/business-permissions';
 import { normalizeProfessionalScope, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
-import type { CrossIssueEditField, CrossIssueEditor, CrossIssueKind } from '../../../shared/risk-inspection.interface';
+import type { CrossInspectionIssue, CrossIssueEditField, CrossIssueEditor, CrossIssueKind } from '../../../shared/risk-inspection.interface';
 import { recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import {
   getTenantAccessToken, invalidateBitableRecordCache, type BitableRecordItem, type FeishuBitableAuthConfig,
 } from '../../common/feishu/bitable-direct-read';
 import { extractDisplayText } from '../../common/feishu/bitable-direct-read';
 import {
-  CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, copyCrossIssueDetail,
+  CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE,
   crossIssueClientToken, crossIssueDetailId, crossIssueEditorValues, crossIssueFieldBindings, crossIssueKind,
   crossIssueLinks, crossIssueMutation, crossIssuePeople, crossIssueRevision, matchesCrossIssueFields,
 } from './cross-issue-editor';
 import { CrossIssueRegistrationReceipts } from './cross-issue-registration-receipts';
+import { mapCrossInspectionDashboard } from './risk-inspection.mapper';
 
 type Options = NonNullable<CrossIssueEditField['options']>;
 type Fields = Record<string, unknown>;
-type EditableIssue = { kind: CrossIssueKind; summary: BitableRecordItem; detail?: BitableRecordItem };
+type EditableIssue = { summary: BitableRecordItem; detail?: BitableRecordItem; detailWritable: boolean; linked: boolean };
+type SavedIssue = { recordId: string; issue?: CrossInspectionIssue };
+const CHOSEN_DETAIL_WARNING = '关联整改明细缺失、共用或归属待核对，只能修改表单列出的汇总字段，不能修改整改。';
 
 const riskWrite = { module: 'risk', action: 'update' } as const;
 
@@ -71,9 +74,30 @@ export function canEditCrossIssue(principal: CrossIssuePrincipal | undefined, re
   return canWriteCrossIssueBuilding(principal, crossIssuePermissionBuilding(record.fields?.['楼栋']), record);
 }
 
+function canWriteDetailBuilding(principal: CrossIssuePrincipal | undefined, summary: BitableRecordItem, detail: BitableRecordItem) {
+  const building = crossIssuePermissionBuilding(detail.fields?.['飞检楼栋']);
+  return !!building && building === crossIssuePermissionBuilding(summary.fields?.['楼栋']) &&
+    canWriteCrossIssueBuilding(principal, building, recordProfessionalSpecialty(detail) ? detail : summary);
+}
+
+function ownsCrossIssueDetail(kind: CrossIssueKind, summary: BitableRecordItem, detail: BitableRecordItem) {
+  const owners = crossIssueLinks(detail.fields?.['汇总表']);
+  return !!summary.record_id && !!detail.record_id && owners.length === 1 && owners[0] === summary.record_id &&
+    Object.entries(CROSS_ISSUE_SOURCES).every(([other, source]) => {
+      const ids = crossIssueLinks(summary.fields?.[source.label]);
+      return other === kind ? ids.length === 1 && ids[0] === detail.record_id : !ids.length;
+    });
+}
+
+export function canDraftCrossIssueRectification(principal: CrossIssuePrincipal | undefined, kind: CrossIssueKind, summary: BitableRecordItem, detail: BitableRecordItem) {
+  return canEditCrossIssue(principal, summary) && canWriteDetailBuilding(principal, summary, detail) &&
+    ownsCrossIssueDetail(kind, summary, detail);
+}
+
 export class CrossIssueWriter {
   private metadata = new Map<string, { expiresAt: number; options: Map<string, Options> }>();
-  private saves = new Map<string, Promise<{ recordId: string }>>();
+  private metadataReads = new Map<string, Promise<Map<string, Options>>>();
+  private saves = new Map<string, Promise<SavedIssue>>();
   private readonly registrations = new CrossIssueRegistrationReceipts();
 
   constructor(
@@ -84,13 +108,17 @@ export class CrossIssueWriter {
     private readonly onChange: (record: BitableRecordItem) => void,
   ) {}
 
-  async editor(kindValue: string, recordId: string | undefined, principal?: CrossIssuePrincipal, targetKind?: string): Promise<CrossIssueEditor> {
-    const originalKind = this.authorize(kindValue, principal);
-    const kind = this.targetKind(originalKind, recordId, targetKind);
+  async editor(kindValue: string, recordId: string | undefined, principal?: CrossIssuePrincipal, targetKind?: string, includePeople = true): Promise<CrossIssueEditor> {
+    const kind = this.authorize(kindValue, principal);
+    this.validateOperation(kind, recordId, targetKind);
     const token = await getTenantAccessToken(this.http, this.auth());
-    const issue = recordId ? await this.readIssue(originalKind, recordId, token, principal!) : undefined;
-    const bindings = await this.bindings(kind, token, principal!, issue?.summary);
+    const [issue, options] = await Promise.all([
+      recordId === undefined ? undefined : this.readIssue(kind, recordId, token, principal!),
+      this.bindingOptions(kind, token, recordId && !includePeople ? { month: true, inspectionItem: true, issueLevel: true } : undefined),
+    ]);
+    const bindings = this.bindings(kind, principal!, options, issue);
     const values = crossIssueEditorValues(bindings, issue?.summary.fields, issue?.detail?.fields);
+    if (issue) values.building = extractDisplayText(issue.summary.fields?.['楼栋']);
     if (!issue) {
       const now = new Date(Date.now() + 8 * 60 * 60_000);
       values.year = String(now.getUTCFullYear());
@@ -102,7 +130,8 @@ export class CrossIssueWriter {
       kind,
       fields: bindings.map(({ summary: _summary, detail: _detail, ...field }) => field),
       values,
-      ...(issue ? { revision: crossIssueRevision(bindings, issue.summary, issue.detail) } : {}),
+      ...(issue ? { recordId: issue.summary.record_id, revision: crossIssueRevision(this.fingerprintBindings(kind), issue.summary, issue.detail),
+        ...(!issue.detailWritable && { warning: CHOSEN_DETAIL_WARNING }) } : {}),
     };
   }
 
@@ -110,8 +139,16 @@ export class CrossIssueWriter {
     kindValue: string, recordId: string | undefined,
     input: { values?: unknown; revision?: unknown; clientMutationId?: unknown; targetKind?: unknown } | undefined,
     principal?: CrossIssuePrincipal,
-  ): Promise<{ recordId: string }> {
+  ): Promise<SavedIssue> {
     const kind = this.authorize(kindValue, principal);
+    this.validateOperation(kind, recordId, input?.targetKind);
+    if (!input || Object.keys(input).some(key => !['values', 'revision', 'clientMutationId', 'targetKind'].includes(key))) {
+      throw new BadRequestException('问题保存内容无效');
+    }
+    if (recordId === undefined && Object.hasOwn(input, 'revision')) throw new BadRequestException('现有问题请从对应记录进入编辑，不能新增');
+    if (recordId !== undefined && (typeof input.revision !== 'string' || !/^[a-f0-9]{32}:[a-f0-9]{32}$/u.test(input.revision))) {
+      throw new BadRequestException('问题已更新，请重新打开编辑');
+    }
     const clientToken = crossIssueClientToken(input?.clientMutationId, kind + ':' + (recordId || 'create'));
     // Serialize edits to the same aggregate row inside this process. Run all checks on the fresh read.
     const key = recordId || 'new:' + clientToken;
@@ -134,33 +171,44 @@ export class CrossIssueWriter {
     return kind;
   }
 
-  private targetKind(originalKind: CrossIssueKind, recordId: string | undefined, value: unknown): CrossIssueKind {
-    if (value === undefined || value === originalKind) return originalKind;
-    const kind = crossIssueKind(value);
-    if (!recordId || !kind || kind !== value) throw new BadRequestException('请选择有效的问题类型');
-    return kind;
+  private validateOperation(kind: CrossIssueKind, recordId: string | undefined, targetKind: unknown) {
+    if (recordId !== undefined && !/^rec[a-z0-9_-]{1,125}$/iu.test(recordId)) throw new BadRequestException('交叉互查问题记录 ID 无效');
+    if (targetKind !== undefined && (recordId === undefined || targetKind !== kind)) {
+      throw new ConflictException('编辑原记录不能更改分类或重建关联，请核对原表记录');
+    }
   }
 
   private async saveIssue(
-    originalKind: CrossIssueKind, recordId: string | undefined,
+    kind: CrossIssueKind, recordId: string | undefined,
     input: { values?: unknown; revision?: unknown; targetKind?: unknown } | undefined,
     clientToken: string, principal: CrossIssuePrincipal,
-  ): Promise<{ recordId: string }> {
-    const auth = this.auth();
-    const token = await getTenantAccessToken(this.http, auth);
-    const kind = this.targetKind(originalKind, recordId, input?.targetKind);
-    const moving = kind !== originalKind;
+  ): Promise<SavedIssue> {
+    const token = await getTenantAccessToken(this.http, this.auth());
     const source = CROSS_ISSUE_SOURCES[kind];
-    const issue = recordId ? await this.readIssue(originalKind, recordId, token, principal, moving ? kind : undefined) : undefined;
+    const validValues = input?.values && typeof input.values === 'object' && !Array.isArray(input.values);
+    const incoming: Record<string, unknown> = validValues ? { ...input!.values as Record<string, unknown> } : {};
+    const [issue, options] = await Promise.all([
+      recordId === undefined ? undefined : this.readIssue(kind, recordId, token, principal),
+      this.bindingOptions(kind, token, recordId === undefined ? undefined : incoming),
+    ]);
     if (principal.role === 'site_member' && input?.values && typeof input.values === 'object' &&
       'building' in input.values && typeof input.values.building === 'string' && input.values.building &&
       !canWriteCrossIssueBuilding(principal, crossIssuePermissionBuilding(input.values.building), issue?.summary)) {
       throw new ForbiddenException('无权在所选楼栋登记或修改问题');
     }
-    const bindings = await this.bindings(kind, token, principal, issue?.summary);
+    if (issue && Object.hasOwn(incoming, 'building')) {
+      const originalBuilding = extractDisplayText(issue.summary.fields?.['楼栋']);
+      if (incoming.building !== originalBuilding) throw new ConflictException('编辑原记录不能更改楼栋，请核对原表归属');
+      delete incoming.building;
+    }
+    const bindings = this.bindings(kind, principal, options, issue);
+    if (issue && !issue.detailWritable) {
+      const blocked = this.fingerprintBindings(kind).filter(field => !bindings.some(allowed => allowed.key === field.key));
+      if (blocked.some(field => Object.hasOwn(incoming, field.key))) throw new ConflictException(CHOSEN_DETAIL_WARNING);
+    }
     const current = issue && crossIssueEditorValues(bindings, issue.summary.fields, issue.detail?.fields);
-    const { summary, detail, values } = crossIssueMutation(input?.values, bindings, current);
-    if (!canWriteCrossIssueBuilding(principal, crossIssuePermissionBuilding(values.building), issue?.summary)) {
+    const { summary, detail, values } = crossIssueMutation(validValues ? incoming : input?.values, bindings, current);
+    if (!canWriteCrossIssueBuilding(principal, crossIssuePermissionBuilding(values.building ?? issue?.summary.fields?.['楼栋']), issue?.summary)) {
       throw new ForbiddenException('无权在所选楼栋登记或修改问题');
     }
 
@@ -169,72 +217,24 @@ export class CrossIssueWriter {
       return this.registerIssue(kind, summary, detail, clientToken, principal, token);
     }
 
-    const summaryChanged = !matchesCrossIssueFields(issue?.summary.fields, summary);
-    const detailChanged = !matchesCrossIssueFields(issue?.detail?.fields, detail);
-    if (issue && moving && issue.kind === kind) {
-      if (summaryChanged || detailChanged || !issue.detail || crossIssueDetailId(issue.summary, originalKind)) {
-        throw new ConflictException('此问题类型已变化，请重新打开核对后保存');
-      }
-      return this.finish(issue.summary, kind, originalKind);
+    const summaryChanged = !matchesCrossIssueFields(issue.summary.fields, summary);
+    const detailChanged = !matchesCrossIssueFields(issue.detail?.fields, detail);
+    const [expectedSummary, expectedDetail] = String(input?.revision).split(':');
+    const [latestSummary, latestDetail] = crossIssueRevision(this.fingerprintBindings(kind), issue.summary, issue.detail).split(':');
+    // A second identical update remains safe after the first write, but a changed value with an old revision does not.
+    // If editing detail, the summary revision anchors the original record and its current link.
+    if (expectedSummary !== latestSummary && (summaryChanged || detailChanged) || expectedDetail !== latestDetail && detailChanged) {
+      throw new ConflictException('此问题已有更新，请重新打开核对后保存');
     }
-    if (issue) {
-      if (typeof input?.revision !== 'string' || !/^[a-f0-9]{32}:[a-f0-9]{32}$/u.test(input.revision)) {
-        throw new BadRequestException('问题已更新，请重新打开编辑');
-      }
-      const [expectedSummary, expectedDetail] = input.revision.split(':');
-      const [latestSummary, latestDetail] = crossIssueRevision(bindings, issue.summary, issue.detail).split(':');
-      if ((expectedSummary !== latestSummary && (summaryChanged || moving)) || (expectedDetail !== latestDetail && (detailChanged || moving))) {
-        throw new ConflictException('此问题已有更新，请重新打开核对后保存');
-      }
+    if (detailChanged && (!issue.detailWritable || !issue.detail?.record_id)) throw new ConflictException(CHOSEN_DETAIL_WARNING);
+    if (!summaryChanged && !detailChanged) {
+      return expectedSummary !== latestSummary || expectedDetail !== latestDetail
+        ? this.finish(issue.summary, kind, issue.detail, issue.detailWritable) : this.result(issue.summary, kind, issue.detail, issue.detailWritable);
     }
-
-    // A shared detail must never be edited for another aggregate row as a side effect.
-    const shared = crossIssueLinks(issue?.detail?.fields?.['汇总表']).filter(id => id !== recordId).length > 0;
-    let detailId = issue?.detail?.record_id;
-    if (moving || (detailChanged && (!detailId || shared))) {
-      const baseDetail = {
-        ...copyCrossIssueDetail(kind, issue?.detail?.fields),
-        飞检楼栋: values.building, 月份: values.month, [source.description]: values.description,
-        ...detail,
-      };
-      const created = await this.create(source.tableId, baseDetail, crossIssueClientToken(clientToken, 'detail'), token);
-      detailId = created.record_id;
-      if (!matchesCrossIssueFields(created.fields, baseDetail)) {
-        const verified = await this.read(source.tableId, detailId!, token);
-        if (!matchesCrossIssueFields(verified.fields, baseDetail)) {
-          throw new ServiceUnavailableException('整改明细创建结果尚未确认，请使用原表单重试');
-        }
-      }
-      summary[source.label] = [detailId];
-      if (moving) {
-        summary['类型'] = source.label;
-        summary[CROSS_ISSUE_SOURCES[originalKind].label] = [];
-      }
-    } else if (detailChanged && detailId) {
-      await this.update(source.tableId, detailId, detail, token);
-    }
-
-    if (summaryChanged || Array.isArray(summary[source.label])) {
-      await this.update(CROSS_ISSUE_SUMMARY_TABLE, recordId!, summary, token);
-    }
-    let saved = await this.read(CROSS_ISSUE_SUMMARY_TABLE, recordId!, token);
-    if (detailId && crossIssueDetailId(saved, kind) !== detailId) {
-      saved = await this.read(CROSS_ISSUE_SUMMARY_TABLE, saved.record_id!, token);
-      if (crossIssueDetailId(saved, kind) !== detailId) {
-        throw new ServiceUnavailableException('整改明细关联尚未确认，请使用原表单重试');
-      }
-    }
-    if (crossIssueKind(extractDisplayText(saved.fields?.['类型'])) !== kind) {
-      throw new ServiceUnavailableException('问题类型写入结果尚未确认，请使用原表单重试');
-    }
-    if (moving && crossIssueDetailId(saved, originalKind)) {
-      throw new ServiceUnavailableException('新类型已写入，原明细关联尚待核对，请重新打开记录');
-    }
-    const expected = this.withoutLinks(summary);
-    if (!matchesCrossIssueFields(saved.fields, expected)) {
-      throw new ServiceUnavailableException('问题保存结果尚未确认，请使用原表单重试');
-    }
-    return this.finish(saved, kind, originalKind);
+    const savedDetail = detailChanged ? await this.update(source.tableId, issue.detail!.record_id!, detail, token, issue.detail!) : issue.detail;
+    const savedSummary = summaryChanged
+      ? await this.update(CROSS_ISSUE_SUMMARY_TABLE, recordId!, summary, token, issue.summary) : issue.summary;
+    return this.finish(savedSummary, kind, savedDetail, issue.detailWritable);
   }
 
   private async registerIssue(kind: CrossIssueKind, summary: Fields, detail: Fields, clientToken: string,
@@ -245,7 +245,10 @@ export class CrossIssueWriter {
       actor, principal.impersonation?.actorAccountId, kind, ordered(summary), ordered(detail),
     ])).digest('hex');
     const existing = await this.registrations.read(clientToken, fingerprint);
-    if (existing?.completed) return { recordId: existing.summaryId! };
+    if (existing?.completed) {
+      const issue = await this.readIssue(kind, existing.summaryId!, token, principal);
+      return this.result(issue.summary, kind, issue.detail);
+    }
 
     const receipt = existing || { fingerprint };
     if (!existing) await this.registrations.save(clientToken, receipt);
@@ -279,49 +282,70 @@ export class CrossIssueWriter {
       throw new ServiceUnavailableException('问题登记结果尚未确认，请使用原请求核对');
     }
     await this.registrations.save(clientToken, { ...receipt, completed: true });
-    return this.finish(savedSummary, kind, kind);
+    return this.finish(savedSummary, kind, savedDetail);
   }
 
-  private finish(record: BitableRecordItem, kind: CrossIssueKind, originalKind: CrossIssueKind) {
-    for (const tableId of new Set([CROSS_ISSUE_SUMMARY_TABLE, CROSS_ISSUE_SOURCES[kind].tableId, CROSS_ISSUE_SOURCES[originalKind].tableId])) {
+  private finish(record: BitableRecordItem, kind: CrossIssueKind, detail?: BitableRecordItem, detailWritable = false) {
+    for (const tableId of [CROSS_ISSUE_SUMMARY_TABLE, CROSS_ISSUE_SOURCES[kind].tableId]) {
       invalidateBitableRecordCache({ appToken: CROSS_ISSUE_APP_TOKEN, tableId, deletePersisted: true });
     }
     this.onChange(record);
-    return { recordId: record.record_id! };
+    return this.result(record, kind, detail, detailWritable);
   }
 
-  private async bindings(kind: CrossIssueKind, token: string, principal: CrossIssuePrincipal, summary?: BitableRecordItem) {
+  private result(record: BitableRecordItem, kind: CrossIssueKind, detail?: BitableRecordItem, detailWritable = false): SavedIssue {
+    const details = detail?.record_id ? new Map([[kind + ':' + detail.record_id, detail]]) : new Map<string, BitableRecordItem>();
+    const issue = mapCrossInspectionDashboard([record], {
+      syncedAt: new Date().toISOString(), details, canEdit: () => true, canDraftRectification: () => detailWritable,
+    }).issues[0];
+    return { recordId: record.record_id!, issue };
+  }
+
+  private async bindingOptions(kind: CrossIssueKind, token: string, changed?: Record<string, unknown>) {
+    const has = (...keys: string[]) => !changed || keys.some(key => Object.hasOwn(changed, key));
     const [common, local, active] = await Promise.all([
-      this.readMetadata(CROSS_ISSUE_SUMMARY_TABLE, token),
-      this.readMetadata(CROSS_ISSUE_SOURCES[kind].tableId, token),
-      this.people(),
+      has('building', 'month') ? this.readMetadata(CROSS_ISSUE_SUMMARY_TABLE, token) : new Map<string, Options>(),
+      has('inspectionItem', 'issueLevel') ? this.readMetadata(CROSS_ISSUE_SOURCES[kind].tableId, token) : new Map<string, Options>(),
+      has('owner') ? this.people() : [] as Options,
     ]);
+    return { common, local, active };
+  }
+
+  private fingerprintBindings(kind: CrossIssueKind) {
+    return crossIssueFieldBindings(kind, new Map(), [], []);
+  }
+
+  private bindings(kind: CrossIssueKind, principal: CrossIssuePrincipal, { common, local, active }: Awaited<ReturnType<CrossIssueWriter['bindingOptions']>>, issue?: EditableIssue): ReturnType<typeof crossIssueFieldBindings> {
+    const summary = issue?.summary;
     const building = (common.get('楼栋') || []).filter(option =>
       canWriteCrossIssueBuilding(principal, crossIssuePermissionBuilding(option.value), summary));
     const people = [...new Map([...active, ...crossIssuePeople(summary?.fields?.['问题提交人'])]
       .map(person => [person.value, person])).values()];
     // Aggregate options supply all months, including the first quarter before a detail table has its first entry.
     const metadata = new Map([...local, ['月份', common.get('月份') || []]]);
-    return crossIssueFieldBindings(kind, metadata, building, people);
+    const fields = crossIssueFieldBindings(kind, metadata, building, people).filter(field => !issue || field.key !== 'building');
+    if (!issue || issue.detailWritable) return fields;
+    // For an unlinked summary its description is independent. Do not diverge from an existing linked detail.
+    return fields.flatMap(field => field.summary && (!field.detail || (!issue.linked && field.key === 'description'))
+      ? [{ ...field, detail: undefined }] : []);
   }
 
-  private async readIssue(originalKind: CrossIssueKind, recordId: string, token: string, principal: CrossIssuePrincipal, destination?: CrossIssueKind): Promise<EditableIssue> {
-    if (!/^rec[a-z0-9_-]{1,125}$/iu.test(recordId)) throw new BadRequestException('交叉互查问题记录 ID 无效');
+  private async readIssue(kind: CrossIssueKind, recordId: string, token: string, principal: CrossIssuePrincipal): Promise<EditableIssue> {
     const summary = await this.read(CROSS_ISSUE_SUMMARY_TABLE, recordId, token);
     if (!canEditCrossIssue(principal, summary)) throw new ForbiddenException('无权修改该楼栋的问题');
-    const kind = crossIssueKind(extractDisplayText(summary.fields?.['类型']));
-    if (!kind || (kind !== originalKind && kind !== destination)) {
+    if (crossIssueKind(extractDisplayText(summary.fields?.['类型'])) !== kind) {
       throw new ConflictException('问题类型已变化，请重新打开记录');
     }
-    const detailId = crossIssueDetailId(summary, kind);
-    if (!detailId) return { kind, summary };
-    const detail = await this.read(CROSS_ISSUE_SOURCES[kind].tableId, detailId, token);
-    const building = crossIssuePermissionBuilding(detail.fields?.['飞检楼栋']);
-    if ((!building && principal.role === 'site_member') ||
-      (building && !canWriteCrossIssueBuilding(principal, building, summary))) {
-      throw new ForbiddenException('无权修改关联楼栋的整改明细');
-    }
-    return { kind, summary, detail };
+    const raw = summary.fields?.[CROSS_ISSUE_SOURCES[kind].label];
+    const ids = crossIssueLinks(raw);
+    const linked = ids.length > 0 || (Array.isArray(raw) ? !!raw.length : raw != null && raw !== '');
+    const limited = { summary, linked, detailWritable: false };
+    if (ids.length !== 1) return limited;
+    const detail = await this.read(CROSS_ISSUE_SOURCES[kind].tableId, ids[0], token)
+      .catch((error: unknown) => { if (error instanceof NotFoundException) return undefined; throw error; });
+    if (!detail) return limited;
+    if (!canWriteDetailBuilding(principal, summary, detail)) return limited;
+    return { ...limited, detail, detailWritable: ownsCrossIssueDetail(kind, summary, detail) };
   }
 
   private baseUrl(table: string) {
@@ -337,9 +361,17 @@ export class CrossIssueWriter {
     return { headers: { Authorization: 'Bearer ' + token }, timeout: 15_000, maxRedirects: 0 };
   }
 
-  private async readMetadata(table: string, token: string): Promise<Map<string, Options>> {
+  private readMetadata(table: string, token: string): Promise<Map<string, Options>> {
     const cached = this.metadata.get(table);
-    if (cached && cached.expiresAt > Date.now()) return cached.options;
+    if (cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.options);
+    const current = this.metadataReads.get(table);
+    if (current) return current;
+    const pending = this.fetchMetadata(table, token).finally(() => this.metadataReads.delete(table));
+    this.metadataReads.set(table, pending);
+    return pending;
+  }
+
+  private async fetchMetadata(table: string, token: string): Promise<Map<string, Options>> {
     const result = await this.http.axiosRef.get(this.baseUrl(table) + '/fields', {
       ...this.request(token), params: { page_size: 100 },
     }).catch(() => { throw new ServiceUnavailableException('问题表单选项暂时无法读取'); });
@@ -377,16 +409,20 @@ export class CrossIssueWriter {
     return record;
   }
 
-  private async update(table: string, id: string, fields: Fields, token: string): Promise<void> {
+  private async update(table: string, id: string, fields: Fields, token: string, previous: BitableRecordItem): Promise<BitableRecordItem> {
     const result = await this.http.axiosRef.put(this.baseUrl(table) + '/records/' + encodeURIComponent(id), { fields }, {
       ...this.request(token), params: { user_id_type: 'open_id' },
     }).catch(() => { throw new ServiceUnavailableException('飞书保存结果尚未确认，请使用原表单重试'); });
+    if (result.data?.code === 1254043) throw new NotFoundException('原问题记录不存在，未创建新记录');
     if (result.data?.code !== 0) throw new ServiceUnavailableException('飞书暂时无法保存问题记录');
     const expected = table === CROSS_ISSUE_SUMMARY_TABLE ? this.withoutLinks(fields) : fields;
-    if (!matchesCrossIssueFields(result.data?.data?.record?.fields, expected)) {
-      const confirmed = await this.read(table, id, token);
-      if (!matchesCrossIssueFields(confirmed.fields, expected)) throw new ServiceUnavailableException('飞书保存结果尚未确认，请使用原表单重试');
+    const record = result.data?.data?.record as BitableRecordItem | undefined;
+    if (record?.record_id === id && matchesCrossIssueFields(record.fields, expected)) {
+      return { ...previous, ...record, fields: { ...previous.fields, ...record.fields, ...fields } };
     }
+    const confirmed = await this.read(table, id, token);
+    if (!matchesCrossIssueFields(confirmed.fields, expected)) throw new ServiceUnavailableException('飞书保存结果尚未确认，请使用原表单重试');
+    return confirmed;
   }
 }
 

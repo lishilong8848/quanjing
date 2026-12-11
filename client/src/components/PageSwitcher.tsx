@@ -3,6 +3,7 @@ import { Check, ChevronDown, PanelsTopLeft } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useAccess } from '@/access/AccessProvider';
+import { hasSignedInSelfServiceIdentity } from '@/access/access-policy';
 import { Button } from '@/components/ui/button';
 import {
   DropdownMenu,
@@ -23,10 +24,11 @@ export function PageSwitcher({
   compact?: boolean;
   tone?: 'default' | 'inverse';
 }) {
-  const { role, pagePaths } = useAccess();
+  const access = useAccess();
+  const { role, pagePaths } = access;
   const location = useLocation();
   const navigate = useNavigate();
-  const pages = getAccessibleSwitcherPages(role, pagePaths);
+  const pages = getAccessibleSwitcherPages(role, pagePaths, hasSignedInSelfServiceIdentity(access));
   const pageListRef = useRef<HTMLDivElement>(null);
   const hasOverflowPages = pages.length > PAGE_SWITCHER_VISIBLE_PAGE_COUNT;
   const activePage =

@@ -40,8 +40,6 @@ const queries = Object.fromEntries(
   AssessmentKind,
   ReturnType<typeof createMonthlyQuery<AssessmentResponse>>
 >;
-export const prefetchAssessment = (range: { start: string; end: string }) =>
-  Promise.all(ASSESSMENT_KINDS.map((kind) => queries[kind].load(range)));
 export function useAssessment(kind: AssessmentKind, period: ReportPeriod) {
   return useMonthlyQuery(queries[kind], period);
 }

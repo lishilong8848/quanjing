@@ -37,23 +37,23 @@ export function MeetingDetailDialog({
     cached?.snapshotId === snapshotId ? cached : null,
   );
   const [error, setError] = useState<string | null>(null);
+  const [denied, setDenied] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [section, setSection] = useState('');
 
   useEffect(() => {
     const existing = cache.get(id);
-    if (
-      existing?.snapshotId === snapshotId &&
-      existing.documentState !== 'loading'
-    ) {
-      setResult(existing);
+    const compatible = existing?.snapshotId === snapshotId && existing.meeting.id === id ? existing : null;
+    if (compatible && compatible.documentState !== 'loading') {
+      setResult(compatible);
       return;
     }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     let polls = 0;
-    setResult(null);
+    setResult(compatible);
     setError(null);
+    setDenied(false);
     const load = () =>
       void getMeetingDetail(id, controller.signal)
         .then((data) => {
@@ -66,7 +66,15 @@ export function MeetingDetailDialog({
             setError('原始周报读取尚未完成，请重新加载');
         })
         .catch((reason) => {
-          if (!controller.signal.aborted) setError(meetingError(reason));
+          if (!controller.signal.aborted) {
+            const status = (reason as { response?: { status?: number } } | null)?.response?.status;
+            if (status === 401 || status === 403) {
+              cache.delete(id);
+              setResult(null);
+              setDenied(true);
+            }
+            setError(meetingError(reason));
+          }
         });
     load();
     return () => {
@@ -75,7 +83,8 @@ export function MeetingDetailDialog({
     };
   }, [id, snapshotId, cache, attempt]);
 
-  const meeting = result?.meeting;
+  const meeting = denied ? undefined : result?.meeting;
+  const preview = denied ? undefined : summary;
   const activeSection = section || 'all';
   return (
     <Dialog
@@ -87,18 +96,18 @@ export function MeetingDetailDialog({
       <DialogContent className="meeting-detail" showCloseButton={false}>
         <DialogHeader className="meeting-detail-header">
           <DialogTitle>
-            {meeting?.title || summary?.title || '会议记录'}
+            {meeting?.title || preview?.title || '会议记录'}
           </DialogTitle>
           <DialogDescription className="sr-only">
             查看本次会议收录的周报内容与待办。
           </DialogDescription>
           <div className="meeting-detail-meta">
-            <span>{meeting?.date || summary?.date || '日期未填写'}</span>
+            <span>{meeting?.date || preview?.date || '日期未填写'}</span>
             <Badge variant="secondary">
-              {meeting?.scope || summary?.scope || '机房'}
+              {meeting?.scope || preview?.scope || '—'}
             </Badge>
             <Badge variant="secondary">
-              {meeting?.nature || summary?.nature || '管理类'}
+              {meeting?.nature || preview?.nature || '—'}
             </Badge>
           </div>
           <DialogClose asChild>
@@ -112,6 +121,14 @@ export function MeetingDetailDialog({
             </Button>
           </DialogClose>
         </DialogHeader>
+        {!meeting && preview?.excerpt && (
+          <div className="meeting-detail-scroll">
+            <section className="meeting-content-section">
+              <h3>会议摘要</h3>
+              <div className="meeting-content-text">{preview.excerpt}</div>
+            </section>
+          </div>
+        )}
         {!meeting && !error && (
           <div className="meeting-empty" role="status">
             <Loader2 className="animate-spin" />

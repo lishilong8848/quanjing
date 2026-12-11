@@ -37,31 +37,30 @@ describe('DailyOperationsPatrolService', () => {
     const brief = buildAttendanceMorningBrief({ reportDate: '2026-11-20', fetchedAt: '2026-11-20 09:30',
       sections: [], patrol: report, scheduleUrl: 'https://example.test/schedule', dashboardUrl: 'https://example.test/dashboard',
     });
-    const content = JSON.stringify(brief);
     for (const card of [brief, buildDailyOperationsPatrolCard(report)]) {
       const markdown: string[] = [];
       JSON.stringify(card, (_key, element) => {
         if (element?.tag === 'markdown') markdown.push(element.content);
         return element;
       });
-      expect(markdown).toContainEqual(expect.stringMatching(/\n *原始读数 0\.056，前2日均值 1\.127\n *(?:当日)?整栋能耗数据/));
-      expect(markdown).toContainEqual(expect.stringMatching(/\n *当日以下检修可能导致数据异常：\n *A楼直流输出电压过低报警检修\n *A楼第二项检修/));
+      const content = markdown.join('\n');
+      expect(content).not.toContain('B楼其它检修');
+      expect(content).toContain('B楼 用电 上升 900%');
+      if (confirmed) {
+        const correctedLines = content.split('\n').filter(line => line.includes('已修正'));
+        expect(correctedLines.map(line => line.replace(/^\d+\. /u, ''))).toEqual([
+          '2026-11-19 · A楼 PUE 已修正为 1.125',
+        ]);
+        expect(content).not.toMatch(/0\.056|1\.127|A楼 PUE 下降|沿用 2026-11-18|A楼直流输出电压过低报警检修|A楼第二项检修|A楼 用电 上升 900%/u);
+      } else {
+        expect(content).toMatch(/\n *原始读数 0\.056，前2日均值 1\.127\n *整栋能耗数据修正未确认/u);
+        expect(content).toMatch(/\n *当日以下检修可能导致数据异常：\n *A楼直流输出电压过低报警检修\n *A楼第二项检修/u);
+        expect(content).not.toContain('已修正');
+        expect(content).toContain('A楼 用电 上升 900%');
+      }
     }
     expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledWith('2026-11-19', 'A楼', 0.056);
     expect(fixture.overview.getPatrolInspectionTitles).toHaveBeenCalledWith('2026-11-19');
-    expect(content).toContain('前2日均值 1.127');
-    expect(content).toContain('A楼直流输出电压过低报警检修');
-    expect(content).not.toContain('B楼其它检修');
-    expect(content).toContain('B楼 用电 上升 900%');
-    if (confirmed) {
-      expect(content).toContain('当日整栋能耗数据已修正，沿用 2026-11-18');
-      expect(content).toContain('PUE 1.125');
-      expect(content).not.toContain('A楼 用电 上升 900%');
-    } else {
-      expect(content).toContain('数据修正未确认');
-      expect(content).not.toContain('数据已修正');
-      expect(content).toContain('A楼 用电 上升 900%');
-    }
   });
 
   it('collects all four checks and sends exactly one normal card', async () => {

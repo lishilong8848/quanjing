@@ -37,17 +37,13 @@ import { AssessmentPanel } from './AssessmentPanel';
 import { Overview } from './Overview';
 import { CapacityPanel, EnergyPanel } from './ResourcePanels';
 import { AlarmPanel } from './AlarmPanel';
-import { AlarmReadProvider, useAlarmQuery } from './alarm-data';
+import { AlarmReadProvider } from './alarm-data';
 import { EventPanel } from './EventPanel';
 import { ChangePanel } from './ChangePanel';
-import { prefetchEvents } from './event-data';
-import { prefetchChanges, prefetchProgress } from './change-data';
-import { prefetchAssessment } from './assessment-data';
-import { prefetchMaintenance } from './maintenance-data';
 import { MaintenancePanel } from './MaintenancePanel';
 import { SourceStamp, SourceStampProvider } from './SourceStamp';
 import { DetailSheet } from './DetailSheet';
-import { ResourceProvider, prefetchResources } from './resource-data';
+import { ResourceProvider } from './resource-data';
 import { ResourceDetailSheet } from './ResourceDetailSheet';
 import './styles.css';
 
@@ -67,7 +63,6 @@ export default function MonthlyOperationsPage() {
 }
 
 function MonthlyOperationsContent() {
-  const alarmQuery = useAlarmQuery();
   const { search } = useLocation();
   const link = useMemo(() => parseMonthlyOperationsLink(search), [search]);
   const [period, setPeriod] = useState<PeriodSelection>({
@@ -93,30 +88,6 @@ function MonthlyOperationsContent() {
     () => buildPeriodView(data, period, building),
     [data, period, building],
   );
-  useEffect(() => {
-    const range = { start: requestedPeriod.start, end: requestedPeriod.end };
-    const recent = resolvePeriod({ mode: 'last30' });
-    const ranges = range.start === recent.start && range.end === recent.end
-      ? [range]
-      : [{ start: recent.start, end: recent.end }, range];
-    const timers = [
-      prefetchResources,
-      prefetchEvents,
-      prefetchChanges,
-      prefetchProgress,
-      prefetchAssessment,
-      prefetchMaintenance,
-      ...(alarmQuery ? [alarmQuery.load] : []),
-    ].flatMap((load, i) => ranges.map((target, j) =>
-      window.setTimeout(
-        () => {
-          void load(target);
-        },
-        150 * i + 75 * j,
-      ),
-    ));
-    return () => timers.forEach(window.clearTimeout);
-  }, [requestedPeriod.start, requestedPeriod.end, alarmQuery]);
   const changePeriod = (next: PeriodSelection) => {
     setSelection(null);
     setPeriod(next);
@@ -161,9 +132,11 @@ function MonthlyOperationsContent() {
         return <AssessmentPanel key={link.assessmentKind} initialKind={link.assessmentKind} {...panelProps} />;
     }
   }, [topic, view, openDetail, link.maintenanceKind, link.assessmentKind]);
+  const resourceSelection = selection && !selection.demo &&
+    ['capacity', 'energy', 'load', 'water'].includes(selection.resource) ? selection : null;
   return (
     <SourceStampProvider key={requestedPeriod.key}>
-      <ResourceProvider period={requestedPeriod}>
+      <ResourceProvider period={requestedPeriod} enabled={topic === 'overview' || topic === 'capacity' || topic === 'energy' || !!resourceSelection}>
         <main className="monthly-operations" aria-label="智舱月览">
           <div className="mo-content">
             <header className="mo-hero">
@@ -272,15 +245,10 @@ function MonthlyOperationsContent() {
               {building === 'all' ? '全部楼栋' : building}
             </span>
           </div>
-          {selection &&
-          !selection.demo &&
-          (selection.resource === 'capacity' ||
-            selection.resource === 'energy' ||
-            selection.resource === 'load' ||
-            selection.resource === 'water') ? (
+          {resourceSelection ? (
             <ResourceDetailSheet
-              key={`${view.period.key}-${building}-${JSON.stringify(selection)}`}
-              selection={selection}
+              key={`${view.period.key}-${building}-${JSON.stringify(resourceSelection)}`}
+              selection={resourceSelection}
               building={building}
               period={requestedPeriod}
               onClose={() => setSelection(null)}

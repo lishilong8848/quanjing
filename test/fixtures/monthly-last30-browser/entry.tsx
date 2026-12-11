@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import { BrowserRouter } from 'react-router-dom';
 import MonthlyOperationsPage from '../../../client/src/pages/MonthlyOperations';
 import './styles.css';
 
@@ -21,4 +22,4 @@ document.addEventListener('click', (event) => {
   });
   observer.observe(document.getElementById('root')!, { subtree: true, childList: true, attributes: true });
 }, true);
-createRoot(document.getElementById('root')!).render(<MonthlyOperationsPage />);
+createRoot(document.getElementById('root')!).render(<BrowserRouter><MonthlyOperationsPage /></BrowserRouter>);

@@ -41,7 +41,7 @@ export default function EmployeeOnboardingPage() {
         {submission.status === 'syncing' && (
           <p role="status" className="flex items-center gap-2 text-sm">
             <Loader2 className="size-4 animate-spin" aria-hidden="true" />
-            正在同步入职资料，请稍候
+            正在提交入职资料，请保留此页面，出现登记编号后再退出
           </p>
         )}
         {submission.status === 'ready' && (

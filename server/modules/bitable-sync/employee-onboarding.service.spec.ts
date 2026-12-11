@@ -3,6 +3,7 @@ import {
   BadRequestException,
   ConflictException,
   HttpException,
+  Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type {
@@ -161,6 +162,19 @@ function httpStatus(error: unknown): number {
 }
 
 describe('EmployeeOnboardingService', () => {
+  it('logs only the short receipt, safe step and HTTP status on a write failure', async () => {
+    const gateway = gatewayMock();
+    const { service } = serviceWith(gateway);
+    gateway.createRecord.mockRejectedValueOnce(new BadGatewayException('sensitive fixture details must never be logged'));
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(service.create(request(), { photo: png() })).rejects.toBeInstanceOf(BadGatewayException);
+      expect(warn.mock.calls).toEqual([['入职同步未确认 reference=426614174000 step=create status=502']]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('maps all business fields and the required ID photo, confirms exact readback, and returns only the minimal response', async () => {
     const gateway = gatewayMock();
     gateway.uploadAttachment
@@ -483,25 +497,27 @@ describe('EmployeeOnboardingService', () => {
     expect(serialiseError(error)).not.toContain('19900001234');
   });
 
-  it('keeps the saved record ID when post-readback cache invalidation fails', async () => {
+  it('confirms exact Feishu readback even when local cache invalidation fails', async () => {
     const gateway = gatewayMock();
-    gateway.invalidateTargetCache.mockImplementationOnce(() => {
+    gateway.invalidateTargetCache.mockImplementation(() => {
       throw new Error('private cache detail');
     });
     const { service } = serviceWith(gateway);
-
-    await expect(service.create(request(), { photo: png() })).rejects.toThrow(
-      '刷新新员工入职缓存暂时失败',
-    );
-    expect(gateway.createRecord).toHaveBeenCalledTimes(1);
-    expect(gateway.readRecord).toHaveBeenCalledTimes(1);
-
-    await service.create(request(), { photo: png() });
+    const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    try {
+      const confirmation = await service.create(request(), { photo: png() });
+      expect(confirmation).toMatchObject({ success: true, syncStatus: 'confirmed', recordId: 'recEmployee123' });
+      await expect(service.create(request(), { photo: png() })).resolves.toBe(confirmation);
+      expect(warn).toHaveBeenCalledWith('入职已确认，但本地缓存未刷新 reference=426614174000');
+      expect(JSON.stringify(warn.mock.calls)).not.toContain('private cache detail');
+    } finally {
+      warn.mockRestore();
+    }
 
     expect(gateway.uploadAttachment).toHaveBeenCalledTimes(1);
     expect(gateway.createRecord).toHaveBeenCalledTimes(1);
-    expect(gateway.readRecord).toHaveBeenCalledTimes(2);
-    expect(gateway.invalidateTargetCache).toHaveBeenCalledTimes(2);
+    expect(gateway.readRecord).toHaveBeenCalledTimes(1);
+    expect(gateway.invalidateTargetCache).toHaveBeenCalledTimes(1);
   });
 
   it('uploads an immutable snapshot when the caller mutates its Buffer during field validation', async () => {

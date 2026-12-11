@@ -95,7 +95,7 @@ function CrossBadge({
       }`}
       title={title}
     >
-      {children}
+      <span className="risk-cross-cell-text">{children}</span>
     </Badge>
   );
 }
@@ -272,10 +272,11 @@ function CrossRectificationChart({
                   <YAxis yAxisId="count" domain={[0, 20]} hide />
                   <YAxis yAxisId="rate" domain={[-50, 112]} hide />
                   <Tooltip
-                    formatter={(value, name) => [
-                      name === '销项率' ? `${value}%` : `${value} 个`,
-                      name,
-                    ]}
+                    formatter={(value, name, item) => {
+                      const row = item.payload as CrossBuildingRectification | undefined;
+                      const unverified = row?.unknownCount ? `（${row.unknownCount} 项待核对）` : '';
+                      return [name === '销项率' ? `${value}%` : `${value} 个${unverified}`, name];
+                    }}
                     contentStyle={{
                       border: '1px solid #d7e2ef',
                       borderRadius: 8,
@@ -355,6 +356,20 @@ function CrossRectificationChart({
   );
 }
 
+function CrossIssueColumns({ ledger = false }: { ledger?: boolean }) {
+  return (
+    <colgroup>
+      <col className="risk-cross-col-building" />
+      <col className="risk-cross-col-month" />
+      <col className="risk-cross-col-tag" />
+      <col className="risk-cross-col-type" />
+      <col />
+      {ledger && <col className="risk-cross-col-owner" />}
+      <col className="risk-cross-col-status" />
+    </colgroup>
+  );
+}
+
 function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
   const [query, setQuery] = useState('');
   const issues = useMemo(
@@ -378,8 +393,10 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
             />
           }
         />
-        <div className="risk-cross-table-wrap risk-cross-legacy-table-wrap">
+        <p className="risk-cross-table-scroll-hint">横向滑动查看问题与整改情况</p>
+        <div className="risk-cross-table-wrap" role="region" aria-label="历史遗留问题表" tabIndex={0}>
           <Table className="risk-cross-table risk-cross-legacy-table">
+            <CrossIssueColumns />
             <TableHeader>
               <TableRow>
                 <TableHead>楼栋</TableHead>
@@ -406,8 +423,8 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                       onOpenDetail(createCrossIssueDetail(issue));
                     }}
                   >
-                    <TableCell>{`南通${issue.building}`}</TableCell>
-                    <TableCell>{issue.month}</TableCell>
+                    <TableCell title={`南通${issue.building}`}>{`南通${issue.building}`}</TableCell>
+                    <TableCell title={issue.month}>{issue.month}</TableCell>
                     <TableCell>
                       <CrossBadge
                         tone={toneForTag(issue.tag)}
@@ -418,9 +435,9 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                       </CrossBadge>
                     </TableCell>
                     <TableCell>
-                      <CrossBadge tone="blue">{issue.type}</CrossBadge>
+                      <CrossBadge tone="blue" title={issue.type}>{issue.type}</CrossBadge>
                     </TableCell>
-                    <TableCell className="risk-cross-description">
+                    <TableCell className="risk-cross-description" title={issue.description}>
                       {issue.description}
                     </TableCell>
                     <TableCell>
@@ -543,8 +560,10 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
             </div>
           }
         />
-        <div className="risk-cross-table-wrap risk-cross-ledger-table-wrap">
+        <p className="risk-cross-table-scroll-hint">横向滑动查看问题与整改情况</p>
+        <div className="risk-cross-table-wrap" role="region" aria-label="风险台账表" tabIndex={0}>
           <Table className="risk-cross-table risk-cross-ledger-table">
+            <CrossIssueColumns ledger />
             <TableHeader>
               <TableRow>
                 <TableHead>楼栋</TableHead>
@@ -572,8 +591,8 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                       onOpenDetail(createCrossIssueDetail(issue));
                     }}
                   >
-                    <TableCell>{`南通${issue.building}`}</TableCell>
-                    <TableCell>{issue.month}</TableCell>
+                    <TableCell title={`南通${issue.building}`}>{`南通${issue.building}`}</TableCell>
+                    <TableCell title={issue.month}>{issue.month}</TableCell>
                     <TableCell>
                       <CrossBadge
                         tone={toneForTag(issue.tag)}
@@ -584,15 +603,15 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                       </CrossBadge>
                     </TableCell>
                     <TableCell>
-                      <CrossBadge tone="blue">{issue.type}</CrossBadge>
+                      <CrossBadge tone="blue" title={issue.type}>{issue.type}</CrossBadge>
                     </TableCell>
-                    <TableCell className="risk-cross-description">
+                    <TableCell className="risk-cross-description" title={issue.description}>
                       {issue.description}
                     </TableCell>
                     <TableCell>
-                      <span className="risk-cross-owner">
+                      <span className="risk-cross-owner" title={issue.owner}>
                         <UserRound aria-hidden="true" />
-                        {issue.owner}
+                        <span className="risk-cross-cell-text">{issue.owner}</span>
                       </span>
                     </TableCell>
                     <TableCell>

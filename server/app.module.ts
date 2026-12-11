@@ -15,6 +15,7 @@ import { OperationsToolsModule } from './modules/operations-tools/operations-too
 import { ContractManagementModule } from './modules/contract-management/contract-management.module';
 import { EquipmentPatrolExecutionModule } from './modules/equipment-patrol/equipment-patrol-execution.module';
 import { RiskInspectionModule } from './modules/risk-inspection/risk-inspection.module';
+import { AliDrillReviewModule } from './modules/ali-drill-review/ali-drill-review.module';
 import { EquipmentLifecycleModule } from './modules/equipment-lifecycle/equipment-lifecycle.module';
 import { WeatherWarningModule } from './modules/weather-warning/weather-warning.module';
 import { SystemMonthlyReportModule } from './modules/system-monthly-report/system-monthly-report.module';
@@ -48,6 +49,7 @@ import { MeetingManagementModule } from './modules/meeting-management/meeting.mo
     ContractManagementModule,
     EquipmentPatrolExecutionModule,
     RiskInspectionModule,
+    AliDrillReviewModule,
     EquipmentLifecycleModule,
     WeatherWarningModule,
     SystemMonthlyReportModule,

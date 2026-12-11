@@ -1457,6 +1457,48 @@ describe('fetchBitableRecords local cache', () => {
     expect(attempts).toBe(2);
   });
 
+  it('shares one upstream scan after simultaneous cold disk misses for the same read scope', async () => {
+    const post = jest.fn(async (url: string) => {
+      if (url.includes('/auth/v3/tenant_access_token/')) return { data: { code: 0, tenant_access_token: 'tenant-token' } };
+      await new Promise(resolve => setTimeout(resolve, 25));
+      return { data: { code: 0, data: { items: [{ record_id: 'rec-cold-shared', fields: {} }], has_more: false } } };
+    });
+    const http = { axiosRef: { post } } as never;
+    const source = {
+      appToken: 'app-cold-same-projection', tableId: 'tbl-cold-same-projection', tableName: '同源冷读取',
+      fieldNames: ['专业','楼栋'], cacheTtlMs: 30_000, strict: true, allowStale: false,
+    } as const;
+    const results = await Promise.all(Array.from({ length: 8 }, (_, i) => fetchBitableRecords(http, {
+      ...source, fieldNames: i % 2 ? ['楼栋','专业'] : source.fieldNames,
+    })));
+    expect(results).toEqual(Array.from({ length: 8 }, () => [{ record_id: 'rec-cold-shared', fields: {} }]));
+    expect(post.mock.calls.filter(([url]) => url.endsWith('/records/search'))).toHaveLength(1);
+  });
+
+  it('does not add cold-miss sharing across distinct clients or explicit auth configurations', async () => {
+    const makeClient = () => {
+      const calls: string[] = [];
+      const post = jest.fn(async (url: string) => {
+        if (url.includes('/auth/v3/tenant_access_token/')) return { data: { code: 0, tenant_access_token: 'tenant-token' } };
+        calls.push(url);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        return { data: { code: 0, data: { items: [], has_more: false, total: 0 } } };
+      });
+      return { calls, http: { axiosRef: { post } } as never };
+    };
+    const first = makeClient();
+    const second = makeClient();
+    const source = { appToken: 'app-cold-boundary', tableId: 'tbl-cold-distinct-client', tableName: '独立客户端冷读取', cacheTtlMs: 30_000 };
+    await Promise.all([fetchBitableRecords(first.http, source), fetchBitableRecords(second.http, source)]);
+    expect([first.calls.length, second.calls.length]).toEqual([1, 1]);
+    const explicit = { ...source, tableId: 'tbl-cold-explicit-auth' };
+    await Promise.all([
+      fetchBitableRecords(first.http, { ...explicit, auth: { appId: 'fixture-a', appSecret: 'synthetic' } }),
+      fetchBitableRecords(first.http, { ...explicit, auth: { appId: 'fixture-b', appSecret: 'synthetic' } }),
+    ]);
+    expect(first.calls).toHaveLength(3);
+  });
+
   it('serializes concurrent table reads within the same bitable app', async () => {
     const serialApp = 'app-serial-read-test';
     const tableIds = ['tbl-serial-a', 'tbl-serial-b'];

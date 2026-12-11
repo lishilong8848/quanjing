@@ -24,9 +24,13 @@ export function crossIssueKind(value: unknown): CrossIssueKind | undefined {
 }
 
 export function crossIssueLinks(value: unknown): string[] {
-  const ids = Array.isArray(value)
-    ? value.flatMap(item => typeof item === 'string' ? [item] : Array.isArray(item?.record_ids) ? item.record_ids : [])
-    : [];
+  const ids = (Array.isArray(value) ? value : [value]).flatMap(item => {
+    if (typeof item === 'string') return [item];
+    if (!item || typeof item !== 'object') return [];
+    const relation = item as { link_record_ids?: unknown; record_ids?: unknown };
+    // Bitable search returns DuplexLink as an object; older snapshots and writes can use arrays.
+    return [relation.link_record_ids, relation.record_ids].flatMap(list => Array.isArray(list) ? list : []);
+  });
   return [...new Set(ids.filter((id): id is string => typeof id === 'string' && /^rec[a-z0-9_-]{1,125}$/iu.test(id)))];
 }
 
@@ -110,6 +114,7 @@ export function crossIssueMutation(
         throw new BadRequestException(field.label + '选项已变更，请重新选择');
       }
     }
+    if (current && JSON.stringify(current[key]) === JSON.stringify(value)) continue;
     values[key] = value;
     const wire = field.type === 'person' ? (value as string[]).map(id => ({ id }))
       : field.type === 'checkbox' ? value : value || null;
@@ -151,7 +156,9 @@ export function crossIssueRevision(bindings: FieldBinding[], record: BitableReco
   const summary = bindings.filter(field => field.summary).map(field => compareValue(record.fields?.[field.summary!]));
   const values = bindings.filter(field => field.detail).map(field => compareValue(detail?.fields?.[field.detail!]));
   const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
-  return hash([record.record_id, detail?.record_id, summary]) + ':' + hash([detail?.record_id, values]);
+  const links = Object.values(CROSS_ISSUE_SOURCES).map(source => crossIssueLinks(record.fields?.[source.label]));
+  return hash([record.record_id, extractDisplayText(record.fields?.['类型']), links, summary]) + ':' +
+    hash([detail?.record_id, crossIssueLinks(detail?.fields?.['汇总表']), values]);
 }
 
 export function crossIssueClientToken(mutationId: unknown, binding: string): string {
@@ -160,24 +167,5 @@ export function crossIssueClientToken(mutationId: unknown, binding: string): str
   }
   const hex = createHash('sha256').update(mutationId.toLowerCase() + ':' + binding).digest('hex');
   return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-4' + hex.slice(13, 16) + '-a' + hex.slice(17, 20) + '-' + hex.slice(20, 32);
-}
-
-export function copyCrossIssueDetail(kind: CrossIssueKind, original: Fields | undefined): Fields {
-  const source = CROSS_ISSUE_SOURCES[kind];
-  const text = ['月份', '飞检楼栋', '问题等级', '整改措施', source.description, source.item,
-    ...(kind === 'drill' ? ['演练场景', '现场人员打分', '指挥打分'] : [])];
-  const fields: Fields = {};
-  for (const key of text) {
-    const value = extractDisplayText(original?.[key]);
-    if (value) fields[key] = value;
-  }
-  for (const key of ['整改完成', '整改复核']) if (original?.[key] === true) fields[key] = true;
-  for (const key of ['整改举证', ...(kind === 'other' ? ['问题点'] : [])]) {
-    const attachments = original?.[key];
-    if (Array.isArray(attachments) && attachments.length) {
-      fields[key] = attachments.filter(file => typeof file?.file_token === 'string').map(file => ({ file_token: file.file_token }));
-    }
-  }
-  return fields;
 }
 

@@ -14,9 +14,9 @@ jest.mock('../../common/hotfix-runtime-activation', () => ({
   cancelHotfixInitialization: async () => undefined,
 }));
 
-const owner = { accountId: 'employee-A', openId: 'ou_workerA', dingId: 'ding-worker-A', name: '测试员工', approvers: ['manager-A', 'manager-B'] };
-const admin = { accountId: 'manager-A', openId: 'ou_adminA', dingId: 'ding-admin-A', name: '测试主管甲', approvers: [] };
-const second = { accountId: 'manager-B', openId: 'ou_adminB', dingId: 'ding-admin-B', name: '测试主管乙', approvers: [] };
+const admin = { accountId: 'feishu-' + 'b'.repeat(64), openId: 'ou_adminA', dingId: 'ding-admin-A', name: '测试主管甲', approvers: [] };
+const second = { accountId: 'feishu-' + 'c'.repeat(64), openId: 'ou_adminB', dingId: 'ding-admin-B', name: '测试主管乙', approvers: [] };
+const owner = { accountId: 'feishu-' + 'a'.repeat(64), openId: 'ou_workerA', dingId: 'ding-worker-A', name: '测试员工', approvers: [admin.accountId, second.accountId] };
 const stranger = { accountId: 'outside-A', openId: 'ou_outsideA', dingId: 'ding-outside', name: '无关人员', approvers: [] };
 const point = { workDate: '2026-12-06', punchId: '701234', punchCheckTime: '2026-12-07 09:00:00', checkType: 'OffDuty', checkStatus: 'Timeout', eligibleForCorrection: true };
 const draft = { clientMutationId: 'local-fixture-request', workDate: '2026-12-06', pointId: point.punchId,
@@ -268,7 +268,7 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     expect(row.nativeTasks).toEqual([{ taskId: '1201', userId: admin.dingId }]);
     expect(() => service.visible(row.id, row.owner)).toThrow('不可查看');
     expect(() => service.visible(row.id, second)).toThrow('不可查看');
-    expect(() => service.principal({ accountId: row.owner.accountId, role: 'site_member', purchaseBuilding: null })).toThrow('未开通');
+    expect(() => service.principal({ accountId: row.owner.accountId, role: 'site_member', purchaseBuilding: null })).toThrow('请使用已绑定的本人账号');
     const view = service.view(row, admin);
     expect(view).toMatchObject({ applicantName: expect.stringContaining('钉钉原单'), canApprove: true, isMine: false, originalUrl: pending.detailUrl });
     expect(JSON.stringify([view, feishu.send.mock.calls[0]?.[1]])).not.toContain(pending.originatorUserId);
@@ -358,7 +358,7 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     await tick();
     const first = Date.now();
     expect(gateway.listNativeApprovalIds).toHaveBeenCalledTimes(1);
-    const principal = { accountId: admin.accountId, role: 'admin' as const, purchaseBuilding: null };
+    const principal = { accountId: admin.accountId, authorizationVersion: 1, role: 'admin' as const, purchaseBuilding: null };
     for (let i = 0; i < 10; i++) expect(service.list(principal).nativeSyncAvailable).toBe(true);
     expect(service.requestNativeSync(admin)).toMatchObject({ queued: false });
     expect(() => service.requestNativeSync(stranger)).toThrow('不能同步');
@@ -431,15 +431,18 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     for (let attempt = 1; attempt < 5; attempt++) await tick(5 * 60_000);
   }
   it('preserves the existing not-enrolled text only for a signed-in unbound account', () => {
-    expect(() => service.principal({ accountId: 'unbound-fixture', role: 'site_member' } as never)).toThrow('当前账号未开通补卡');
-    expect(() => service.principal({ accountId: 'unbound-fixture', role: 'guest' } as never)).toThrow('请使用已绑定的本人账号办理补卡');
+    const accountId = 'feishu-' + 'e'.repeat(64);
+    expect(() => service.principal({ accountId, authorizationVersion: 1, role: 'guest', purchaseBuilding: null })).toThrow('当前账号未开通补卡');
+    expect(() => service.principal({ accountId, role: 'guest', purchaseBuilding: null })).toThrow('请使用已绑定的本人账号办理补卡');
+    expect(service.principal({ accountId: owner.accountId, authorizationVersion: 1, role: 'guest', purchaseBuilding: null })).toEqual(owner);
+    expect(() => service.principal({ accountId: 'local-site_member-all', authorizationVersion: 1, role: 'site_member', purchaseBuilding: null })).toThrow('请使用已绑定的本人账号办理补卡');
   });
   it('keeps one correction owner across an already verified personal login and Feishu', () => {
-    const principal = { accountId: 'local-external-fixture', displayName: owner.name, role: 'site_member', purchaseBuilding: null } as const;
+    const principal = { accountId: 'local-external-' + 'f'.repeat(64), authorizationVersion: 1, displayName: owner.name, role: 'guest', purchaseBuilding: null } as const;
     expect(() => service.principal(principal)).toThrow('当前账号未开通补卡');
     access.verifiedPersonnelFeishuAccountId.mockReturnValueOnce(owner.accountId);
     expect(service.principal(principal)).toEqual(owner);
-    expect(access.verifiedPersonnelFeishuAccountId).toHaveBeenLastCalledWith(principal);
+    expect(access.verifiedPersonnelFeishuAccountId).toHaveBeenLastCalledWith(principal, { forAttendanceCorrection: true });
     access.verifiedPersonnelFeishuAccountId.mockReturnValueOnce('bound-identity-missing-from-correction-directory');
     expect(() => service.principal(principal)).toThrow('当前账号未开通补卡');
   });

@@ -14,9 +14,11 @@ const isHtmlFile = (file: File) => /\.html?$/i.test(file.name) && file.size > 0 
 export function SceneUploadDialog({
   onAdded,
   onRecheck,
+  disciplines = [],
 }: {
   onAdded: (scene: ImmersiveSandboxScene) => void;
   onRecheck: () => void;
+  disciplines?: readonly string[];
 }) {
   const [open, setOpen] = useState(false);
   const [file, setFile] = useState<File | null>(null);
@@ -25,6 +27,7 @@ export function SceneUploadDialog({
   const [description, setDescription] = useState('');
   const [error, setError] = useState('');
   const [pending, setPending] = useState(false);
+  const [sending, setSending] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const active = useRef<AbortController | null>(null);
 
@@ -57,11 +60,12 @@ export function SceneUploadDialog({
     const controller = new AbortController();
     active.current = controller;
     setPending(true);
+    setSending(false);
     setError('');
     try {
       const scene = await uploadImmersiveSandboxScene({
         file, title: title.trim(), category: category.trim(), description: description.trim(),
-      }, controller.signal);
+      }, controller.signal, () => setSending(true));
       if (!controller.signal.aborted) {
         onAdded(scene);
         discard();
@@ -99,7 +103,7 @@ export function SceneUploadDialog({
         <DialogHeader>
           <DialogTitle>添加仿真</DialogTitle>
           <DialogDescription>
-            上传一个 UTF-8 编码的自包含 .html 或 .htm 网页，最大 {IMMERSIVE_SCENE_MAX_MB} MB。脚本、样式、模型和图片应内嵌，不支持外部资源或压缩包。
+            上传一个 UTF-8 编码的自包含 .html 或 .htm 网页，最大 {IMMERSIVE_SCENE_MAX_MB} MB。脚本、样式、模型和图片应内嵌，不支持外部资源或压缩包。平台会准备压缩播放文件后再发布。
           </DialogDescription>
         </DialogHeader>
         <form onSubmit={upload} className="space-y-4" aria-busy={pending}>
@@ -120,9 +124,12 @@ export function SceneUploadDialog({
               onChange={event => setTitle(event.currentTarget.value)} placeholder="默认使用文件名，可修改" />
           </div>
           <div className="space-y-1.5">
-            <label htmlFor="sandbox-upload-category" className="text-sm font-medium">分类（选填）</label>
-            <Input id="sandbox-upload-category" value={category} maxLength={40} disabled={pending || uncertain}
-              onChange={event => setCategory(event.currentTarget.value)} placeholder="如：电气" />
+            <label htmlFor="sandbox-upload-category" className="text-sm font-medium">专业（选填）</label>
+            <Input id="sandbox-upload-category" list="sandbox-upload-disciplines" value={category} maxLength={40} disabled={pending || uncertain}
+              onChange={event => setCategory(event.currentTarget.value)} placeholder="选择或输入专业，如：电气" />
+            <datalist id="sandbox-upload-disciplines">
+              {disciplines.map(label => <option key={label} value={label} />)}
+            </datalist>
           </div>
           <div className="space-y-1.5">
             <label htmlFor="sandbox-upload-description" className="text-sm font-medium">简介（选填）</label>
@@ -138,7 +145,7 @@ export function SceneUploadDialog({
               {uncertain ? '关闭并刷新目录' : '取消'}
             </Button>
             {!uncertain && <Button type="submit" disabled={!file || !title.trim() || pending}>
-              {pending ? '正在上传…' : '上传并添加'}
+              {pending ? sending ? '正在上传、校验并准备播放文件…' : '正在准备文件…' : '上传并添加'}
             </Button>}
           </DialogFooter>
         </form>

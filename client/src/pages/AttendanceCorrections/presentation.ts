@@ -52,3 +52,8 @@ export function correctionStatus(record: Pick<CorrectionRecord, 'status' | 'sour
 export function isCorrectionProcessing(status: CorrectionStatus): boolean {
   return status === 'validating' || status === 'processing' || status === 'approved_sync';
 }
+
+export function correctionReviewRecords<T extends Pick<CorrectionRecord, 'isMine' | 'canApprove'>>(records: readonly T[]): T[] {
+  // The list endpoint returns only records visible to the signed-in applicant or reviewer.
+  return [...records.filter(record => record.canApprove), ...records.filter(record => !record.isMine && !record.canApprove)];
+}

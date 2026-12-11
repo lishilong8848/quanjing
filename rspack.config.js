@@ -1,6 +1,10 @@
 const path = require('path');
-const { BannerPlugin, util } = require('@rspack/core');
+const { readFileSync, readdirSync } = require('node:fs');
+const { createHash } = require('node:crypto');
+const { brotliCompressSync, constants: zlib } = require('node:zlib');
+const { BannerPlugin, Compilation, sources, util } = require('@rspack/core');
 const preset = require('@lark-apaas/fullstack-rspack-preset/preset.config.js');
+const { createPackedUpsHtml } = require('./client/immersive-ups-build.cjs');
 
 // Raw JavaScript banners corrupt the first CSS rule during minification.
 const safePreset = {
@@ -29,7 +33,32 @@ function normalizeBasePath(value) {
   return `/${trimmed.replace(/^\/+|\/+$/g, '')}`;
 }
 
-module.exports = util.cleverMerge(safePreset, {
+const precompressScenario = {
+  apply(compiler) {
+    compiler.hooks.thisCompilation.tap('PrecompressBuiltinScenario', compilation => {
+      compilation.hooks.processAssets.tap({ name: 'PrecompressBuiltinScenario', stage: Compilation.PROCESS_ASSETS_STAGE_OPTIMIZE_TRANSFER }, () => {
+        const directory = path.join(__dirname, 'client/public/immersive-scenarios');
+        for (const name of readdirSync(directory)) {
+          if (!/^ups-maintenance-bypass\.[0-9a-f]{8}\.htm$/.test(name)) continue;
+          const original = path.join(directory, name);
+          compilation.fileDependencies.add(original);
+          const html = readFileSync(original);
+          compilation.emitAsset(`immersive-scenarios/${name}.br`, new sources.RawSource(brotliCompressSync(html, {
+            params: { [zlib.BROTLI_PARAM_QUALITY]: 5 },
+          })));
+          const packed = createPackedUpsHtml(html);
+          const version = createHash('sha256').update(packed).digest('hex').slice(0, 8);
+          compilation.emitAsset(`immersive-scenarios/ups-maintenance-bypass.${version}.htm.br`, new sources.RawSource(brotliCompressSync(packed, {
+            // The packed download is compressed once at build time, never per viewer.
+            params: { [zlib.BROTLI_PARAM_QUALITY]: 11 },
+          })));
+        }
+      });
+    });
+  },
+};
+
+module.exports = util.cleverMerge({ ...safePreset, plugins: isDev ? safePreset.plugins : [...safePreset.plugins, precompressScenario] }, {
   entry: {
     main: './client/src/index.tsx',
   },

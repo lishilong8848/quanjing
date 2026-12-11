@@ -179,13 +179,21 @@ function AssessmentSource({
     (data?.status === 'stale' && data.message !== '后台更新中'
       ? data.message
       : '');
+  const undatedDrills = records.filter(row => row.drillDateIssue === 'unscheduled').length;
+  const invalidDrillDates = records.filter(row => row.drillDateIssue === 'invalid').length;
   const content = useMemo(
     () => (
       <>
         <div className="mo-assessment-tools">
           {warning && <span role="alert">{warning}</span>}
           {data?.dataIncomplete && <span role="alert">本月演练计划数据待核对</span>}
-          {!!data?.invalid && (
+          {kind === 'drill' && undatedDrills > 0 && (
+            <span role="status" className="mr-auto text-sm text-muted-foreground">{undatedDrills} 项待排期，已计入本月计划</span>
+          )}
+          {kind === 'drill' && invalidDrillDates > 0 && (
+            <span role="alert">{invalidDrillDates} 项演练的计划日期待核对</span>
+          )}
+          {kind !== 'drill' && !!data?.invalid && (
             <span role="alert">源表有 {data.invalid} 条日期或数量待核对</span>
           )}
           <Button variant="ghost" size="sm" onClick={retry} disabled={loading}>

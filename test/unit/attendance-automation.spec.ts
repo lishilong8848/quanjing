@@ -555,6 +555,22 @@ describe('attendance automation expectation plan', () => {
     });
   });
 
+  it('counts an exact actual punch as normal even with NotSigned, but not a different shift or an approval event', () => {
+    const expectation: AttendanceExpectation = { key: 'fixture', name: '隔离测试', building: 'A楼',
+      shiftLabel: '白班', direction: 'OffDuty', expectedAt: '2026-12-09 18:00:00', status: 'on_duty' };
+    const users = [{ userId: 'fixture', name: expectation.name }];
+    const onTime = Date.parse('2026-12-09T18:00:00+08:00');
+    const punch = { userId: 'fixture', checkType: 'OffDuty', baseCheckTime: onTime, userCheckTime: onTime,
+      timeResult: 'NotSigned', workDate: Date.parse('2026-12-09T00:00:00+08:00') };
+    const status = (raw: typeof punch & { procInstId?: string; original?: Record<string, unknown> }) =>
+      matchDingTalkResultsToExpectations([expectation], users, [raw])[0].timeResult;
+    expect(status(punch)).toBe('Normal');
+    expect(status({ ...punch, baseCheckTime: onTime + 60_000 })).toBe('NotSigned');
+    expect(status({ ...punch, userCheckTime: onTime - 60_000 })).toBe('NotSigned');
+    expect(status({ ...punch, procInstId: 'pending-fixture' })).toBe('NotSigned');
+    expect(status({ ...punch, original: { derived: true } })).toBe('NotSigned');
+  });
+
   it('uses a valid punch detail when the summary result is still NotSigned', () => {
     const plan = buildAttendanceExpectationPlan({
       task: 'morning-on-duty-reminder',

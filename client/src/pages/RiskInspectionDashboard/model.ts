@@ -5,7 +5,10 @@ import type {
   AliRiskStatus,
   CrossInspectionDashboard,
   CrossInspectionIssue,
+  RiskDistributionItem,
 } from '@shared/risk-inspection.interface';
+import { summarizeCrossClosure } from '@shared/cross-inspection-closure';
+import { buildCrossBuildingRectification, compareCrossBuildings } from './dashboard-model';
 
 export interface RiskDashboardFilters {
   specialty: 'all' | string;
@@ -62,7 +65,11 @@ export function selectAliChartIssues(
   scope: AliChartIssueScope,
 ): AliRiskIssue[] {
   if (scope.kind === 'trend') {
-    const period = resolveAliTrendPeriod(scope.periodStart, dashboard.month);
+    const syncedAt = new Date(dashboard.syncedAt);
+    const trendMonth = Number.isNaN(syncedAt.getTime()) ? dashboard.month : new Intl.DateTimeFormat('en-CA', {
+      year: 'numeric', month: '2-digit', timeZone: 'Asia/Shanghai',
+    }).format(syncedAt);
+    const period = resolveAliTrendPeriod(scope.periodStart, trendMonth);
     if (!period) return [];
 
     return dashboard.issues.filter(({ discoveredAt }) => {
@@ -173,6 +180,77 @@ export function getAliRectificationStats(items: readonly AliRiskIssue[]): {
     completed,
     eligible,
     rate: eligible === 0 ? 0 : Math.round((completed / eligible) * 1_000) / 10,
+  };
+}
+
+export function replaceEditedIssue<T extends { id: string }>(rows: T[], expectedId: string, saved: T): T[] {
+  if (saved.id !== expectedId || !rows.some(row => row.id === expectedId)) return rows;
+  return rows.map(row => row.id === expectedId ? saved : row);
+}
+
+const oneDecimal = (value: number) => Math.round(value * 10) / 10;
+const levelLabels: Record<AliRiskLevel, string> = { high: '高风险', medium: '中风险', low: '低风险', 'ultra-low': '超低风险', unknown: '未分级' };
+const statusLabels: Record<AliRiskStatus, string> = { completed: '已完成', rectifying: '整改中', suspended: '已挂起', unknown: '状态未知' };
+const levelOptions: AliRiskLevel[] = ['low', 'medium', 'high', 'ultra-low', 'unknown'];
+
+function issueDistribution<T extends string>(items: readonly T[], labels: Record<T, string>): RiskDistributionItem[] {
+  const counts = new Map<T, number>();
+  for (const item of items) counts.set(item, (counts.get(item) || 0) + 1);
+  return (Object.keys(labels) as T[]).flatMap(key => counts.has(key) ? [{ key, value: counts.get(key)!, label: labels[key] }] : [])
+    .sort((a, b) => b.value - a.value);
+}
+
+export function patchAliRiskIssue(data: AliRiskInspectionDashboard, expectedId: string, saved: AliRiskIssue): AliRiskInspectionDashboard {
+  const issues = replaceEditedIssue(data.issues, expectedId, saved);
+  if (issues === data.issues) return data;
+  const previous = data.issues.find(issue => issue.id === expectedId)!;
+  const unresolvedIssues = issues.filter(issue => issue.status !== 'completed').sort((a, b) =>
+    (a.dueAt || '9999-12-31').localeCompare(b.dueAt || '9999-12-31') || a.id.localeCompare(b.id));
+  const overdueIssues = unresolvedIssues.filter(issue => issue.overdueDays > 0).sort((a, b) => b.overdueDays - a.overdueDays);
+  const monthly = issues.filter(({ discoveredAt }) => discoveredAt?.startsWith(data.month));
+  const categoryDistribution = data.categoryDistribution.map(category => {
+    const matches = issues.filter(issue => issue.specialty === category.label);
+    const overdue = matches.filter(issue => issue.overdueDays > 0).length;
+    return { ...category, normal: matches.length - overdue, overdue };
+  });
+  return { ...data, issues, unresolvedIssues, overdueIssues, categoryDistribution,
+    summary: { ...data.summary, rectificationRate: getAliRectificationStats(issues).rate, monthlyClosed: issues.filter(({ closedAt }) => closedAt?.startsWith(data.month)).length },
+    severityDistribution: issueDistribution(issues.map(issue => issue.level), levelLabels),
+    statusDistribution: issueDistribution(monthly.map(issue => issue.status), statusLabels),
+    completionTrend: (previous.status === 'completed') === (saved.status === 'completed') ? data.completionTrend : data.completionTrend.map(period => {
+      const inPeriod = selectAliChartIssues({ ...data, issues }, { kind: 'trend', periodStart: period.label });
+      return { ...period, value: inPeriod.length ? oneDecimal(inPeriod.filter(issue => issue.status === 'completed').length / inPeriod.length * 100) : 0 };
+    }),
+    options: { ...data.options, levels: levelOptions.filter(level => issues.some(issue => issue.level === level)),
+      statuses: (Object.keys(statusLabels) as AliRiskStatus[]).filter(status => unresolvedIssues.some(issue => issue.status === status)) },
+  };
+}
+
+function crossPeriod(month: string): number {
+  const parts = /^(\d{4})年(1[0-2]|0?[1-9])月$/u.exec(month);
+  return parts ? Number(parts[1]) * 12 + Number(parts[2]) : 0;
+}
+
+export function patchCrossRiskIssue(data: CrossInspectionDashboard, expectedId: string, saved: CrossInspectionIssue, create = false): CrossInspectionDashboard {
+  let issues = replaceEditedIssue(data.issues, expectedId, saved);
+  if (issues === data.issues && create && saved.id === expectedId) issues = [saved, ...issues];
+  if (issues === data.issues) return data;
+  const selectedPeriod = crossPeriod(data.selectedMonth);
+  const legacyIssues = issues.filter(issue => {
+    const period = crossPeriod(issue.month);
+    return period > 0 && period < selectedPeriod && (issue.status === 'unresolved' || issue.status === 'pending');
+  });
+  const { unknownCount: unknownStatuses, rate: closureRate } = summarizeCrossClosure(issues);
+  const unknownPeriods = issues.filter(issue => crossPeriod(issue.month) === 0).length;
+  return { ...data, issues, legacyIssues, buildingRectification: buildCrossBuildingRectification(issues, data.selectedMonth),
+    summary: { historyTotal: issues.length, monthlyTotal: issues.filter(issue => issue.month === data.selectedMonth).length, legacyTotal: legacyIssues.length,
+      closureRate },
+    warnings: [...data.warnings.filter(warning => !/^\d+ 项(?:整改状态待核对|问题缺少可核对的年月)/u.test(warning)),
+      ...(unknownStatuses ? [`${unknownStatuses} 项整改状态待核对，未计入已销项数量。`] : []),
+      ...(unknownPeriods ? [`${unknownPeriods} 项问题缺少可核对的年月，未纳入按月和历史遗留统计。`] : [])],
+    options: { ...data.options, buildings: [...new Set(issues.map(issue => issue.building).filter(Boolean))].sort(compareCrossBuildings),
+      types: [...new Set(issues.map(issue => issue.type).filter(Boolean))],
+      months: [...new Set(issues.map(issue => issue.month).filter(month => crossPeriod(month) > 0))].sort((a, b) => crossPeriod(b) - crossPeriod(a)) },
   };
 }
 

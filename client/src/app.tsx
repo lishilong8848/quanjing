@@ -1,97 +1,105 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
-import { Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Outlet, Route, Routes, createRoutesFromElements, useLocation } from 'react-router-dom';
 import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
+import { ALI_DRILL_REVIEW_PAGE } from '@shared/ali-drill-review.interface';
 
 import RouteAccessGuard from './access/RouteAccessGuard';
 import { GlobalAppShell } from './components/GlobalAppShell';
 import Layout from './components/Layout';
 import { RouteLoadingIndicator } from './components/RouteLoadingIndicator';
-import { getNavigationBrowserTitle } from './navigation/page-switcher';
+import { findNavigationPage, getNavigationBrowserTitle } from './navigation/page-switcher';
 import { ATTENDANCE_CORRECTION_PATH } from './navigation/attendance-correction-route';
 import { PURCHASE_APPLICATION_DIRECT_PATH } from './navigation/purchase-application-route';
+import {
+  loadFilePublication,
+  loadImmersiveSandbox,
+  preloadInitialRouteCode,
+} from './navigation/route-page-loaders';
+import { lazyRoute, preloadRouteIntent, rememberRouteCode, RouteIntentPreloadContext } from './navigation/route-intent-preload';
 import NotFound from './pages/NotFound/NotFound';
 
-const AliMonthlyReportPage = React.lazy(
+const AliMonthlyReportPage = lazyRoute(
   () => import('./pages/AliMonthlyReport'),
 );
-const SystemMonthlyReportPage = React.lazy(
+const SystemMonthlyReportPage = lazyRoute(
   () => import('./pages/SystemMonthlyReport'),
 );
-const CampusOperationsDashboardPage = React.lazy(
+const CampusOperationsDashboardPage = lazyRoute(
   () => import('./pages/CampusOperationsDashboard'),
 );
-const TodayOperationsPanoramaPage = React.lazy(
+const TodayOperationsPanoramaPage = lazyRoute(
   () => import('./pages/TodayOperationsPanorama'),
 );
-const MonthlyOperationsPage = React.lazy(
+const MonthlyOperationsPage = lazyRoute(
   () => import('./pages/MonthlyOperations'),
 );
-const TrainingCertificationManagementPage = React.lazy(
+const TrainingCertificationManagementPage = lazyRoute(
   () => import('./pages/TrainingCertificationManagement'),
 );
-const EquipmentLedgerManagementPage = React.lazy(
+const EquipmentLedgerManagementPage = lazyRoute(
   () => import('./pages/EquipmentLedgerManagement'),
 );
-const ThresholdManagementPage = React.lazy(() => import('./pages/ThresholdManagement'));
-const RiskInspectionDashboardPage = React.lazy(
+const ThresholdManagementPage = lazyRoute(() => import('./pages/ThresholdManagement'));
+const RiskInspectionDashboardPage = lazyRoute(
   () => import('./pages/RiskInspectionDashboard'),
 );
-const MonthlyAlarmOverviewPage = React.lazy(
+const AliDrillReviewPage = lazyRoute(() => import('./pages/AliDrillReview'));
+const MonthlyAlarmOverviewPage = lazyRoute(
   () => import('./pages/MonthlyAlarmOverview'),
 );
-const ConstructionManagementPage = React.lazy(
+const ConstructionManagementPage = lazyRoute(
   () => import('./pages/ConstructionManagement'),
 );
-const DutyStaffRepairPage = React.lazy(() => import('./pages/DutyStaffRepair'));
-const EquipmentPatrolDashboardPage = React.lazy(
+const DutyStaffRepairPage = lazyRoute(() => import('./pages/DutyStaffRepair'));
+const EquipmentPatrolDashboardPage = lazyRoute(
   () => import('./pages/EquipmentPatrolDashboard'),
 );
-const MonthlySchedule = React.lazy(() => import('./pages/MonthlySchedule'));
-const AttendanceCorrectionsPage = React.lazy(() => import('./pages/AttendanceCorrections'));
-const MbtiAssessmentFlow = React.lazy(() => import('./pages/MbtiAssessment/MbtiAssessmentFlow'));
-const OvertimeConfirmationPage = React.lazy(
+const MonthlySchedule = lazyRoute(() => import('./pages/MonthlySchedule'));
+const AttendanceCorrectionsPage = lazyRoute(() => import('./pages/AttendanceCorrections'));
+const MbtiAssessmentFlow = lazyRoute(() => import('./pages/MbtiAssessment/MbtiAssessmentFlow'));
+const OvertimeConfirmationPage = lazyRoute(
   () => import('./pages/OvertimeConfirmation'),
 );
-const NantongBaseHomePage = React.lazy(() => import('./pages/NantongBaseHome'));
-const OrganizationPage = React.lazy(
+const NantongBaseHomePage = lazyRoute(() => import('./pages/NantongBaseHome'));
+const OrganizationPage = lazyRoute(
   () => import('./pages/OrganizationPage/OrganizationPage'),
 );
-const OperationsArchitecturePage = React.lazy(
+const OperationsArchitecturePage = lazyRoute(
   () => import('./pages/OperationsArchitecture'),
 );
-const OperationsKnowledgeBasePage = React.lazy(
+const OperationsKnowledgeBasePage = lazyRoute(
   () => import('./pages/OperationsKnowledgeBase'),
 );
-const MeetingManagementPage = React.lazy(
+const MeetingManagementPage = lazyRoute(
   () => import('./pages/MeetingManagement'),
 );
-const FilePublicationPage = React.lazy(() => import('./pages/FilePublication'));
-const ImmersiveSandboxPage = React.lazy(() => import('./pages/ImmersiveSandbox'));
-const PurchaseInventoryManagementPage = React.lazy(
+const FilePublicationPage = lazyRoute(loadFilePublication);
+const ImmersiveSandboxPage = lazyRoute(loadImmersiveSandbox);
+const PurchaseInventoryManagementPage = lazyRoute(
   () => import('./pages/PurchaseInventoryManagement'),
 );
-const InventoryManagementPage = React.lazy(
+const InventoryManagementPage = lazyRoute(
   () => import('./pages/InventoryManagement'),
 );
-const OperationsToolsManagementPage = React.lazy(
+const OperationsToolsManagementPage = lazyRoute(
   () => import('./pages/OperationsToolsManagement'),
 );
-const ContractManagementPage = React.lazy(
+const ContractManagementPage = lazyRoute(
   () => import('./pages/ContractManagement'),
 );
-const FrameworkContractsPage = React.lazy(
-  () => import('./pages/ContractManagement/FrameworkContractsPage'),
-);
-const TodayFocusChecklistPage = React.lazy(
+const loadFrameworkContractsPage = () => import('./pages/ContractManagement/FrameworkContractsPage');
+const FrameworkContractsPage = React.lazy(loadFrameworkContractsPage);
+rememberRouteCode(FrameworkContractsPage, loadFrameworkContractsPage);
+const TodayFocusChecklistPage = lazyRoute(
   () => import('./pages/TodayFocusChecklist'),
 );
 
 const APP_BROWSER_TITLE = '世纪互联-南通基地';
-const SystemConfigurationPage = React.lazy(() => import('./pages/SystemConfiguration'));
-const PersonalCenterPage = React.lazy(() => import('./pages/PersonalCenter'));
-const PurchaseLifecycleAttachmentPage = React.lazy(() => import('./pages/PurchaseLifecycleAttachment'));
-const PurchaseLifecyclePaymentUploadPage = React.lazy(() => import('./pages/PurchaseLifecyclePaymentUpload'));
+const SystemConfigurationPage = lazyRoute(() => import('./pages/SystemConfiguration'));
+const PersonalCenterPage = lazyRoute(() => import('./pages/PersonalCenter'));
+const PurchaseLifecycleAttachmentPage = lazyRoute(() => import('./pages/PurchaseLifecycleAttachment'));
+const PurchaseLifecyclePaymentUploadPage = lazyRoute(() => import('./pages/PurchaseLifecyclePaymentUpload'));
 
 const DYNAMIC_IMPORT_ERROR_PATTERNS = [
   /Loading (?:CSS )?chunk \S+ failed/i,
@@ -250,7 +258,7 @@ function RouteContentBoundary() {
       FallbackComponent={RouteContentErrorFallback}
       resetKeys={[location.pathname, location.search, location.hash]}
     >
-      <React.Suspense fallback={<RouteLoadingIndicator />}>
+      <React.Suspense fallback={<RouteLoadingIndicator showMessage pageName={findNavigationPage(location.pathname)?.label} />}>
         <Outlet />
       </React.Suspense>
     </ErrorBoundary>
@@ -260,225 +268,242 @@ function RouteContentBoundary() {
 const RoutesComponent = () => {
   useLockedDocumentTitle();
   const location = useLocation();
+  const initialLocation = useRef(location);
+  useEffect(() => {
+    const { pathname, search } = initialLocation.current;
+    // Start only after the shell has mounted and AccessProvider has issued its session request.
+    const timer = window.setTimeout(() => preloadInitialRouteCode(pathname, search), 0);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   return (
-    <ErrorBoundary
-      FallbackComponent={RouteLoadErrorFallback}
-      resetKeys={[location.pathname]}
-    >
-      <Routes>
-        <Route index element={<Navigate to="/nantong-base" replace />} />
-        <Route element={<RouteContentBoundary />}>
-          <Route
-            path="/overtime-confirmation"
-            element={<OvertimeConfirmationPage />}
-          />
-        </Route>
-        <Route element={<GlobalAppShell />}>
-          <Route element={<RouteContentBoundary />}>
-            <Route path="/purchase-lifecycle-attachment" element={<PurchaseLifecycleAttachmentPage />} />
-            <Route path="/purchase-lifecycle-payment-upload" element={<PurchaseLifecyclePaymentUploadPage />} />
-          </Route>
-        </Route>
-        <Route element={<RouteAccessGuard />}>
-          <Route element={<RouteContentBoundary />}>
-            <Route path={ATTENDANCE_CORRECTION_PATH} element={<AttendanceCorrectionsPage />} />
-          </Route>
-          <Route element={<GlobalAppShell />}>
-            <Route element={<RouteContentBoundary />}>
-              <Route element={<Layout />}>
-                {/* 兼容旧路由：/monthly-schedule 也指向月度值班一览 */}
-                <Route path="/monthly-schedule" element={<MonthlySchedule />} />
-                <Route path="/system-configuration" element={<SystemConfigurationPage />} />
-                <Route path="/personal-center" element={<PersonalCenterPage />} />
-                <Route path="/mbti-assessment" element={<MbtiAssessmentFlow />} />
-                <Route
-                  path="/monthly-schedule/apply/leave"
-                  element={<MonthlySchedule />}
-                />
-                <Route
-                  path="/monthly-schedule/apply/overtime"
-                  element={<MonthlySchedule />}
-                />
-                {/* 南通基地官网首页模块 */}
-                <Route path="/nantong-base" element={<NantongBaseHomePage />} />
-                {/* 南通全景运维调度中心业务架构图 */}
-                <Route
-                  path="/operations-architecture"
-                  element={<OperationsArchitecturePage />}
-                />
-                {/* 运维藏经阁 */}
-                <Route
-                  path="/meeting-management"
-                  element={<MeetingManagementPage />}
-                />
-                <Route
-                  path="/meeting-management/nantong-weekly"
-                  element={<MeetingManagementPage />}
-                />
-                <Route
-                  path="/meeting-management/history"
-                  element={<MeetingManagementPage />}
-                />
-                <Route path="/meeting-management/training" element={<MeetingManagementPage />} />
-                <Route path="/meeting-management/ali-meetings" element={<MeetingManagementPage />} />
-                <Route
-                  path="/operations-kb"
-                  element={<OperationsKnowledgeBasePage />}
-                />
-                <Route
-                  path="/operations-kb/results"
-                  element={<OperationsKnowledgeBasePage />}
-                />
-                <Route
-                  path="/operations-kb/records/:recordId"
-                  element={<OperationsKnowledgeBasePage />}
-                />
-                <Route path="/file-publication" element={<FilePublicationPage />} />
-                <Route path="/immersive-sandbox" element={<ImmersiveSandboxPage />} />
-                <Route path="/immersive-sandbox/:sceneId" element={<ImmersiveSandboxPage />} />
-                {/* 组织架构页面 */}
-                <Route path="/organization" element={<OrganizationPage />} />
-                {/* 值班人员修正页面 */}
-                <Route
-                  path="/duty-staff-repair"
-                  element={<DutyStaffRepairPage />}
-                />
-                {/* 今日值班页面 */}
-                <Route
-                  path="/today-duty"
-                  element={<Navigate to="/" replace />}
-                />
-                {/* 施工管理页面 */}
-                <Route
-                  path="/construction-management"
-                  element={<ConstructionManagementPage />}
-                />
-                <Route
-                  path="/equipment-patrol-dashboard"
-                  element={<EquipmentPatrolDashboardPage />}
-                />
-                <Route
-                  path="/purchase-inventory-management"
-                  element={<PurchaseInventoryManagementPage />}
-                />
-                <Route
-                  path={PURCHASE_APPLICATION_DIRECT_PATH}
-                  element={<PurchaseInventoryManagementPage />}
-                />
-                <Route
-                  path="/inventory-management"
-                  element={<InventoryManagementPage />}
-                />
-                <Route
-                  path="/operations-tools-management"
-                  element={<OperationsToolsManagementPage />}
-                />
-                <Route
-                  path="/contract-management"
-                  element={<ContractManagementPage />}
-                />
-                <Route
-                  path="/contract-management/frameworks"
-                  element={<FrameworkContractsPage />}
-                />
-                <Route
-                  path="/ali-monthly-report"
-                  element={<AliMonthlyReportPage />}
-                />
-                <Route
-                  path="/system-monthly-report"
-                  element={<SystemMonthlyReportPage />}
-                />
-              </Route>
-              <Route element={<StandaloneAccessLayout />}>
-                <Route
-                  path="/today-focus-checklist"
-                  element={<TodayFocusChecklistPage />}
-                />
-                <Route
-                  path="/campus-operations-dashboard"
-                  element={<CampusOperationsDashboardPage />}
-                />
-                <Route
-                  path="/today-operations-panorama"
-                  element={<TodayOperationsPanoramaPage />}
-                />
-                <Route
-                  path="/monthly-operations"
-                  element={<MonthlyOperationsPage />}
-                />
-                <Route
-                  path="/training-certification-management"
-                  element={<TrainingCertificationManagementPage />}
-                />
-                <Route
-                  path="/campus-certificate-dashboard"
-                  element={
-                    <Navigate
-                      replace
-                      to="/training-certification-management?module=certificate"
-                    />
-                  }
-                />
-                <Route
-                  path="/campus-training-dashboard"
-                  element={
-                    <Navigate
-                      replace
-                      to="/training-certification-management?module=training"
-                    />
-                  }
-                />
-                <Route
-                  path="/equipment-lifecycle-dashboard"
-                  element={<Navigate replace to="/equipment-ledger-management?view=lifecycle" />}
-                />
-                <Route
-                  path="/equipment-ledger-management"
-                  element={<EquipmentLedgerManagementPage />}
-                />
-                <Route path="/threshold-management" element={<ThresholdManagementPage />} />
-                <Route
-                  path="/risk-inspection-dashboard"
-                  element={
-                    <RiskInspectionDashboardPage key="risk-inspection-dashboard" />
-                  }
-                />
-                <Route
-                  path={CROSS_INSPECTION_PAGE}
-                  element={<RiskInspectionDashboardPage key={CROSS_INSPECTION_PAGE} standaloneCrossInspection />}
-                />
-                <Route
-                  path="/quality-assessment"
-                  element={
-                    <RiskInspectionDashboardPage
-                      key="quality-assessment"
-                      standaloneQuality
-                    />
-                  }
-                />
-                <Route
-                  path="/monthly-alarm-overview"
-                  element={<MonthlyAlarmOverviewPage />}
-                />
-                <Route
-                  path="/schedule-calendar"
-                  element={<TodayFocusChecklistPage />}
-                />
-                <Route
-                  path="/calendar-embed"
-                  element={<TodayFocusChecklistPage />}
-                />
-              </Route>
-            </Route>
-          </Route>
-        </Route>
-        <Route path="*" element={<NotFound />} />
-      </Routes>
-    </ErrorBoundary>
+    <RouteIntentPreloadContext.Provider value={warmNavigationDestination}>
+      <ErrorBoundary
+        FallbackComponent={RouteLoadErrorFallback}
+        resetKeys={[location.pathname]}
+      >
+        <Routes>{appRouteElements.props.children}</Routes>
+      </ErrorBoundary>
+    </RouteIntentPreloadContext.Provider>
   );
 };
+
+const appRouteElements = (
+  <>
+    <Route index element={<Navigate to="/nantong-base" replace />} />
+    <Route element={<RouteContentBoundary />}>
+      <Route
+        path="/overtime-confirmation"
+        element={<OvertimeConfirmationPage />}
+      />
+    </Route>
+    <Route element={<GlobalAppShell />}>
+      <Route element={<RouteContentBoundary />}>
+        <Route path="/purchase-lifecycle-attachment" element={<PurchaseLifecycleAttachmentPage />} />
+        <Route path="/purchase-lifecycle-payment-upload" element={<PurchaseLifecyclePaymentUploadPage />} />
+      </Route>
+    </Route>
+    <Route element={<RouteAccessGuard />}>
+      <Route element={<RouteContentBoundary />}>
+        <Route path={ATTENDANCE_CORRECTION_PATH} element={<AttendanceCorrectionsPage />} />
+      </Route>
+      <Route element={<GlobalAppShell />}>
+        <Route element={<RouteContentBoundary />}>
+          <Route element={<Layout />}>
+            {/* 兼容旧路由：/monthly-schedule 也指向月度值班一览 */}
+            <Route path="/monthly-schedule" element={<MonthlySchedule />} />
+            <Route path="/system-configuration" element={<SystemConfigurationPage />} />
+            <Route path="/personal-center" element={<PersonalCenterPage />} />
+            <Route path="/mbti-assessment" element={<MbtiAssessmentFlow />} />
+            <Route
+              path="/monthly-schedule/apply/leave"
+              element={<MonthlySchedule />}
+            />
+            <Route
+              path="/monthly-schedule/apply/overtime"
+              element={<MonthlySchedule />}
+            />
+            {/* 南通基地官网首页模块 */}
+            <Route path="/nantong-base" element={<NantongBaseHomePage />} />
+            {/* 南通全景运维调度中心业务架构图 */}
+            <Route
+              path="/operations-architecture"
+              element={<OperationsArchitecturePage />}
+            />
+            {/* 运维藏经阁 */}
+            <Route
+              path="/meeting-management"
+              element={<MeetingManagementPage />}
+            />
+            <Route
+              path="/meeting-management/nantong-weekly"
+              element={<MeetingManagementPage />}
+            />
+            <Route
+              path="/meeting-management/history"
+              element={<MeetingManagementPage />}
+            />
+            <Route path="/meeting-management/training" element={<MeetingManagementPage />} />
+            <Route path="/meeting-management/ali-meetings" element={<MeetingManagementPage />} />
+            <Route
+              path="/operations-kb"
+              element={<OperationsKnowledgeBasePage />}
+            />
+            <Route
+              path="/operations-kb/results"
+              element={<OperationsKnowledgeBasePage />}
+            />
+            <Route
+              path="/operations-kb/records/:recordId"
+              element={<OperationsKnowledgeBasePage />}
+            />
+            <Route path="/file-publication" element={<FilePublicationPage />} />
+            <Route path="/immersive-sandbox" element={<ImmersiveSandboxPage />} />
+            <Route path="/immersive-sandbox/:sceneId" element={<ImmersiveSandboxPage />} />
+            {/* 组织架构页面 */}
+            <Route path="/organization" element={<OrganizationPage />} />
+            {/* 值班人员修正页面 */}
+            <Route
+              path="/duty-staff-repair"
+              element={<DutyStaffRepairPage />}
+            />
+            {/* 今日值班页面 */}
+            <Route
+              path="/today-duty"
+              element={<Navigate to="/" replace />}
+            />
+            {/* 施工管理页面 */}
+            <Route
+              path="/construction-management"
+              element={<ConstructionManagementPage />}
+            />
+            <Route
+              path="/equipment-patrol-dashboard"
+              element={<EquipmentPatrolDashboardPage />}
+            />
+            <Route
+              path="/purchase-inventory-management"
+              element={<PurchaseInventoryManagementPage />}
+            />
+            <Route
+              path={PURCHASE_APPLICATION_DIRECT_PATH}
+              element={<PurchaseInventoryManagementPage />}
+            />
+            <Route
+              path="/inventory-management"
+              element={<InventoryManagementPage />}
+            />
+            <Route
+              path="/operations-tools-management"
+              element={<OperationsToolsManagementPage />}
+            />
+            <Route
+              path="/contract-management"
+              element={<ContractManagementPage />}
+            />
+            <Route
+              path="/contract-management/frameworks"
+              element={<FrameworkContractsPage />}
+            />
+            <Route
+              path="/ali-monthly-report"
+              element={<AliMonthlyReportPage />}
+            />
+            <Route
+              path="/system-monthly-report"
+              element={<SystemMonthlyReportPage />}
+            />
+          </Route>
+          <Route element={<StandaloneAccessLayout />}>
+            <Route
+              path="/today-focus-checklist"
+              element={<TodayFocusChecklistPage />}
+            />
+            <Route
+              path="/campus-operations-dashboard"
+              element={<CampusOperationsDashboardPage />}
+            />
+            <Route
+              path="/today-operations-panorama"
+              element={<TodayOperationsPanoramaPage />}
+            />
+            <Route
+              path="/monthly-operations"
+              element={<MonthlyOperationsPage />}
+            />
+            <Route
+              path="/training-certification-management"
+              element={<TrainingCertificationManagementPage />}
+            />
+            <Route
+              path="/campus-certificate-dashboard"
+              element={
+                <Navigate
+                  replace
+                  to="/training-certification-management?module=certificate"
+                />
+              }
+            />
+            <Route
+              path="/campus-training-dashboard"
+              element={
+                <Navigate
+                  replace
+                  to="/training-certification-management?module=training"
+                />
+              }
+            />
+            <Route
+              path="/equipment-lifecycle-dashboard"
+              element={<Navigate replace to="/equipment-ledger-management?view=lifecycle" />}
+            />
+            <Route
+              path="/equipment-ledger-management"
+              element={<EquipmentLedgerManagementPage />}
+            />
+            <Route path="/threshold-management" element={<ThresholdManagementPage />} />
+            <Route
+              path="/risk-inspection-dashboard"
+              element={
+                <RiskInspectionDashboardPage key="risk-inspection-dashboard" />
+              }
+            />
+            <Route
+              path={CROSS_INSPECTION_PAGE}
+              element={<RiskInspectionDashboardPage key={CROSS_INSPECTION_PAGE} standaloneCrossInspection />}
+            />
+            <Route path={ALI_DRILL_REVIEW_PAGE} element={<AliDrillReviewPage />} />
+            <Route
+              path="/quality-assessment"
+              element={
+                <RiskInspectionDashboardPage
+                  key="quality-assessment"
+                  standaloneQuality
+                />
+              }
+            />
+            <Route
+              path="/monthly-alarm-overview"
+              element={<MonthlyAlarmOverviewPage />}
+            />
+            <Route
+              path="/schedule-calendar"
+              element={<TodayFocusChecklistPage />}
+            />
+            <Route
+              path="/calendar-embed"
+              element={<TodayFocusChecklistPage />}
+            />
+          </Route>
+        </Route>
+      </Route>
+    </Route>
+    <Route path="*" element={<NotFound />} />
+  </>
+);
+
+const appRoutes = createRoutesFromElements(appRouteElements.props.children);
+const warmNavigationDestination = (href: string) => preloadRouteIntent(appRoutes, href);
 
 function StandaloneAccessLayout() {
   return <Outlet />;

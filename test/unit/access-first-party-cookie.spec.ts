@@ -163,6 +163,7 @@ describe('first-party access cookie compatibility', () => {
     const response = {
       cookie: (name: string, value: string, options: { partitioned?: boolean }) => { if (!options.partitioned) jar.set(name, value); },
       clearCookie: (_name: string, _options: unknown) => {},
+      setHeader: jest.fn(),
     };
     const request = () => ({ secure: true, headers: { cookie: [...jar].map(([name, value]) => `${name}=${value}`).join('; ') } });
     writeAccessCookie(response as never, request() as never, access.cookieName, current, now);

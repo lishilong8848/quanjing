@@ -1,5 +1,6 @@
 export const UNIFIED_ACCESS_INVALIDATED_EVENT =
   'unified-access-invalidated' as const;
+export type AccessInvalidationStatus = 401 | 403;
 
 type AccessHttpError = {
   config?: { url?: unknown };
@@ -23,9 +24,9 @@ type AccessHttpClient = {
   };
 };
 
-export function dispatchAccessInvalidated(): void {
+export function dispatchAccessInvalidated(status?: AccessInvalidationStatus): void {
   if (typeof globalThis.window?.dispatchEvent !== 'function') return;
-  globalThis.window.dispatchEvent(new Event(UNIFIED_ACCESS_INVALIDATED_EVENT));
+  globalThis.window.dispatchEvent(new CustomEvent(UNIFIED_ACCESS_INVALIDATED_EVENT, { detail: status }));
 }
 
 export function installUnifiedAccessResponseInterceptor(
@@ -36,7 +37,7 @@ export function installUnifiedAccessResponseInterceptor(
       const accessResponse = response as AccessHttpResponse;
       if (!isAuthorizationFailure(accessResponse.status)) return response;
 
-      dispatchInvalidationForRequest(accessResponse.config?.url);
+      dispatchInvalidationForRequest(accessResponse.config?.url, accessResponse.status);
       const error = Object.assign(
         new Error(`HTTP ${String(accessResponse.status)}`),
         {
@@ -48,7 +49,7 @@ export function installUnifiedAccessResponseInterceptor(
     },
     (error: AccessHttpError) => {
       if (isAuthorizationFailure(error.response?.status)) {
-        dispatchInvalidationForRequest(error.config?.url);
+        dispatchInvalidationForRequest(error.config?.url, error.response.status);
       }
       return Promise.reject(error);
     },
@@ -59,14 +60,14 @@ export function installUnifiedAccessResponseInterceptor(
   };
 }
 
-function isAuthorizationFailure(status: unknown): boolean {
+function isAuthorizationFailure(status: unknown): status is AccessInvalidationStatus {
   return status === 401 || status === 403;
 }
 
-function dispatchInvalidationForRequest(url: unknown): void {
+function dispatchInvalidationForRequest(url: unknown, status: AccessInvalidationStatus): void {
   const requestUrl = String(url || '');
   if (!isIndependentAuthenticationEndpoint(requestUrl)) {
-    dispatchAccessInvalidated();
+    dispatchAccessInvalidated(status);
   }
 }
 

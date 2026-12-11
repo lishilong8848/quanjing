@@ -3,7 +3,7 @@ import type {
   AttendanceSummarySection,
 } from './attendance-automation.card';
 import type { DailyOperationsPatrolReport } from './daily-operations-patrol.types';
-import { patrolCorrectionLines } from './daily-operations-patrol.card';
+import { patrolCorrectedLine, patrolCorrectionLines } from './daily-operations-patrol.card';
 import type { MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
 import { buildFollowUpEntryButton } from '../bitable-sync/today-operations-follow-up-card';
 
@@ -19,6 +19,7 @@ export interface AttendanceMorningBriefInput {
   dashboardUrl: string;
   followUpCardId?: string;
   attendanceUnavailableReason?: string;
+  archiveRecheckUnresolved?: number;
   alarmTagAnomalies?: { date: string; count: number; detailsUrl: string };
   alarmTagsUnavailable?: boolean;
 }
@@ -30,20 +31,19 @@ export function buildAttendanceMorningBrief(
     (total, section) => total + section.anomalies.length,
     0,
   );
-  const pendingCount = input.sections.reduce((total, section) => total + (section.pendingVerification?.length || 0), 0);
   const capacityWarning =
     typeof input.archiveRecordCount === 'number' &&
     input.archiveRecordCount >= 40_000;
   const unavailable =
     Boolean(input.alarmTagsUnavailable) ||
-    Boolean(input.attendanceUnavailableReason) ||
+    Boolean(input.attendanceUnavailableReason || input.archiveRecheckUnresolved) ||
     !input.patrol ||
     input.patrol.checks.some((check) => check.status === 'unavailable');
   const summary: CardElements = [
     {
       tag: 'markdown',
       text_size: 'heading-3',
-      content: `**考勤${input.attendanceUnavailableReason ? '待核验' : `异常 ${anomalyCount} 项${pendingCount ? ` · 待核查 ${pendingCount} 项` : ''}`}　｜　巡视${input.patrol ? `关注 ${input.patrol.totalIssues} 项` : '待核验'}**`,
+      content: `**考勤${input.attendanceUnavailableReason ? '数据暂不可用' : `异常 ${anomalyCount} 项`}　｜　巡视${input.patrol ? `关注 ${input.patrol.totalIssues} 项` : '待核验'}**`,
     },
     {
       tag: 'markdown',
@@ -72,11 +72,13 @@ export function buildAttendanceMorningBrief(
       content: `**考勤数据暂不可用**\n<font color="orange">${plain(input.attendanceUnavailableReason)}</font>，请在排班页核查；系统仍会按有限次数自动重试。`,
     });
   }
+  if (!input.attendanceUnavailableReason && input.archiveRecheckUnresolved) {
+    attendance.push({ tag: 'markdown', content: `<font color="orange">昨日考勤有 ${input.archiveRecheckUnresolved} 项数据未核齐，本卡仅统计已核对的记录</font>` });
+  }
   for (const section of input.attendanceUnavailableReason
     ? []
     : input.sections) {
-    const pending = section.pendingVerification || [];
-    const displayed = [...section.anomalies, ...pending.map(item => ({ ...item, reason: '打卡状态待核查' }))];
+    const displayed = section.anomalies;
     const groups = new Map<string, Map<string, string[]>>();
     for (const item of displayed.slice(0, 60)) {
       if (!groups.has(item.building)) groups.set(item.building, new Map());
@@ -88,12 +90,9 @@ export function buildAttendanceMorningBrief(
           `${/加班/.test(item.shiftLabel) ? `加班 ${plain(item.expectedAt.slice(11, 16))} ` : ''}<text_tag color="${item.direction === 'OnDuty' ? 'blue' : 'neutral'}">${item.direction === 'OnDuty' ? '上班' : '下班'}</text_tag> ${plain(item.reason)}`,
         );
     }
-    const status = [
-      section.anomalies.length ? `<font color="orange">异常 ${section.anomalies.length} 项</font>` : '',
-      pending.length ? `<font color="orange">待核查 ${pending.length} 项</font>` : '',
-    ].filter(Boolean).join(' · ') || (section.normalCount
-      ? `<font color="green">无异常 · 正常 ${section.normalCount} 项</font>`
-      : '<font color="grey">暂无核验记录</font>');
+    const status = displayed.length ? `<font color="orange">异常 ${displayed.length} 项</font>` : section.normalCount
+      ? `<font color="green">${input.archiveRecheckUnresolved && section.title !== '今日白班' ? '已确认正常' : '无异常 · 正常'} ${section.normalCount} 项</font>`
+      : '<font color="grey">暂无核验记录</font>';
     attendance.push({
       tag: 'markdown',
       content: [
@@ -140,6 +139,8 @@ export function buildAttendanceMorningBrief(
             .slice(0, 4)
             .map(
               (issue) => {
+                const corrected = patrolCorrectedLine(issue);
+                if (corrected) return corrected;
                 const title = `${plain(issue.date)} · ${plain(issue.title)}`;
                 const detail = plain(issue.detail).slice(0, 240);
                 return issue.pueCorrection
@@ -198,7 +199,7 @@ export function buildAttendanceMorningBrief(
     },
     header: {
       template:
-        anomalyCount || pendingCount ||
+        anomalyCount ||
         (alarmTags?.count || 0) ||
         capacityWarning ||
         unavailable ||

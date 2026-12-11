@@ -101,7 +101,7 @@ export function assessmentBuildingCodes(value: unknown): string[] {
   ];
 }
 
-export function drillBusinessMonth(fields: Fields): string | null {
+function drillDeclaredMonth(fields: Fields): string | null | undefined {
   const year = text(fields['演练年份']).replace(/年$/, '');
   const rawMonth = text(fields['演练月份']).toLowerCase().replace(/月$/, '');
   const named =
@@ -120,6 +120,12 @@ export function drillBusinessMonth(fields: Fields): string | null {
     return null;
   if (assessmentHasValue(year) && number)
     return `${year}-${String(number).padStart(2, '0')}`;
+  return undefined;
+}
+
+export function drillBusinessMonth(fields: Fields): string | null {
+  const declared = drillDeclaredMonth(fields);
+  if (declared !== undefined) return declared;
   return (
     assessmentBusinessMonth(fields['计划演练时间']) ??
     assessmentBusinessMonth(fields['实际演练时间']) ??
@@ -277,6 +283,9 @@ export function mapAssessment(
       r.date = day(assessmentBusinessTimestamp(f['计划演练时间']));
       r.status = t('演练状态') || t('执行状态') || '未标注';
       r.done = ['完成', '已完成'].includes(t('演练状态'));
+      if (!r.date)
+        r.drillDateIssue = !r.done && !assessmentHasValue(t('计划演练时间')) &&
+          !assessmentHasValue(t('实际演练时间')) && drillDeclaredMonth(f) ? 'unscheduled' : 'invalid';
       if (t('是否逾期') === '是') r.tags.push('逾期');
       if (r.status === '待评估') r.tags.push('待评估');
       names = [
@@ -414,7 +423,7 @@ export function mapAssessment(
           : []),
       ];
     }
-    if (!r.date) invalid++;
+    if (!r.date && r.drillDateIssue !== 'unscheduled') invalid++;
     r.detail.push(
       ...names
         .map((label) => ({

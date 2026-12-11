@@ -6,6 +6,7 @@ import { RouteLoadingIndicator } from './components/RouteLoadingIndicator';
 import { isChangeRequestDirectPath } from './navigation/change-request-route';
 import { isEmployeeOnboardingDirectPath } from './navigation/employee-onboarding-route';
 import { isAlarmTagAnomaliesDirectPath } from './navigation/alarm-tag-anomalies-route';
+import { preloadInitialRouteCode } from './navigation/route-page-loaders';
 import './index.css';
 
 const base = String(process.env.CLIENT_BASE_PATH || '').replace(
@@ -23,6 +24,8 @@ if (pathname === '/monthly-schedule') {
   void import('./pages/InventoryManagement').catch(() => undefined);
 } else if (pathname === '/purchase-inventory-management') {
   void import('./pages/PurchaseInventoryManagement').catch(() => undefined);
+} else if (/^\/immersive-sandbox(?:\/|$)/i.test(pathname)) {
+  preloadInitialRouteCode(pathname, window.location.search);
 }
 
 const Entry = React.lazy(() =>

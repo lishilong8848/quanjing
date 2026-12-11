@@ -590,7 +590,7 @@ describe('risk inspection data mapper', () => {
     const options = { syncedAt: '2027-01-15T00:00:00.000Z', month: '2026-12' };
     const missing = mapCrossInspectionDashboard(records, options);
     expect(missing.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
-    expect(missing.summary).toMatchObject({ historyTotal: 2, monthlyTotal: 2, closureRate: null });
+    expect(missing.summary).toMatchObject({ historyTotal: 2, monthlyTotal: 2, closureRate: 50 });
     expect(missing.buildingRectification.map(({ rate }) => rate)).toEqual([null, 100]);
     expect(missing.warnings).toEqual([expect.stringContaining('1 项整改状态待核对')]);
     expect(mapCrossInspectionDashboard(records, { ...options, month: '2027-01' }).legacyIssues).toEqual([]);
@@ -639,6 +639,24 @@ describe('risk inspection data mapper', () => {
     expect(result.options.months).toEqual(['2027年2月', '2027年1月', '2026年12月', '2026年1月']);
     expect(result.warnings).toEqual([expect.stringContaining('1 项问题缺少可核对的年月')]);
     expect(mapCrossInspectionDashboard(records, { ...options, month: '2026-01' }).summary.monthlyTotal).toBe(1);
+  });
+
+  test('responds to real DuplexLink object shape and keeps completed work out of historical unresolved', () => {
+    const records = [
+      record('reviewed', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recReviewed'] } }),
+      record('awaiting-review', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recAwaiting'] } }),
+      record('still-open', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recOpen'] }, 整改情况: '已整改' }),
+      record('unlinked', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: [] } }),
+    ];
+    const details = new Map([
+      ['other:recReviewed', record('recReviewed', { 整改完成: true, 整改复核: true, 整改措施: '完成更换' })],
+      ['other:recAwaiting', record('recAwaiting', { 整改完成: true, 整改措施: '完成更换' })],
+      ['other:recOpen', record('recOpen', { 整改完成: false, 整改措施: '正在更换' })],
+    ]);
+    const result = mapCrossInspectionDashboard(records, { month: '2026-12', syncedAt: '2026-12-10T07:00:00Z', details });
+    expect(result.issues.map(({ status }) => status)).toEqual(['closed', 'verification', 'pending', 'unknown']);
+    expect(result.legacyIssues.map(({ id }) => id)).toEqual(['still-open']);
+    expect(result.summary.closureRate).toBe(25);
   });
 
   test('maps the three Base guide tables into one searchable guide contract', () => {

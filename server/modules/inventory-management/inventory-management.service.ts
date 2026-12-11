@@ -124,6 +124,10 @@ export class InventoryManagementService
     name: InventoryManagementService.name,
     warm: async () => {
       await this.getDashboard(false, undefined, true);
+      if (readEnv(TABLES.outbound.env)) {
+        // Reuse the same read-only cache as the page so the first outbound visit need not scan after startup.
+        await this.getMovements({ type: 'outbound', page: 1, pageSize: 20 });
+      }
     },
     refresh: async () => {
       await this.getDashboard(true);

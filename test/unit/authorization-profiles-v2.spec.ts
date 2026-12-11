@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import * as stores from '../../server/common/access/access-configuration.store';
 import * as defaults from '../../server/common/access/access-configuration.defaults';
 import { AccessConfigurationService } from '../../server/common/access/access-configuration.service';
-import { UnifiedAccessService, hashAccessPassword } from '../../server/common/access/unified-access.service';
+import { ACCESS_SESSION_TTL_MS, UnifiedAccessService, hashAccessPassword } from '../../server/common/access/unified-access.service';
 import { FeishuAccessService } from '../../server/common/access/feishu-access.service';
 import { assertFeishuBusinessIdentity } from '../../server/common/access/feishu-business-identity';
 import { LeaveWorkflowStore } from '../../server/modules/leave-workflow/leave-workflow.store';
@@ -14,6 +14,7 @@ import { feishuIdentityFingerprint } from '../../server/common/access/feishu-acc
 import type { AccountMutation } from '../../shared/access-configuration.interface';
 import type { AuthorizationRoleMutation, AuthorizationOverrides, AuthorizationPolicy } from '../../shared/authorization-profile';
 import { detachAuthorization } from '../../shared/authorization-profile';
+import { permissionApplicantIdentity } from '../../server/common/access/personnel-permission-grant';
 
 describe('authorization profiles V2 durable configuration', () => {
   const appId='cli_profiles_synthetic', openId='ou_profiles_synthetic', otherOpenId='ou_profiles_other';
@@ -91,7 +92,7 @@ describe('authorization profiles V2 durable configuration', () => {
     expect(login.principal.role).toBe('guest');expect(access.renew(login.token)?.principal.role).toBe('guest');
     expect(login.principal.effectiveAuthorization?.baseline).toEqual({nativeRole:null,pages:[],rules:[]});
   });
-  it('following updates atomically revoke affected sessions, keep personal overrides, and leave independent accounts alone',async()=>{
+  it('following updates replace old authorization in the same session, keep personal overrides, and leave independent accounts alone',async()=>{
     const role=await createRole();const personal={...overrides(),rules:[{id:'personal-update',module:'knowledge' as const,actions:['update' as const],effect:'allow' as const,buildings:null,specialties:null}]};
     await follow(role.id,accountId,personal);await follow(role.id,otherId);
     const independent=detachAuthorization(service.effectiveAuthorization(otherId).after);
@@ -100,8 +101,58 @@ describe('authorization profiles V2 durable configuration', () => {
     const request=roleRequest({id:role.id,policy:{...policy(),pages:[],rules:[]}});await service.saveAuthorizationRole(request,actor);
     const after=store.read();expect(after.accounts[accountId].version).toBe(before.accounts[accountId].version+1);
     expect(after.accounts[accountId].authorizationOverrides).toEqual(personal);expect(after.accounts[otherId]).toEqual(before.accounts[otherId]);
-    expect(access.renew(token.token)).toBeNull();
+    expect(access.readSessionIdentity(token.token)).toMatchObject({ principalFingerprint: token.principalFingerprint, expiresAt: token.expiresAt,
+      principal: { accountId, authorizationVersion: after.accounts[accountId].version, effectiveAuthorization: { baseline: { pages: [], rules: [] }, overrides: personal } } });
+    expect(access.renew(token.token)?.principalFingerprint).toBe(token.principalFingerprint);
     await service.saveAuthorizationRole(request,actor);expect(store.read()).toEqual(after);
+  });
+  it('later permissions cannot restore a pre-password-change token, an expired token or a token with an invalid signature', async () => {
+    const native = jest.mocked(defaults.defaultAccessAccounts).mock.results[0].value as Record<string, stores.StoredAccount>;
+    const id = 'local-editor-all';
+    native[id] = { id, kind: 'local', name: '合成共享入口', role: 'editor', building: null, enabled: true,
+      deleted: false, version: 1, source: 'default', passwordHash: hashAccessPassword('synthetic-first-password') };
+    const role = await createRole();
+    const issue = (at = Date.now()) => access.issueTrustedSession(service.localTargets().find(item => item.principal.accountId === id)!.principal, at);
+    const first = issue();
+    await follow(role.id, id);
+    expect(access.readSessionIdentity(first.token).principal.role).toBe('guest');
+    const prePasswordChange = issue();
+    await service.saveAccount(accountRequest(id, { password: 'synthetic-replacement-password' }), actor);
+    const newToken = issue();
+    await service.saveAuthorizationRole(roleRequest({ id: role.id, policy: { nativeRole: null, pages: [], rules: [] } }), actor);
+    expect(access.renew(first.token)).toBeNull();
+    expect(access.renew(prePasswordChange.token)).toBeNull();
+    expect(access.readSessionIdentity(newToken.token).principal.accountId).toBe(id);
+    const expired = issue(Date.now() - ACCESS_SESSION_TTL_MS - 1000);
+    expect(access.renew(expired.token)).toBeNull();
+    const [data, signature] = newToken.token.split('.');
+    expect(access.renew(`${data}.${signature[0] === 'a' ? 'b' : 'a'}${signature.slice(1)}`)).toBeNull();
+  });
+  it('never reconnects an old session across account disable and enable, even after another permission edit', async () => {
+    const role = await createRole();
+    await follow(role.id);
+    const prior = access.issueTrustedSession(service.feishuPrincipal(openId, appId)!);
+    await service.saveAccount(accountRequest(accountId, { enabled: false }), actor);
+    expect(access.renew(prior.token)).toBeNull();
+    await service.saveAccount(accountRequest(accountId, { enabled: true }), actor);
+    const fresh = access.issueTrustedSession(service.feishuPrincipal(openId, appId)!);
+    await service.saveAuthorizationRole(roleRequest({ id: role.id, policy: { nativeRole: null, pages: [], rules: [] } }), actor);
+    expect(access.renew(prior.token)).toBeNull();
+    expect(access.renew(fresh.token)?.principal.accountId).toBe(accountId);
+  });
+  it('applies an approved permission exception to the same login and opens no cross-account session', async () => {
+    const role = await createRole();
+    await follow(role.id);
+    const login = access.issueTrustedSession(service.feishuPrincipal(openId, appId)!);
+    const applicant = store.read().accounts[accountId];
+    const rule = { kind: 'action', module: 'inventory' as const, action: 'create' as const, buildings: ['B楼' as const], specialties: ['电气' as const] } as const;
+    await service.grantPersonnelPermissionRequest({ id: randomUUID(), version: 1, accountId, applicantIdentity: permissionApplicantIdentity(applicant, appId), permissions: [rule] },
+      actor, { clientMutationId: randomUUID(), comment: '' });
+    const updated = access.readSessionIdentity(login.token);
+    expect(updated).toMatchObject({ expiresAt: login.expiresAt, principalFingerprint: login.principalFingerprint, principal: { accountId,
+      authorizationVersion: applicant.version + 1, effectiveAuthorization: { overrides: {
+        rules: [expect.objectContaining({ effect: 'allow', module: 'inventory', actions: ['create'], buildings: ['B楼'], specialties: ['电气'] })] } } } });
+    expect(store.read().accounts[otherId].policySessionRefresh).toBeUndefined();
   });
   it('role rename refreshes display metadata without changing follower authorization versions',async()=>{
     const role=await createRole();await follow(role.id);const before=store.read().accounts[accountId];

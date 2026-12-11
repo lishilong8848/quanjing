@@ -10,6 +10,7 @@ import { AttendanceCorrectionFeishu } from './attendance-correction.feishu';
 import { buildAttendanceCorrectionApprovalCard, buildAttendanceCorrectionReceiptCard, buildAttendanceCorrectionStatusCard } from './attendance-correction.cards';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
 import { assertFeishuBusinessIdentity } from '../../common/access/feishu-business-identity';
+import { canUseOwnAttendanceCorrection } from '../../../shared/staff-self-service-access';
 import { DingTalkApiBudgetError } from '../duty-schedule/dingtalk-api-budget';
 
 const DAY = 86_400_000;
@@ -175,13 +176,13 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
   }
   principal(principal?: AccessPrincipal): CorrectionMember {
     if (!this.isEnabled()) throw new NotFoundException('补卡功能未开放');
-    if (!principal?.accountId || principal.impersonation || principal.role === 'guest' || principal.requiresPasswordChange) {
+    if (!canUseOwnAttendanceCorrection(principal)) {
       throw new ForbiddenException('请使用已绑定的本人账号办理补卡');
     }
     const members = this.directory();
     let person = members.find(item => item.accountId === principal.accountId);
     if (!person && principal.accountId.startsWith('local-external-')) {
-      const aliasId = this.accessConfiguration?.verifiedPersonnelFeishuAccountId?.(principal);
+      const aliasId = this.accessConfiguration?.verifiedPersonnelFeishuAccountId?.(principal, { forAttendanceCorrection: true });
       if (aliasId) person = members.find(item => item.accountId === aliasId);
     }
     if (!person) throw new CorrectionMemberUnboundError('web');

@@ -15,10 +15,13 @@ export interface RiskDetailPayload {
   title: string;
   description: string;
   fields: RiskDetailField[];
-  crossIssueToEdit?: CrossIssueEditTarget;
+  issueToEdit?: RiskIssueEditTarget;
 }
 
-export interface CrossIssueEditTarget { kind: CrossIssueKind; id: string }
+export type RiskIssueEditTarget =
+  | { mode: 'edit-ali'; issue: AliRiskIssue }
+  | { mode: 'edit-cross'; kind: CrossIssueKind; issue: CrossInspectionIssue };
+export type RiskIssueEditorTarget = RiskIssueEditTarget | { mode: 'create-cross' };
 
 export function createAliIssueDetail(
   issue: AliRiskIssue,
@@ -26,6 +29,7 @@ export function createAliIssueDetail(
   return {
     title: '风险问题详情',
     description: `问题编号：${issue.id}`,
+    ...(issue.canEdit && issue.id ? { issueToEdit: { mode: 'edit-ali' as const, issue } } : {}),
     fields: [
       { label: '问题描述', value: valueOrDash(issue.description), wide: true },
       { label: '楼栋', value: valueOrDash(issue.building) },
@@ -55,7 +59,7 @@ export function createCrossIssueDetail(
   return {
     title: '交叉互查问题详情',
     description: `问题编号：${issue.id}`,
-    ...(issue.canEdit && issue.sourceKind ? { crossIssueToEdit: { kind: issue.sourceKind, id: issue.id } } : {}),
+    ...(issue.canEdit && issue.sourceKind && issue.id ? { issueToEdit: { mode: 'edit-cross' as const, kind: issue.sourceKind, issue } } : {}),
     fields: [
       { label: '问题描述', value: valueOrDash(issue.description), wide: true },
       {

@@ -1,5 +1,5 @@
 import { ProfessionalScoped } from '../../common/access/unified-access.decorators';
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, HttpStatus, Param, Patch, Post, Query, Req, Res } from '@nestjs/common';
 import type { Response } from 'express';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
@@ -49,6 +49,20 @@ export class RiskInspectionController {
   @Get('ali')
   getAliDashboard(@Query() query: RiskInspectionAliQuery, @Req() request?: { accessPrincipal?: AccessPrincipal }) {
     return this.service.getAliDashboard(query, request?.accessPrincipal);
+  }
+
+  @ProfessionalScoped()
+  @Get('ali/issues/:recordId/editor')
+  @Header('Cache-Control', 'private, no-store')
+  getAliIssueEditor(@Param('recordId') recordId: string, @Req() request: Request & { accessPrincipal?: AccessPrincipal }) {
+    return this.service.getAliIssueEditor(recordId, request.accessPrincipal);
+  }
+
+  @ProfessionalScoped()
+  @Patch('ali/issues/:recordId')
+  updateAliIssue(@Param('recordId') recordId: string, @Body() input: { values?: unknown; revision?: unknown; clientMutationId?: unknown },
+    @Req() request: Request & { accessPrincipal?: AccessPrincipal }) {
+    return this.service.updateAliIssue(recordId, input, request.accessPrincipal);
   }
 
   @ProfessionalScoped()
@@ -131,14 +145,16 @@ export class RiskInspectionController {
 
   @ProfessionalScoped()
   @Get('cross/issues/:kind/editor')
+  @Header('Cache-Control', 'private, no-store')
   getCrossIssueCreationEditor(@Param('kind') kind: string, @Req() request: Request & { accessPrincipal?: AccessPrincipal }) {
     return this.service.getCrossIssueEditor(kind, undefined, request.accessPrincipal);
   }
 
   @ProfessionalScoped()
   @Get('cross/issues/:kind/:recordId/editor')
-  getCrossIssueUpdateEditor(@Param('kind') kind: string, @Param('recordId') recordId: string, @Query('targetKind') targetKind: string | undefined, @Req() request: Request & { accessPrincipal?: AccessPrincipal }) {
-    return this.service.getCrossIssueEditor(kind, recordId, request.accessPrincipal, targetKind);
+  @Header('Cache-Control', 'private, no-store')
+  getCrossIssueUpdateEditor(@Param('kind') kind: string, @Param('recordId') recordId: string, @Query('targetKind') targetKind: string | undefined, @Req() request: Request & { accessPrincipal?: AccessPrincipal }, @Query('people') people?: string) {
+    return this.service.getCrossIssueEditor(kind, recordId, request.accessPrincipal, targetKind, people !== '0');
   }
 
   @ProfessionalScoped()

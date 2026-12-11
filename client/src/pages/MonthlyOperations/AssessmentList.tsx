@@ -17,6 +17,9 @@ import type {
 } from '@shared/monthly-operations-assessment.interface';
 import { assessmentFilter } from './assessment-model';
 import { EmptyState } from './charts';
+function assessmentDateLabel(row: AssessmentRow) {
+  return row.date ?? (row.drillDateIssue === 'unscheduled' ? '待排期' : row.drillDateIssue === 'invalid' ? '日期待核对' : '—');
+}
 function detailValue(value: string) {
   return /^\d{4}-\d{2}-\d{2}T.*Z$/.test(value)
     ? new Intl.DateTimeFormat('zh-CN', {
@@ -107,7 +110,7 @@ export function AssessmentList({
               <TableHead>{kind === 'risk' ? '排查专项' : '事项'}</TableHead>
               <TableHead>楼栋</TableHead>
               <TableHead>
-                {kind === 'risk' ? '应完成 / 已排查 / 已审核' : '日期'}
+                {kind === 'risk' ? '应完成 / 已排查 / 已审核' : kind === 'drill' ? '计划日期' : '日期'}
               </TableHead>
               <TableHead>
                 {kind === 'inspection'
@@ -172,7 +175,7 @@ export function AssessmentList({
                 <TableCell className="mo-nowrap">
                   {kind === 'risk'
                     ? `${r.planned ?? '—'} / ${r.checked ?? '—'} / ${r.approved ?? '—'}`
-                    : (r.date ?? '—')}
+                    : assessmentDateLabel(r)}
                 </TableCell>
                 <TableCell>
                   {kind === 'inspection'
@@ -309,7 +312,7 @@ export function AssessmentList({
                   </Badge>
                 ))}
               <span>
-                {selected.building} · {selected.date}
+                {selected.building}{(selected.date || selected.drillDateIssue) && ` · ${assessmentDateLabel(selected)}`}
               </span>
             </div>
             <dl>

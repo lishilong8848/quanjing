@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { createPermissionCatalog } from '../../shared/permission-catalog';
 import { canReadPage, PAGE_ACCESS_ROLES } from '../../shared/page-access';
 import { IMMERSIVE_SCENE_CSP, UPS_BYPASS_SCENE } from '../../shared/immersive-sandbox';
+import { canAccessSessionPage, hasSignedInSelfServiceIdentity } from '../../client/src/access/access-policy';
 
 import {
   NAVIGATION_DOMAINS,
@@ -69,6 +70,7 @@ const EXPECTED_ADMIN_PATHS = [
   '/construction-management',
   '/risk-inspection-dashboard/cross',
   '/risk-inspection-dashboard',
+  '/ali-drill-review',
   '/quality-assessment',
   '/monthly-alarm-overview',
   'https://www.sm.sjhl.online:8787/',
@@ -131,7 +133,7 @@ describe('global page navigation directory', () => {
       EXPECTED_DOMAIN_LABELS,
     );
     expect(groupedPages.map((domain) => domain.pages.length)).toEqual([
-      2, 3, 3, 4, 4, 4, 6,
+      2, 3, 3, 5, 4, 4, 6,
     ]);
     expect(
       groupedPages.flatMap((domain) => domain.pages.map((page) => page.path)),
@@ -206,6 +208,25 @@ describe('global page navigation directory', () => {
     );
   });
 
+  it('displays the server-authorized self-service entries for approved accounts without a built-in role', () => {
+    const paths = ['/nantong-base', '/attendance-corrections', '/immersive-sandbox'];
+    const approved = { role: 'guest' as const, principalFingerprint: 'synthetic-approved', expiresAt: Date.now() + 60_000 };
+    const signedIn = hasSignedInSelfServiceIdentity(approved);
+    expect(signedIn).toBe(true);
+    expect(getAccessibleSwitcherPages(approved.role, paths, signedIn).map(page => page.path)).toEqual(paths);
+    expect(getAccessibleNavigationDomains(approved.role, paths, signedIn).map(domain => domain.key)).toEqual(['platform', 'people', 'knowledge']);
+    expect(canAccessSessionPage(approved.role, '/immersive-sandbox/ups-maintenance-bypass', paths, signedIn)).toBe(true);
+    expect(canAccessSessionPage(approved.role, '/attendance-corrections?requestId=synthetic', paths, signedIn)).toBe(true);
+    expect(getAccessibleSwitcherPages(approved.role, paths, false).map(page => page.path)).toEqual(['/nantong-base']);
+    expect(canAccessSessionPage('guest', '/immersive-sandbox/ups-maintenance-bypass', paths, false)).toBe(false);
+    expect(canAccessSessionPage('guest', '/attendance-corrections', paths, false)).toBe(false);
+    expect(canAccessSessionPage('guest', '/ATTENDANCE-CORRECTIONS/?requestId=synthetic', paths, false)).toBe(false);
+    expect(hasSignedInSelfServiceIdentity({ ...approved, expiresAt: null })).toBe(false);
+    expect(hasSignedInSelfServiceIdentity({ ...approved, expiresAt: Date.now() - 1 })).toBe(false);
+    expect(hasSignedInSelfServiceIdentity({ ...approved, requiresPasswordChange: true })).toBe(false);
+    expect(getAccessibleSwitcherPages(approved.role, ['/nantong-base'], signedIn).map(page => page.path)).toEqual(['/nantong-base']);
+  });
+
   it('keeps purchase administrators inside the same domain ordering', () => {
     expect(
       getAccessibleSwitcherPages('purchase_admin').map((page) => page.path),
@@ -215,6 +236,7 @@ describe('global page navigation directory', () => {
       '/monthly-operations',
       '/monthly-schedule',
       '/construction-management',
+      '/ali-drill-review',
       '/purchase-inventory-management',
       '/contract-management',
       '/system-monthly-report',

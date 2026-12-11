@@ -1,8 +1,11 @@
-import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream, type Stats } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { constants as zlibConstants, createBrotliCompress, createGunzip } from 'node:zlib';
 import {
   IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_SCENE_MAX_BYTES, IMMERSIVE_SCENE_MAX_MB, UPS_BYPASS_SCENE_ID, type ImmersiveSandboxScene,
 } from '../../../shared/immersive-sandbox';
@@ -12,15 +15,44 @@ const SCENE_COUNT_LIMIT = 100;
 const SCENE_STORAGE_LIMIT = 512 * 1024 * 1024;
 const SCENE_META_LIMIT = 4096;
 const REMOVED_PREFIX = 'removed-';
+const PLAYBACK_FILE = 'playback.br';
 const BOM = Buffer.from([0xef, 0xbb, 0xbf]);
 const DOCUMENT_PREFIX = Buffer.from(IMMERSIVE_SCENE_DOCUMENT_PREFIX, 'utf8');
+const DOCUMENT_PREFIX_HASH = createHash('sha256').update(DOCUMENT_PREFIX).digest('hex').slice(0, 16);
+const PREPARED_UPS = {
+  sourceBytes: 22_941_722,
+  sourceSha256: 'e4d65645660f518a9b5da3f649938825f34bc7602df8ad4762c0d5cee13aec3b',
+  encodedBytes: 1_949_829,
+  encodedSha256: 'a9b286c6f4ca8937d5fa2c2ad90cb9322215e4ab08b946886756e97018d23629',
+};
 
 type UploadFields = { title?: unknown; category?: unknown; description?: unknown };
-type SceneUpload = { originalname: string; path: string; size: number };
-type StoredScene = { scene: ImmersiveSandboxScene; documentPath: string; bytes: number };
+type SceneUpload = { originalname: string; path: string; size: number; mimetype?: string };
+type PreparedScene = { prefix: string; source: string; encoded: string };
+type StoredScene = {
+  scene: ImmersiveSandboxScene; documentPath: string; bytes: number; storageBytes: number; prepared?: PreparedScene;
+};
 
 function missingFile(error: unknown) {
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+}
+
+function fileFingerprint(stat: Stats) {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+}
+
+function matchesDocumentValidator(value: string | undefined, etag: string) {
+  if (!value) return false;
+  if (value.trim() === '*') return true;
+  const opaque = etag.slice(2);
+  for (const match of value.matchAll(/(?:^|,)\s*(?:W\/)?("[!#-~\u0080-\u00ff]*")\s*(?=,|$)/gu)) {
+    if (match[1] === opaque) return true;
+  }
+  return false;
+}
+
+function storageLimitError() {
+  return new ConflictException('仿真场景存储已达到上限，暂不能添加新场景');
 }
 
 function cleanField(value: unknown, limit: number, label: string, required = false) {
@@ -97,8 +129,45 @@ function validateDocument(bytes: Buffer) {
   }
 }
 
+async function unpackDocument(source: string, destination: string) {
+  let bytes = 0;
+  const limit = new Transform({ transform(chunk: Buffer, _encoding, callback) {
+    bytes += chunk.length;
+    if (bytes > IMMERSIVE_SCENE_MAX_BYTES) callback(new PayloadTooLargeException('解压后的网页超过上传大小上限'));
+    else callback(null, chunk);
+  } });
+  try {
+    await pipeline(createReadStream(source), createGunzip(), limit, createWriteStream(destination, { flags: 'wx' }));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code?.startsWith('Z_')) {
+      throw new BadRequestException('压缩传输的网页不完整，请重新选择文件');
+    }
+    throw error;
+  }
+  return bytes;
+}
+
+async function preparePlayback(original: Buffer, documentPath: string, destination: string, remaining: number) {
+  if (remaining < 1) throw storageLimitError();
+  let encoded = 0;
+  const limit = new Transform({ transform(chunk: Buffer, _encoding, callback) {
+    encoded += chunk.length;
+    if (encoded > remaining) callback(storageLimitError());
+    else callback(null, chunk);
+  } });
+  const input = Readable.from([DOCUMENT_PREFIX, original.subarray(original.subarray(0, BOM.length).equals(BOM) ? BOM.length : 0)], { objectMode: false });
+  const compression = createBrotliCompress({ params: {
+    [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+    [zlibConstants.BROTLI_PARAM_QUALITY]: 5,
+  } });
+  await pipeline(input, compression, limit, createWriteStream(destination, { flags: 'wx' }));
+  const [sourceStat, preparedStat] = await Promise.all([lstat(documentPath), lstat(destination)]);
+  return { prefix: DOCUMENT_PREFIX_HASH, source: fileFingerprint(sourceStat), encoded: fileFingerprint(preparedStat) };
+}
+
 @Injectable()
 export class ImmersiveSandboxService {
+  private checkedPreparedSource?: { key: string; matched: boolean };
   private pending = Promise.resolve();
   private readonly logger = new Logger(ImmersiveSandboxService.name);
 
@@ -114,32 +183,46 @@ export class ImmersiveSandboxService {
     const title = cleanField(fields?.title, 100, '场景名称', true);
     const category = cleanField(fields?.category, 40, '类别') || '网页仿真';
     const description = cleanField(fields?.description, 240, '场景说明');
-    if (!file || !/\.html?$/iu.test(file.originalname) || !Number.isSafeInteger(file.size) ||
+    const compressed = file?.mimetype === 'application/gzip' && /\.html?\.gz$/iu.test(file.originalname);
+    if (!file || (!compressed && !/\.html?$/iu.test(file.originalname)) || !Number.isSafeInteger(file.size) ||
         file.size < 1 || file.size > IMMERSIVE_SCENE_MAX_BYTES) {
       throw new BadRequestException(`请上传一个不超过 ${IMMERSIVE_SCENE_MAX_MB} MB 的 .html 或 .htm 网页文件`);
     }
 
     return this.write(async () => {
       const existing = await this.records(true);
-      if (existing.length >= SCENE_COUNT_LIMIT ||
-          existing.reduce((size, row) => size + row.bytes, 0) + file.size > SCENE_STORAGE_LIMIT) {
-        throw new ConflictException('仿真场景存储已达到上限，暂不能添加新场景');
+      const remaining = SCENE_STORAGE_LIMIT - existing.reduce((size, row) => size + row.storageBytes, 0);
+      if (existing.length >= SCENE_COUNT_LIMIT || (!compressed && file.size > remaining) || remaining < 1) {
+        throw storageLimitError();
       }
-      const bytes = await readFile(file.path);
-      if (bytes.length !== file.size) throw new BadRequestException('上传的网页文件不完整，请重新选择');
-      validateDocument(bytes);
 
       const scene: ImmersiveSandboxScene = { id: randomUUID(), title, category, description };
       const root = this.root();
       await mkdir(root, { recursive: true });
       const stage = await mkdtemp(join(root, 'pending-'));
+      const destination = join(stage, 'document.htm');
+      const playback = join(stage, PLAYBACK_FILE);
       try {
-        await writeFile(join(stage, 'document.htm'), bytes, { flag: 'wx' });
-        await writeFile(join(stage, 'scene.json'), JSON.stringify(scene), { flag: 'wx' });
+        const size = compressed ? await unpackDocument(file.path, destination) : file.size;
+        if (size > remaining) throw storageLimitError();
+        const bytes = await readFile(compressed ? destination : file.path);
+        if (!bytes.length || bytes.length !== size) throw new BadRequestException('上传的网页文件不完整，请重新选择');
+        validateDocument(bytes);
+        if (!compressed) {
+          try { await rename(file.path, destination); }
+          catch (error) {
+            // The system upload folder may be on a different disk from the scene store.
+            if ((error as NodeJS.ErrnoException)?.code !== 'EXDEV') throw error;
+            await writeFile(destination, bytes, { flag: 'wx' });
+          }
+        }
+        const prepared = await preparePlayback(bytes, destination, playback, remaining - size);
+        await writeFile(join(stage, 'scene.json'), JSON.stringify({ ...scene, prepared }), { flag: 'wx' });
         await rename(stage, join(root, scene.id));
       } catch (error) {
         await Promise.allSettled([
-          unlink(join(stage, 'document.htm')),
+          unlink(destination),
+          unlink(playback),
           unlink(join(stage, 'scene.json')),
         ]);
         await rmdir(stage).catch(() => undefined);
@@ -167,7 +250,8 @@ export class ImmersiveSandboxService {
     });
   }
 
-  async document(id: string): Promise<Readable> {
+  async document(id: string, ifNoneMatch?: string, acceptPrepared = false, acceptCompressed = false):
+    Promise<{ etag: string; scene: ImmersiveSandboxScene; stream?: Readable; packed?: Buffer; encodedBytes?: number }> {
     const root = this.root();
     const record = SCENE_ID.test(id) && !await this.isRemoved(root, id) ? await this.record(root, id) : undefined;
     if (!record) throw new NotFoundException('未找到该仿真场景');
@@ -177,17 +261,49 @@ export class ImmersiveSandboxService {
       throw error;
     });
     const header = Buffer.alloc(BOM.length);
+    let etag: string;
     try {
       const stat = await file.stat();
       if (await this.isRemoved(root, id)) throw new NotFoundException('未找到该仿真场景');
       if (!stat.isFile() || stat.size !== record.bytes) throw new NotFoundException('仿真场景文件不完整');
+      etag = `W/"${id}-${fileFingerprint(stat)}-${DOCUMENT_PREFIX_HASH}"`;
+      if (matchesDocumentValidator(ifNoneMatch, etag)) {
+        await file.close();
+        return { etag, scene: record.scene };
+      }
+      if (acceptPrepared && stat.size === PREPARED_UPS.sourceBytes) {
+        const packed = await this.preparedUps();
+        if (packed) {
+          const key = record.documentPath + ':' + fileFingerprint(stat);
+          if (this.checkedPreparedSource?.key !== key) {
+            const hash = createHash('sha256');
+            for await (const bytes of file.createReadStream({ start: 0, autoClose: false })) hash.update(bytes);
+            this.checkedPreparedSource = { key, matched: hash.digest('hex') === PREPARED_UPS.sourceSha256 };
+          }
+          if (this.checkedPreparedSource?.key === key && this.checkedPreparedSource.matched) {
+            if (await this.isRemoved(root, id)) throw new NotFoundException('未找到该仿真场景');
+            await file.close();
+            return { etag, scene: record.scene, packed };
+          }
+        }
+      }
+      if (acceptCompressed && record.prepared?.prefix === DOCUMENT_PREFIX_HASH &&
+          record.prepared.source === fileFingerprint(stat)) {
+        const encoded = await this.openPlayback(root, id, record.prepared.encoded);
+        if (encoded) {
+          try { await file.close(); }
+          catch (error) { encoded.stream.destroy(); throw error; }
+          return { etag, scene: record.scene, stream: encoded.stream, encodedBytes: encoded.bytes };
+        }
+        if (await this.isRemoved(root, id)) throw new NotFoundException('未找到该仿真场景');
+      }
       await file.read(header, 0, header.length, 0);
     } catch (error) {
       await file.close();
       throw error;
     }
 
-    // The authenticated download is also rendered via srcDoc, where HTTP CSP
+    // The authenticated download is also rendered through a blob URL, where HTTP CSP
     // does not carry over. Emit the trusted meta before any user-supplied markup.
     const input = file.createReadStream({ start: header.equals(BOM) ? BOM.length : 0 });
     const output = Readable.from((async function* () {
@@ -195,11 +311,40 @@ export class ImmersiveSandboxService {
       yield* input;
     })(), { objectMode: false });
     output.once('close', () => input.destroy());
-    return output;
+    return { etag, scene: record.scene, stream: output };
   }
 
   private root() {
     return resolve('.runtime', 'immersive-sandbox');
+  }
+
+  private async openPlayback(root: string, id: string, expected: string) {
+    const path = join(root, id, PLAYBACK_FILE);
+    const file = await lstat(path).then(info => info.isFile() && fileFingerprint(info) === expected ? open(path, 'r') : undefined)
+      .catch(() => undefined);
+    if (!file) return;
+    try {
+      const info = await file.stat();
+      if (info.isFile() && info.size > 0 && fileFingerprint(info) === expected && !await this.isRemoved(root, id)) {
+        return { stream: file.createReadStream(), bytes: info.size };
+      }
+    } catch { /* The authenticated original remains available if the derivative is unusable. */ }
+    await file.close();
+  }
+
+  private preparedUpsPath() {
+    // Derived data stays outside public assets and is never built on a viewer request.
+    return resolve('.runtime', 'immersive-sandbox-playback', PREPARED_UPS.sourceSha256 + '.br');
+  }
+
+  private async preparedUps(): Promise<Buffer | undefined> {
+    const path = this.preparedUpsPath();
+    try {
+      const info = await lstat(path);
+      if (!info.isFile() || info.size !== PREPARED_UPS.encodedBytes) return;
+      const bytes = await readFile(path);
+      if (bytes.length === PREPARED_UPS.encodedBytes && createHash('sha256').update(bytes).digest('hex') === PREPARED_UPS.encodedSha256) return bytes;
+    } catch { /* The original authorized response is available without the derivative. */ }
   }
 
   private write<T>(work: () => Promise<T>): Promise<T> {
@@ -221,7 +366,7 @@ export class ImmersiveSandboxService {
     const dir = join(root, id);
     try {
       if (!(await lstat(dir)).isDirectory()) return;
-      for (const file of ['document.htm', 'scene.json']) {
+      for (const file of [PLAYBACK_FILE, 'document.htm', 'scene.json']) {
         await unlink(join(dir, file)).catch((error: unknown) => { if (!missingFile(error)) throw error; });
       }
       await rmdir(dir);
@@ -240,7 +385,7 @@ export class ImmersiveSandboxService {
         .map(dir => dir.name.slice(REMOVED_PREFIX.length)));
       const ids = dirs.filter(dir => dir.isDirectory() && SCENE_ID.test(dir.name)).map(dir => dir.name);
       if (forQuota) await Promise.all(ids.filter(id => removed.has(id)).map(id => this.reclaim(root, id)));
-      const rows = await Promise.all(ids.filter(id => forQuota || !removed.has(id)).map(id => this.record(root, id)));
+      const rows = await Promise.all(ids.filter(id => forQuota || !removed.has(id)).map(id => this.record(root, id, forQuota)));
       return rows.filter((row): row is StoredScene => Boolean(row))
         .sort((left, right) => left.scene.title.localeCompare(right.scene.title, 'zh-CN') ||
           left.scene.id.localeCompare(right.scene.id));
@@ -250,7 +395,7 @@ export class ImmersiveSandboxService {
     }
   }
 
-  private async record(root: string, id: string): Promise<StoredScene | undefined> {
+  private async record(root: string, id: string, forQuota = false): Promise<StoredScene | undefined> {
     const dir = join(root, id);
     const metaPath = join(dir, 'scene.json');
     const documentPath = join(dir, 'document.htm');
@@ -259,11 +404,20 @@ export class ImmersiveSandboxService {
       const [meta, file] = await Promise.all([lstat(metaPath), lstat(documentPath)]);
       if (!meta.isFile() || meta.size > SCENE_META_LIMIT || !file.isFile() || file.size < 1 ||
           file.size > IMMERSIVE_SCENE_MAX_BYTES) return;
-      const value = JSON.parse(await readFile(metaPath, 'utf8')) as Partial<ImmersiveSandboxScene> | null;
+      const value = JSON.parse(await readFile(metaPath, 'utf8')) as
+        (Partial<ImmersiveSandboxScene> & { prepared?: Partial<PreparedScene> }) | null;
       if (!value || value.id !== id || typeof value.title !== 'string' || !value.title ||
           typeof value.category !== 'string' || typeof value.description !== 'string') return;
       const { title, category, description } = value;
-      return { scene: { id, title, category, description }, documentPath, bytes: file.size };
+      const prepared = value.prepared;
+      const valid = prepared && typeof prepared.prefix === 'string' && typeof prepared.source === 'string' && typeof prepared.encoded === 'string'
+        ? { prefix: prepared.prefix, source: prepared.source, encoded: prepared.encoded } : undefined;
+      const playback = forQuota ? await lstat(join(dir, PLAYBACK_FILE)).catch((error: unknown) => {
+        if (!missingFile(error)) throw error;
+        return undefined;
+      }) : undefined;
+      return { scene: { id, title, category, description }, documentPath, bytes: file.size,
+        storageBytes: file.size + (playback?.isFile() ? playback.size : 0), prepared: valid };
     } catch (error) {
       if (missingFile(error) || error instanceof SyntaxError) return;
       throw error;

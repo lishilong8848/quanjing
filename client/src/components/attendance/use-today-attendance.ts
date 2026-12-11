@@ -11,6 +11,7 @@ export type TodayAttendanceLoadState =
   | 'error';
 
 const RECOVERY_REFRESH_INTERVAL_MS = 15_000;
+const QUICK_VERIFIED_RESULT_RETAIN_MS = 2 * 60_000;
 const APPROVED_LEAVE_REFRESH_INTERVAL_MS = 60_000;
 export const MANUAL_SYNC_POLL_INTERVAL_MS = 2_000;
 const MANUAL_SYNC_TIMEOUT_MS = 2 * 60_000;
@@ -64,6 +65,8 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
   const snapshotPhaseRef = useRef('');
   const lastRequestAtRef = useRef(0);
   const [refreshFailures, setRefreshFailures] = useState(0);
+  const quickChecksRef = useRef(0);
+  const lastVerifiedResultAtRef = useRef(0);
   const forceRefreshRequestRef = useRef(false);
   const phaseRefreshRequestRef = useRef(false);
   const manualMutationIdRef = useRef<string | null>(null);
@@ -152,7 +155,7 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
   }, [enabled, triggerRefresh]);
 
   useEffect(() => {
-    if (!enabled) { setSnapshot(null); setState('idle'); manualMutationIdRef.current = null; manualExecutionIdRef.current = null; setManualSyncState('idle'); setManualSyncError(null); return; }
+    if (!enabled) { setSnapshot(null); setState('idle'); quickChecksRef.current = 0; lastVerifiedResultAtRef.current = 0; manualMutationIdRef.current = null; manualExecutionIdRef.current = null; setManualSyncState('idle'); setManualSyncError(null); return; }
     const requestId = ++requestIdRef.current;
     requestActiveRef.current = true;
     lastRequestAtRef.current = Date.now();
@@ -170,7 +173,16 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
           return;
         }
         snapshotPhaseRef.current = phase;
-        setSnapshot(nextSnapshot);
+        quickChecksRef.current = nextSnapshot.sourceStatus === 'checking' ? quickChecksRef.current + 1 : 0;
+        if (!retained || nextSnapshot.sourceStatus === 'fresh') {
+          lastVerifiedResultAtRef.current = nextSnapshot.sourceStatus === 'fresh' ? Date.now() : 0;
+        }
+        const preserveVerified = nextSnapshot.sourceStatus === 'checking' && retained &&
+          Date.now() - lastVerifiedResultAtRef.current <= QUICK_VERIFIED_RESULT_RETAIN_MS;
+        setSnapshot(current => preserveVerified && current &&
+          (current.sourceStatus === 'fresh' || current.sourceStatus === 'stale' && current.fetchedAt)
+          ? { ...current, sourceStatus: 'stale' }
+          : nextSnapshot);
         setRefreshFailures(0);
         setState('ready');
       })
@@ -216,6 +228,7 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
       if (document.visibilityState !== 'visible') return;
       window.clearTimeout(timer);
       if (
+        quickChecksRef.current > 0 ||
         snapshotPhaseRef.current !== attendanceRefreshPhase(new Date()) ||
         Date.now() - lastRequestAtRef.current >=
           APPROVED_LEAVE_REFRESH_INTERVAL_MS
@@ -248,7 +261,9 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
             5 * 60_000,
             APPROVED_LEAVE_REFRESH_INTERVAL_MS * 2 ** (refreshFailures - 1),
           )
-        : !isTerminalFailure &&
+        : quickChecksRef.current > 0
+          ? quickChecksRef.current <= 3 ? 1_250 * quickChecksRef.current : RECOVERY_REFRESH_INTERVAL_MS
+          : !isTerminalFailure &&
             snapshot &&
             (RECOVERABLE_SOURCE_STATUSES.has(snapshot.sourceStatus) ||
               snapshot.runStatus?.state === 'running' ||

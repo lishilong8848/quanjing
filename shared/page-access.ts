@@ -1,4 +1,5 @@
 import type { AccessRole } from './access-control.interface';
+import { ALI_DRILL_REVIEW_PAGE, ALI_DRILL_REVIEW_TITLE } from './ali-drill-review.interface';
 
 export const PAGE_ACCESS_ROLES = ['guest', 'site_member', 'editor', 'admin', 'inventory_admin', 'building_admin', 'purchase_admin', 'purchase_applicant', 'duty_editor', 'supply_chain_admin', 'professional_admin', 'professional_engineer', 'construction_admin'] as const satisfies readonly AccessRole[];
 export type RolePageRules = Partial<Record<AccessRole, string[]>>;
@@ -65,6 +66,7 @@ export const PAGE_ACCESS_CATALOG = [
     "label": "交叉互查互纠",
     "group": "safety"
   },
+  { path: ALI_DRILL_REVIEW_PAGE, label: ALI_DRILL_REVIEW_TITLE, group: 'safety' },
   {
     "path": "/quality-assessment",
     "label": "质量评估",
@@ -190,6 +192,7 @@ const CAMPUS_OPERATIONS_DASHBOARD_PAGE = '/campus-operations-dashboard';
 export function defaultCanAccessPage(role: AccessRole, pathname: string): boolean {
   const normalizedPathname = normalizePagePath(pathname);
   if (normalizedPathname === RETIRED_EXHAUST_VALVE_PAGE || normalizedPathname.startsWith(RETIRED_EXHAUST_VALVE_PAGE + '/')) return false;
+  if (normalizedPathname === ALI_DRILL_REVIEW_PAGE) return role !== 'guest';
   if (role === 'site_member') return SITE_MEMBER_PAGES.some(page => normalizedPathname === page || normalizedPathname.startsWith(`${page}/`)) || defaultCanAccessPage('guest', pathname);
   if (role === 'admin') return true;
   if (normalizedPathname === '/attendance-corrections') return role !== 'guest';
@@ -316,6 +319,7 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/threshold-management\/(?:records|adjustments|sync\/source)$/, ['/threshold-management'], true],
   [/^\/api\/threshold-management(?:\/|$)/, ['/threshold-management'], false],
   [/^\/api\/risk-inspection\/monthly-alarm-overview(?:\/|$)/, ['/monthly-alarm-overview'], true],
+  [/^\/api\/risk-inspection\/ali-drill-review$/, [ALI_DRILL_REVIEW_PAGE], true],
   [/^\/api\/risk-inspection\/ali-monthly-quality(?:\/|$)/, ['/quality-assessment', '/risk-inspection-dashboard'], true],
   [/^\/api\/risk-inspection\/cross(?:\/guides)?$/, [CROSS_INSPECTION_PAGE, '/risk-inspection-dashboard'], true],
   [/^\/api\/risk-inspection(?:\/|$)/, ['/risk-inspection-dashboard'], true],

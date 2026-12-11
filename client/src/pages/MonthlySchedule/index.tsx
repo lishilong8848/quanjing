@@ -15,7 +15,8 @@ import { readSelfServiceSchedules } from './self-service-schedule-reader';
 import type { SelfServiceScheduleResponse } from '@shared/self-service-schedule.interface';
 import type { SelfServiceApplicant } from '@shared/self-service-applicant';
 import { createScheduleReadCache, readScheduleOnce } from './schedule-read-cache';
-import { canAccessPage, hasAuthenticatedAccessIdentity } from '@/access/access-policy';
+import { canAccessPage, canAccessSessionPage, hasAuthenticatedAccessIdentity, hasSignedInSelfServiceIdentity } from '@/access/access-policy';
+import { sessionAuthorizationScope } from '@/access/session-commit-coordinator';
 import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { resolveLeaveRequestApplicant } from '@shared/leave-request-applicant';
 import { canSelectWorkforcePerson } from '@shared/workforce-request-applicant';
@@ -3712,9 +3713,10 @@ function MonthlySchedulePageContent() {
   const selfServiceOnly = Boolean(access.effectiveAuthorization && !canReadMonthlySchedule && (canCreateLeaveRequest || canCreateOvertimeRequest));
   const [selfServiceIdentity, setSelfServiceIdentity] = useState<{ scope: string; status: 'loading' | 'ready' | 'error'; name: string; error: string } | null>(null);
   const [selfServiceRetry, setSelfServiceRetry] = useState(0);
+  const readIdentity = sessionAuthorizationScope(access);
   const scheduleReadScope = useMemo(
-    () => selfServiceOnly ? selectSelfServiceScheduleReadScope(`self:${principalFingerprint || 'anonymous'}`) : selectMonthlyScheduleReadScope(principalFingerprint || 'anonymous'),
-    [principalFingerprint, selfServiceOnly],
+    () => selfServiceOnly ? selectSelfServiceScheduleReadScope(`self:${readIdentity}`) : selectMonthlyScheduleReadScope(readIdentity),
+    [readIdentity, selfServiceOnly],
   );
   const {
     cache: monthlyScheduleCache,
@@ -3846,7 +3848,7 @@ function MonthlySchedulePageContent() {
   const canCreatePersonality = canUsePageAction(access, 'personality', 'create', legacySelfService);
   const canSubmitChangeDrillReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeDrillReportForRole(role));
   const canSubmitChangeSummaryReport = canUsePageAction(access, 'change_management', 'create', canSubmitChangeSummaryReportForRole(role)) && Boolean(principalFingerprint);
-  const canOpenCorrectionRequests = hasAuthenticatedAccessIdentity(access) && canAccessPage(role, ATTENDANCE_CORRECTION_PATH, access.pagePaths);
+  const canOpenCorrectionRequests = canAccessSessionPage(role, ATTENDANCE_CORRECTION_PATH, access.pagePaths, hasSignedInSelfServiceIdentity(access));
   const canUseSelfServiceTools = legacySelfService || canOpenCorrectionRequests || canCreateLeaveRequest || canCreateOvertimeRequest || canCreateChange || canUpdateChange || canManageMonthlySchedule || canCreateMonthlySchedule || canReadTimeInsights || canCreateThresholdAdjustment || canCreatePersonality || canRefreshMonthlySchedule || canSendMonthlySchedule;
   const canViewPrivateProfile = canViewPersonProfileDetails(access);
   const canDeleteMonthlySchedule = canUsePageAction(access, 'schedule_assignments', 'delete', capabilities.canDelete);
@@ -14257,8 +14259,8 @@ function MonthlySchedulePageContent() {
 }
 
 export default function MonthlySchedulePage() {
-  const { principalFingerprint, role } = useAccess();
-  const identityKey = principalFingerprint || role;
+  const access = useAccess();
+  const identityKey = sessionAuthorizationScope(access);
   if (getHasScreenshotModeRequest()) {
     return (
       <MonthlyScheduleScreenshotAccessGuard>

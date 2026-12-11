@@ -2,8 +2,9 @@ import type { AccessSessionResponse } from '@shared/access-control.interface';
 import { PAGE_ACCESS_ROLES } from '@shared/page-access';
 import { hasAuthenticatedAccessIdentity, normalizeAccessSession } from './access-policy';
 import type { SessionCommitCoordinator } from './session-commit-coordinator';
+import { FEISHU_AUTH_QUERY_KEY } from '../navigation/feishu-auth-route';
 
-export const FEISHU_AUTH_QUERY_KEY = 'feishu_auth';
+export { FEISHU_AUTH_QUERY_KEY };
 
 export type FeishuSessionConfirmation =
   | { status: 'confirmed'; token: number; session: AccessSessionResponse }

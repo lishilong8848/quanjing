@@ -65,6 +65,7 @@ export function TodayAttendanceAnomalyList({
   const sourceStatus = snapshot?.sourceStatus;
   const runStatus = snapshot?.runStatus;
   const isPending = sourceStatus === 'pending';
+  const isChecking = sourceStatus === 'checking';
   const isNotRun = sourceStatus === 'not-run';
   const isRunning = sourceStatus === 'running';
   const isPersonalDeliveryFailure =
@@ -107,7 +108,7 @@ export function TodayAttendanceAnomalyList({
     manualSyncState === 'submitting' || manualSyncState === 'accepted';
   const isManualPending = manualSyncState === 'pending';
   const showManualSync =
-    canManualSync && Boolean(snapshot) && !isPreviousDay && !isPending;
+    canManualSync && Boolean(snapshot) && !isPreviousDay && !isPending && !isChecking;
   const isRefreshing = state === 'refreshing' || state === 'loading';
   const refreshFailed = state === 'stale' || state === 'error';
   const refreshLabel = isRefreshing
@@ -121,7 +122,7 @@ export function TodayAttendanceAnomalyList({
       <section
         className={cn(
           'today-attendance-anomaly-list overflow-hidden rounded-lg border bg-white shadow-sm',
-          isPending || isLoadingWithoutData
+          isPending || isChecking || isLoadingWithoutData
             ? 'border-sky-200'
             : isWarning
               ? 'border-amber-200'
@@ -135,7 +136,7 @@ export function TodayAttendanceAnomalyList({
         <header
           className={cn(
             'flex items-center gap-2 border-b px-4 py-3',
-            isPending || isLoadingWithoutData
+            isPending || isChecking || isLoadingWithoutData
               ? 'border-sky-100 bg-sky-50/70 text-sky-800'
               : isWarning
                 ? 'border-amber-100 bg-amber-50/70 text-amber-800'
@@ -144,7 +145,7 @@ export function TodayAttendanceAnomalyList({
                   : 'border-emerald-100 bg-emerald-50/70 text-emerald-800',
           )}
         >
-          {isPending || isNotRun || isLoadingWithoutData ? (
+          {isPending || isChecking || isNotRun || isLoadingWithoutData ? (
             <Clock3 className="size-4 shrink-0" aria-hidden="true" />
           ) : isRunning ? (
             <RefreshCw
@@ -282,9 +283,9 @@ export function TodayAttendanceAnomalyList({
             ，异常状态仍待核验
           </div>
         )}
-        {isLoadingWithoutData ? (
+        {isLoadingWithoutData || isChecking ? (
           <div className="px-4 py-4 text-sm text-slate-500" role="status">
-            考勤数据加载中…
+            {isChecking ? '正在读取考勤结果，完成后会自动更新。' : '考勤数据加载中…'}
           </div>
         ) : isUnavailable ? (
           <div

@@ -36,6 +36,8 @@ import { excludesApprovedLeave } from './attendance-approved-leave';
 
 const CACHE_TTL_MS = 15_000;
 const DISPLAY_WAIT_TIMEOUT_MS = 50_000;
+const QUICK_DISPLAY_WAIT_MS = 650;
+const QUICK_DISPLAY_RETAIN_MS = 2 * 60_000;
 
 interface SnapshotCache {
   date: string;
@@ -79,6 +81,7 @@ export class TodayAttendanceSnapshotService {
   async getSnapshot(
     now = new Date(),
     forceRefresh = false,
+    quickDisplay = false,
   ): Promise<TodayAttendanceSnapshot> {
     const currentDate = getShanghaiDateKey(now);
     const displayScope: TodayAttendanceDisplayScope =
@@ -102,7 +105,7 @@ export class TodayAttendanceSnapshotService {
       this.inFlightPhase === phase &&
       (!forceRefresh || this.inFlightForced)
     ) {
-      return this.waitForSnapshot(this.inFlight, date, phase);
+      return this.waitForSnapshot(this.inFlight, date, phase, displayScope, quickDisplay && !forceRefresh);
     }
 
     const requestGeneration = ++this.requestGeneration;
@@ -156,13 +159,15 @@ export class TodayAttendanceSnapshotService {
     this.inFlightDate = date;
     this.inFlightPhase = phase;
     this.inFlightForced = forceRefresh;
-    return this.waitForSnapshot(request, date, phase);
+    return this.waitForSnapshot(request, date, phase, displayScope, quickDisplay && !forceRefresh);
   }
 
   private waitForSnapshot(
     request: Promise<TodayAttendanceSnapshot>,
     date: string,
     phase: string,
+    displayScope: TodayAttendanceDisplayScope,
+    quickDisplay: boolean,
   ): Promise<TodayAttendanceSnapshot> {
     // Bound this HTTP caller's wait, never the shared source read. A late,
     // fully verified result can still warm the cache for subsequent callers.
@@ -171,13 +176,16 @@ export class TodayAttendanceSnapshotService {
         const cached = this.cache;
         if (
           cached?.date === date && cached.phase === phase &&
-          (cached.snapshot.sourceStatus === 'fresh' || cached.snapshot.summary.expected > 0)
+          (cached.snapshot.sourceStatus === 'fresh' || cached.snapshot.summary.expected > 0) &&
+          (!quickDisplay || Date.now() - cached.cachedAt <= QUICK_DISPLAY_RETAIN_MS)
         ) {
           resolve({ ...cached.snapshot, sourceStatus: 'stale' });
+        } else if (quickDisplay) {
+          resolve(unavailableSnapshot(date, 'checking', undefined, displayScope));
         } else {
           reject(new ServiceUnavailableException('考勤来源仍在核验中，请稍后重试；不会重复执行考勤任务'));
         }
-      }, DISPLAY_WAIT_TIMEOUT_MS);
+      }, quickDisplay ? QUICK_DISPLAY_WAIT_MS : DISPLAY_WAIT_TIMEOUT_MS);
       request.then(
         snapshot => { clearTimeout(timer); resolve(snapshot); },
         error => { clearTimeout(timer); reject(error); },

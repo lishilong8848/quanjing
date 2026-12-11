@@ -8,6 +8,7 @@ export interface AssessmentRow {
   building: string;
   participantBuildings?: string[];
   date: string | null;
+  drillDateIssue?: 'unscheduled' | 'invalid';
   status: string;
   tags: string[];
   planned: number | null;

@@ -168,7 +168,7 @@ it('labels attendance unavailable without hiding available patrol checks', () =>
   });
   const text = JSON.stringify(card);
 
-  expect(text).toContain('考勤待核验');
+  expect(text).toContain('考勤数据暂不可用');
   expect(text).toContain('钉钉考勤数据拉取失败');
   expect(text).toContain('用电 / PUE / 水耗');
   expect(text).toContain('天气告警');

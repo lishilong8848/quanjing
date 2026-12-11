@@ -1183,7 +1183,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
     for (const card of cards) expect(card).toContain('今日白班');
   });
 
-  it.each([false, true])('checks only archived missing punches before the same 09:30 brief (source failure=%s)', async (fails) => {
+  it.each(['none', 'results', 'both'])('checks only archived missing punches before the same 09:30 brief (source failure=%s)', async (failure) => {
     const reportDate = '2026-12-01';
     const businessDate = '2026-11-30';
     const event = (key: string, name: string, shiftLabel = '长白', direction = 'OffDuty') => ({
@@ -1196,9 +1196,18 @@ describe('AttendanceAutomationCoordinatorService', () => {
     const duplicate = event('duplicate-name', '同名甲');
     const correction = event('pending-correction', '待审批甲');
     const notSigned = event('confirmed-miss', '确认缺卡甲');
-    const noResult = { ...event('missing-result', '未查到甲'), reason: '未查询到有效打卡' };
+    const onTime = event('on-time', '实际准点甲');
+    const contradictory = event('contradictory', '状态冲突甲');
+    const noResult = { ...event('missing-result', '明细已打卡甲'), reason: '未查询到有效打卡' };
+    const oppositeSlot = event('night-missing', '未打夜班上班卡甲', '夜班', 'OnDuty');
+    const staleMissing = event('stale-missing', '汇总落后甲');
+    const invalidDetail = event('invalid-detail', '无效明细甲');
+    const early = event('early', '提前下班甲');
+    const lateOnDuty = event('late-on-duty', '稍晚上班甲', '白班', 'OnDuty');
+    const exactDespiteLabel = event('wrong-status', '标签错误实际准点甲', '白班', 'OnDuty');
     const target = (expectation: ReturnType<typeof event>) => ({ businessDate, userId: 'u-' + expectation.key, expectation });
-    const targets = [late, wrongDirection, wrongDay, duplicate, correction, notSigned, noResult].map(target);
+    const targets = [late, wrongDirection, wrongDay, duplicate, correction, notSigned, noResult, onTime, contradictory, oppositeSlot,
+      staleMissing, invalidDetail, early, lateOnDuty, exactDespiteLabel].map(target);
     const at = (time: string, date = businessDate) => Date.parse(`${date}T${time}+08:00`);
     const raw = (expectation: ReturnType<typeof event>, overrides: Record<string, unknown> = {}) => ({
       userId: target(expectation).userId, checkType: expectation.direction,
@@ -1208,11 +1217,28 @@ describe('AttendanceAutomationCoordinatorService', () => {
     const rawResults = [raw(late), raw(wrongDirection, { checkType: 'OnDuty' }), raw(wrongDay, {
       baseCheckTime: at('18:00:00', reportDate), userCheckTime: at('18:35:44', reportDate), workDate: at('00:00:00', reportDate),
     }), raw(duplicate), raw(correction, { sourceType: 'APPROVE', procInstId: 'pending' }),
-    raw(notSigned, { timeResult: 'NotSigned', userCheckTime: null })];
+    raw(notSigned, { timeResult: 'NotSigned', userCheckTime: null }),
+    raw(onTime, { timeResult: 'NotSigned', baseCheckTime: `${businessDate} 18:00:00.000`, userCheckTime: `${businessDate} 18:00:00.000` }),
+    raw(contradictory, { timeResult: 'NotSigned', userCheckTime: at('18:01:00') }),
+    raw(staleMissing, { timeResult: 'NotSigned', userCheckTime: null }),
+    raw(lateOnDuty, { userCheckTime: at('18:00:01'), timeResult: 'Normal' }),
+    raw(exactDespiteLabel, { userCheckTime: at('18:00:00'), timeResult: 'Late' }),
+    raw(oppositeSlot, { baseCheckTime: at('09:00:00'), userCheckTime: at('08:37:09') }),
+    raw(oppositeSlot, { checkType: 'OffDuty', userCheckTime: at('22:12:21') })];
+    const rawDetails = [
+      raw(noResult, { baseCheckTime: at('17:59:00'), timeResult: null, userCheckTime: at('18:01:17') }),
+      raw(staleMissing, { userCheckTime: at('18:01:17') }),
+      raw(contradictory, { userCheckTime: at('18:01:00'), timeResult: 'NotSigned' }),
+      raw(early, { userCheckTime: at('17:58:00'), timeResult: 'Normal' }),
+      raw(invalidDetail, { invalidRecordMsg: '无效打卡' }),
+      ...rawResults.filter(record => record.userId === target(oppositeSlot).userId),
+    ];
+    const users = [...targets.map(item => ({ userId: item.userId, name: item.expectation.name })),
+      { userId: 'u-duplicate-other', name: duplicate.name }];
     const ding = {
-      listAllUsers: jest.fn().mockResolvedValue([...targets.map(item => ({ userId: item.userId, name: item.expectation.name })),
-        { userId: 'u-duplicate-other', name: duplicate.name }]),
-      listAttendanceResults: fails ? jest.fn().mockRejectedValue(new Error('fixture budget exhausted')) : jest.fn().mockResolvedValue(rawResults),
+      listAllUsers: jest.fn(),
+      listAttendanceResults: failure !== 'none' ? jest.fn().mockRejectedValue(new Error('fixture source failed')) : jest.fn().mockResolvedValue(rawResults),
+      listAttendanceDetails: failure === 'both' ? jest.fn().mockRejectedValue(new Error('fixture source failed')) : jest.fn().mockResolvedValue(rawDetails),
       getCorrectionApprovalsByInstanceIds: jest.fn().mockResolvedValue([{
         userId: target(correction).userId, processInstanceId: 'pending', status: 'RUNNING', result: '', workDate: at('00:00:00'),
         correctionTime: at('18:00:00'), planText: '下班', photoUrls: [],
@@ -1231,6 +1257,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
       sendMorningBriefCard: jest.fn().mockResolvedValue('om_fixture_only'),
     };
     const service = new AttendanceAutomationCoordinatorService(ding as never, {} as never, gateway as never, undefined, patrol as never);
+    jest.spyOn(service as any, 'readSnapshot').mockReturnValue({ users, details: [] });
     const run = { date: reportDate, task: 'morning-off-duty-check', scheduledAt: new Date(`${reportDate}T09:30:00+08:00`) };
     const live = { classification: { anomalies: [liveToday], normal: [liveNight], excluded: [] }, fetchedAt: `${reportDate} 09:30` };
     await (service as any).sendMorningManagementSummary(run, live);
@@ -1240,34 +1267,96 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(ding.listAttendanceResults).toHaveBeenCalledTimes(1);
     expect(ding.listAttendanceResults).toHaveBeenCalledWith({ start: `${businessDate} 00:00:00`, end: `${businessDate} 23:59:59`,
       userIds: targets.filter(item => item.expectation.key !== duplicate.key).map(item => item.userId) });
+    expect(ding.listAttendanceDetails).toHaveBeenCalledTimes(1);
+    expect(ding.listAttendanceDetails).toHaveBeenCalledWith({ start: `${businessDate} 00:00:00`, end: `${businessDate} 23:59:59`,
+      userIds: targets.filter(item => item.expectation.key !== duplicate.key &&
+        (failure !== 'none' || ![late.key, onTime.key, contradictory.key, lateOnDuty.key, exactDespiteLabel.key].includes(item.expectation.key))).map(item => item.userId) });
     expect(patrol.sendMorningBriefCard).toHaveBeenCalledTimes(1);
     const [card, date, identity] = patrol.sendMorningBriefCard.mock.calls[0];
     expect([date, identity]).toEqual([reportDate, 'unified-full-v4']);
     const text = JSON.stringify(card);
     expect(text).toContain(liveToday.name);
-    expect(text).toContain('打卡状态待核查');
-    expect(text).toContain(duplicate.name);
-    expect(text).toContain(wrongDay.name);
-    expect(text).toContain(wrongDirection.name);
+    expect(text).not.toContain('待核查');
+    expect(text).toContain(`昨日考勤有 ${failure === 'none' ? 1 : failure === 'results' ? 11 : 15} 项数据未核齐，本卡仅统计已核对的记录`);
+    expect(text).not.toContain('无法判定');
+    expect(text).not.toContain(duplicate.name);
+    expect(text).not.toContain(onTime.name);
+    expect(text).not.toContain(contradictory.name);
+    expect(text).not.toContain(noResult.name);
+    expect(text).not.toContain(staleMissing.name);
+    expect(text).not.toContain(exactDespiteLabel.name);
     const sections = patrol.prepareMorningFollowUps.mock.calls[0][0].sections;
     expect(sections[0].anomalies).toEqual([liveToday]);
     expect(sections[2].normalCount).toBe(1);
-    expect(sections[2].anomalies).toEqual([]);
-    expect(sections[2].pendingVerification.map((item: { key: string }) => item.key)).toEqual([wrongDay.key]);
-    if (fails) {
-      expect(text).toContain(late.name);
-      expect(sections[1].anomalies).toEqual([]);
-      expect(sections[1].normalCount).toBe(0);
-      expect(sections[1].pendingVerification).toHaveLength(6);
+    if (failure !== 'none') {
+      expect(text).not.toContain(late.name);
+      expect(sections[1].anomalies.map((item: { key: string; reason: string }) => [item.key, item.reason]))
+        .toEqual(failure === 'both' ? [] : [[early.key, '早退']]);
+      expect(sections[1].normalCount).toBe(failure === 'both' ? 0 : 3);
+      expect(sections[2].anomalies).toEqual([]);
     } else {
       expect(text).not.toContain(late.name);
-      expect(text).toContain('补卡审批未通过');
-      expect(sections[1].normalCount).toBe(1);
+      expect(sections[1].normalCount).toBe(6);
       expect(sections[1].anomalies.map((item: { key: string, reason: string }) => [item.key, item.reason])).toEqual([
-        [correction.key, '补卡审批未通过'], [notSigned.key, '未打卡'],
+        [wrongDirection.key, '未打卡'], [correction.key, '未打卡'], [notSigned.key, '未打卡'],
+        [invalidDetail.key, '未打卡'], [early.key, '早退'], [lateOnDuty.key, '迟到'],
       ]);
-      expect(sections[1].pendingVerification.map((item: { key: string }) => item.key)).toEqual([wrongDirection.key, duplicate.key, noResult.key]);
+      expect(sections[2].anomalies.map((item: { key: string, reason: string }) => [item.key, item.reason]))
+        .toEqual([[wrongDay.key, '未打卡'], [oppositeSlot.key, '未打卡']]);
     }
+  });
+
+  it('uses the existing morning read for a late night-start punch only when yesterday’s slot is anchored', async () => {
+    const businessDate = '2026-11-30';
+    const date = '2026-12-01';
+    const expectNight = (key: string, name: string) => ({
+      key, name, building: 'H楼', shiftLabel: '夜班', direction: 'OnDuty',
+      expectedAt: `${businessDate} 18:00:00`, status: 'on_duty', reason: '未打卡',
+    });
+    const anomalies = [expectNight('overnight', '跨夜甲'), expectNight('wrong-morning', '次日白班甲')];
+    const users = anomalies.map(item => ({ userId: item.key, name: item.name }));
+    const ding = { listAttendanceResults: jest.fn().mockResolvedValue([]), listAttendanceDetails: jest.fn().mockResolvedValue([]), listAllUsers: jest.fn().mockResolvedValue(users) };
+    const service = new AttendanceAutomationCoordinatorService(ding as never, {} as never, {} as never);
+    const readSnapshot = jest.spyOn(service as any, 'readSnapshot').mockReturnValue({ users, details: [
+      { userId: 'overnight', checkType: 'OnDuty', baseCheckTime: `${businessDate} 18:00:00.000`,
+        userCheckTime: `${date} 00:04:00`, workDate: `${businessDate} 00:00:00`, sourceType: 'ATM' },
+      { userId: 'wrong-morning', checkType: 'OnDuty', baseCheckTime: `${date} 09:00:00`,
+        userCheckTime: `${date} 08:47:00`, workDate: `${date} 00:00:00`, sourceType: 'ATM' },
+    ] });
+    const run = { date, task: 'morning-off-duty-check', scheduledAt: new Date(`${date}T09:30:00+08:00`) };
+    const archive = { businessDate, fetchedAt: `${date} 00:30`, normal: [], anomalies,
+      recheckTargets: anomalies.map(expectation => ({ businessDate, userId: expectation.key, expectation })) };
+    const rechecked = await (service as any).recheckMorningArchive(run, archive);
+    expect(rechecked.archiveRecheckUnresolved).toBe(0);
+    expect(rechecked.anomalies.map(({ key, reason }: { key: string; reason: string }) => [key, reason]))
+      .toEqual([['overnight', '迟到'], ['wrong-morning', '未打卡']]);
+    expect(ding.listAllUsers).not.toHaveBeenCalled();
+    expect(ding.listAttendanceDetails).toHaveBeenCalledTimes(1);
+    readSnapshot.mockReturnValue(null);
+    const incomplete = await (service as any).recheckMorningArchive(run, archive);
+    expect(incomplete.archiveRecheckUnresolved).toBe(2);
+    expect(incomplete.anomalies).toEqual([]);
+    expect(ding.listAttendanceDetails).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not silently drop the 51st verified schedule point', async () => {
+    const businessDate = '2026-11-30';
+    const date = '2026-12-01';
+    const users = Array.from({ length: 51 }, (_, index) => ({ userId: `id-${index}`, name: `测试员工${index}` }));
+    const recheckTargets = users.map(({ userId, name }) => ({ userId, businessDate, expectation: {
+      key: userId, name, building: 'H楼', direction: 'OnDuty', shiftLabel: '白班', expectedAt: `${businessDate} 09:00:00`,
+      status: 'on_duty', reason: '未打卡',
+    } }));
+    const ding = { listAllUsers: jest.fn().mockResolvedValue(users), listAttendanceResults: jest.fn().mockResolvedValue([]),
+      listAttendanceDetails: jest.fn().mockResolvedValue([]) };
+    const service = new AttendanceAutomationCoordinatorService(ding as never, {} as never, {} as never);
+    const result = await (service as any).recheckMorningArchive(
+      { date, task: 'morning-off-duty-check', scheduledAt: new Date(`${date}T09:30:00+08:00`) },
+      { businessDate, fetchedAt: `${date} 00:30`, normal: [], anomalies: recheckTargets.map(target => target.expectation), recheckTargets },
+    );
+    expect(result.archiveRecheckUnresolved).toBe(0);
+    expect(result.anomalies).toHaveLength(51);
+    expect(ding.listAttendanceDetails).toHaveBeenCalledWith(expect.objectContaining({ userIds: users.map(user => user.userId) }));
   });
 
   it('uses training and maintenance from the first day and keeps other sources when training fails', async () => {
@@ -1357,7 +1446,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
         archiveRecordCount: 40000,
         anomalies: [
           event,
-          { ...event, key: 'other', name: '测试乙', building: 'B楼' },
+          { ...event, key: 'other', name: '测试乙', building: 'B楼', reason: '迟到' },
         ],
         normal: [],
         normalByBuilding: {},

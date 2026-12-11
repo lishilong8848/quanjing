@@ -6,10 +6,13 @@ import { Button } from '@/components/ui/button';
 import { isPurchaseApplicationDirectPath } from '@/navigation/purchase-application-route';
 import { useAccess } from './AccessProvider';
 import { CREATE_ONLY_APPLICATIONS, canAccessCreateOnlyPage } from './create-only-applications';
+import { sessionAuthorizationScope } from './session-commit-coordinator';
 import {
   canAccessPage,
+  canAccessSessionPage,
   getPostLoginPath,
   hasAuthenticatedAccessIdentity,
+  hasSignedInSelfServiceIdentity,
   isControlledScreenshotPageRequest,
 } from './access-policy';
 
@@ -23,11 +26,11 @@ export default function RouteAccessGuard() {
     location.pathname,
     location.search,
   );
-  const guestAllowed = canAccessPage('guest', location.pathname);
+  const guestAllowed = canAccessSessionPage('guest', location.pathname, undefined, false);
   const createOnlyAllowed = canAccessCreateOnlyPage(access, location.pathname);
   const personalCenterAllowed = authenticated && location.pathname.toLowerCase().replace(/\/+$/, '') === '/personal-center';
   const allowed =
-    personalCenterAllowed || controlledScreenshotRequest || createOnlyAllowed || canAccessPage(role, location.pathname, pagePaths);
+    personalCenterAllowed || controlledScreenshotRequest || createOnlyAllowed || canAccessSessionPage(role, location.pathname, pagePaths, hasSignedInSelfServiceIdentity(access));
   const preferredLanding = getPostLoginPath(role, '/nantong-base', pagePaths);
   const landingPath = !allowed && authenticated
     ? canAccessPage(role, preferredLanding, pagePaths)
@@ -108,7 +111,8 @@ export default function RouteAccessGuard() {
     );
   }
 
-  if (allowed) return <Outlet key={JSON.stringify(pagePaths)} />;
+  // A new policy can narrow records without changing the page list or session fingerprint.
+  if (allowed) return <Outlet key={JSON.stringify([sessionAuthorizationScope(access), role, pagePaths])} />;
 
   if (authenticated && !isLoading && landingPath && landingPath !== location.pathname) {
     return <Navigate to={landingPath} replace />;

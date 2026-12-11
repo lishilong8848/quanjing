@@ -1,6 +1,8 @@
-import { getImmersiveSandboxCatalog, removeImmersiveSandboxScene } from '../../client/src/api/immersive-sandbox';
+import { getImmersiveSandboxCatalog, getImmersiveSandboxDocument, getImmersiveSandboxUpsDocument, removeImmersiveSandboxScene, uploadImmersiveSandboxScene } from '../../client/src/api/immersive-sandbox';
 import { dispatchAccessInvalidated } from '../../client/src/access/access-events';
-import { IMMERSIVE_SANDBOX_API, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
+import { IMMERSIVE_SANDBOX_API, IMMERSIVE_SCENE_CSP, IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_UPS_PLAYBACK_TYPE, UPS_BYPASS_PACKED_SCENE, UPS_BYPASS_SCENE, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
+import { gunzipSync } from 'node:zlib';
+import { runInNewContext } from 'node:vm';
 
 jest.mock('../../client/src/access/access-events', () => ({ dispatchAccessInvalidated: jest.fn() }));
 
@@ -51,5 +53,130 @@ describe('实境沙盘场景删除请求', () => {
     await expect(getImmersiveSandboxCatalog(signal())).resolves.toEqual(base);
     await expect(getImmersiveSandboxCatalog(signal())).resolves.toMatchObject({ builtInRemoved: true });
     await expect(getImmersiveSandboxCatalog(signal())).rejects.toThrow('目录响应无效');
+  });
+
+  it('大网页压缩后提交一次，服务端拒绝后不自动再发原文', async () => {
+    const contents = '<!doctype html><body>' + '内'.repeat(600_000) + '</body>';
+    const file = new File([contents], 'fixture.html', { type: 'text/html' });
+    fetchMock.mockResolvedValue(new Response(null, { status: 413 }));
+    await expect(uploadImmersiveSandboxScene({title:'测试',category:'',description:'',file},signal())).rejects.toMatchObject({status:413});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const posted = (fetchMock.mock.calls[0][1].body as FormData).get('file') as File;
+    expect(posted.name).toBe('fixture.html.gz');
+    expect(posted.type).toBe('application/gzip');
+    expect(posted.size).toBeLessThan(file.size / 100);
+    expect(gunzipSync(Buffer.from(await posted.arrayBuffer())).toString()).toBe(contents);
+  });
+
+  it('仿真文档须核对安全前缀，重开也要以会话向服务器确认', async () => {
+    const label = { title: '暖通仿真 %', category: '暖通' };
+    const headers = { 'content-type': 'text/html; charset=utf-8', 'content-disposition': 'attachment', etag: 'W/"fixture"',
+      'x-immersive-scene-label': encodeURIComponent(JSON.stringify(label)) };
+    fetchMock.mockResolvedValueOnce(new Response('<html>无隔离设置</html>', { headers }))
+      .mockResolvedValueOnce(new Response(IMMERSIVE_SCENE_DOCUMENT_PREFIX + '<body>测试</body>', { headers }))
+      .mockResolvedValueOnce(new Response(null, { status: 304 }))
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(getImmersiveSandboxDocument(sceneId, signal())).rejects.toThrow('缺少安全隔离');
+    const doc = await getImmersiveSandboxDocument(sceneId, signal());
+    expect(doc.blob.type).toMatch(/^text\/html/);
+    expect(doc.label).toEqual(label);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ cache: 'no-cache', credentials: 'same-origin' });
+    expect(fetchMock.mock.calls[1][1].headers).not.toHaveProperty('If-None-Match');
+    await expect(getImmersiveSandboxDocument(sceneId, signal(), doc)).resolves.toBe(doc);
+    expect(fetchMock.mock.calls[2][1]).toMatchObject({ cache: 'no-store', credentials:'same-origin',
+      priority: 'high', headers:{'If-None-Match':headers.etag} });
+    await expect(getImmersiveSandboxDocument(sceneId, signal(), doc)).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('仅对固定内置文件使用普通缓存，拒绝替代页面，保留原文并加上沙盘隔离和模型就绪确认', async () => {
+    const original = '<!doctype html><html><body>内置 UPS 文件</body></html>';
+    fetchMock.mockResolvedValueOnce(new Response('<html>其他页面</html>', { headers: { 'Content-Type': 'text/html' } }))
+      .mockResolvedValueOnce(new Response(original, { headers: { 'Content-Type': 'text/html', 'Content-Security-Policy': IMMERSIVE_SCENE_CSP } }));
+    await expect(getImmersiveSandboxUpsDocument(signal())).rejects.toThrow('内置仿真网页无效');
+    const document = await getImmersiveSandboxUpsDocument(signal());
+    const body = await document.blob.text();
+    expect(body.startsWith(IMMERSIVE_SCENE_DOCUMENT_PREFIX)).toBe(true);
+    expect(body.endsWith(original)).toBe(true);
+    expect(body).toContain("viewport.dataset.ready!=='1'");
+    expect(fetchMock).toHaveBeenLastCalledWith('/' + UPS_BYPASS_SCENE, expect.objectContaining({cache:'default',redirect:'error',priority:'high'}));
+    fetchMock.mockResolvedValueOnce(Response.json({scenes:[],canUpload:true}));
+    await getImmersiveSandboxCatalog(signal(), true);
+    expect(fetchMock).toHaveBeenLastCalledWith(IMMERSIVE_SANDBOX_API + '?builtInOnly=1', expect.objectContaining({cache:'no-store'}));
+  });
+
+  it('分开读取已授权的 UPS 布局和模型，拒绝错误长度与缺少隔离头的包', async () => {
+    const html = Buffer.from(IMMERSIVE_SCENE_DOCUMENT_PREFIX + '<main>覆盖测试</main>');
+    const header = Buffer.alloc(12);
+    header.write('NTSIM001');
+    header.writeUInt32LE(html.length, 8);
+    const model = Buffer.alloc(16);
+    model.write('glTF');
+    model.writeUInt32LE(2, 4);
+    model.writeUInt32LE(model.length, 8);
+    const headers = { 'content-type': IMMERSIVE_UPS_PLAYBACK_TYPE, 'content-disposition': 'attachment' };
+    fetchMock.mockResolvedValueOnce(new Response(Buffer.concat([header, html, model]), { headers }))
+      .mockResolvedValueOnce(new Response(Buffer.concat([header, html, model.subarray(0, 12)]), { headers }))
+      .mockResolvedValueOnce(new Response(Buffer.concat([header, Buffer.alloc(html.length, 0x20), model]), { headers }));
+    const preferred = await getImmersiveSandboxDocument(sceneId, signal());
+    expect(await preferred.blob.text()).toContain('vnet-ups-stage');
+    expect(Buffer.from(await preferred.model!.arrayBuffer())).toEqual(model);
+    await expect(getImmersiveSandboxDocument(sceneId, signal())).rejects.toThrow('内置模型数据不完整');
+    await expect(getImmersiveSandboxDocument(sceneId, signal())).rejects.toThrow('缺少安全隔离设置');
+  });
+
+  it('仅在已知压缩大小受限时低优先级预热，不让推测请求误触发会话失效', async () => {
+    const headers = { 'Content-Type': 'text/html', 'Content-Security-Policy': IMMERSIVE_SCENE_CSP };
+    const large = new Response('不应读取', { headers: { ...headers, 'Content-Encoding': 'br', 'Content-Length': '6000000' } });
+    const cancel = jest.spyOn(large.body!, 'cancel');
+    fetchMock.mockResolvedValueOnce(large)
+      .mockResolvedValueOnce(new Response('无压缩', { headers }))
+      .mockResolvedValueOnce(new Response('受限', { status: 403 }))
+      .mockResolvedValueOnce(new Response('离线文件', { headers: { ...headers, 'Content-Encoding': 'br', 'Content-Length': '3000000' } }));
+    await expect(getImmersiveSandboxUpsDocument(signal(), true)).rejects.toThrow('不适合预加载');
+    expect(cancel).toHaveBeenCalledTimes(1);
+    await expect(getImmersiveSandboxUpsDocument(signal(), true)).rejects.toThrow('不适合预加载');
+    await expect(getImmersiveSandboxUpsDocument(signal(), true)).rejects.toMatchObject({ status: 403 });
+    expect(dispatchAccessInvalidated).not.toHaveBeenCalled();
+    const document = await getImmersiveSandboxUpsDocument(signal(), true);
+    expect(await document.blob.text()).toContain('离线文件');
+    expect(fetchMock).toHaveBeenLastCalledWith('/' + UPS_BYPASS_SCENE, expect.objectContaining({ priority: 'low', cache: 'default' }));
+  });
+
+  it('只有内置场景补齐不支持原生 fromBase64 的浏览器，逐字节解出原模型', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('<html>内置离线模型</html>', {
+      headers: { 'content-type': 'text/html', 'content-security-policy': IMMERSIVE_SCENE_CSP },
+    }));
+    const { blob } = await getImmersiveSandboxUpsDocument(signal());
+    const script = (await blob.text()).match(/<script>([\s\S]*?)<\/script>/)?.[1];
+    expect(script).toBeDefined();
+    const expected = Buffer.from([0, 3, 8, 50, 128, 254, 255]);
+    const got = runInNewContext('Object.defineProperty(Uint8Array,"fromBase64",{value:undefined,configurable:true});' +
+      script + ';Array.from(Uint8Array.fromBase64(encoded))', {
+        atob, window: { addEventListener: jest.fn() }, document: { addEventListener: jest.fn() }, encoded: expected.toString('base64'),
+      }) as number[];
+    expect(got).toEqual(Array.from(expected));
+  });
+
+  it('生产优先走无损压缩文件，旧版本或不支持 Brotli 时仅在 404 后回退一次', async () => {
+    const oldEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    try {
+      const header = { 'content-type': 'text/html', 'content-security-policy': IMMERSIVE_SCENE_CSP };
+      fetchMock.mockResolvedValueOnce(new Response('高压缩模型', { headers: header }))
+        .mockResolvedValueOnce(new Response(null, { status: 404 }))
+        .mockResolvedValueOnce(new Response('原离线模型', { headers: header }))
+        .mockResolvedValueOnce(new Response(null, { status: 403 }));
+      const loaded = await getImmersiveSandboxUpsDocument(signal());
+      expect(await loaded.blob.text()).toContain('高压缩模型');
+      const fallback = await getImmersiveSandboxUpsDocument(signal());
+      expect(await fallback.blob.text()).toContain('原离线模型');
+      await expect(getImmersiveSandboxUpsDocument(signal())).rejects.toMatchObject({ status: 403 });
+      expect(fetchMock.mock.calls.map(call => call[0])).toEqual([
+        '/' + UPS_BYPASS_PACKED_SCENE, '/' + UPS_BYPASS_PACKED_SCENE, '/' + UPS_BYPASS_SCENE, '/' + UPS_BYPASS_PACKED_SCENE,
+      ]);
+    } finally {
+      if (oldEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = oldEnv;
+    }
   });
 });

@@ -8,6 +8,8 @@ import type { RequestedPermission } from '@shared/personnel-permission-request.i
 import type { EffectiveAuthorization } from '@shared/authorization-profile';
 import { createPermissionCatalog } from '@shared/permission-catalog';
 import { canReadPage } from '@shared/page-access';
+import { IMMERSIVE_SANDBOX_PAGE } from '@shared/immersive-sandbox';
+import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { createOnlyApplicationPath } from '@/access/create-only-applications';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -47,6 +49,10 @@ export function PermissionEditor({ value, principal, onChange, template = false,
   const selected = visible.find(page => page.path === path) || visible[0];
   const pageAvailable = !!selected && canReadPage(actor.role, selected.path, pages);
   const inherited = !template && value.mode === 'follow';
+  const defaultEntry = selected?.path === IMMERSIVE_SANDBOX_PAGE ? '符合条件的账号登录后默认可浏览与运行仿真，上传和删除仍由管理员办理。'
+    : selected?.path === ATTENDANCE_CORRECTION_PATH ? '符合条件的实名账号默认可办本人补卡，仍须绑定考勤账号，审批按单据授权。' : '';
+  const pageMode = selected && authorizationPageMode(value, selected.path);
+  const pageHasDefault = !template && !!defaultEntry;
   const locked = disabled || readOnly || !onChange;
   const change = (next: EffectiveAuthorization) => { setError(''); onChange?.(next); };
   const conditions = [...new Set(selected?.modules.flatMap(module => module.conditions || []) || [])];
@@ -58,13 +64,14 @@ export function PermissionEditor({ value, principal, onChange, template = false,
     <Input aria-label={`${label}搜索`} placeholder="搜索页面或功能" value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') event.preventDefault(); }} />
     {selected ? <>
       <label className="block space-y-2 text-sm"><span>页面 / 功能</span><select className="config-select w-full" aria-label={`${label}页面`} value={selected.path} onChange={event => setPath(event.target.value)}>{visible.map(page => <option key={page.path} value={page.path}>{page.label}</option>)}</select></label>
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3 text-sm"><span>{selected.label} · 页面入口</span><Badge variant={pageAvailable ? 'secondary' : 'outline'}>{pageAvailable ? '可进入' : '不可进入'}</Badge></div>
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/30 p-3 text-sm"><span>{selected.label} · {defaultEntry ? '页面配置' : '页面入口'}</span><Badge variant={pageAvailable ? 'secondary' : 'outline'}>{defaultEntry ? pageMode === 'deny' ? '明确限制' : pageAvailable ? '配置已允许' : '未单独配置' : pageAvailable ? '可进入' : '不可进入'}</Badge></div>
+      {defaultEntry && <p className="text-xs leading-5 text-muted-foreground">{defaultEntry} 个人明确限制优先。</p>}
       {selected.kind === 'business' && value.overrides.denyPages.includes(selected.path) && <div className="rounded-lg border border-destructive/30 p-3 text-sm"><p>整页限制会覆盖此页的查看和操作，即使下面选了“允许”也不会生效。</p>{!readOnly && <Button type="button" variant="link" disabled={locked} onClick={() => change({ ...value, overrides: { ...value.overrides, denyPages: value.overrides.denyPages.filter(item => item !== selected.path) } })}>改为按功能配置</Button>}</div>}
       {selected.kind === 'business' && value.overrides.allowPages.includes(selected.path) && <p className="text-xs text-muted-foreground">此页面保留原有读取增补，当前可在下面逐项调整查看权限。</p>}
       {!!conditions.length && <div className="space-y-1 rounded-lg bg-muted/40 p-3 text-xs leading-5 text-muted-foreground" aria-label="办理条件">{conditions.map(condition => <p key={condition}>{condition}</p>)}</div>}
       {selected.kind === 'business' && selected.modules.length ? selected.modules.map(module => <ModulePermissions key={`${selected.path}:${module.id}`} module={module} pageAvailable={pageAvailable} focused={module.id === focusedModule} value={value} principal={actor} template={template} inherited={inherited} locked={locked} readOnly={readOnly} onChange={change} onError={setError} />) : <div className="space-y-2 rounded-lg border p-3">
         <p className="text-sm font-medium">页面读取</p>
-        {readOnly ? <p className="text-sm text-muted-foreground">{pages.includes(selected.path) ? '允许' : '限制'}</p> : <ModeSelect label={`${selected.label}读取权限`} inherited={inherited} disabled={locked} value={inherited ? authorizationPageMode(value, selected.path) : pages.includes(selected.path) ? 'allow' : 'deny'} onChange={mode => change(editAuthorizationPage(value, template, selected.path, mode))} />}
+        {readOnly ? <p className="text-sm text-muted-foreground">{defaultEntry ? pageMode === 'deny' ? '明确限制' : pageAvailable ? '配置已允许' : '由登录身份判定默认入口' : pages.includes(selected.path) ? '允许' : '限制'}</p> : <ModeSelect label={`${selected.label}读取权限`} inherited={inherited || pageHasDefault} inheritLabel={pageHasDefault ? '按默认入口及角色' : undefined} disabled={locked} value={inherited || pageHasDefault ? pageMode || 'inherit' : pages.includes(selected.path) ? 'allow' : 'deny'} onChange={mode => change(editAuthorizationPage(value, template, selected.path, mode))} />}
       </div>}
       <p className="text-xs leading-5 text-muted-foreground">{readOnly ? '此处展示当前配置结果。' : template ? '角色权限影响其跟随人员，核对后保存。' : inherited ? '继承角色；个人限制优先于允许。修改在保存后生效。' : '独立配置不跟随角色后续变更。修改在保存后生效。'}</p>
     </> : <p className="rounded-lg border p-5 text-sm text-muted-foreground">没有匹配的页面或功能</p>}
@@ -72,8 +79,8 @@ export function PermissionEditor({ value, principal, onChange, template = false,
   </section>;
 }
 
-function ModeSelect({ label, value, onChange, disabled, inherited }: { label: string; value: PersonalPermissionMode | 'mixed'; onChange: (mode: PersonalPermissionMode) => void; disabled: boolean; inherited: boolean }) {
-  return <select aria-label={label} className="config-select min-w-0 w-full" value={value} disabled={disabled} onChange={event => onChange(event.target.value as PersonalPermissionMode)}>{inherited && <option value="inherit">继承角色</option>}<option value="allow">允许</option><option value="deny">限制</option><option value="mixed" disabled>所选范围配置不同</option></select>;
+function ModeSelect({ label, value, onChange, disabled, inherited, inheritLabel = '继承角色' }: { label: string; value: PersonalPermissionMode | 'mixed'; onChange: (mode: PersonalPermissionMode) => void; disabled: boolean; inherited: boolean; inheritLabel?: string }) {
+  return <select aria-label={label} className="config-select min-w-0 w-full" value={value} disabled={disabled} onChange={event => onChange(event.target.value as PersonalPermissionMode)}>{inherited && <option value="inherit">{inheritLabel}</option>}<option value="allow">允许</option><option value="deny">限制</option><option value="mixed" disabled>所选范围配置不同</option></select>;
 }
 
 function ModulePermissions({ module, pageAvailable, focused = false, value, principal, template, inherited, locked, readOnly, onChange, onError }: {

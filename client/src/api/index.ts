@@ -433,8 +433,8 @@ export async function getTodayAttendanceSnapshot(
   const response = await axiosForBackend({
     url: '/api/attendance/today',
     method: 'GET',
-    params: forceRefresh ? { refresh: '1' } : undefined,
-    // Leave time for the server's 50-second display budget and its explicit fallback.
+    params: forceRefresh ? { refresh: '1' } : { view: 'quick' },
+    // Manual synchronization keeps its existing wait; quick display normally answers from the server's short budget.
     timeout: 60_000,
   });
   return response.data as TodayAttendanceSnapshot;
@@ -908,8 +908,8 @@ export async function getContractManagementDashboard(
       timeout: 120_000,
     });
     if (response.status === 401 || response.status === 403) {
-      dispatchAccessInvalidated();
-      throw new Error('管理员会话已失效，请重新登录');
+      dispatchAccessInvalidated(response.status);
+      throw new Error(response.status === 403 ? '当前账号无权查看此合同数据' : '正在重新核对登录状态，请稍后重试');
     }
     if (
       typeof response.status === 'number' &&

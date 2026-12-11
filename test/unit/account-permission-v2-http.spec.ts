@@ -123,7 +123,7 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     expect(restored.authorizationBinding).toEqual(binding); expect(restored.authorizationOverrides).toEqual(body.authorizationOverrides); expect(restored.effectiveAuthorization).toEqual(checked.body.after);
     expect(bytes()).toEqual(persisted);
   });
-  it('enforces personal allow and deny on a followed role in a newly issued session, without mutating the template', async () => {
+  it('enforces personal allow and deny on a followed role in the original browser session without mutating the template', async () => {
     const templateId = 'builtin-inventory_admin';
     const templatePolicy = store.read().authorizationTemplates![templateId].policy;
     const binding = { mode: 'follow', templateId } as const;
@@ -139,6 +139,7 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     const session = (member: string) => fetch(`${url}/api/access/session`, { headers: { cookie: member } });
     const edit = async (member: string, record: string) => (await fetch(`${url}/api/inventory-management/records/ledger/${record}/edit`, { headers: { cookie: member } })).status;
     const original = issue();
+    const originalSession = await (await session(original)).json();
     expect(await edit(original, 'recSyntheticAHvac')).toBe(200);
     expect(await edit(original, 'recSyntheticBElectric')).toBe(403);
     const personal: AuthorizationOverrides = { ...empty, rules: [
@@ -146,22 +147,50 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
       { id: 'personal-A-hvac-deny', effect: 'deny', module: 'inventory', actions: ['update'], buildings: ['A楼'], specialties: ['暖通'] },
     ] };
     expect((await save(payload({ ...draft, buildings: ['A楼'], authorizationOverrides: personal }))).status).toBe(201);
-    expect((await session(original)).headers.get('X-Access-Session-Cookie')).toBe('rejected');
-    expect(await edit(original, 'recSyntheticAElectric')).toBe(403);
+    const silentlyRefreshed = await session(original);
+    expect(silentlyRefreshed.headers.get('X-Access-Session-Cookie')).toBe('valid');
+    expect(silentlyRefreshed.headers.get('set-cookie') || '').not.toMatch(/vnet_access_session=/);
+    expect(await silentlyRefreshed.json()).toMatchObject({ accountId,
+      authorizationVersion: originalSession.authorizationVersion + 1, expiresAt: originalSession.expiresAt,
+      principalFingerprint: originalSession.principalFingerprint });
+    expect(await edit(original, 'recSyntheticAElectric')).toBe(200);
+    expect(await edit(original, 'recSyntheticAHvac')).toBe(403);
+    expect(await edit(original, 'recSyntheticBElectric')).toBe(200);
     await app!.close(); app = undefined;
     store = new stores.AccessConfigurationStore(join(directory, 'configuration.json')); await openApplication();
-    const current = issue();
-    const currentSession = await session(current);
+    const currentSession = await session(original);
     expect(currentSession.headers.get('X-Access-Session-Cookie')).toBe('valid');
     expect(await currentSession.json()).toMatchObject({ accountId, pagePaths: expect.arrayContaining(['/inventory-management']),
       effectiveAuthorization: { mode: 'follow', templateId, baseline: templatePolicy, overrides: personal } });
-    expect(await edit(current, 'recSyntheticAElectric')).toBe(200);
-    expect(await edit(current, 'recSyntheticAHvac')).toBe(403);
-    expect(await edit(current, 'recSyntheticBElectric')).toBe(200);
-    expect(await edit(current, 'recSyntheticBHvac')).toBe(403);
-    expect(await edit(current, 'recSyntheticCElectric')).toBe(403);
+    expect(await edit(original, 'recSyntheticAElectric')).toBe(200);
+    expect(await edit(original, 'recSyntheticAHvac')).toBe(403);
+    expect(await edit(original, 'recSyntheticBElectric')).toBe(200);
+    expect(await edit(original, 'recSyntheticBHvac')).toBe(403);
+    expect(await edit(original, 'recSyntheticCElectric')).toBe(403);
     expect(store.read().authorizationTemplates?.[templateId].policy).toEqual(templatePolicy);
-  });
+  }, 20_000);
+  it('rejects an explicitly logged-out family after a policy change and restart without signing out another family', async () => {
+    const access = app!.get(UnifiedAccessService), config = app!.get(AccessConfigurationService);
+    const current = config.currentPrincipal(accountId, store.read().accounts[accountId].version)!;
+    const firstSession = access.issueTrustedSession(current, Date.now() - 1000);
+    const first = `${access.cookieName}=${firstSession.token}`;
+    const other = `${access.cookieName}=${access.issueTrustedSession(current).token}`;
+    expect((await save(payload())).status).toBe(201);
+    const renewed = access.renew(firstSession.token)!;
+    expect(renewed.token).not.toBe(firstSession.token);
+    expect(renewed.principalFingerprint).toBe(firstSession.principalFingerprint);
+    const previousRevision = store.read().revision;
+    const result = await fetch(url + '/api/access/logout', { method: 'POST', headers: { cookie: first, origin: url } });
+    expect(result.ok).toBe(true);
+    expect(await result.json()).toMatchObject({ role: 'guest', expiresAt: null });
+    expect(store.read().revision).toBe(previousRevision);
+    await app!.close(); app = undefined;
+    store = new stores.AccessConfigurationStore(join(directory, 'configuration.json')); await openApplication();
+    const session = (value: string) => fetch(`${url}/api/access/session`, { headers: { cookie: value } });
+    expect((await session(first)).headers.get('X-Access-Session-Cookie')).toBe('rejected');
+    expect((await session(`${access.cookieName}=${renewed.token}`)).headers.get('X-Access-Session-Cookie')).toBe('rejected');
+    expect((await session(other)).headers.get('X-Access-Session-Cookie')).toBe('valid');
+  }, 20_000);
   it('persists a scope-only editor change through preview, save, reread and service restart', async () => {
     const value = editAuthorizationScope({ mode: 'independent', baseline: { nativeRole: null, pages: [],
       rules: [{ id: 'all-inventory', module: 'inventory', effect: 'allow', actions: ['read', 'create'], buildings: null, specialties: null }] },

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, Grid3X3, Search } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useAccess } from '@/access/AccessProvider';
+import { hasSignedInSelfServiceIdentity } from '@/access/access-policy';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {
@@ -27,6 +28,7 @@ import {
   type NavigationDomainKey,
   type SwitcherPage,
 } from '@/navigation/page-switcher';
+import { RouteIntentPreloadContext } from '@/navigation/route-intent-preload';
 
 import { GlobalUserControl } from './Layout';
 
@@ -41,6 +43,17 @@ function NavigationPageButton({
   active: boolean;
   onNavigate: (path: string, external?: boolean) => void;
 }) {
+  const preload = useContext(RouteIntentPreloadContext);
+  const intentTimer = useRef<number | undefined>(undefined);
+  const cancelIntent = () => window.clearTimeout(intentTimer.current);
+  useEffect(() => () => window.clearTimeout(intentTimer.current), [preload, page.path, active]);
+  const warm = () => {
+    if (!active && !page.external) preload?.(page.path);
+  };
+  const scheduleIntent = () => {
+    cancelIntent();
+    if (preload && !active && !page.external) intentTimer.current = window.setTimeout(warm, 120);
+  };
   const Icon = page.icon;
   const className = cn(
     'group flex w-full min-w-0 items-start gap-3 rounded-lg border px-3 py-2.5 text-left transition-[background-color,border-color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 motion-reduce:transform-none motion-reduce:transition-none',
@@ -92,7 +105,15 @@ function NavigationPageButton({
     <button
       type="button"
       aria-current={active ? 'page' : undefined}
-      onClick={() => onNavigate(page.path)}
+      onPointerEnter={(event) => { if (event.pointerType === 'mouse') scheduleIntent(); }}
+      onPointerLeave={cancelIntent}
+      onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) scheduleIntent(); }}
+      onBlur={cancelIntent}
+      onClick={() => {
+        cancelIntent();
+        warm();
+        onNavigate(page.path);
+      }}
       className={className}
     >
       {content}
@@ -221,10 +242,11 @@ function AllApplications({
 }
 
 export function GlobalNavigation() {
-  const { role, pagePaths } = useAccess();
+  const access = useAccess();
+  const { role, pagePaths } = access;
   const location = useLocation();
   const navigate = useNavigate();
-  const domains = getAccessibleNavigationDomains(role, pagePaths);
+  const domains = getAccessibleNavigationDomains(role, pagePaths, hasSignedInSelfServiceIdentity(access));
   const firstDomainKey = domains[0]?.key;
   const activePage = findNavigationPage(location.pathname);
   const activeDomainKey = activePage?.domainKey;

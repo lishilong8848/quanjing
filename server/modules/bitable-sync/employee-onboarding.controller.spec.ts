@@ -378,28 +378,41 @@ describe('EmployeeOnboardingController', () => {
     }
   });
 
-  it('allows a guarded guest only with matching CSRF cookie and header', async () => {
+  it.each([false, true])('requires matching first-party CSRF for the multipart POST (signed in: %s)', async (signedIn) => {
     const responseBody = createResponse();
     service.create.mockResolvedValue(responseBody);
-    const guarded = await createGuardedApplication(service);
+    const guarded = await createGuardedApplication(service, signedIn);
+    const sessionCookie = signedIn ? 'vnet_access_session=synthetic-member;' : '';
+    const withSession = (token: string) => ({
+      ...csrfHeaders(token),
+      cookie: `${sessionCookie} ${csrfHeaders(token).cookie}`.trim(),
+    });
 
     try {
       const missing = await fetch(guarded.endpoint, {
         method: 'POST',
+        ...(sessionCookie ? { headers: { cookie: sessionCookie } } : {}),
         body: validMultipartForm(),
       });
       expect(missing.status).toBe(403);
 
       const mismatch = await fetch(guarded.endpoint, {
         method: 'POST',
-        headers: csrfHeaders('b'.repeat(43)),
+        headers: withSession('b'.repeat(43)),
         body: validMultipartForm(),
       });
       expect(mismatch.status).toBe(403);
 
+      const crossOrigin = await fetch(guarded.endpoint, {
+        method: 'POST',
+        headers: { cookie: withSession(CSRF_TOKEN).cookie, origin: 'https://example.invalid' },
+        body: validMultipartForm(),
+      });
+      expect(crossOrigin.status).toBe(403);
+
       const accepted = await fetch(guarded.endpoint, {
         method: 'POST',
-        headers: csrfHeaders(CSRF_TOKEN),
+        headers: withSession(CSRF_TOKEN),
         body: validMultipartForm(),
       });
       expect(accepted.status).toBe(201);
@@ -633,7 +646,7 @@ function csrfHeaders(headerToken: string): Record<string, string> {
   };
 }
 
-async function createGuardedApplication(service: ServiceMock): Promise<{
+async function createGuardedApplication(service: ServiceMock, signedIn = false): Promise<{
   app: INestApplication;
   moduleRef: TestingModule;
   endpoint: string;
@@ -649,7 +662,13 @@ async function createGuardedApplication(service: ServiceMock): Promise<{
           new UnifiedAccessGuard(reflector, {
             cookieName: 'vnet_access_session',
             isAccessControlEnabled: () => true,
-            renew: () => null,
+            renew: (cookie: string) => signedIn && cookie === 'synthetic-member' ? {
+              principal: {
+                role: 'site_member', purchaseBuilding: null,
+                accountId: `feishu-${'a'.repeat(64)}`, authorizationVersion: 1,
+              },
+              principalFingerprint: 'synthetic-member',
+            } : null,
           } as never),
         inject: [Reflector],
       },

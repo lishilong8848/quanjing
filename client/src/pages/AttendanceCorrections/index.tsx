@@ -3,7 +3,7 @@ import { ArrowLeft, CalendarClock, Loader2, RefreshCw } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 
 import { useAccess } from '@/access/AccessProvider';
-import { canAccessPage, hasAuthenticatedAccessIdentity } from '@/access/access-policy';
+import { canAccessPage, canAccessSessionPage, hasSignedInSelfServiceIdentity } from '@/access/access-policy';
 import {
   type CorrectionApproverChoices,
   type CorrectionRecord,
@@ -19,7 +19,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { ATTENDANCE_CORRECTION_PATH } from '@/navigation/attendance-correction-route';
 import { CorrectionForm } from './CorrectionForm';
 import { CorrectionRecordCard } from './CorrectionRecordCard';
-import { formatCorrectionTime, isCorrectionProcessing } from './presentation';
+import { correctionReviewRecords, formatCorrectionTime, isCorrectionProcessing } from './presentation';
 
 const OWN_SECTION = 'my-corrections';
 const REVIEW_SECTION = 'corrections-to-review';
@@ -59,10 +59,10 @@ function CorrectionList({
   // Records the current account may act on stay visible even when they are also its own
   // applications (the server decides canApprove/canCancel), so neither group hides them.
   const own = records.filter((record) => record.isMine);
-  const review = [...records.filter((record) => record.canApprove), ...records.filter((record) => !record.isMine && !record.canApprove)];
+  const review = correctionReviewRecords(records);
   const groups = [
     { id: OWN_SECTION, label: '我的申请', records: own, empty: '暂无补卡申请。' },
-    { id: REVIEW_SECTION, label: '审批记录', records: review, empty: '暂无可查看的审批记录。' },
+    ...(review.length ? [{ id: REVIEW_SECTION, label: '审批记录', records: review, empty: '' }] : []),
   ];
 
   return (
@@ -174,6 +174,8 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
   const transientKey = JSON.stringify(records.filter((record) => isCorrectionProcessing(record.status)).map((record) => record.id).sort());
   // Approvals are driven by the server's canApprove flag only, including one's own records.
   const pendingApprovals = records.filter((record) => record.canApprove).length;
+  const showReview = correctionReviewRecords(records).length > 0;
+  const visibleTab = dialogTab === REVIEW_SECTION && !showReview ? OWN_SECTION : dialogTab;
   useEffect(() => {
     const ids = JSON.parse(transientKey) as string[];
     if (!ids.length) return;
@@ -316,7 +318,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
           {!embedded && !selectedId && (
             <nav aria-label="补卡页面快捷入口" className="flex flex-wrap gap-2 lg:hidden">
               <Button type="button" size="sm" variant="outline" onClick={() => showSection(OWN_SECTION)}>我的申请</Button>
-              {records.some((record) => !record.isMine || record.canApprove) && (
+              {showReview && (
                 <Button type="button" size="sm" variant="outline" onClick={() => showSection(REVIEW_SECTION)}>
                   {pendingApprovals ? `待我审批 ${pendingApprovals}` : '审批记录'}
                 </Button>
@@ -324,20 +326,20 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
             </nav>
           )}
           {embedded ? (
-            <Tabs value={dialogTab} onValueChange={setDialogTab} className="min-w-0 gap-2">
+            <Tabs value={visibleTab} onValueChange={setDialogTab} className="min-w-0 gap-2">
               <div className="flex min-w-0 items-center justify-between gap-2">
                 <TabsList aria-label="考勤补卡操作" className="min-w-0 flex-1 sm:flex-none">
                   <TabsTrigger value={APPLY_TAB}>申请补卡</TabsTrigger>
                   <TabsTrigger value={OWN_SECTION} ref={ownTab}>我的申请</TabsTrigger>
-                  <TabsTrigger value={REVIEW_SECTION}>审批记录{pendingApprovals > 0 && (
+                  {showReview && <TabsTrigger value={REVIEW_SECTION}>审批记录{pendingApprovals > 0 && (
                     <span className="text-xs tabular-nums text-blue-700">{pendingApprovals}</span>
-                  )}</TabsTrigger>
+                  )}</TabsTrigger>}
                 </TabsList>
                 {refreshButton}
               </div>
               <TabsContent value={APPLY_TAB} forceMount className="data-[state=inactive]:hidden">{form}</TabsContent>
               <TabsContent value={OWN_SECTION}><CorrectionList records={records} section={OWN_SECTION} onSaved={acceptRecord} /></TabsContent>
-              <TabsContent value={REVIEW_SECTION}><CorrectionList records={records} section={REVIEW_SECTION} onSaved={acceptRecord} /></TabsContent>
+              {showReview && <TabsContent value={REVIEW_SECTION}><CorrectionList records={records} section={REVIEW_SECTION} onSaved={acceptRecord} /></TabsContent>}
             </Tabs>
           ) : (
             <div className={selectedId ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5' : 'grid items-start gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]'}>
@@ -353,7 +355,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
 
 export function EmbeddedAttendanceCorrections() {
   const access = useAccess();
-  if (!hasAuthenticatedAccessIdentity(access)) return null;
+  if (!canAccessSessionPage(access.role, ATTENDANCE_CORRECTION_PATH, access.pagePaths, hasSignedInSelfServiceIdentity(access))) return null;
   return <CorrectionWorkspace key={JSON.stringify([access.principalFingerprint, access.authorizationVersion])} invalidLink={false} embedded />;
 }
 
@@ -367,7 +369,7 @@ export default function AttendanceCorrectionsPage() {
   return (
     <main className="min-h-dvh bg-slate-50 px-3 py-4 sm:px-6 sm:py-6">
       <div className={`mx-auto space-y-4 ${selectedId || invalidLink ? 'max-w-2xl' : 'max-w-6xl'}`}>
-        {hasAuthenticatedAccessIdentity(access) ? (
+        {hasSignedInSelfServiceIdentity(access) ? (
           <CorrectionWorkspace key={`${access.principalFingerprint}:${access.authorizationVersion ?? ''}:${invalidLink ? 'invalid' : selectedId || ''}`} selectedId={selectedId} invalidLink={invalidLink} />
         ) : (
           <section className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-700">

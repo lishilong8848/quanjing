@@ -25,7 +25,6 @@ const eventsQuery = createMonthlyQuery<MonthlyEventsResponse>({
     ['ready', 'empty', 'stale'].includes(data.status),
   updating: (data) => data.status === 'stale' && data.message === '后台更新中',
 });
-export const prefetchEvents = eventsQuery.load;
 export function useEvents(period: ReportPeriod) {
   return useMonthlyQuery(eventsQuery, period);
 }

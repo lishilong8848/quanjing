@@ -40,6 +40,7 @@ import {
   AlertDialogTrigger,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
+import { cn } from '@/lib/utils';
 import { Checkbox } from '@/components/ui/checkbox';
 import {
   Command,
@@ -76,6 +77,7 @@ import {
   EMPLOYEE_ONBOARDING_HOBBIES,
   EMPLOYEE_ONBOARDING_PHOTO_FILE_RULE,
   EMPLOYEE_ONBOARDING_POSITIONS,
+  employeeOnboardingSubmissionReference,
   type EmployeeOnboardingMbtiAssessment,
   type EmployeeOnboardingCreateResponse,
 } from '@shared/employee-onboarding';
@@ -132,6 +134,7 @@ const ATTACHMENT_STAGE_LABELS: Readonly<Record<AttachmentStage, string>> = {
 
 const PENDING_LEDGER_REFILL_MESSAGE =
   '结果待确认，字段/附件未保存，请重新填写同一内容和重新选附件后安全重试';
+const CONFLICT_MESSAGE = '原提交结果未确认，已阻止重复提交。请联系管理员核对员工信息池中的上次记录';
 
 export type EmployeeOnboardingSubmissionState =
   | { status: 'ready' | 'syncing' }
@@ -166,6 +169,7 @@ export function NewEmployeeOnboardingDialog({
   const quizDraftIdRef = useRef(crypto.randomUUID());
   const [errors, setErrors] = useState<EmployeeOnboardingValidationErrors>({});
   const [submitting, setSubmitting] = useState(false);
+  const [submissionError, setSubmissionError] = useState('');
   const [confirmedCleanupError, setConfirmedCleanupError] = useState(false);
   const [conflictBlocked, setConflictBlocked] = useState(
     () => coordinator.getLedger()?.stage === 'conflict',
@@ -176,7 +180,23 @@ export function NewEmployeeOnboardingDialog({
   const [draftStatus, setDraftStatus] = useState<DraftStatus>(() =>
     hasPendingLedgerWithoutSnapshot(coordinator) ? 'retry' : 'unsaved',
   );
+  const retryMutationId = draftStatus === 'retry' ? coordinator.getLedger()?.clientMutationId : undefined;
   const photoInputRef = useRef<HTMLInputElement>(null);
+  const submissionStatusRef = useRef<HTMLParagraphElement>(null);
+
+  useEffect(() => {
+    if (open && (submitting || submissionError)) submissionStatusRef.current?.focus();
+  }, [open, submitting, submissionError]);
+
+  useEffect(() => {
+    if (!submitting) return;
+    const warnBeforeClosing = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warnBeforeClosing);
+    return () => window.removeEventListener('beforeunload', warnBeforeClosing);
+  }, [submitting]);
 
   useEffect(() => {
     if (!open) return;
@@ -247,6 +267,7 @@ export function NewEmployeeOnboardingDialog({
     setQuizSelection(null);
     setPhoto(null);
     setErrors({});
+    setSubmissionError('');
     setIdentityNumberVisible(false);
     if (photoInputRef.current) photoInputRef.current.value = '';
   }, []);
@@ -281,10 +302,10 @@ export function NewEmployeeOnboardingDialog({
 
   const handleDialogOpenChange = useCallback(
     (nextOpen: boolean) => {
+      if (!nextOpen && submitting) return;
       if (!nextOpen) setIdentityNumberVisible(false);
       if (
         !nextOpen &&
-        !submitting &&
         !confirmedCleanupError &&
         draftStatus !== 'retry'
       ) {
@@ -332,6 +353,7 @@ export function NewEmployeeOnboardingDialog({
       message: string,
     ) => {
       restoreRecovery(resolution.recovery);
+      setSubmissionError(message);
       setSubmitting(false);
       onSubmissionStateChange?.({ status: 'ready' });
       onOpenChange(true);
@@ -383,9 +405,7 @@ export function NewEmployeeOnboardingDialog({
         setConflictBlocked(true);
         setPendingLedgerWithoutSnapshot(!begin.recovery);
         setDraftStatus('retry');
-        toast.error(
-          '检测到提交标识冲突，系统已阻止重复提交；请先核对员工信息池中的上次记录',
-        );
+        toast.error(CONFLICT_MESSAGE);
         return;
       }
       if (begin.status === 'blocked-unknown-change') {
@@ -401,13 +421,12 @@ export function NewEmployeeOnboardingDialog({
       }
 
       setErrors({});
+      setSubmissionError('');
       setSubmitting(true);
       setPendingLedgerWithoutSnapshot(false);
       setDraftStatus('syncing');
       setIdentityNumberVisible(false);
-      onOpenChange(false);
       onSubmissionStateChange?.({ status: 'syncing' });
-      toast.info('新员工入职信息已受理，正在后台同步');
 
       void createEmployeeOnboarding(
         begin.request,
@@ -420,7 +439,10 @@ export function NewEmployeeOnboardingDialog({
             setSubmitting(false);
             resetForm();
             onSubmissionStateChange?.({ status: 'confirmed', result: response });
-            toast.success('新员工入职信息及 MBTI 结果已同步至员工信息池');
+            onOpenChange(false);
+            toast.success('新员工入职信息及 MBTI 结果已同步至员工信息池', {
+              description: `登记编号 ${response.recordId}`,
+            });
             return;
           }
           if (
@@ -445,16 +467,18 @@ export function NewEmployeeOnboardingDialog({
             return;
           }
 
-          recoverAndReopen(resolution, '结果暂未确认，请保持原内容直接重试');
+          const reference = employeeOnboardingSubmissionReference(begin.request.clientMutationId);
+          recoverAndReopen(resolution, `结果暂未确认，请保持原内容直接重试。同步编号 ${reference}`);
         })
         .catch((reason: unknown) => {
           const resolution = coordinator.resolveFailure(begin.token, reason);
           if (resolution.status === 'stale') return;
           if (resolution.status === 'confirmed') return;
           if (resolution.status === 'conflict') setConflictBlocked(true);
+          const reference = employeeOnboardingSubmissionReference(begin.request.clientMutationId);
           recoverAndReopen(
             resolution,
-            employeeOnboardingFailureMessage(reason, resolution.status),
+            `${employeeOnboardingFailureMessage(reason, resolution.status)}。同步编号 ${reference}`,
           );
         });
     },
@@ -512,19 +536,6 @@ export function NewEmployeeOnboardingDialog({
 
         <form className="contents" noValidate onSubmit={handleSubmit}>
           <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 py-5 sm:px-6">
-            {submitting ? (
-              <div
-                className="mb-5 flex items-center gap-2 rounded-lg border border-primary/20 bg-primary/5 px-4 py-3 text-sm text-foreground"
-                role="status"
-                aria-live="polite"
-              >
-                <Loader2
-                  className="size-4 animate-spin text-primary"
-                  aria-hidden="true"
-                />
-                正在后台同步，当前内容暂不可修改
-              </div>
-            ) : null}
             {pendingLedgerWithoutSnapshot ? (
               <div
                 className="mb-5 rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive"
@@ -533,6 +544,11 @@ export function NewEmployeeOnboardingDialog({
                 {PENDING_LEDGER_REFILL_MESSAGE}
               </div>
             ) : null}
+            {retryMutationId && (
+              <p className="mb-3 text-sm text-muted-foreground">
+                同步编号 {employeeOnboardingSubmissionReference(retryMutationId)}
+              </p>
+            )}
             {conflictBlocked ? (
               <div
                 className="mb-5 flex flex-col gap-3 rounded-lg border border-warning/50 bg-warning px-4 py-3 text-sm text-warning-foreground sm:flex-row sm:items-center sm:justify-between"
@@ -541,7 +557,7 @@ export function NewEmployeeOnboardingDialog({
                 <div className="space-y-1">
                   <p className="font-medium">已阻止重复提交</p>
                   <p className="text-warning-foreground/90">
-                    请先在员工信息池核对上次记录；仅确认当前员工尚未创建后，才能解除阻断。
+                    请联系管理员核对员工信息池中的上次记录，确认未写入后再解除阻断。
                   </p>
                 </div>
                 <AlertDialog>
@@ -559,7 +575,7 @@ export function NewEmployeeOnboardingDialog({
                     <AlertDialogHeader>
                       <AlertDialogTitle>确认员工尚未创建？</AlertDialogTitle>
                       <AlertDialogDescription>
-                        解除后，下一次提交将使用新的提交标识并可能新增一条员工记录。若员工信息池已存在该员工，请取消并联系管理员核对。
+                        下一次提交会使用新的提交标识。仅在管理员确认原提交未写入员工信息池后继续，否则可能新增重复记录。
                       </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
@@ -920,6 +936,19 @@ export function NewEmployeeOnboardingDialog({
             </fieldset>
           </div>
 
+          {(submitting || submissionError) && (
+            <p
+              ref={submissionStatusRef}
+              tabIndex={-1}
+              role={submitting ? 'status' : 'alert'}
+              className={cn(
+                'shrink-0 border-t px-5 py-3 text-sm sm:px-6',
+                submitting ? 'border-primary/20 bg-primary/5' : 'border-destructive/30 bg-destructive/5 text-destructive',
+              )}
+            >
+              {submitting ? '正在提交入职资料，请保留此页面，出现登记编号后再退出' : submissionError}
+            </p>
+          )}
           <DialogFooter className="shrink-0 border-t border-border bg-background px-5 py-4 sm:px-6">
             <Button
               type="button"
@@ -936,7 +965,7 @@ export function NewEmployeeOnboardingDialog({
               ) : (
                 <UserPlus aria-hidden="true" />
               )}
-              {submitting ? '后台同步中' : '提交入职信息'}
+              {submitting ? '提交中' : '提交入职信息'}
             </Button>
           </DialogFooter>
         </form>
@@ -1364,7 +1393,7 @@ function employeeOnboardingFailureMessage(
     return '当前提交未获授权，请保留已恢复内容并联系管理员';
   }
   if (status === 409) {
-    return '检测到提交标识冲突，系统已阻止重复提交；请先核对员工信息池中的上次记录';
+    return CONFLICT_MESSAGE;
   }
   if (status === 429) {
     return '提交过于频繁，请稍后使用已恢复内容重试';

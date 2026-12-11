@@ -42,6 +42,7 @@ import type {
   CrossInspectionDashboard,
   RiskDistributionItem,
 } from '@shared/risk-inspection.interface';
+import { summarizeCrossClosure } from '@shared/cross-inspection-closure';
 
 import {
   getAliMonthlyQualityDataset,
@@ -72,6 +73,8 @@ import {
   getAliRectificationStats,
   getRiskDashboardView,
   paginateRiskIssues,
+  patchAliRiskIssue,
+  patchCrossRiskIssue,
   selectAliChartIssues,
   selectAliMetricIssues,
   type AliMetricListKey,
@@ -99,7 +102,7 @@ import {
 import {
   createAliIssueDetail,
   createCrossIssueDetail,
-  type CrossIssueEditTarget,
+  type RiskIssueEditorTarget,
   type RiskDetailPayload,
 } from './detail-model';
 import { RiskDetailDialog } from './RiskDetailDialog';
@@ -187,14 +190,14 @@ const CROSS_METRIC_DEFINITIONS = [
     label: '历史遗留未解决问题',
     icon: AlertTriangle,
     tone: 'danger',
-    description: '历史月份中整改情况仍为空的问题数量',
+    description: '历史月份中仍待整改或未解决的问题数量，不含已整改待验收',
   },
   {
     key: 'closureRate',
     label: '问题销项率',
     icon: CheckCircle2,
     tone: 'indigo',
-    description: '全台账已填写整改情况的问题占历史问题总数的比例',
+    description: '已完成整改并通过复核的问题占台账总数，待核对问题未计入已销项数量',
   },
 ] as const;
 
@@ -1002,8 +1005,9 @@ export default function RiskInspectionDashboard({
   const [qualityMonth, setQualityMonth] = useState('');
   const [qualityItem, setQualityItem] = useState('all');
   const [detail, setDetail] = useState<RiskDetailPayload | null>(null);
-  const [crossEditor, setCrossEditor] = useState<CrossIssueEditTarget | 'create' | null>(null);
-  const crossIssueToEdit = detail?.crossIssueToEdit;
+  const [issueEditor, setIssueEditor] = useState<RiskIssueEditorTarget | null>(null);
+  const editTarget = detail?.issueToEdit;
+  const aliReadRevision = useRef(0);
   const crossReadRevision = useRef(0);
   const [metricListKey, setMetricListKey] = useState<AliMetricListKey | null>(
     null,
@@ -1036,6 +1040,7 @@ export default function RiskInspectionDashboard({
 
   const loadAli = useCallback(
     async (options: { refresh?: boolean } = {}) => {
+      const requestRevision = ++aliReadRevision.current;
       setAliStatus((current) => (aliData ? current : 'loading'));
       setAliError('');
       try {
@@ -1043,11 +1048,13 @@ export default function RiskInspectionDashboard({
           month: aliMonth,
           refresh: options.refresh && canRefreshRisk,
         });
+        if (requestRevision !== aliReadRevision.current) return;
         setAliData(nextData);
         setAliStatus('ready');
         setPage(1);
         setOverduePage(1);
       } catch {
+        if (requestRevision !== aliReadRevision.current) return;
         setAliError('无法读取现场风险检查多维表，请检查网络或飞书应用权限。');
         setAliStatus(aliData ? 'ready' : 'error');
       }
@@ -1189,6 +1196,8 @@ export default function RiskInspectionDashboard({
   const crossSourceWarning = isCrossInspection && crossData
     ? crossError || crossData.warnings.join(' · ')
     : '';
+  const crossRows = isCrossInspection ? crossData?.issues : undefined;
+  const crossClosure = useMemo(() => crossRows ? summarizeCrossClosure(crossRows) : null, [crossRows]);
   const activeMetricDefinition = METRICS.find(
     ({ key }) => key === metricListKey,
   );
@@ -1198,7 +1207,7 @@ export default function RiskInspectionDashboard({
 
   return (
     <main
-      className="risk-inspection-dashboard"
+      className={`risk-inspection-dashboard${isCrossInspection ? ' risk-inspection-dashboard--cross' : ''}`}
       aria-label={standaloneQuality ? '质量评估看板' : standaloneCrossInspection ? '现场交叉互查互纠' : '风险排查看板'}
     >
       <div
@@ -1294,7 +1303,7 @@ export default function RiskInspectionDashboard({
                 aria-label="交叉互查全局操作"
               >
                 {crossData?.canManageIssues && (
-                  <Button type="button" className="risk-cross-register-button" onClick={() => setCrossEditor('create')}>
+                  <Button type="button" className="risk-cross-register-button" onClick={() => setIssueEditor({ mode: 'create-cross' })}>
                     <ClipboardPenLine aria-hidden="true" />
                     问题登记
                   </Button>
@@ -1484,11 +1493,12 @@ export default function RiskInspectionDashboard({
               {isCrossInspection
                 ? CROSS_METRIC_DEFINITIONS.map(
                     ({ key, label, icon: Icon, tone }) => {
-                      const rawValue = crossData?.summary[key] ?? null;
+                      const isClosure = key === 'closureRate';
+                      const rawValue = (isClosure ? crossClosure?.rate : crossData?.summary[key]) ?? null;
                       const value =
                         rawValue === null
-                          ? '—'
-                          : key === 'closureRate'
+                          ? isClosure && crossClosure?.unknownCount ? '待核对' : '—'
+                          : isClosure
                             ? `${rawValue.toFixed(1).replace(/\.0$/u, '')}%`
                             : rawValue.toLocaleString();
                       const openDetail = () => {
@@ -1517,6 +1527,16 @@ export default function RiskInspectionDashboard({
                             <div className="risk-metric-copy">
                               <p>{label}</p>
                               <strong>{value}</strong>
+                              {isClosure && crossClosure && (
+                                <span className="risk-metric-note">
+                                  {crossClosure.issueCount ? (
+                                    <>
+                                      <span>{`已销项 ${crossClosure.completedCount} / ${crossClosure.issueCount}`}</span>
+                                      {crossClosure.unknownCount > 0 && <> <span>{`· 待核对 ${crossClosure.unknownCount}`}</span></>}
+                                    </>
+                                  ) : '暂无问题'}
+                                </span>
+                              )}
                             </div>
                             <span
                               className="risk-metric-beacon"
@@ -1787,22 +1807,31 @@ export default function RiskInspectionDashboard({
         }}
         onOpenIssue={(issue) => setDetail(createCrossIssueDetail(issue))}
       />
-      {crossEditor ? (
+      {issueEditor ? (
         <CrossIssueEditorDialog
-          target={crossEditor === 'create' ? undefined : crossEditor}
-          onClose={() => setCrossEditor(null)}
-          onSaved={() => {
-            toast.success(crossEditor === 'create' ? '问题已登记' : '问题已更新');
-            setCrossEditor(null);
+          target={issueEditor}
+          onClose={() => setIssueEditor(null)}
+          onSaved={(outcome) => {
+            if (outcome.mode === 'edit-ali' && issueEditor.mode === 'edit-ali') {
+              aliReadRevision.current += 1;
+              setAliData(current => current && patchAliRiskIssue(current, issueEditor.issue.id, outcome.issue));
+            } else if (outcome.mode === 'edit-cross' && issueEditor.mode === 'edit-cross') {
+              crossReadRevision.current += 1;
+              setCrossData(current => current && patchCrossRiskIssue(current, issueEditor.issue.id, outcome.issue));
+            } else if (outcome.mode === 'create-cross' && issueEditor.mode === 'create-cross') {
+              crossReadRevision.current += 1;
+              setCrossData(current => current && patchCrossRiskIssue(current, outcome.issue.id, outcome.issue, true));
+            } else return;
+            toast.success(outcome.mode === 'create-cross' ? '问题已登记' : '原记录已更新');
+            setIssueEditor(null);
             setDetail(null);
-            void loadCross();
           }}
         />
       ) : (
         <RiskDetailDialog
           detail={detail}
           onClose={() => setDetail(null)}
-          onEdit={crossIssueToEdit ? () => setCrossEditor(crossIssueToEdit) : undefined}
+          onEdit={editTarget ? () => setIssueEditor(editTarget) : undefined}
         />
       )}
     </main>

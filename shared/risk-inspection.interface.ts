@@ -79,6 +79,7 @@ export interface AliMonthlyQualityDataset {
 
 export interface AliRiskIssue {
   id: string;
+  canEdit?: boolean;
   building: string;
   specialty: string;
   level: AliRiskLevel;
@@ -136,6 +137,7 @@ export interface CrossInspectionIssue {
   id: string;
   sourceKind?: CrossIssueKind;
   canEdit?: boolean;
+  canDraftRectification?: boolean;
   building: string;
   month: string;
   tag: string;
@@ -151,6 +153,7 @@ export interface CrossBuildingRectification {
   building: string;
   issueCount: number;
   completedCount: number;
+  unknownCount?: number;
   rate: number | null;
 }
 
@@ -190,15 +193,30 @@ export interface CrossIssueEditField {
 
 export interface CrossIssueEditor {
   kind: CrossIssueKind;
+  recordId?: string;
   fields: CrossIssueEditField[];
   values: Record<string, CrossIssueFieldValue>;
   revision?: string;
+  warning?: string;
 }
 
 export interface CrossIssueSaveInput {
   values: Record<string, CrossIssueFieldValue>;
   revision?: string;
   targetKind?: CrossIssueKind;
+  clientMutationId: string;
+}
+
+export interface AliRiskIssueEditor {
+  recordId: string;
+  fields: CrossIssueEditField[];
+  values: Record<string, CrossIssueFieldValue>;
+  revision: string;
+}
+
+export interface AliRiskIssueSaveInput {
+  values: Record<string, CrossIssueFieldValue>;
+  revision: string;
   clientMutationId: string;
 }
 

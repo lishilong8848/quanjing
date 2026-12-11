@@ -110,6 +110,26 @@ describe('智航四源只读边界', () => {
     expect(shorter.records.some(row => row.id === 'stopped')).toBe(true);
     expect(shorter.records.some(row => row.id === 'future')).toBe(false);
   });
+  it('仅整月保留未排期的计划，按日筛选不沿用整张源表的日期问题数', async () => {
+    jest.setSystemTime(new Date('2026-12-25T01:30:00Z'));
+    const service = new MonthlyOperationsAssessmentService(new HttpService());
+    const row = (id: string, month: string, time?: string) => ({ record_id: id, fields: {
+      计划ID: id, 演练年份: '2026', 演练月份: month, 计划演练时间: time, 实施区域: 'B楼', 演练状态: '待演练',
+    } });
+    jest.mocked(fetchBitableRecords).mockResolvedValue([
+      row('unscheduled', 'Dec'), row('bad-current', 'Dec', '2026-12-32'),
+      row('scheduled', 'Dec', '2026-12-15'), row('bad-other', 'Nov', '2026-11-31'),
+    ]);
+    const data = await service.get('drill', '2026-12-01', '2026-12-31');
+    expect(data.invalid).toBe(1);
+    expect(data.dataIncomplete).toBeUndefined();
+    expect(data.records.map(row => [row.id, row.drillDateIssue])).toEqual([
+      ['unscheduled', 'unscheduled'], ['bad-current', 'invalid'], ['scheduled', undefined],
+    ]);
+    const shorter = await service.get('drill', '2026-12-01', '2026-12-25');
+    expect(shorter.invalid).toBe(0);
+    expect(shorter.records.map(row => row.id)).toEqual(['scheduled']);
+  });
   it('其他三表固定投影，巡检全字段只映射业务明细；人员账号附件不会进入响应', async () => {
     const service = new MonthlyOperationsAssessmentService(new HttpService());
     for (const kind of Object.keys(ASSESSMENT_SOURCES)) {

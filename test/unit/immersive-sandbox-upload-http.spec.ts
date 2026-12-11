@@ -1,10 +1,12 @@
 import type { INestApplication } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { brotliDecompressSync, gzipSync } from 'node:zlib';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import { IMMERSIVE_SANDBOX_API, IMMERSIVE_SANDBOX_PAGE, IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_SCENE_MAX_BYTES, UPS_BYPASS_SCENE, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
 import { effectivePagePaths } from '../../shared/page-access';
@@ -23,9 +25,15 @@ const custom: AccessPrincipal = {
 };
 const actors: Record<string, AccessPrincipal> = {
   admin, siteMember, custom,
+  historicalManaged:{role:'purchase_applicant',purchaseBuilding:'H楼',accountId:'feishu-' + 'a'.repeat(64),authorizationVersion:1},
+  managedWithoutRole:{...custom,accountId:'local-external-' + 'b'.repeat(64),
+    effectiveAuthorization:{...custom.effectiveAuthorization!,baseline:{nativeRole:null,pages:[],rules:[]}}},
+  unmanagedFeishuVisitor:{role:'guest',purchaseBuilding:null,accountId:'feishu-' + 'd'.repeat(64)},
   canViewButNotUpload:{role:'editor',purchaseBuilding:null,accountId:'fixture-editor'},
   revoked:{...siteMember,accountId:'fixture-revoked'},
   customDenied:{...custom,effectiveAuthorization:{...custom.effectiveAuthorization!,overrides:{allowPages:[],denyPages:[page],rules:[]}}},
+  managedDenied:{...custom,accountId:'feishu-' + 'e'.repeat(64),
+    effectiveAuthorization:{...custom.effectiveAuthorization!,overrides:{allowPages:[],denyPages:[page],rules:[]}}},
   impersonated:{...admin,impersonation:{actorAccountId:'fixture-owner'} as AccessPrincipal['impersonation']},
   firstLogin:{...admin,requiresPasswordChange:true},
 };
@@ -78,15 +86,16 @@ describe('immersive scene upload through the real controller, guard and persiste
     if (directory) rmSync(directory,{recursive:true,force:true});
   });
 
-  const get = (actor?:string, suffix = '') => fetch(origin+IMMERSIVE_SANDBOX_API+suffix, {
-    headers:actor ? {Cookie:'sandbox_fixture='+actor} : {},
+  const get = (actor?:string, suffix = '', etag?:string, encoding?:string, extra?:Record<string,string>) => fetch(origin+IMMERSIVE_SANDBOX_API+suffix, {
+    headers:{...(actor && {Cookie:'sandbox_fixture='+actor}),...(etag && {'If-None-Match':etag}),
+      ...(encoding && {'Accept-Encoding':encoding}), ...extra},
   });
-  function upload(actor?:string, opts: {filename?:string;body?:string | Uint8Array;origin?:string;site?:string;title?:string} = {}) {
+  function upload(actor?:string, opts: {filename?:string;body?:string | Uint8Array;origin?:string;site?:string;title?:string;mimetype?:string} = {}) {
     const form = new FormData();
     form.set('title',opts.title ?? '隔离 UPS 仿真');
     form.set('category','电气');
     form.set('description','隔离数据，不连接任何设备');
-    form.set('file',new Blob([opts.body ?? html],{type:'text/html'}),opts.filename ?? '模拟.htm');
+    form.set('file',new Blob([opts.body ?? html],{type:opts.mimetype ?? 'text/html'}),opts.filename ?? '模拟.htm');
     return fetch(origin+IMMERSIVE_SANDBOX_API,{
       method:'POST', body:form,
       headers:{Origin:opts.origin ?? origin,...(actor && {Cookie:'sandbox_fixture='+actor}),
@@ -101,15 +110,15 @@ describe('immersive scene upload through the real controller, guard and persiste
     });
   }
 
-  it('only lets signed accounts with the actual page grant see the catalog, and grants upload to native admins only', async()=>{
-    for (const actor of [undefined,'revoked','customDenied','firstLogin']) expect((await get(actor)).status).toBe(403);
-    for (const actor of ['admin','siteMember','custom','canViewButNotUpload']) {
+  it('lets approved signed-in accounts read the catalog without template grants and limits management to native admins', async()=>{
+    for (const actor of [undefined,'revoked','customDenied','managedDenied','unmanagedFeishuVisitor','firstLogin']) expect((await get(actor)).status).toBe(403);
+    for (const actor of ['admin','siteMember','custom','canViewButNotUpload','historicalManaged','managedWithoutRole']) {
       const response = await get(actor);
       expect(response.status).toBe(200);
       expect(response.headers.get('cache-control')).toContain('no-store');
       expect(await response.json()).toEqual({scenes:[],canUpload:actor === 'admin'});
     }
-    for (const actor of [undefined,'siteMember','custom','canViewButNotUpload','impersonated']) expect((await upload(actor)).status).toBe(403);
+    for (const actor of [undefined,'siteMember','custom','canViewButNotUpload','historicalManaged','managedWithoutRole','impersonated']) expect((await upload(actor)).status).toBe(403);
     expect((await upload('admin',{origin:'https://unrelated.example.invalid',site:'cross-site'})).status).toBe(403);
     expect((await upload('admin',{origin:'https://unrelated.example.invalid'})).status).toBe(403);
     expect((await upload('admin',{origin:'null'})).status).toBe(403);
@@ -144,12 +153,17 @@ describe('immersive scene upload through the real controller, guard and persiste
     expect(scene).toEqual({id:expect.any(String),title:'隔离 UPS 仿真',category:'电气',description:'隔离数据，不连接任何设备'});
     expect(scene.id).not.toContain('模拟');
     expect(await (await get('siteMember')).json()).toEqual({scenes:[scene],canUpload:false});
+    expect(await (await get('siteMember','?builtInOnly=1')).json()).toEqual({scenes:[],canUpload:false});
+    expect((await get('revoked','?builtInOnly=1')).status).toBe(403);
     const suffix = '/' + scene.id + '/document';
     expect((await get()).status).toBe(403);
     expect((await get(undefined,suffix)).status).toBe(403);
     expect((await get('revoked',suffix)).status).toBe(403);
     const doc = await get('custom',suffix);
     expect(doc.status).toBe(200);
+    const staffDoc = await get('managedWithoutRole',suffix);
+    expect(staffDoc.status).toBe(200);
+    await staffDoc.body?.cancel();
     expect(doc.headers.get('content-type')).toMatch(/^text\/html/i);
     expect(doc.headers.get('content-disposition')).toMatch(/^attachment/i);
     expect(doc.headers.get('content-security-policy')).toContain('sandbox allow-scripts');
@@ -194,6 +208,58 @@ describe('immersive scene upload through the real controller, guard and persiste
     expect(bytes).toBe(IMMERSIVE_SCENE_MAX_BYTES + Buffer.byteLength(IMMERSIVE_SCENE_DOCUMENT_PREFIX));
   });
 
+  it('bounds gzip transport by the actual HTML size, validates its contents and publishes identical bytes', async () => {
+    const compressed = (body:string | Uint8Array) => ({ filename:'fixture.htm.gz', mimetype:'application/gzip', body:Uint8Array.from(gzipSync(body)) });
+    expect((await upload('admin',{ filename:'fixture.htm.gz', mimetype:'application/gzip', body:'broken gzip' })).status).toBe(400);
+    expect((await upload('admin',compressed('<html><head><script src="main.js"></script></head></html>'))).status).toBe(400);
+    expect((await upload('admin',compressed(new Uint8Array(IMMERSIVE_SCENE_MAX_BYTES + 1)))).status).toBe(413);
+    const original = '<!doctype html><html><body><!--' + 'a'.repeat(4 * 1024 * 1024) + '-->隔离压缩样例</body></html>';
+    const fixture = compressed(original);
+    expect(fixture.body.length).toBeLessThan(original.length / 100);
+    const uploaded = await upload('admin',fixture);
+    expect(uploaded.status).toBe(201);
+    const {scene} = await uploaded.json();
+    const suffix = '/' + scene.id + '/document';
+    const prepared = readFileSync(join(storeDir,scene.id,'playback.br'));
+    expect(prepared.length).toBeLessThan(original.length / 100);
+    expect(brotliDecompressSync(prepared).toString()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + original);
+    const first = await get('custom', suffix, undefined, 'br');
+    const etag = first.headers.get('etag')!;
+    expect(etag).toMatch(/^W\/"/);
+    expect(first.headers.get('cache-control')).toBe('private, no-cache, must-revalidate');
+    expect(first.headers.get('content-encoding')).toBe('br');
+    expect(first.headers.get('content-length')).toBe(String(prepared.length));
+    expect(first.headers.get('vary')?.toLowerCase().split(/\s*,\s*/)).toEqual(
+      expect.arrayContaining(['cookie', 'authorization', 'accept', 'accept-encoding']),
+    );
+    expect(await first.text()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + original);
+    const identity = await get('custom', suffix, undefined, 'br;q=0, identity');
+    expect(identity.headers.get('cache-control')).toBe('private, no-store');
+    expect(identity.headers.get('etag')).toBe(etag);
+    expect(identity.headers.get('content-encoding')).toBeNull();
+    expect(await identity.text()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + original);
+    const unchanged = await get('custom', suffix, etag, 'br');
+    expect(unchanged.status).toBe(304);
+    expect(unchanged.headers.get('cache-control')).toBe('private, no-cache, must-revalidate');
+    expect(unchanged.headers.get('etag')).toBe(etag);
+    expect(await unchanged.text()).toBe('');
+    for (const actor of ['revoked', 'firstLogin', undefined]) {
+      const denied = await get(actor, suffix, actor === undefined ? '*' : etag, 'br');
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get('cache-control')).toBe('private, no-store');
+      expect(denied.headers.get('etag')).toBeNull();
+      expect(denied.headers.get('content-encoding')).toBeNull();
+      expect(denied.headers.get('content-disposition')).toBeNull();
+    }
+    expect((await remove(scene.id, 'admin')).status).toBe(204);
+    const removed = await get('custom', suffix, etag, 'br');
+    expect(removed.status).toBe(404);
+    expect(removed.headers.get('cache-control')).toBe('private, no-store');
+    expect(removed.headers.get('etag')).toBeNull();
+    expect(existsSync(join(storeDir,scene.id,'playback.br'))).toBe(false);
+    expect(readdirSync(storeDir).filter(name => name.startsWith('pending-'))).toEqual([]);
+  });
+
   it('lets only a current, non-impersonated same-origin administrator remove scenes', async () => {
     const { scene } = await (await upload('admin', { title:'权限隔离场景' })).json();
     for (const actor of [undefined,'siteMember','custom','canViewButNotUpload','impersonated','firstLogin']) {
@@ -234,9 +300,81 @@ describe('immersive scene upload through the real controller, guard and persiste
     app = undefined;
     await start();
     expect(await (await get('siteMember')).json()).toEqual({...before,builtInRemoved:true});
+    expect(await (await get('siteMember','?builtInOnly=1')).json()).toEqual({scenes:[],canUpload:false,builtInRemoved:true});
     expect((await get('siteMember',priorDocument)).status).toBe(404);
     expect((await get('siteMember','/' + kept.id + '/document')).status).toBe(200);
     expect((await remove(scene.id,'admin')).status).toBe(204);
     expect((await remove(UPS_BYPASS_SCENE_ID,'admin')).status).toBe(204);
+  });
+
+  it('only releases an exact opt-in playback key to the authorized scope and version', async () => {
+    const original = '<html><body>AAA</body></html>';
+    const {scene} = await (await upload('admin',{title:'私有重开',body:original})).json();
+    const {scene:other} = await (await upload('admin',{title:'其他场景',body:original})).json();
+    const path = '/' + scene.id + '/document';
+    const request = {'X-Immersive-Private-Cache':'aes-gcm-v1'};
+    const keyHeader = 'x-immersive-cache-key';
+    const first = await get('custom',path,undefined,'br',request);
+    expect(first.status).toBe(200);
+    expect(first.headers.get('cache-control')).toBe('private, no-store');
+    expect(first.headers.get('vary')?.toLowerCase()).toContain('x-immersive-private-cache');
+    expect(await first.text()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + original);
+    const etag = first.headers.get('etag')!;
+    const key = first.headers.get(keyHeader)!;
+    expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(Buffer.from(key,'base64url')).toHaveLength(32);
+    const again = await get('custom',path,etag,'br',request);
+    expect(again.status).toBe(304);
+    expect(again.headers.get('cache-control')).toBe('private, no-store');
+    expect(again.headers.get(keyHeader)).toBe(key);
+    expect(again.headers.get('x-immersive-scene-label')).toBe(first.headers.get('x-immersive-scene-label'));
+    expect(await again.text()).toBe('');
+    const scope = await get('siteMember',path,etag,'br',request);
+    expect(scope.status).toBe(304);
+    expect(scope.headers.get(keyHeader)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(scope.headers.get(keyHeader)).not.toBe(key);
+    const alternate = await get('custom','/' + other.id + '/document',undefined,'br',request);
+    expect(alternate.headers.get(keyHeader)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(alternate.headers.get(keyHeader)).not.toBe(key);
+    await alternate.text();
+    const ordinary = await get('custom',path,etag,'br');
+    expect(ordinary.status).toBe(304);
+    expect(ordinary.headers.get(keyHeader)).toBeNull();
+    expect(ordinary.headers.get('cache-control')).toBe('private, no-cache, must-revalidate');
+    const crossSite = await get('custom',path,etag,'br',{...request,Origin:'https://unrelated.example.invalid','Sec-Fetch-Site':'cross-site'});
+    expect(crossSite.headers.get(keyHeader)).toBeNull();
+    for (const actor of [undefined,'revoked','firstLogin']) {
+      const denied = await get(actor,path,etag,'br',request);
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get(keyHeader)).toBeNull();
+      expect(denied.headers.get('x-immersive-scene-label')).toBeNull();
+      expect(denied.headers.get('etag')).toBeNull();
+    }
+    const documentPath = join(storeDir,scene.id,'document.htm');
+    writeFileSync(documentPath, original.replace('AAA','BBB'));
+    utimesSync(documentPath, 1, 1);
+    const edited = await get('custom',path,etag,'br',request);
+    expect(edited.status).toBe(200);
+    expect(edited.headers.get('etag')).not.toBe(etag);
+    expect(edited.headers.get(keyHeader)).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(edited.headers.get(keyHeader)).not.toBe(key);
+    expect(await edited.text()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + original.replace('AAA','BBB'));
+    const broken = new Readable({ read() { this.destroy(new Error('synthetic stream failure')); } });
+    const probe = jest.spyOn(app!.get(ImmersiveSandboxService), 'document')
+      .mockResolvedValueOnce({ etag, scene, stream: broken, encodedBytes: 50 });
+    try {
+      const failed = await get('custom',path,undefined,'br',request);
+      expect(failed.status).toBe(503);
+      expect(failed.headers.get('cache-control')).toBe('private, no-store');
+      for (const header of [keyHeader,'etag','content-encoding','content-disposition','x-immersive-scene-label']) {
+        expect(failed.headers.get(header)).toBeNull();
+      }
+      expect(await failed.json()).toMatchObject({ statusCode: 503, message: '仿真文件暂时无法读取，请重试' });
+    } finally { probe.mockRestore(); }
+    expect((await remove(scene.id,'admin')).status).toBe(204);
+    const deleted = await get('custom',path,etag,'br',request);
+    expect(deleted.status).toBe(404);
+    expect(deleted.headers.get(keyHeader)).toBeNull();
+    expect(deleted.headers.get('etag')).toBeNull();
   });
 });

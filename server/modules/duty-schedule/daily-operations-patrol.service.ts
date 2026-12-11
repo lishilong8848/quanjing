@@ -254,6 +254,7 @@ export class DailyOperationsPatrolService {
         const value = await this.kpiService.correctPatrolFacility(
           finding.date, correction.building, correction.rawValue,
         );
+        correction.correctedValue = value;
         correction.resultNote = `当日整栋能耗数据已修正，沿用 ${shiftDate(finding.date, -1)} 的用电和水耗各项数据（PUE ${value}）`;
         check.issues = check.issues.filter((item) => item.pueCorrection || item.date !== finding.date ||
           item.facilityBuilding !== correction.building);

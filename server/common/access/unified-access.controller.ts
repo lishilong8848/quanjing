@@ -1,4 +1,6 @@
 import { personalPermissionPagePaths } from '../../../shared/business-permissions';
+import { applyStaffSelfServicePages } from '../../../shared/staff-self-service-access';
+import { projectAliDrillReviewPage } from '../../../shared/ali-drill-review-access';
 import {
   BadRequestException,
   ForbiddenException,
@@ -32,6 +34,7 @@ import {
 } from './feishu-access.service';
 import {
   clearAccessCookie,
+  FIRST_PARTY_ACCESS_COOKIE_NAME,
   readAccessCookie,
   readStrictCookie,
   writeAccessCookie,
@@ -138,7 +141,12 @@ export class UnifiedAccessController {
 
   private toSessionResponse(principal: AccessPrincipal, expiresAt: number | null, fingerprint: string | null): AccessSessionResponse {
     const permissions = this.access.pagePermissions?.(principal.role,principal.accountId,principal.authorizationVersion);
-    return { ...toSessionResponse(principal, expiresAt, fingerprint), ...(permissions ? { pagePaths: personalPermissionPagePaths(principal, permissions.paths), pagePermissionsRevision: permissions.revision } : {}) };
+    return { ...toSessionResponse(principal, expiresAt, fingerprint), ...(permissions ? {
+      pagePaths: projectAliDrillReviewPage(principal,
+        applyStaffSelfServicePages(principal, personalPermissionPagePaths(principal, permissions.paths)),
+        !!fingerprint && typeof expiresAt === 'number' && expiresAt > Date.now()),
+      pagePermissionsRevision: permissions.revision,
+    } : {}) };
   }
   @PublicAccess()
   @Post('impersonation/start')
@@ -261,9 +269,18 @@ export class UnifiedAccessController {
     @Req() request: Request,
     @Res({ passthrough: true }) response: Response,
   ): AccessSessionResponse {
-    clearAccessCookie(response, request, this.access.cookieName);
-    this.clearImpersonationOwner(response, request);
-    clearLegacyPurchaseCookie(response, request);
+    response.setHeader('Cache-Control', 'private, no-store');
+    try {
+      const now = Date.now(), cookies = request.headers?.cookie;
+      // A late renewal response cannot make either browser cookie or prior impersonation usable again.
+      const tokens = new Set([FIRST_PARTY_ACCESS_COOKIE_NAME, this.access.cookieName, IMPERSONATION_ACTOR_HOST_COOKIE, IMPERSONATION_ACTOR_COOKIE]
+        .map(name => readStrictCookie(cookies, name).value).filter((token): token is string => !!token));
+      for (const token of tokens) this.access.revokeSessionFamily?.(token, now);
+    } finally {
+      clearAccessCookie(response, request, this.access.cookieName);
+      this.clearImpersonationOwner(response, request);
+      clearLegacyPurchaseCookie(response, request);
+    }
     if (!this.access.isAccessControlEnabled()) {
       return this.toSessionResponse(
         unrestrictedPrincipal(),

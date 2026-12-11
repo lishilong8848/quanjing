@@ -19,7 +19,12 @@ import { samePersonnelRoute } from './personnel-source.policy';
 import type { AuthorizationTemplate } from '../../../shared/authorization-profile';
 import { resolveAuthorization, validAuthorizationTemplate } from './authorization-profile.policy';
 
-export interface StoredAccount extends ManagedAccount { passwordHash?: string; personnelSuspended?: boolean; credentialSource?: 'default'; }
+export interface PolicySessionRefresh { from: number; through: number; }
+export interface StoredAccount extends ManagedAccount {
+  passwordHash?: string; personnelSuspended?: boolean; credentialSource?: 'default';
+  /** Only explicitly reviewed policy edits may extend this uninterrupted version range. */
+  policySessionRefresh?: PolicySessionRefresh;
+}
 export interface AuthorizationMigration {
   backupFile: string; backupSha256: string; previousRevision: number; completedRevision: number; completedStateFingerprint: string; rollbackEligible: boolean;
 }
@@ -208,6 +213,10 @@ function validState(value: unknown): value is ConfigurationState {
   if (!Object.entries(value.accounts).every(([id, account]) => record(account) && account.id === id && validAccount(account as unknown as ManagedAccount) &&
     (account.credentialSource === undefined || account.credentialSource === 'default' && account.kind === 'local' && account.loginMethod === undefined) &&
     (account.personnelSuspended === undefined || (typeof account.personnelSuspended === 'boolean' && (!account.personnelSuspended || account.enabled === false))) &&
+    (account.policySessionRefresh === undefined || (record(account.policySessionRefresh) && Object.keys(account.policySessionRefresh).sort().join(',') === 'from,through' &&
+      Number.isSafeInteger(account.policySessionRefresh.from) && Number.isSafeInteger(account.policySessionRefresh.through) &&
+      Number(account.policySessionRefresh.from) >= 1 && Number(account.policySessionRefresh.from) < Number(account.policySessionRefresh.through) &&
+      Number(account.policySessionRefresh.through) <= Number(account.version))) &&
     (account.passwordHash === undefined || (account.kind === 'local' && validAccessPasswordHash(account.passwordHash))))) return false;
   if (value.schemaVersion === 1 && (value.authorizationTemplates !== undefined || value.authorizationMigration !== undefined)) return false;
   if (value.schemaVersion === 2) {

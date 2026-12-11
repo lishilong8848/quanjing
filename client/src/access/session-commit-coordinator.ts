@@ -1,9 +1,16 @@
-export function canApplyPagePermissionSnapshot(
-  current: { principalFingerprint: string | null; pagePermissionsRevision?: number },
-  next: { principalFingerprint: string | null; pagePermissionsRevision?: number },
-): boolean {
-  return current.principalFingerprint !== next.principalFingerprint ||
-    (next.pagePermissionsRevision || 0) >= (current.pagePermissionsRevision || 0);
+type PermissionSnapshot = { principalFingerprint: string | null; pagePermissionsRevision?: number; accountId?: string; authorizationVersion?: number };
+export function sessionAuthorizationScope(session: Omit<PermissionSnapshot, 'pagePermissionsRevision'>): string {
+  return JSON.stringify([session.accountId ?? null, session.principalFingerprint, session.authorizationVersion ?? null]);
+}
+
+export function canApplyPagePermissionSnapshot(current: PermissionSnapshot, next: PermissionSnapshot): boolean {
+  if (current.accountId && current.accountId === next.accountId) {
+    // The effective-permission fingerprint can change without changing the signed-in account.
+    if (current.authorizationVersion !== undefined && next.authorizationVersion !== undefined &&
+      next.authorizationVersion !== current.authorizationVersion) return next.authorizationVersion > current.authorizationVersion;
+    return (next.pagePermissionsRevision || 0) >= (current.pagePermissionsRevision || 0);
+  }
+  return current.principalFingerprint !== next.principalFingerprint || (next.pagePermissionsRevision || 0) >= (current.pagePermissionsRevision || 0);
 }
 
 export interface SessionCommitCoordinator {

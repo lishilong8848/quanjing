@@ -154,7 +154,9 @@ export class AccessConfigurationService implements OnModuleInit {
       else state.authorizationTemplates![preview.role.id] = preview.role;
       for (const change of preview.affectedAccounts) {
         const previous = state.accounts[change.accountId]; this.preservePermission(state, previous);
-        state.accounts[change.accountId] = projectAuthorization({ ...previous, version: previous.version + (change.sessionWillBeRevoked ? 1 : 0) }, state.authorizationTemplates!);
+        const next = projectAuthorization({ ...previous, version: previous.version + (change.sessionWillBeRevoked ? 1 : 0) }, state.authorizationTemplates!);
+        if (change.sessionWillBeRevoked) advancePolicySessionRefresh(previous, next);
+        state.accounts[change.accountId] = next;
       }
       this.assertAdministratorRemains(this.accounts(state), state);
       if (preview.affectedAccounts.some(change => change.sessionWillBeRevoked)) state.legacySessionsRevoked = true;
@@ -181,7 +183,10 @@ export class AccessConfigurationService implements OnModuleInit {
       template.policy.pages = effectivePagePaths(request.role, state.rolePageRules); template.version += 1;
       for (const account of Object.values(state.accounts)) if (account.authorizationBinding?.mode === 'follow' && account.authorizationBinding.templateId === template.id) {
         const next = projectAuthorization(account, state.authorizationTemplates!);
-        if (authorizationPolicyFingerprint(account.effectiveAuthorization!) !== authorizationPolicyFingerprint(next.effectiveAuthorization!)) next.version += 1;
+        if (authorizationPolicyFingerprint(account.effectiveAuthorization!) !== authorizationPolicyFingerprint(next.effectiveAuthorization!)) {
+          next.version += 1;
+          advancePolicySessionRefresh(account, next);
+        }
         state.accounts[account.id] = next;
       }
       const labels = (paths: string[]) => PAGE_ACCESS_CATALOG.filter(page => paths.includes(page.path)).map(page => page.label).join('、') || '无';
@@ -192,7 +197,7 @@ export class AccessConfigurationService implements OnModuleInit {
   snapshot(): AccessConfigurationResponse {
     const state = this.store.read();
     return { revision: state.revision, schemaVersion: state.schemaVersion, authorizationTemplates: this.authorizationRoles(state).roles, appId: process.env.FEISHU_APP_ID?.trim() || '',
-      accounts: Object.values(this.accounts(state)).map(({ passwordHash, personnelSuspended, credentialSource, ...account }) => ({ ...account, enabled:account.enabled && !this.employmentInactive(account,state),
+      accounts: Object.values(this.accounts(state)).map(({ passwordHash, personnelSuspended, credentialSource, policySessionRefresh, ...account }) => ({ ...account, enabled:account.enabled && !this.employmentInactive(account,state),
         ...((this.employmentInactive(account,state) || account.reactivationRequired) ? {permissionsRevoked:true,guestLoginAllowed:false} : {}),
         ...(account.kind === 'local' ? { name: account.loginMethod ? account.name : account.name.replace(/共享入口$/, '密码登录'), passwordConfigured: validAccessPasswordHash(passwordHash) } : {}) })),
       cardRules: Object.values(state.cardRules), effectiveCardDuties:effectiveCardDuties(state,process.env.FEISHU_APP_ID?.trim() || ''), audit: state.audit.slice().reverse(), personnelSync: state.personnelSync, rolePageRules: state.rolePageRules,
@@ -312,13 +317,27 @@ export class AccessConfigurationService implements OnModuleInit {
     const account = this.accounts()[id];
     return account && account.version === version && this.validateSession(id, version, account.role, account.building, account.specialties, account.buildings) ? toPrincipal(account) : undefined;
   }
+  /** Only called after the service verifies the original signed, unexpired, non-impersonated session. */
+  refreshPolicySession(id: string, version: number): AccessPrincipal | undefined {
+    if (!Number.isSafeInteger(version) || version < 1) return undefined;
+    const state = this.store.read(), accounts = this.accounts(state);
+    const account = Object.hasOwn(accounts, id) ? accounts[id] : undefined;
+    const range = account?.policySessionRefresh;
+    if (!account || !range || range.through !== account.version || version < range.from || version >= range.through ||
+      account.role === 'admin' || account.permissionsRevoked || account.personnelSuspended ||
+      !this.validateStoredSession(account, state, account.version, account.role, account.building, account.specialties, account.buildings)) return undefined;
+    return toPrincipal(account);
+  }
+  sessionRevocationDirectory(): string {
+    return this.store.filePath + '.session-revocations';
+  }
   /** Return only the verified Feishu alias of a current personal password login. */
-  verifiedPersonnelFeishuAccountId(principal: AccessPrincipal): string | undefined {
+  verifiedPersonnelFeishuAccountId(principal: AccessPrincipal, options?: { forAttendanceCorrection?: true }): string | undefined {
     const appId = process.env.FEISHU_APP_ID?.trim();
     const id = principal.accountId;
-    if (!appId || !id || principal.role === 'guest' || principal.impersonation || principal.requiresPasswordChange) return;
+    if (!appId || !id || (principal.role === 'guest' && !options?.forAttendanceCorrection) || principal.impersonation || principal.requiresPasswordChange) return;
     const state = this.store.read(), accounts = this.accounts(state), account = accounts[id];
-    if (!account || account.kind !== 'local' || account.loginMethod !== 'personnel-password' ||
+    if (!account || account.kind !== 'local' || account.loginMethod !== 'personnel-password' || account.permissionsRevoked ||
         account.personnelAppId !== appId || account.personnelActive !== true ||
         !this.validateStoredSession(account, state, principal.authorizationVersion, principal.role, principal.purchaseBuilding, principal.specialties, principal.buildings)) return;
     const identity = account.personnelIdentity || account.id;
@@ -326,7 +345,7 @@ export class AccessConfigurationService implements OnModuleInit {
       candidate.appId === appId && candidate.siteMember === true && candidate.personnelIdentity === identity);
     if (matches.length !== 1) return;
     const [alias] = matches;
-    if (!alias.openId || alias.role === 'guest' || alias.external || alias.permissionsRevoked ||
+    if (!alias.openId || (alias.role === 'guest' && !options?.forAttendanceCorrection) || alias.external || alias.permissionsRevoked ||
         alias.id !== 'feishu-' + feishuIdentityFingerprint(appId, alias.openId)) return;
     if (this.validateStoredSession(alias, state, alias.version, alias.role, alias.building, alias.specialties, alias.buildings)) return alias.id;
   }
@@ -554,6 +573,7 @@ export class AccessConfigurationService implements OnModuleInit {
       }
       if (next.kind === 'local' && next.loginMethod === undefined && next.enabled && (!validAccessPasswordHash(next.passwordHash) || ((!previous?.enabled || previous.deleted) && request.password === undefined))) throw new BadRequestException('启用共享入口时请设置新密码');
       if (previous) this.preservePermission(state,previous);
+      const policyOnly = previous && request.password === undefined && !request.confirmReactivation && advancePolicySessionRefresh(previous, next);
       state.accounts[id] = next;
       // 关联来自已核验的人员记录身份，不根据姓名推断；授权和规则在同一事务更新。
       if (next.personnelIdentity && next.siteMember && !next.external) {
@@ -566,6 +586,7 @@ export class AccessConfigurationService implements OnModuleInit {
             permissionSource: next.permissionSource, version: linked.version + 1 };
           if (!validAccount(updated)) throw new BadRequestException('关联账号权限无效，未保存');
           this.preservePermission(state,linked);
+          if (policyOnly) advancePolicySessionRefresh(linked, updated);
           state.accounts[linked.id] = updated;
           this.audit(state, actor, linked.name, '同步关联登录权限', describe(linked), describe(updated));
         }
@@ -624,7 +645,10 @@ export class AccessConfigurationService implements OnModuleInit {
         this.canAuthenticatePersonnel(account, state) && permissionApplicantIdentity(account, appId) === request.applicantIdentity);
       const changed = [target, ...linked].map(previous => ({ previous, next: addRequestedAuthorization(state, previous, request.permissions) }));
       for (const { previous, next } of changed) {
-        if (next.version !== previous.version) this.preservePermission(state, previous);
+        if (next.version !== previous.version) {
+          this.preservePermission(state, previous);
+          advancePolicySessionRefresh(previous, next);
+        }
         state.accounts[previous.id] = next;
       }
       this.assertAdministratorRemains(this.accounts(state), state);
@@ -822,6 +846,22 @@ function toPrincipal(account: StoredAccount): AccessPrincipal {
     ...(account.effectiveAuthorization ? { effectiveAuthorization:structuredClone(account.effectiveAuthorization) } : {}),
     ...(account.specialties ? { specialties: [...account.specialties] } : {}), ...(account.personalRules ? { personalRules: structuredClone(account.personalRules) } : {}) };
 }
+const policySessionIdentity = [
+  'id', 'kind', 'name', 'external', 'enabled', 'deleted', 'passwordHash', 'credentialSource',
+  // An existing Feishu account can fill its previously omitted Open ID, but only the same app/hash is accepted.
+  'appId', 'identityHash', 'personnelActive', 'personnelAppId', 'personnelIdentity',
+  'loginMethod', 'personnelSuspended', 'reactivationRequired', 'siteMember', 'permissionsRevoked', 'guestLoginAllowed',
+] as const satisfies readonly (keyof StoredAccount)[];
+
+/** Any intervening non-policy version bump invalidates the inherited range. */
+function advancePolicySessionRefresh(previous: StoredAccount, next: StoredAccount): boolean {
+  if (next.version !== previous.version + 1 || !next.enabled || next.deleted || next.personnelSuspended || next.reactivationRequired || next.permissionsRevoked ||
+    previous.role === 'admin' || next.role === 'admin' || policySessionIdentity.some(field => previous[field] !== next[field])) return false;
+  const prior = previous.policySessionRefresh;
+  next.policySessionRefresh = { from: prior?.through === previous.version ? prior.from : previous.version, through: next.version };
+  return true;
+}
+
 function describe(account: StoredAccount): string {
   const rules = account.personalRules?.map(rule => `${rule.effect === 'deny' ? '限制' : '允许'}${BUSINESS_PERMISSION_CATALOG.find(item => item.id === rule.module)?.label}(${rule.buildings?.join('、') || '全部楼栋'}；${rule.specialties?.join('、') || '全部专业'}；${rule.actions.map(action => BUSINESS_ACTION_LABELS[action]).join('、')})`).join(' / ');
   return `${account.deleted ? '已删除' : account.enabled ? '启用' : '停用'} · ${roleName(account.role)} · ${[account.buildings?.join('、') || account.building, account.specialties?.join('、')].filter(Boolean).join(' · ') || '全基地'}${rules ? ` · ${rules}` : ''}`;

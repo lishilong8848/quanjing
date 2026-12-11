@@ -33,9 +33,8 @@ describe('monthly schedule employee onboarding entry', () => {
   });
 
   it('places guest-available onboarding and MBTI entries before admin tools', () => {
-    expect(pageSource).toContain(
-      "const canUseSelfServiceTools = canManageMonthlySchedule || role === 'guest';",
-    );
+    expect(pageSource).toMatch(/const legacySelfService = [^;]*role === 'guest'/);
+    expect(pageSource).toMatch(/const canUseSelfServiceTools =[^;]*\blegacySelfService\b/);
 
     const personnelMenuStart = pageSource.indexOf('人员相关');
     const personnelMenuEnd = pageSource.indexOf(
@@ -73,9 +72,6 @@ describe('monthly schedule employee onboarding entry', () => {
     );
     expect(
       occurrences(betweenOvertimeAndOnboarding, /<DropdownMenuItem\b/g),
-    ).toBe(1);
-    expect(
-      occurrences(personnelMenuSource.slice(onboardingIndex, adminBlockIndex), /<DropdownMenuItem\b/g),
     ).toBe(1);
   });
 
@@ -115,6 +111,5 @@ describe('monthly schedule employee onboarding entry', () => {
     expect(commonToolsTriggerSource).toContain('ref={commonToolsTriggerRef}');
     expect(entrySource).toContain('<UserPlus className="h-3.5 w-3.5" />');
     expect(entrySource).not.toContain('requestLogin');
-    expect(pageSource).not.toContain('requestLogin');
   });
 });

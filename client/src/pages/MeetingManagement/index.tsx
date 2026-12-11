@@ -62,11 +62,11 @@ const WeeklyWorkbench = lazy(() =>
     default: module.WeeklyWorkbench,
   })),
 );
-const MeetingDetailDialog = lazy(() =>
+const loadMeetingDetail = () =>
   import('./MeetingDetailDialog').then((module) => ({
     default: module.MeetingDetailDialog,
-  })),
-);
+  }));
+const MeetingDetailDialog = lazy(loadMeetingDetail);
 const MeetingSourceBoard = lazy(() =>
   import('./MeetingSourceBoard').then((module) => ({
     default: module.MeetingSourceBoard,
@@ -76,7 +76,7 @@ const EMPTY_RECORDS: MeetingSnapshot['records'] = [];
 
 export default function MeetingManagementPage() {
   const location = useLocation();
-  const { role, pagePaths, isLoading, principalFingerprint } = useAccess();
+  const { role, pagePaths, isLoading, principalFingerprint, authorizationVersion, pagePermissionsRevision, impersonation } = useAccess();
   if (isLoading)
     return (
       <div className="meeting-empty" role="status">
@@ -91,7 +91,7 @@ export default function MeetingManagementPage() {
     );
   if (location.pathname.replace(/\/$/, '') === '/meeting-management/history')
     return <Navigate to={`/meeting-management${location.search}`} replace />;
-  return <MeetingWorkspace key={`${principalFingerprint}:${role}`} />;
+  return <MeetingWorkspace key={JSON.stringify([principalFingerprint, role, authorizationVersion, pagePermissionsRevision, impersonation?.actorAccountId])} />;
 }
 
 function MeetingWorkspace() {
@@ -321,6 +321,11 @@ function MeetingWorkspace() {
     [records],
   );
   const selectedId = params.get('record');
+  const selectedSummary = selectedId ? records.find(item => item.id === selectedId) : undefined;
+  const hasMeetingRecords = records.length > 0;
+  useEffect(() => {
+    if (hasMeetingRecords) void loadMeetingDetail().catch(() => undefined);
+  }, [hasMeetingRecords]);
   const notConnected = Boolean(
     filters.scope && !records.some((r) => r.scope === filters.scope),
   );
@@ -780,14 +785,15 @@ function MeetingWorkspace() {
         <Suspense
           fallback={
             <div role="status" className="meeting-dialog-loading">
-              正在打开会议内容…
+              {selectedSummary ? <span>{selectedSummary.title} · {selectedSummary.date || '日期未填写'}</span> : null}
+              <span>正在打开会议内容…</span>
             </div>
           }
         >
           <MeetingDetailDialog
             key={`${selectedId}:${snapshot.snapshotId}`}
             id={selectedId}
-            summary={records.find((item) => item.id === selectedId)}
+            summary={selectedSummary}
             snapshotId={snapshot.snapshotId}
             cache={details.current}
             onClose={() => update('record', '')}

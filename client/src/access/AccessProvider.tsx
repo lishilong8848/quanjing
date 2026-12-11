@@ -53,6 +53,7 @@ import {
 import {
   installUnifiedAccessResponseInterceptor,
   UNIFIED_ACCESS_INVALIDATED_EVENT,
+  type AccessInvalidationStatus,
 } from './access-events';
 import {
   capabilitiesForRole,
@@ -121,6 +122,8 @@ const GUEST_SESSION: AccessSessionResponse = normalizeAccessSession({
 
 const AccessContext = React.createContext<AccessContextValue | null>(null);
 const BACKGROUND_SESSION_WARNING_ID = 'access-background-session-warning';
+const PERMISSION_REFRESH_INTERVAL_MS = 25_000;
+const FOREGROUND_REFRESH_THROTTLE_MS = 1_000;
 
 export function AccessProvider({ children }: React.PropsWithChildren) {
   const location = useLocation();
@@ -143,6 +146,7 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
   sessionErrorRef.current = sessionError;
   const backgroundSessionWarningRef = React.useRef(false);
   const accessInvalidationVersionRef = React.useRef(0);
+  const lastSessionReadAtRef = React.useRef(0);
   const [dialog, setDialog] = React.useState<LoginDialogState>({
     requestKey: 0,
     open: false,
@@ -247,22 +251,26 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
         hasAuthenticatedAccessIdentity(current) && typeof current.expiresAt === 'number' && current.expiresAt > Date.now();
     };
     refreshRequestLifecycle.current = lifecycle;
+    lastSessionReadAtRef.current = Date.now();
     const pending = readSessionWithTransientRetry(getAccessSession, mayRetry, lifecycle.signal)
       .then((nextSession) => {
         if (lifecycle.signal.aborted) return;
         if (!sessionCommitCoordinator.canCommit(refreshToken)) return;
         if (accessInvalidationVersionRef.current !== invalidationVersion) return;
         const normalizedSession = normalizeAccessSession(nextSession);
+        if (!canApplyPagePermissionSnapshot(sessionRef.current, normalizedSession)) return;
         if (typeof normalizedSession.expiresAt === 'number' && normalizedSession.expiresAt <= Date.now()) {
           markReauthenticationPending();
           clearBackgroundSessionWarning();
           setSessionError('登录会话已失效，请重新登录。');
           return;
         }
-        if (previousSession.principalFingerprint && hasAuthenticatedAccessIdentity(previousSession) &&
-          !hasAuthenticatedAccessIdentity(normalizedSession) && permissionChangeNoticeRef.current !== previousSession.principalFingerprint) {
-          permissionChangeNoticeRef.current = previousSession.principalFingerprint;
-          toast.warning('登录状态或权限已更新，请重新确认身份。', { id:'access-permission-updated' });
+        if (hasAuthenticatedAccessIdentity(previousSession) && !hasAuthenticatedAccessIdentity(normalizedSession)) {
+          markReauthenticationPending();
+          if (permissionChangeNoticeRef.current !== previousSession.principalFingerprint) {
+            permissionChangeNoticeRef.current = previousSession.principalFingerprint;
+            toast.warning('登录会话已失效，请重新登录。', { id:'access-permission-updated' });
+          }
         }
         rememberReauthenticationLogin(normalizedSession);
         if (hasAuthenticatedAccessIdentity(normalizedSession)) {
@@ -280,6 +288,11 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
           return;
         }
         setSession(current => canApplyPagePermissionSnapshot(current, normalizedSession) ? normalizedSession : current);
+        if (previousSession.accountId && previousSession.accountId === normalizedSession.accountId &&
+          (previousSession.authorizationVersion !== normalizedSession.authorizationVersion ||
+           previousSession.pagePermissionsRevision !== normalizedSession.pagePermissionsRevision)) {
+          sessionBroadcastRef.current?.postMessage('policy-changed');
+        }
         setSessionError(null);
         clearBackgroundSessionWarning();
       })
@@ -305,11 +318,11 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
         if (refreshPromise.current === pending) refreshPromise.current = null;
         if (refreshRequestLifecycle.current === lifecycle) refreshRequestLifecycle.current = null;
         if (lifecycle.signal.aborted) return;
-        if (sessionCommitCoordinator.canCommit(refreshToken)) setIsLoading(false);
+        if (!sessionCommitCoordinator.canCommit(refreshToken)) return;
         // A protected request may reject while an older read is in flight. The
         // old response cannot settle that invalidation; start a fresh read.
-        if (sessionCommitCoordinator.canCommit(refreshToken) && accessInvalidationVersionRef.current !== invalidationVersion)
-          void refreshSession();
+        if (accessInvalidationVersionRef.current !== invalidationVersion) { void refreshSession(silent); return; }
+        setIsLoading(false);
       });
     refreshPromise.current = pending;
     return pending;
@@ -385,11 +398,11 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
       }
       return config;
     });
-    const handleInvalidated = () => {
+    const handleInvalidated = (event: Event) => {
       accessInvalidationVersionRef.current += 1;
-      if (reauthenticationPendingRef.current) return;
-      markReauthenticationPending();
-      void refreshSession();
+      // Forbidden on one business action does not mean the identity was lost.
+      if ((event as CustomEvent<AccessInvalidationStatus>).detail === 401) markReauthenticationPending();
+      void refreshSession(true);
     };
 
     window.addEventListener(
@@ -397,12 +410,13 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
       handleInvalidated,
     );
     void refreshSession();
-    let lastCheck = Date.now();
     const checkPermissions = () => {
-      if (document.visibilityState !== 'visible' || Date.now() - lastCheck < 5000) return;
-      lastCheck = Date.now(); void refreshSession(true);
+      if (document.visibilityState !== 'visible' || Date.now() - lastSessionReadAtRef.current < FOREGROUND_REFRESH_THROTTLE_MS) return;
+      void refreshSession(true);
     };
-    const timer = window.setInterval(checkPermissions, 55_000);
+    const timer = window.setInterval(() => {
+      if (hasAuthenticatedAccessIdentity(sessionRef.current)) checkPermissions();
+    }, PERMISSION_REFRESH_INTERVAL_MS);
     const handlePageShow = (event: PageTransitionEvent) => {
       if (!event.persisted) return;
       if (requiresFeishuIdentityRef.current) void retrySession();
@@ -410,7 +424,6 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
     };
     const handleOnline = () => {
       if (document.visibilityState !== 'visible') return;
-      lastCheck = Date.now();
       void refreshSession(true);
     };
     window.addEventListener('pageshow', handlePageShow);
@@ -432,6 +445,11 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
       );
     };
   }, [markReauthenticationPending, refreshSession, retrySession]);
+
+  React.useEffect(() => {
+    if (document.visibilityState === 'visible' && hasAuthenticatedAccessIdentity(sessionRef.current) &&
+      Date.now() - lastSessionReadAtRef.current >= 5_000) void refreshSession(true);
+  }, [location.pathname, refreshSession]);
 
   const renewSessionFromActivity = React.useCallback((fingerprint: string): Promise<void> => {
     if (activityRenewalRef.current) return activityRenewalRef.current;
@@ -521,7 +539,9 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
     const channel = new BroadcastChannel('vnet-access-session-changed');
     sessionBroadcastRef.current = channel;
     channel.onmessage = event => {
-      if (event.data === 'changed') void refreshSession(true);
+      if (event.data !== 'changed' && event.data !== 'policy-changed') return;
+      accessInvalidationVersionRef.current += 1;
+      void refreshSession(true);
     };
     return () => {
       if (sessionBroadcastRef.current === channel) sessionBroadcastRef.current = null;

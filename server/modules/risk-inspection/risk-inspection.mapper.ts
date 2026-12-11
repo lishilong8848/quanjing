@@ -1,4 +1,5 @@
 import { qualitySupplementalText } from '../../../shared/quality-supplemental';
+import { summarizeCrossClosure } from '../../../shared/cross-inspection-closure';
 import type {
   AliMonthlyQualityDataset,
   AliMonthlyQualityEvidence,
@@ -13,6 +14,7 @@ import type {
   CrossInspectionGuideSource,
   CrossInspectionDashboard,
   CrossInspectionIssue,
+  CrossIssueKind,
   CrossRectificationStatus,
   RiskDistributionItem,
 } from '../../../shared/risk-inspection.interface';
@@ -41,6 +43,7 @@ interface CrossInspectionMapperOptions {
   syncedAt: string;
   details?: ReadonlyMap<string, BitableRecordItem>;
   canEdit?: (record: BitableRecordItem) => boolean;
+  canDraftRectification?: (record: BitableRecordItem, kind: CrossIssueKind, detail: BitableRecordItem) => boolean;
 }
 
 export type CrossInspectionGuideRecords = Record<
@@ -477,14 +480,10 @@ export function mapCrossInspectionDashboard(
   );
   const legacyIssues = issues.filter(({ month, status }) => {
     const period = crossMonthOrder(month);
-    return period > 0 && period < selectedMonthOrder && status !== 'closed' && status !== 'unknown';
+    return period > 0 && period < selectedMonthOrder && (status === 'unresolved' || status === 'pending');
   });
-  const closedIssues = issues.filter(
-    ({ status }) => status === 'closed',
-  ).length;
-  const unknownStatusCount = issues.filter(({ status }) => status === 'unknown').length;
+  const { unknownCount: unknownStatusCount, rate: closureRate } = summarizeCrossClosure(issues);
   const unknownPeriodCount = issues.filter(({ month }) => crossMonthOrder(month) === 0).length;
-  const closureRate = unknownStatusCount ? null : roundOne((closedIssues / Math.max(1, issues.length)) * 100);
 
   return {
     selectedMonth,
@@ -508,7 +507,7 @@ export function mapCrossInspectionDashboard(
     syncedAt: options.syncedAt,
     sourceStatus: 'fresh',
     warnings: [
-      ...(unknownStatusCount ? [`${unknownStatusCount} 项整改状态待核对，暂无法显示完整销项率。`] : []),
+      ...(unknownStatusCount ? [`${unknownStatusCount} 项整改状态待核对，未计入已销项数量。`] : []),
       ...(unknownPeriodCount ? [`${unknownPeriodCount} 项问题缺少可核对的年月，未纳入按月和历史遗留统计。`] : []),
     ],
   };
@@ -530,7 +529,7 @@ export function mapCrossInspectionGuides(
   ).filter(({ code, item }) => code !== '—' || item !== '—');
 }
 
-function mapAliRiskIssue(
+export function mapAliRiskIssue(
   record: BitableRecordItem,
   asOfDate: string,
 ): AliRiskIssue {
@@ -583,17 +582,21 @@ function mapCrossInspectionRecord(
   const type = extractDisplayText(fields['类型']);
   const kind = crossIssueKind(type);
   const links = kind ? crossIssueLinks(fields[CROSS_ISSUE_SOURCES[kind].label]) : [];
-  const detail = kind && links.length === 1 ? options.details?.get(kind + ':' + links[0])?.fields : undefined;
+  const detailRecord = kind && links.length === 1 ? options.details?.get(kind + ':' + links[0]) : undefined;
+  const detail = detailRecord?.fields;
+  const canEdit = kind && options.canEdit ? links.length <= 1 && options.canEdit(record) : undefined;
   const detailUnavailable = links.length > 0 && !detail;
   const rectification = detailUnavailable ? '' : extractDisplayText(detail ? detail['整改措施'] : fields['整改情况']);
+  const unlinkedWithoutEvidence = !!options.details && !!kind && !links.length && !rectification.trim();
   const createdAt = extractDateTimeIso(fields['创建时间']) || extractDateTimeIso(record.created_time);
   const month = crossMonthParts(extractDisplayText(fields['月份']));
-  const recordedYear = /^(\d{4})(?:年)?$/u.exec(extractDisplayText(fields['年度']).trim());
+  const recordedYear = /^(\d{4})(?:年|[-/](?:1[0-2]|0?[1-9]))?$/u.exec(extractDisplayText(fields['年度']).trim());
   const year = Number(recordedYear?.[1]) || month?.year ||
     (month && createdAt ? crossMonthYearAtCreation(month.month, createdAt) : 0);
   return {
     id: getRecordId(record),
-    ...(kind && options.canEdit ? { sourceKind: kind, canEdit: links.length <= 1 && options.canEdit(record) } : {}),
+    ...(kind && canEdit !== undefined ? { sourceKind: kind, canEdit } : {}),
+    ...(kind && canEdit && detailRecord && options.canDraftRectification?.(record, kind, detailRecord) ? { canDraftRectification: true } : {}),
     building: normalizeBuilding(extractDisplayText(fields['楼栋'])),
     month: month && year ? crossMonthLabel(year, month.month) : normalizeMonth(extractDisplayText(fields['月份'])),
     tag: extractDisplayText(fields['检查范围']) || '其他',
@@ -601,7 +604,7 @@ function mapCrossInspectionRecord(
     description: extractDisplayText(fields['问题']) || '—',
     owner: extractDisplayText(fields['问题提交人']) || '—',
     rectification,
-    status: detailUnavailable ? 'unknown' : normalizeCrossStatus(rectification, detail),
+    status: detailUnavailable || unlinkedWithoutEvidence ? 'unknown' : normalizeCrossStatus(rectification, detail),
     createdAt,
   };
 }
@@ -682,17 +685,8 @@ function buildBuildingRectification(
   return [...groups.entries()]
     .sort(([left], [right]) => compareBuildingLabels(left, right))
     .map(([building, buildingRecords]) => {
-      const issueCount = buildingRecords.length;
-      const completedCount = buildingRecords.filter(
-        ({ status }) => status === 'closed',
-      ).length;
-
-      return {
-        building,
-        issueCount,
-        completedCount,
-        rate: buildingRecords.some(({ status }) => status === 'unknown') ? null : roundOne((completedCount / issueCount) * 100),
-      };
+      const { unknownCount, ...stats } = summarizeCrossClosure(buildingRecords);
+      return { building, ...stats, ...(unknownCount > 0 && { unknownCount }) };
     });
 }
 

@@ -16,7 +16,7 @@ describe('TodayAttendanceController', () => {
     expect(source).toContain('@GuestReadable()');
     expect(source).toContain("@Query('refresh') refresh?: string | string[]");
     expect(source).toContain(
-      'snapshotService.getSnapshot(new Date(), forceRefresh)',
+      "snapshotService.getSnapshot(new Date(), forceRefresh, view === 'quick')",
     );
     expect(source).not.toContain('sendCard');
   });

@@ -63,6 +63,12 @@ describe('explicit permission route coverage', () => {
     expect(meeting.candidatePermissions).toBeUndefined();
     expect(meeting.route?.recordDependent).toBeUndefined();
   });
+  it('requires risk update for field metadata and changes to an existing site risk, never registration', () => {
+    const issue = '/api/risk-inspection/ali/issues/recSynthetic';
+    expect(businessRequestPermission(issue + '/editor', 'GET')).toEqual({ module: 'risk', action: 'update' });
+    expect(businessRequestPermission(issue, 'PATCH')).toEqual({ module: 'risk', action: 'update' });
+    for (const method of ['POST', 'DELETE']) expect(classifyBusinessRequest(issue, method).kind).toBe('denied');
+  });
   it('separates fixed configuration/protocol/auxiliary routes without treating classification as authorization', () => {
     expect(classifyBusinessRequest('/api/access/configuration/accounts', 'POST').kind).toBe('admin');
     expect(classifyBusinessRequest('/api/access/login', 'POST').kind).toBe('protocol');

@@ -2,6 +2,7 @@ import type {
   CrossBuildingRectification,
   CrossInspectionIssue,
 } from '@shared/risk-inspection.interface';
+import { summarizeCrossClosure } from '@shared/cross-inspection-closure';
 
 export interface CrossLedgerFilters {
   building: 'all' | string;
@@ -78,23 +79,12 @@ export function buildCrossBuildingRectification(
   return [...groups.entries()]
     .sort(([left], [right]) => compareCrossBuildings(left, right))
     .map(([building, buildingIssues]) => {
-      const issueCount = buildingIssues.length;
-      const completedCount = buildingIssues.filter(
-        ({ status }) => status === 'closed',
-      ).length;
-      return {
-        building,
-        issueCount,
-        completedCount,
-        rate:
-          buildingIssues.some(({ status }) => status === 'unknown')
-            ? null
-            : Math.round((completedCount / issueCount) * 1_000) / 10,
-      };
+      const { unknownCount, ...stats } = summarizeCrossClosure(buildingIssues);
+      return { building, ...stats, ...(unknownCount > 0 && { unknownCount }) };
     });
 }
 
-function compareCrossBuildings(left: string, right: string): number {
+export function compareCrossBuildings(left: string, right: string): number {
   const order = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼', 'H楼', '110站'];
   const leftIndex = order.indexOf(left);
   const rightIndex = order.indexOf(right);

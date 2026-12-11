@@ -13,6 +13,9 @@ import type {
 import type { PurchaseInventoryRequestItem } from '@shared/purchase-inventory.interface';
 import { canManageProfessionalRecord } from '@shared/professional-access';
 import { canDeletePurchaseItem } from '@shared/purchase-record-delete-policy';
+import { IMMERSIVE_SANDBOX_PAGE } from '@shared/immersive-sandbox';
+import { ALI_DRILL_REVIEW_PAGE } from '@shared/ali-drill-review.interface';
+import { ATTENDANCE_CORRECTION_PATH } from '../navigation/attendance-correction-route';
 import { parsePurchaseAttachmentLocation } from '../pages/PurchaseLifecycleAttachment/location';
 import { parsePaymentTarget } from '../pages/PurchaseLifecyclePaymentUpload/state';
 
@@ -65,6 +68,18 @@ const POST_DELETE_PATHS = new Set([
 
 export function canAccessPage(role: AccessRole, pathname: string, pagePaths?: readonly string[]): boolean {
   return canReadPage(role, pathname, pagePaths);
+}
+
+/** Session-projected page grants do not turn these personal entries into public pages. */
+export function canAccessSessionPage(role: AccessRole, pathname: string, pagePaths: readonly string[] | undefined, signedIn: boolean): boolean {
+  const path = normalizePagePath(pathname.split(/[?#]/u, 1)[0]);
+  if (path === ALI_DRILL_REVIEW_PAGE) return signedIn && (pagePaths?.includes(path) ?? role !== 'guest');
+  if (!signedIn && [IMMERSIVE_SANDBOX_PAGE, ATTENDANCE_CORRECTION_PATH].some(entry => path === entry || path.startsWith(`${entry}/`))) return false;
+  return canAccessPage(role, pathname, pagePaths);
+}
+
+export function hasSignedInSelfServiceIdentity(session: Pick<AccessSessionResponse, 'expiresAt' | 'principalFingerprint' | 'requiresPasswordChange'>): boolean {
+  return !session.requiresPasswordChange && !!session.principalFingerprint && typeof session.expiresAt === 'number' && session.expiresAt > Date.now();
 }
 
 export function isControlledScreenshotPageRequest(

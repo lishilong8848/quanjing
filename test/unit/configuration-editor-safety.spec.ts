@@ -226,6 +226,20 @@ describe('unified configuration editor safety boundaries', () => {
     expect(words(field(tree, '选择角色模板'))).toContain('synthetic-role-a');
     expect(words(field(tree, '选择角色模板'))).toContain('synthetic-role-b');
   });
+  it.each([
+    ['/immersive-sandbox', '实境沙盘', '默认可浏览与运行仿真'],
+    ['/attendance-corrections', '考勤补卡', '默认可办本人补卡'],
+  ])('distinguishes the default signed-in entry from an explicit restriction for %s', (path, label, note) => {
+    const value: EffectiveAuthorization = { mode: 'independent', baseline: { nativeRole: null, pages: [], rules: [] }, overrides: empty() };
+    const onChange = jest.fn();
+    const tree = render(() => PermissionEditor({ value, principal: { role: 'guest', purchaseBuilding: null }, initialPage: path, onChange }));
+    expect(words(tree)).toContain(note);
+    expect(words(tree)).toContain('未单独配置');
+    const policy = nodes(tree).find(node => node.props.label === `${label}读取权限`)!;
+    expect(policy.props.value).toBe('inherit');
+    policy.props.onChange('deny');
+    expect(onChange).toHaveBeenCalledWith({ ...value, overrides: { ...value.overrides, denyPages: [path] } });
+  });
   it('deletes only the saved account and never sends an unsaved identity or permission edit', async () => {
     const props = fixture();
     props.account.external = true;

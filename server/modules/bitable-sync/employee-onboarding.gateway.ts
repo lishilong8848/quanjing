@@ -48,7 +48,10 @@ export class EmployeeOnboardingCreateIndeterminateError extends ServiceUnavailab
 
 export class EmployeeOnboardingClientTokenConflictError extends ConflictException {
   constructor() {
-    super('新员工入职提交标识冲突，请先核对上次记录后再使用新的提交标识');
+    super({
+      code: 'EMPLOYEE_ONBOARDING_PREVIOUS_RESULT_UNCONFIRMED',
+      message: '无法确认原入职提交结果，已阻止重复提交。请联系管理员核对原提交。',
+    });
     this.name = 'EmployeeOnboardingClientTokenConflictError';
   }
 }
@@ -330,7 +333,7 @@ export class EmployeeOnboardingGateway {
     const data = asPlainRecord(payload?.data);
     const record = asPlainRecord(data?.record);
     const fields = asPlainRecord(record?.fields);
-    if (!fields) {
+    if (!fields || record?.record_id !== recordId) {
       throw new BadGatewayException('读取新员工入职记录失败：响应格式无效');
     }
     return { ...fields };

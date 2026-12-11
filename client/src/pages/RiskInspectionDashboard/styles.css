@@ -306,6 +306,14 @@
   line-height: 1;
   letter-spacing: -0.04em;
 }
+.risk-metric-note {
+  display: block;
+  margin-top: 3px;
+  color: var(--risk-ink-soft);
+  font-size: 12px;
+  line-height: 1.25;
+}
+.risk-metric-note > span { display: inline-block; white-space: nowrap; }
 .risk-metric-blue {
   --metric-accent: hsl(217 91% 57%);
   --metric-accent-dark: hsl(219 83% 42%);
@@ -1163,11 +1171,25 @@
   width: 214px;
 }
 
+.risk-cross-table-scroll-hint {
+  display: none;
+  margin: 0;
+  color: var(--risk-ink-soft);
+  font-size: 12px;
+}
 .risk-cross-table-wrap {
   min-height: 0;
-  overflow: hidden;
+  min-width: 0;
+  overflow: auto;
   border: 1px solid var(--risk-border);
   border-radius: 8px;
+}
+.risk-cross-table-wrap [data-slot='table-container'] {
+  overflow: visible;
+}
+.risk-cross-table-wrap:focus-visible {
+  outline: 2px solid var(--risk-primary);
+  outline-offset: 2px;
 }
 .risk-cross-table {
   table-layout: fixed;
@@ -1186,6 +1208,8 @@
   height: 28px;
   padding: 3px 7px;
   color: var(--risk-ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .risk-cross-table tbody tr {
@@ -1195,9 +1219,7 @@
   background: hsl(216 100% 98%);
 }
 .risk-cross-description {
-  overflow: hidden;
   color: var(--risk-ink) !important;
-  text-overflow: ellipsis;
 }
 .risk-cross-empty {
   height: 110px !important;
@@ -1220,64 +1242,29 @@
   font-size: 13px;
   font-weight: 500;
 }
-.risk-cross-legacy-table td {
-  height: 42px;
-}
-.risk-cross-legacy-table th:nth-child(1),
-.risk-cross-legacy-table td:nth-child(1) {
-  width: 82px;
-}
-.risk-cross-legacy-table th:nth-child(2),
-.risk-cross-legacy-table td:nth-child(2) {
-  width: 52px;
-}
-.risk-cross-legacy-table th:nth-child(3),
-.risk-cross-legacy-table td:nth-child(3) {
-  width: 94px;
-}
-.risk-cross-legacy-table th:nth-child(4),
-.risk-cross-legacy-table td:nth-child(4) {
-  width: 88px;
-}
-.risk-cross-legacy-table th:nth-child(6),
-.risk-cross-legacy-table td:nth-child(6) {
-  width: 82px;
-}
-.risk-cross-ledger-table th:nth-child(1),
-.risk-cross-ledger-table td:nth-child(1) {
-  width: 88px;
-}
-.risk-cross-ledger-table th:nth-child(2),
-.risk-cross-ledger-table td:nth-child(2) {
-  width: 54px;
-}
-.risk-cross-ledger-table th:nth-child(3),
-.risk-cross-ledger-table td:nth-child(3) {
-  width: 96px;
-}
-.risk-cross-ledger-table th:nth-child(4),
-.risk-cross-ledger-table td:nth-child(4) {
-  width: 100px;
-}
-.risk-cross-ledger-table th:nth-child(6),
-.risk-cross-ledger-table td:nth-child(6) {
-  width: 108px;
-}
-.risk-cross-ledger-table th:nth-child(7),
-.risk-cross-ledger-table td:nth-child(7) {
-  width: 86px;
-}
+.risk-cross-legacy-table { min-width: 570px; }
+.risk-cross-ledger-table { min-width: 680px; }
+.risk-cross-legacy-table td { height: 42px; }
+.risk-cross-col-building { width: 78px; }
+.risk-cross-col-month { width: 88px; }
+.risk-cross-col-tag { width: 106px; }
+.risk-cross-col-type { width: 68px; }
+.risk-cross-col-owner { width: 108px; }
+.risk-cross-col-status { width: 82px; }
 .risk-cross-badge {
   min-height: 20px;
+  max-width: 100%;
   padding: 1px 6px;
   border-radius: 5px;
   font-size: 12px;
   font-weight: 650;
 }
 .risk-cross-tag-badge {
-  width: 84px;
-  max-width: 84px;
-  justify-content: center;
+  width: 100%;
+  justify-content: flex-start;
+}
+.risk-cross-cell-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1323,6 +1310,7 @@
 }
 .risk-cross-owner {
   display: inline-flex;
+  max-width: 100%;
   align-items: center;
   gap: 5px;
   color: var(--risk-primary-dark);
@@ -1331,6 +1319,7 @@
 .risk-cross-owner svg {
   width: 13px;
   height: 13px;
+  flex: none;
   color: var(--risk-primary);
 }
 .risk-cross-ledger-pagination {
@@ -2175,6 +2164,142 @@
   .risk-metric-list-pagination > div {
     width: 100%;
     overflow-x: auto;
+  }
+
+  /* Cross inspection stays readable instead of shrinking the fixed desktop stage. */
+  .risk-inspection-dashboard--cross .risk-inspection-frame,
+  .risk-inspection-dashboard--cross .risk-inspection-stage {
+    width: 100% !important;
+    height: auto !important;
+  }
+  .risk-inspection-dashboard--cross .risk-inspection-stage {
+    grid-template: auto auto auto auto / minmax(0, 1fr);
+    gap: 12px;
+    padding: 12px;
+    transform: none !important;
+  }
+  .risk-inspection-dashboard--cross .risk-dashboard-header {
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 10px 12px;
+  }
+  .risk-inspection-dashboard--cross .risk-title-group {
+    flex: 1 1 auto;
+  }
+  .risk-inspection-dashboard--cross .risk-view-switch {
+    order: 1;
+    flex: 1 1 100%;
+  }
+  .risk-metric-grid-cross .risk-metric-card > div {
+    gap: 8px;
+    padding: 10px 14px;
+  }
+  .risk-metric-grid-cross .risk-metric-copy {
+    min-width: 0;
+  }
+  .risk-metric-grid-cross .risk-metric-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+  }
+  .risk-metric-grid-cross .risk-metric-icon svg {
+    width: 24px;
+    height: 24px;
+  }
+  .risk-metric-grid-cross .risk-metric-card p {
+    font-size: 14px;
+    white-space: normal;
+  }
+  .risk-metric-grid-cross .risk-metric-beacon {
+    display: none;
+  }
+  .risk-cross-dashboard-body {
+    grid-template: auto / minmax(0, 1fr);
+  }
+  .risk-cross-dashboard-body > .risk-panel,
+  .risk-cross-dashboard-body > .risk-panel > div {
+    height: auto;
+  }
+  .risk-cross-chart-panel > div {
+    grid-template-rows: auto 220px;
+  }
+  .risk-cross-legacy-panel > div,
+  .risk-cross-ledger-panel > div {
+    grid-template-rows: auto;
+  }
+  .risk-cross-dashboard-body > .risk-panel > div {
+    gap: 8px;
+  }
+  .risk-cross-panel-header,
+  .risk-cross-ledger-filters,
+  .risk-cross-overview-actions,
+  .risk-cross-ledger-pagination {
+    flex-wrap: wrap;
+    height: auto;
+  }
+  .risk-cross-overview-actions,
+  .risk-cross-ledger-filters {
+    max-width: 100%;
+  }
+  .risk-cross-ledger-pagination > div {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 735px) {
+  .risk-cross-ledger-panel .risk-cross-table-scroll-hint {
+    display: block;
+  }
+}
+
+@media (max-width: 625px) {
+  .risk-cross-legacy-panel .risk-cross-table-scroll-hint {
+    display: block;
+  }
+}
+
+@media (max-width: 650px) {
+  .risk-inspection-dashboard--cross .risk-title-group h1 {
+    font-size: 20px;
+  }
+  .risk-metric-grid-cross {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .risk-metric-grid-cross .risk-metric-card > div {
+    gap: 7px;
+    padding: 9px 10px;
+  }
+  .risk-metric-grid-cross .risk-metric-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 9px;
+  }
+  .risk-metric-grid-cross .risk-metric-icon svg {
+    width: 19px;
+    height: 19px;
+  }
+  .risk-metric-grid-cross .risk-metric-card p {
+    font-size: 12px;
+  }
+  .risk-metric-grid-cross .risk-metric-card strong {
+    font-size: 25px;
+  }
+  .risk-cross-panel-header .risk-cross-search {
+    width: 100%;
+  }
+  .risk-cross-ledger-filters {
+    display: grid;
+    flex: 1 0 100%;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .risk-cross-ledger-filters [data-slot='select-trigger'] {
+    width: 100%;
+    min-width: 0;
+  }
+  .risk-cross-ledger-filters .risk-cross-search {
+    grid-column: 1 / -1;
   }
 }
 

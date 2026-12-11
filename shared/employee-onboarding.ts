@@ -173,6 +173,10 @@ export function isEmployeeOnboardingClientMutationId(
   );
 }
 
+export function employeeOnboardingSubmissionReference(mutationId: string): string {
+  return mutationId.slice(-12);
+}
+
 export function isEmployeeOnboardingCreateResponse(
   value: unknown,
 ): value is EmployeeOnboardingCreateResponse {

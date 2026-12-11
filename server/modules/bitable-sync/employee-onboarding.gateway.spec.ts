@@ -660,6 +660,7 @@ describe('EmployeeOnboardingGateway', () => {
           EmployeeOnboardingClientTokenConflictError,
         );
         expect(error.getStatus()).toBe(409);
+        expect(error.getResponse()).toMatchObject({ code: 'EMPLOYEE_ONBOARDING_PREVIOUS_RESULT_UNCONFIRMED' });
         expect(serialiseError(error)).not.toContain(CLIENT_MUTATION_ID);
         expect(post).toHaveBeenCalledTimes(1);
         expect(post.mock.calls[0][2].params.client_token).toBe(
@@ -667,6 +668,24 @@ describe('EmployeeOnboardingGateway', () => {
         );
       },
     );
+
+    it('keeps an ambiguous create unresolved when Feishu returns a conflict on the same token', async () => {
+      const post = jest.fn()
+        .mockRejectedValueOnce(new Error('response lost after simulated write'))
+        .mockResolvedValueOnce({ data: { code: 1255006 } });
+      const get = jest.fn();
+      const { gateway } = gatewayWith({ post, get });
+      const fields = { 姓名: '合成测试' };
+
+      await expect(gateway.createRecord(fields, CLIENT_MUTATION_ID))
+        .rejects.toBeInstanceOf(EmployeeOnboardingClientTokenConflictError);
+      expect(post).toHaveBeenCalledTimes(2);
+      for (const [, body, config] of post.mock.calls) {
+        expect(body).toEqual({ fields });
+        expect(config.params.client_token).toBe(FEISHU_CLIENT_TOKEN);
+      }
+      expect(get).not.toHaveBeenCalled();
+    });
 
     it('does not retry a permanent HTTP 200 Feishu business code', async () => {
       const post = jest.fn().mockResolvedValue({
@@ -794,6 +813,15 @@ describe('EmployeeOnboardingGateway', () => {
       const { gateway } = gatewayWith({ get });
 
       await expect(gateway.readRecord('recMissing123')).resolves.toBeNull();
+    });
+
+    it.each(['recOther123', undefined])('rejects a readback without the requested record identity (%s)', async (record_id) => {
+      const get = jest.fn().mockResolvedValue(
+        feishuSuccess({ record: { record_id, fields: { 姓名: '合成测试' } } }),
+      );
+      const { gateway } = gatewayWith({ get });
+
+      await expect(gateway.readRecord('recExpected123')).rejects.toThrow('响应格式无效');
     });
 
     it('deletes only one exact record ID and invalidates the fixed cache target', async () => {

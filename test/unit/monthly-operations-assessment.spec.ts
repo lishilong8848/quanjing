@@ -37,7 +37,26 @@ describe('智航考核口径', () => {
       input('x', { 创建时间: '2026-09-14', 演练场景: '日期缺失' }),
     ]);
     expect(result.records[0].date).toBeNull();
+    expect(result.records[0].drillDateIssue).toBe('invalid');
     expect(result.invalid).toBe(1);
+  });
+  it('有明确业务年月但未排期仍是有效月度计划，不用创建日冒充计划日', () => {
+    const month = { 演练年份: '2026年', 演练月份: 'Dec', 创建时间: '2026-12-05', 演练状态: '待演练' };
+    const result = mapAssessment('drill', [
+      input('unscheduled', { ...month, 实施区域: 'B楼' }),
+      input('invalid', { ...month, 实施区域: 'D楼', 计划演练时间: '2026-12-32' }),
+      input('scheduled', { ...month, 实施区域: 'C楼', 计划演练时间: '2026-12-21' }),
+      input('completed', { ...month, 实施区域: 'D楼', 实际演练时间: '2026-12-06', 演练状态: '已完成' }),
+    ]);
+    expect(result.records).toMatchObject([
+      { id: 'unscheduled', date: null, drillDateIssue: 'unscheduled', done: false, status: '待演练' },
+      { id: 'invalid', date: null, drillDateIssue: 'invalid' },
+      { id: 'scheduled', date: '2026-12-21' },
+      { id: 'completed', date: null, drillDateIssue: 'invalid', done: true },
+    ]);
+    expect(result.records[2].drillDateIssue).toBeUndefined();
+    expect(result.invalid).toBe(2);
+    expect(assessmentFilter(result.records, 'all', '', 'B楼').map(r => r.drillDateIssue)).toEqual(['unscheduled']);
   });
   it('风险分开排查和审核，缺失与越界不能显示为完成', () => {
     const { records } = mapAssessment('risk', [

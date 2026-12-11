@@ -3,7 +3,7 @@ import { canAccessBuilding, buildingScopeKey } from '../../../shared/building-ac
 import { AccessConfigurationDirectory } from '../../common/access/access-configuration.directory';
 import { normalizeAccessDisplayName } from '../../common/access/access-display-name';
 import { matchesSelfServicePersonnelIdentity } from '../../common/access/self-service-applicant';
-import { assertProfessionalBitableRecord, assertProfessionalRecordScope, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
+import { assertProfessionalBitableRecord, assertProfessionalRecordScope, filterProfessionalRecords, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -55,9 +55,10 @@ import {
   mapCrossInspectionDashboard,
 } from './risk-inspection.mapper';
 import { mapMonthlyAlarmOverview } from './monthly-alarm-overview.mapper';
+import { AliRiskIssueWriter, aliRiskRecordAuthority, canEditAliRiskIssue } from './ali-risk-issue-writer';
 import { QualityFollowUpTaskStore, type QualityFollowUpTask } from './quality-follow-up-task.store';
 import { qualitySupplementalText } from '../../../shared/quality-supplemental';
-import { canEditCrossIssue, canManageCrossIssues, canReadCrossIssueAsMember, crossIssuePermissionBuilding, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
+import { canDraftCrossIssueRectification, canEditCrossIssue, canManageCrossIssues, canReadCrossIssueAsMember, crossIssuePermissionBuilding, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
 import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueKind, crossIssueLinks, crossIssuePeople } from './cross-issue-editor';
 
 const ALI_TABLE_NAME = '现场风险检查-Ali';
@@ -164,12 +165,25 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
   private lastGoodMonthlyAlarmReadAt: string | null = null;
 
   private readonly crossIssueWriter: CrossIssueWriter;
+  private readonly aliRiskIssueWriter: AliRiskIssueWriter;
 
   constructor(
     private readonly httpService: HttpService,
     @Optional() private readonly qualityTaskStore?: QualityFollowUpTaskStore,
     @Optional() private readonly personnelDirectory?: AccessConfigurationDirectory,
   ) {
+    this.aliRiskIssueWriter = new AliRiskIssueWriter(httpService, async () => {
+      const source = parseFeishuBitableLink(readEnv('FEISHU_RISK_INSPECTION_ALI_SOURCE_URL') || ALI_DEFAULT_SOURCE_URL);
+      const auth = resolveRiskInspectionAuth();
+      const [appToken, tenant] = await Promise.all([
+        resolveBitableAppToken(this.httpService, { appToken: source.appToken, wikiToken: source.wikiToken, tableName: ALI_TABLE_NAME, auth }),
+        getTenantAccessToken(this.httpService, auth),
+      ]);
+      return { appToken, tableId: source.tableId, tenant };
+    }, record => {
+      const index = this.lastGoodAliRecords?.findIndex(item => item.record_id === record.record_id) ?? -1;
+      if (index >= 0 && this.lastGoodAliRecords) this.lastGoodAliRecords[index] = record;
+    });
     this.crossIssueWriter = new CrossIssueWriter(httpService, resolveRiskInspectionAuth, async () => {
       const directory = await this.loadActivePersonnelDirectory();
       const known = (this.lastGoodCrossRecords || []).flatMap(record => crossIssuePeople(record.fields?.['问题提交人']));
@@ -429,14 +443,11 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         isForceRefresh(query.refresh),
       );
       this.lastGoodAliRecords = records;
-      return mapAliRiskInspectionDashboard(scopeProfessionalBitableRecords(principal, records), { month, syncedAt });
+      return this.mapAliDashboard(records, month, syncedAt, principal);
     } catch {
       if (this.lastGoodAliRecords) {
         return {
-          ...mapAliRiskInspectionDashboard(scopeProfessionalBitableRecords(principal, this.lastGoodAliRecords), {
-            month,
-            syncedAt,
-          }),
+          ...this.mapAliDashboard(this.lastGoodAliRecords, month, syncedAt, principal),
           sourceStatus: 'stale',
           warnings: [STALE_WARNING],
         };
@@ -445,6 +456,27 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         '现场风险检查-Ali 数据暂时不可用，请稍后重试。',
       );
     }
+  }
+
+  private mapAliDashboard(records: BitableRecordItem[], month: string, syncedAt: string, principal?: AccessPrincipal) {
+    const scoped = filterProfessionalRecords(principal, records, record => aliRiskRecordAuthority(record).specialty,
+      record => aliRiskRecordAuthority(record).building);
+    const dashboard = mapAliRiskInspectionDashboard(scoped, { month, syncedAt });
+    if (principal) {
+      const allowed = new Set(scoped.filter(record => canEditAliRiskIssue(principal, record)).map(record => record.record_id));
+      for (const issues of [dashboard.issues, dashboard.unresolvedIssues, dashboard.overdueIssues]) {
+        for (const issue of issues) issue.canEdit = allowed.has(issue.id);
+      }
+    }
+    return dashboard;
+  }
+
+  getAliIssueEditor(recordId: string, principal?: AccessPrincipal) {
+    return this.aliRiskIssueWriter.editor(recordId, principal);
+  }
+
+  updateAliIssue(recordId: string, input: { values?: unknown; revision?: unknown; clientMutationId?: unknown }, principal?: AccessPrincipal) {
+    return this.aliRiskIssueWriter.save(recordId, input, principal);
   }
 
   async getAliMonthlyQuality(
@@ -719,25 +751,28 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       const scoped = memberOnly ? rows.filter(record => canReadCrossIssueAsMember(actor, record.building, record))
         : scopeProfessionalBitableRecords(principal, rows);
       const rectification = enabled ? await this.readCrossRectification(scoped, refresh) : undefined;
-      if (memberOnly && rectification) {
-        for (const [key, detail] of rectification.details) {
-          const building = crossIssuePermissionBuilding(detail.fields?.['飞检楼栋']);
-          if (!canReadCrossIssueAsMember(actor, building, detail)) rectification.details.delete(key);
-        }
-      }
       const unavailableDetails = new Set<string>();
-      const visible = memberOnly ? scoped.map(record => {
+      const visible = rectification ? scoped.map(record => {
         const kind = crossIssueKind(extractDisplayText(record.fields?.['类型']));
-        const links = kind ? crossIssueLinks(record.fields?.[CROSS_ISSUE_SOURCES[kind].label]) : [];
-        if (!links.length || links.length === 1 && rectification?.details.has(`${kind}:${links[0]}`)) return record;
+        if (!kind) return record;
+        const linkField = CROSS_ISSUE_SOURCES[kind].label;
+        const links = crossIssueLinks(record.fields?.[linkField]);
+        if (!links.length) return record;
+        const detail = links.length === 1 ? rectification.details.get(`${kind}:${links[0]}`) : undefined;
+        const summaryBuilding = crossIssuePermissionBuilding(record.fields?.['楼栋']);
+        const detailBuilding = crossIssuePermissionBuilding(detail?.fields?.['飞检楼栋']);
+        if (detail && summaryBuilding && detailBuilding === summaryBuilding &&
+          (!memberOnly || canReadCrossIssueAsMember(actor, detailBuilding, detail))) return record;
         if (record.record_id) unavailableDetails.add(record.record_id);
-        // The aggregate formula can mirror the linked detail even when the detail was hidden.
-        const { 整改情况: _rectification, ...fields } = record.fields || {};
+        // Mask this relationship per issue: another valid summary may reference the same detail.
+        // The aggregate formula can otherwise mirror text from a different building's detail.
+        const { 整改情况: _rectification, [linkField]: _link, ...fields } = record.fields || {};
         return { ...record, fields };
       }) : scoped;
       const dashboard = mapCrossInspectionDashboard(visible, {
         month, syncedAt, details: rectification?.details,
         canEdit: record => enabled && !unavailableDetails.has(record.record_id || '') && canEditCrossIssue(actor, record),
+        canDraftRectification: (record, kind, detail) => canDraftCrossIssueRectification(actor, kind, record, detail),
       });
       const warnings = [...dashboard.warnings];
       if (memberOnly && !actor?.crossIssueMemberBuildings?.length) warnings.push('暂无法核对当前账号的在职楼栋，请稍后重试或联系管理员。');
@@ -772,8 +807,8 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async getCrossIssueEditor(kind: string, recordId: string | undefined, principal?: AccessPrincipal, targetKind?: string) {
-    return this.crossIssueWriter.editor(kind, recordId, await this.resolveCrossIssuePrincipal(principal), targetKind);
+  async getCrossIssueEditor(kind: string, recordId: string | undefined, principal?: AccessPrincipal, targetKind?: string, includePeople = true) {
+    return this.crossIssueWriter.editor(kind, recordId, await this.resolveCrossIssuePrincipal(principal), targetKind, includePeople);
   }
 
   async saveCrossIssue(kind: string, recordId: string | undefined, input: { values?: unknown; revision?: unknown; clientMutationId?: unknown; targetKind?: unknown }, principal?: AccessPrincipal) {
@@ -811,7 +846,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       const source = CROSS_ISSUE_SOURCES[kind];
       const rows = await fetchBitableRecords(this.httpService, {
         appToken: CROSS_ISSUE_APP_TOKEN, tableId: source.tableId, tableName: source.label + '问题整改',
-        fieldNames: ['飞检楼栋', '整改措施', '整改完成', '整改复核'], cacheTtlMs: CACHE_TTL_MS, forceRefresh,
+        fieldNames: ['飞检楼栋', '整改措施', '整改完成', '整改复核', '汇总表'], cacheTtlMs: CACHE_TTL_MS, forceRefresh,
         strict: true, auth: resolveRiskInspectionAuth(),
       });
       return rows.map(row => [kind + ':' + row.record_id, row] as const);

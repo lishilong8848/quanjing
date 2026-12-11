@@ -30,8 +30,6 @@ function sourceQuery<
 }
 const changesQuery = sourceQuery<MonthlyChangesResponse>('changes');
 const progressQuery = sourceQuery<ZhihangProgressResponse>('progress');
-export const prefetchChanges = changesQuery.load;
-export const prefetchProgress = progressQuery.load;
 export function useChanges(period: ReportPeriod) {
   return useMonthlyQuery(changesQuery, period);
 }

@@ -42,7 +42,7 @@ export class TodayAttendanceController {
     'Cache-Control',
     'no-store, no-cache, must-revalidate, proxy-revalidate',
   )
-  getTodayAttendance(@Query('refresh') refresh?: string | string[]) {
+  getTodayAttendance(@Query('refresh') refresh?: string | string[], @Query('view') view?: string) {
     const values = Array.isArray(refresh) ? refresh : [refresh];
     const forceRefresh = values.some((value) =>
       ['1', 'true'].includes(
@@ -51,7 +51,7 @@ export class TodayAttendanceController {
           .toLowerCase(),
       ),
     );
-    return this.snapshotService.getSnapshot(new Date(), forceRefresh);
+    return this.snapshotService.getSnapshot(new Date(), forceRefresh, view === 'quick');
   }
 
   @AdminOnly()

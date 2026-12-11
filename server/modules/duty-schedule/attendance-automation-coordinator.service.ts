@@ -24,7 +24,6 @@ import {
 } from './attendance-automation.expectations';
 import {
   classifyAttendanceExpectations,
-  type AttendanceAnomaly,
   type AttendanceClassification,
   type AttendanceExpectation,
   type DingTalkAttendanceResult,
@@ -151,7 +150,15 @@ interface AttendanceRepairSnapshot {
   users: DingTalkDirectoryUser[];
   results: DingTalkAttendanceRawResult[];
   corrections: DingTalkCorrectionApproval[];
+  morningDetails?: MorningPunchDetail[];
+  morningDetailsCheckedUsers?: string[];
+  morningResultsComplete?: boolean;
+  morningCorrectionsComplete?: boolean;
 }
+
+type MorningPunchDetail = Pick<DingTalkAttendanceRawDetail,
+  'userId' | 'checkType' | 'baseCheckTime' | 'userCheckTime' | 'workDate' |
+  'sourceType' | 'invalidRecordMsg'> & { fromApproval: boolean };
 
 interface AttendanceCorrectionJob {
   version: 1;
@@ -222,7 +229,6 @@ interface MorningAttendanceSummarySectionData {
   date: string;
   anomalies: AttendanceClassification['anomalies'];
   normal: AttendanceExpectation[];
-  pendingVerification?: AttendanceExpectation[];
 }
 
 const DINGTALK_ATTENDANCE_APP_LINK =
@@ -1323,7 +1329,6 @@ export class AttendanceAutomationCoordinatorService {
       date: section.date,
       anomalies: section.anomalies,
       normalCount: section.normal.length,
-      pendingVerification: section.pendingVerification,
     }));
     const followUp =
       typeof (
@@ -1350,6 +1355,7 @@ export class AttendanceAutomationCoordinatorService {
       fetchedAt:
         rechecked.fetchedAt > live.fetchedAt ? rechecked.fetchedAt : live.fetchedAt,
       sections: cardSections,
+      archiveRecheckUnresolved: rechecked.archiveRecheckUnresolved,
       scheduleUrl,
       dashboardUrl: buildAttendancePageUrl('/today-operations-panorama'),
       patrol,
@@ -1385,21 +1391,22 @@ export class AttendanceAutomationCoordinatorService {
   private async recheckMorningArchive(
     run: AttendanceAutomationRun & { task: 'morning-off-duty-check' },
     summary: ArchivedAttendanceSummary,
-  ): Promise<ArchivedAttendanceSummary & { pendingVerification: AttendanceExpectation[] }> {
+  ): Promise<ArchivedAttendanceSummary & { archiveRecheckUnresolved: number }> {
     const candidates = new Map(summary.anomalies.filter(item =>
       (item.reason === '未打卡' || item.reason === '未查询到有效打卡') &&
       (!isNightShift(item.shiftLabel) || item.direction === 'OnDuty'),
     ).map(item => [item.key, item]));
     const targets = (summary.recheckTargets || []).filter(target =>
       target.businessDate === summary.businessDate && candidates.has(target.expectation.key) && target.userId,
-    ).slice(0, 50);
+    );
     const normal = [...summary.normal];
     const anomalies = summary.anomalies.filter(item => !candidates.has(item.key));
     let fetchedAt = summary.fetchedAt;
     if (targets.length) {
       try {
         const query = buildLiveAttendanceWindow(run.task, run.date);
-        const directory = this.readSnapshot(run, query, 'details')?.users || await this.dingTalkClient.listAllUsers();
+        const morning = this.readSnapshot(run, query, 'details');
+        const directory = morning?.users || await this.dingTalkClient.listAllUsers();
         const usersByName = new Map<string, Set<string>>();
         for (const user of directory) {
           const name = normalizeName(user.name);
@@ -1410,20 +1417,22 @@ export class AttendanceAutomationCoordinatorService {
         }
         const verifiedTargets = targets.filter(target => {
           const ids = usersByName.get(normalizeName(target.expectation.name));
-          return ids?.size === 1 && ids.has(target.userId);
+          return ids?.size === 1 && ids.has(target.userId) && target.expectation.expectedAt.slice(0, 10) === summary.businessDate;
         });
-        if (!verifiedTargets.length) return { ...summary, fetchedAt, anomalies, normal, pendingVerification: unverifiedPunches(candidates) };
+        if (!verifiedTargets.length) return { ...summary, fetchedAt, anomalies, normal, archiveRecheckUnresolved: candidates.size };
         const snapshot = await this.loadOrCaptureRepairSnapshot(run.date, summary.businessDate, verifiedTargets, {
           notBefore: new Date(Math.max(run.scheduledAt.getTime(), Date.now() - 60_000)),
           keepPunchesOnCorrectionFailure: true,
         });
         const checkedAt = formatShanghaiMinute(new Date(snapshot.capturedAt));
         if (checkedAt > fetchedAt) fetchedAt = checkedAt;
+        const scheduled = [...summary.normal, ...summary.anomalies];
         for (const target of verifiedTargets) {
           const original = candidates.get(target.expectation.key);
           if (!original) continue;
           const { reason: _reason, ...expectation } = original;
-          const result = matchMorningRecheckTarget(expectation, target.userId, snapshot.results, snapshot.corrections);
+          const result = resolveMorningRecheck(expectation, target.userId, scheduled, snapshot, morning?.details);
+          // Incomplete reads or a punch that cannot be assigned must not create a false follow-up.
           if (!result) continue;
           const outcome = classifyAttendanceExpectations([expectation], [result]);
           normal.push(...outcome.normal);
@@ -1431,10 +1440,10 @@ export class AttendanceAutomationCoordinatorService {
           candidates.delete(original.key);
         }
       } catch {
-        this.logger.warn(`09:30 昨日疑似缺卡暂待核查：date=${summary.businessDate}, targets=${targets.length}`);
+        this.logger.warn(`09:30 昨日疑似缺卡复核数据读取失败：date=${summary.businessDate}, targets=${targets.length}`);
       }
     }
-    return { ...summary, fetchedAt, anomalies, normal, pendingVerification: unverifiedPunches(candidates) };
+    return { ...summary, fetchedAt, anomalies, normal, archiveRecheckUnresolved: candidates.size };
   }
 
   private async readMonthlyPatrolProgress(reportDate: string): Promise<MonthlyPatrolProgress> {
@@ -1510,6 +1519,8 @@ export class AttendanceAutomationCoordinatorService {
           parsed.query?.start === query.start &&
           parsed.query?.end === query.end &&
           JSON.stringify(parsed.targetKeys) === JSON.stringify(targetKeys) &&
+          (!options || (parsed.morningResultsComplete === true && parsed.morningCorrectionsComplete === true &&
+            Array.isArray(parsed.morningDetails) && Array.isArray(parsed.morningDetailsCheckedUsers))) &&
           Array.isArray(parsed.users) &&
           users.length === parsed.users.length && users.every(user => parsed.users!.some(saved => saved.userId === user.userId && saved.name === user.name)) &&
           Array.isArray(parsed.results) &&
@@ -1522,21 +1533,40 @@ export class AttendanceAutomationCoordinatorService {
       }
     }
 
-    const captured = await this.dingTalkClient.listAttendanceResults({
+    let morningResultsComplete = true;
+    const results = await this.dingTalkClient.listAttendanceResults({
       ...query,
       userIds: users.map((user) => user.userId),
+    }).catch(error => {
+      if (!options) throw error;
+      morningResultsComplete = false;
+      this.logger.warn(`09:30 昨日考勤汇总读取失败：date=${businessDate}, users=${users.length}`);
+      return [];
     });
-    const results = options ? captured.filter(record => targets.some(target => isExactMorningPunch(target.expectation, target.userId, record))) : captured;
-    const correctionIds = results.map(record => record.procInstId || '').filter(Boolean);
-    let corrections: DingTalkCorrectionApproval[] = [];
-    try {
-      if (correctionIds.length || !options)
-        corrections = await this.dingTalkClient.getCorrectionApprovalsByInstanceIds(correctionIds);
-    } catch (error) {
-      if (!options?.keepPunchesOnCorrectionFailure) throw error;
-      // Keep verified physical punches for the brief, and leave the approval records unverified.
-      return { version: 1, runDate, businessDate, capturedAt: new Date().toISOString(), query, targetKeys, users, results, corrections };
-    }
+    if (options && results.some(record => !record.userId)) morningResultsComplete = false;
+    const correctionIds = (options ? results.filter(record => targets.some(target =>
+      isExactMorningPunch(target.expectation, target.userId, record))) : results)
+      .map(record => record.procInstId || '').filter(Boolean);
+    let correctionsComplete = true;
+    const correctionRead = correctionIds.length || !options
+      ? this.dingTalkClient.getCorrectionApprovalsByInstanceIds(correctionIds).catch(error => {
+          if (!options?.keepPunchesOnCorrectionFailure) throw error;
+          correctionsComplete = false;
+          return [];
+        })
+      : Promise.resolve([]);
+    const detailUserIds = options ? [...new Set(targets.filter(({ expectation, userId }) => {
+      const punch = matchMorningRecheckTarget(expectation, userId, results, []);
+      return !punch?.userCheckTime;
+    }).map(target => target.userId))] : [];
+    const detailRead = !options || !detailUserIds.length ? Promise.resolve(options ? [] : undefined)
+      : this.dingTalkClient.listAttendanceDetails({ ...query, userIds: detailUserIds })
+        .then(rows => rows.map(toMorningPunchDetail))
+        .catch(() => {
+          this.logger.warn(`09:30 昨日打卡明细读取失败：date=${businessDate}, users=${detailUserIds.length}`);
+          return undefined;
+        });
+    const [corrections, morningDetails] = await Promise.all([correctionRead, detailRead]);
     const snapshot: AttendanceRepairSnapshot = {
       version: 1,
       runDate,
@@ -1547,7 +1577,10 @@ export class AttendanceAutomationCoordinatorService {
       users,
       results,
       corrections,
+      ...(options ? { morningDetails, morningDetailsCheckedUsers: morningDetails ? detailUserIds : [],
+        morningResultsComplete, morningCorrectionsComplete: correctionsComplete } : {}),
     };
+    if (options && (!morningResultsComplete || !morningDetails || !correctionsComplete)) return snapshot;
     mkdirSync(dirname(snapshotPath), { recursive: true });
     const temporaryPath = `${snapshotPath}.${process.pid}.${Date.now()}.tmp`;
     try {
@@ -2503,10 +2536,6 @@ export class AttendanceAutomationCoordinatorService {
   }
 }
 
-function unverifiedPunches(candidates: ReadonlyMap<string, AttendanceAnomaly>): AttendanceExpectation[] {
-  return [...candidates.values()].map(({ reason: _reason, ...event }) => event);
-}
-
 const ATTENDANCE_MANUAL_RETRY_LEDGER_LIMIT = 100;
 
 function attendanceExecutionId(status: Pick<AttendanceAutomationRunStatus, 'task' | 'date' | 'scheduledAt' | 'lastAttemptAt' | 'executionId'>): string | undefined {
@@ -2626,7 +2655,7 @@ function tagAttendanceResults(
 function buildMorningSummarySectionData(
   reportDate: string,
   live: LiveAttendanceExecutionResult,
-  archived: ArchivedAttendanceSummary & { pendingVerification?: AttendanceExpectation[] },
+  archived: ArchivedAttendanceSummary,
 ): MorningAttendanceSummarySectionData[] {
   const archiveDate = shiftDate(reportDate, -1);
   const archivedNormal = archived.normal || [];
@@ -2648,7 +2677,6 @@ function buildMorningSummarySectionData(
         (item) => !isNightShift(item.shiftLabel),
       ),
       normal: archivedNormal.filter((item) => !isNightShift(item.shiftLabel)),
-      pendingVerification: archived.pendingVerification?.filter(item => !isNightShift(item.shiftLabel)),
     },
     {
       title: '昨日夜班',
@@ -2673,9 +2701,76 @@ function buildMorningSummarySectionData(
             isNightShift(item.shiftLabel) && item.direction === 'OffDuty',
         ),
       ]),
-      pendingVerification: archived.pendingVerification?.filter(item => isNightShift(item.shiftLabel) && item.direction === 'OnDuty'),
     },
   ];
+}
+
+function toMorningPunchDetail(detail: DingTalkAttendanceRawDetail): MorningPunchDetail {
+  const { userId, checkType, baseCheckTime, userCheckTime, workDate, sourceType, invalidRecordMsg, original } = detail;
+  return { userId, checkType, baseCheckTime, userCheckTime, workDate, sourceType, invalidRecordMsg,
+    fromApproval: [original?.procInstId, original?.approveId].some(value => Boolean(value) && String(value) !== '0') };
+}
+
+function resolveMorningRecheck(
+  expectation: AttendanceExpectation,
+  userId: string,
+  scheduled: readonly AttendanceExpectation[],
+  snapshot: AttendanceRepairSnapshot,
+  morningDetails?: readonly DingTalkAttendanceRawDetail[],
+): DingTalkAttendanceResult | undefined {
+  const official = matchMorningRecheckTarget(expectation, userId, snapshot.results, snapshot.corrections);
+  if (official?.userCheckTime && official.correctionEvidenceStatus !== 'pending' &&
+    official.correctionEvidenceStatus !== 'rejected') return official;
+
+  const date = expectation.expectedAt.slice(0, 10);
+  const expected = parseShanghaiDateTime(expectation.expectedAt);
+  const neighbors = scheduled.filter(other => other.key !== expectation.key &&
+    normalizeName(other.name) === normalizeName(expectation.name) && other.direction === expectation.direction &&
+    other.expectedAt.slice(0, 10) === date).map(other => parseShanghaiDateTime(other.expectedAt));
+  const needsOvernightCoverage = isNightShift(expectation.shiftLabel) && expectation.direction === 'OnDuty';
+  const details = (snapshot.morningDetails || []).filter(detail => detail.userId === userId && detail.checkType === expectation.direction);
+  if (needsOvernightCoverage && morningDetails) {
+    // Today's ordinary morning read can contain a late punch anchored to yesterday's night shift.
+    details.push(...morningDetails.filter(detail => detail.userId === userId && detail.checkType === 'OnDuty' &&
+      Math.abs(toEpochMillis(detail.baseCheckTime) - expected) < 1_000).map(toMorningPunchDetail));
+  }
+  let sharedPunch = false;
+  let approvalDetail = false;
+  const punches = details.flatMap(detail => {
+    const actual = toEpochMillis(detail.userCheckTime);
+    const base = toEpochMillis(detail.baseCheckTime);
+    if (detail.invalidRecordMsg || /SYSTEM|SCHEDULE_COMPARISON/iu.test(detail.sourceType || '') ||
+      !isMorningPunchDay(expectation, actual, base) || (detail.workDate && !samePunchDay(detail.workDate, date))) return [];
+    const stamp = base || actual;
+    const distance = Math.abs(stamp - expected);
+    if (distance > 90 * 60_000 || neighbors.some(other => Math.abs(stamp - other) < distance)) return [];
+    if (detail.fromApproval || /APPROVE/iu.test(detail.sourceType || '')) {
+      approvalDetail = true;
+      return [];
+    }
+    if (neighbors.some(other => Math.abs(stamp - other) === distance)) {
+      sharedPunch = true;
+      return [];
+    }
+    return [{ actual, sourceType: detail.sourceType }];
+  }).sort((a, b) => a.actual - b.actual);
+  const punch = expectation.direction === 'OnDuty' ? punches[0] : punches[punches.length - 1];
+  if (punch) return morningPunchResult(expectation, userId, punch.actual, punch.sourceType);
+  const approvalUnknown = !official && (approvalDetail || snapshot.results.some(record =>
+    isExactMorningPunch(expectation, userId, record) && (record.procInstId || /APPROVE/iu.test(record.sourceType || ''))));
+  // A complete, scoped read with no valid matching punch proves absence. Wrong date/direction and invalid punches do not block it.
+  if (!approvalUnknown && !sharedPunch && snapshot.morningResultsComplete && snapshot.morningDetailsCheckedUsers?.includes(userId) &&
+    (!needsOvernightCoverage || morningDetails !== undefined)) {
+    return { expectationKey: expectation.key, userId, timeResult: 'NotSigned', userCheckTime: null };
+  }
+  return undefined;
+}
+
+function morningPunchResult(expectation: AttendanceExpectation, userId: string, actual: number, sourceType: string | null): DingTalkAttendanceResult {
+  const expected = parseShanghaiDateTime(expectation.expectedAt);
+  const timeResult = expectation.direction === 'OnDuty' && actual > expected ? 'Late'
+    : expectation.direction === 'OffDuty' && actual < expected ? 'EarlyLeave' : 'Normal';
+  return { expectationKey: expectation.key, userId, timeResult, userCheckTime: formatShanghaiMinute(new Date(actual)), sourceType };
 }
 
 function matchMorningRecheckTarget(
@@ -2687,39 +2782,47 @@ function matchMorningRecheckTarget(
   const plannedTime = parseShanghaiDateTime(expectation.expectedAt);
   const date = expectation.expectedAt.slice(0, 10);
   const exact = results.filter(record => isExactMorningPunch(expectation, userId, record));
-  const matched = exact.flatMap(record => {
-    if (record.procInstId || /APPROVE/iu.test(record.sourceType || '')) {
-      const correction = corrections.find(item => item.processInstanceId === record.procInstId && item.userId === userId &&
-        correctionBusinessDate(item) === date && inferCorrectionDirection(item.planText) === expectation.direction);
-      if (!correction?.correctionTime || !samePunchDay(correction.correctionTime, date) ||
-          Math.abs(correction.correctionTime - plannedTime) > 90 * 60_000) return [];
-      const evidence = resolveCorrectionEvidenceStatus(record, correction);
-      if (evidence === 'pending' || evidence === 'rejected') return [{ expectationKey: expectation.key, timeResult: 'Normal',
-        userCheckTime: expectation.expectedAt, sourceType: 'APPROVE', correctionEvidenceStatus: evidence }];
-      if (!isApprovedCorrection(correction)) return [];
-      return [{ expectationKey: expectation.key, timeResult: 'Normal', userCheckTime: formatShanghaiMinute(new Date(correction.correctionTime)), sourceType: 'APPROVE' }];
-    }
-    if (!record.timeResult || (record.userCheckTime && (record.timeResult === 'NotSigned' || !samePunchDay(record.userCheckTime, date))) ||
-      (!record.userCheckTime && !['NotSigned', 'Absenteeism'].includes(record.timeResult))) return [];
-    return matchDingTalkResultsToExpectations([expectation], [{ userId, name: expectation.name }], [record]);
+  const approvalRows = exact.filter(record => record.procInstId || /APPROVE/iu.test(record.sourceType || ''));
+  const punches = exact.flatMap(record => {
+    const actual = toEpochMillis(record.userCheckTime);
+    if (!actual || approvalRows.includes(record) || record.original?.derived === true || record.original?.invalidRecordMsg ||
+      !isMorningPunchDay(expectation, actual, plannedTime) || /SYSTEM|SCHEDULE_COMPARISON/iu.test(record.sourceType || '')) return [];
+    if ((!record.timeResult || ['NotSigned', 'Absenteeism'].includes(record.timeResult)) &&
+      !/^(ATM|USER)$/iu.test(record.sourceType || '')) return [];
+    return [{ actual, sourceType: record.sourceType }];
+  }).sort((a, b) => a.actual - b.actual);
+  const punch = expectation.direction === 'OnDuty' ? punches[0] : punches[punches.length - 1];
+  if (punch) return morningPunchResult(expectation, userId, punch.actual, punch.sourceType);
+  const matched = approvalRows.flatMap<DingTalkAttendanceResult>(record => {
+    const correction = corrections.find(item => item.processInstanceId === record.procInstId && item.userId === userId &&
+      correctionBusinessDate(item) === date && inferCorrectionDirection(item.planText) === expectation.direction);
+    if (!correction?.correctionTime || !samePunchDay(correction.correctionTime, date) ||
+        Math.abs(correction.correctionTime - plannedTime) > 90 * 60_000) return [];
+    const evidence = resolveCorrectionEvidenceStatus(record, correction);
+    if (evidence === 'pending' || evidence === 'rejected') return [{ expectationKey: expectation.key, timeResult: 'NotSigned',
+      userCheckTime: null, sourceType: 'APPROVE', correctionEvidenceStatus: evidence }];
+    if (!isApprovedCorrection(correction)) return [];
+    return [{ expectationKey: expectation.key, timeResult: 'Normal', userCheckTime: formatShanghaiMinute(new Date(correction.correctionTime)), sourceType: 'APPROVE' }];
   });
-  const verifiedPunches = matched.filter(result => result.userCheckTime &&
-    result.correctionEvidenceStatus !== 'pending' && result.correctionEvidenceStatus !== 'rejected');
-  const usable = verifiedPunches.length ? verifiedPunches : matched;
-  if ((!verifiedPunches.length && matched.length !== exact.length) ||
-    new Set(usable.map(result => `${result.timeResult}:${result.correctionEvidenceStatus || ''}`)).size !== 1) return undefined;
-  return usable[0];
+  return matched.find(result => result.userCheckTime) || (matched.length === approvalRows.length ? matched[0] : undefined);
 }
 
 function isExactMorningPunch(expectation: AttendanceExpectation, userId: string, record: DingTalkAttendanceRawResult): boolean {
   return record.userId === userId && record.checkType === expectation.direction &&
-    toEpochMillis(record.baseCheckTime) === parseShanghaiDateTime(expectation.expectedAt) &&
+    Math.abs(toEpochMillis(record.baseCheckTime) - parseShanghaiDateTime(expectation.expectedAt)) < 1_000 &&
     (!record.workDate || samePunchDay(record.workDate, expectation.expectedAt.slice(0, 10)));
 }
 
 function samePunchDay(value: string | number | null, date: string): boolean {
   const time = toEpochMillis(value);
   return Number.isFinite(time) && time > 0 && formatShanghaiMinute(new Date(time)).slice(0, 10) === date;
+}
+
+function isMorningPunchDay(expectation: AttendanceExpectation, actual: number, base: number): boolean {
+  const date = expectation.expectedAt.slice(0, 10);
+  const expected = parseShanghaiDateTime(expectation.expectedAt);
+  return samePunchDay(actual, date) || (isNightShift(expectation.shiftLabel) && expectation.direction === 'OnDuty' &&
+    Math.abs(base - expected) < 1_000 && samePunchDay(actual, shiftDate(date, 1)) && actual - expected <= 15 * 60 * 60_000);
 }
 
 function isNightShift(shiftLabel: string): boolean {
@@ -3120,7 +3223,7 @@ function toEpochMillis(value: number | string | null): number {
   if (!value) return 0;
   const numeric = Number(value);
   if (Number.isFinite(numeric)) return numeric;
-  const parsed = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}$/u.test(value)
+  const parsed = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/u.test(value)
     ? parseShanghaiDateTime(value)
     : Date.parse(value);
   return Number.isFinite(parsed) ? parsed : 0;

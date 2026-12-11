@@ -6,6 +6,7 @@ import { configureApp } from '@lark-apaas/fullstack-nestjs-core';
 import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync } from 'fs';
 import { dirname, extname, join, relative, resolve } from 'path';
+import { constants as zlibConstants } from 'node:zlib';
 import { __express as hbsExpressEngine } from 'hbs';
 import compression from 'compression';
 
@@ -13,11 +14,12 @@ import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
 import { AppModule } from './app.module';
 import { staticAssetCacheControl } from './common/static-asset-cache';
+import { applyImmersiveAssetHeaders, servePrecompressedUps } from './common/immersive-static-asset';
 import { currentHotfixActivation } from './common/hotfix-runtime-activation';
 import { createHotfixActivationMiddleware } from './common/hotfix-http-activation';
 import { startHotfixActivationMonitor } from './common/hotfix-activation-monitor';
 import { readStrictCookie, type StrictCookieResult } from './common/access/unified-access.guard';
-import { IMMERSIVE_SCENE_CSP, UPS_BYPASS_SCENE } from '../shared/immersive-sandbox';
+import { UPS_BYPASS_SCENE } from '../shared/immersive-sandbox';
 
 const STANDALONE_CSRF_COOKIE = 'suda-csrf-token';
 export const FIRST_PARTY_CSRF_COOKIE_NAME = '__Host-suda-csrf-token';
@@ -336,20 +338,22 @@ export async function bootstrap() {
   if (isProduction) {
     app.use(createStandaloneCsrfSeedMiddleware(!hasDatabaseUrl));
     app.use(apiMountPath, createApiCsrfValidationMiddleware());
-    app.use(compression({ threshold: 1024 }));
+    const compress = compression({ threshold: 1024 });
+    const compressUps = compression({ threshold: 1024, brotli: { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 5 } } });
+    app.use((req: Request, res: Response, next: NextFunction) =>
+      (req.path === `/${UPS_BYPASS_SCENE}` ? compressUps : compress)(req, res, next));
     app.use(createMonthlyScheduleFormDirectLinkMiddleware(clientBasePath));
   }
 
   // 注册视图引擎, 渲染 client 目录下的 html 文件
   const clientDir = join(process.cwd(), 'dist/client');
   const standaloneAssetVersions = new Map<string, string>();
+  if (isProduction) app.use(servePrecompressedUps(clientDir));
   app.useStaticAssets(clientDir, {
     index: false,
     setHeaders: (res, assetPath) => {
       if (relative(clientDir, assetPath).replaceAll('\\', '/').toLowerCase() === UPS_BYPASS_SCENE) {
-        res.setHeader('Content-Security-Policy', IMMERSIVE_SCENE_CSP);
-        res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('Referrer-Policy', 'no-referrer');
+        applyImmersiveAssetHeaders(res);
       }
       res.setHeader(
         'Cache-Control',

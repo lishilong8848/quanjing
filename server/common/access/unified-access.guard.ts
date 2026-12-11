@@ -11,6 +11,9 @@ import { isSiteMemberSessionAccountId, SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../
 import { businessModuleDefinition, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
 import { classifyBusinessRequest } from '../../../shared/business-request-permission';
 import { IMMERSIVE_SANDBOX_PAGE } from '../../../shared/immersive-sandbox';
+import { ALI_DRILL_REVIEW_API } from '../../../shared/ali-drill-review.interface';
+import { canUseAliDrillReview } from '../../../shared/ali-drill-review-access';
+import { canUseDefaultSandboxPage, canUseOwnAttendanceCorrection } from '../../../shared/staff-self-service-access';
 import { canManageImmersiveSandbox, isImmersiveSandboxWriteOrigin } from './immersive-sandbox-access';
 import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import { Reflector } from '@nestjs/core';
@@ -215,8 +218,10 @@ export class UnifiedAccessGuard implements CanActivate {
       throw new ForbiddenException({ code: 'PASSWORD_CHANGE_REQUIRED', message: '首次登录请先修改初始密码' });
     }
     const sandboxRequest = path.startsWith('/api/immersive-sandbox/');
+    const correctionRequest = path === '/api/attendance/corrections' || path.startsWith('/api/attendance/corrections/');
+    const drillReviewRequest = path === ALI_DRILL_REVIEW_API || path.startsWith(ALI_DRILL_REVIEW_API + '/');
     const accessEnabled = this.access.isAccessControlEnabled();
-    if (!accessEnabled && sandboxRequest) return false;
+    if (!accessEnabled && (sandboxRequest || correctionRequest || drillReviewRequest)) return false;
     if (!accessEnabled && !path.startsWith('/api/access/configuration')) {
       request.accessPrincipal = { role: 'admin', purchaseBuilding: null };
       request.accessPrincipalFingerprint =
@@ -224,7 +229,7 @@ export class UnifiedAccessGuard implements CanActivate {
       request.accessRole = 'admin';
       return true;
     }
-    if (this.hasMetadata(PublicAccessMetadataKey, context)) return true;
+    if (!drillReviewRequest && this.hasMetadata(PublicAccessMetadataKey, context)) return true;
 
     const now = Date.now();
     const cookie = readAccessCookie(
@@ -241,14 +246,21 @@ export class UnifiedAccessGuard implements CanActivate {
     request.accessPrincipalFingerprint = renewed?.principalFingerprint;
     request.accessRole = principal.role;
 
+    if (drillReviewRequest) {
+      return classifyBusinessRequest(path, request.method).route?.protection === 'ali-drill-review-member-read' &&
+        !!renewed?.principalFingerprint && !cookie.diagnostic && canUseAliDrillReview(principal);
+    }
+
     if (sandboxRequest) {
-      if (cookie.diagnostic || !renewed?.principalFingerprint || !isSignedInBusinessPrincipal(principal) ||
+      if (cookie.diagnostic || !renewed?.principalFingerprint ||
           principal.effectiveAuthorization && !validEffectiveAuthorization(principal.effectiveAuthorization, principal.role === 'admin')) return false;
       const protection = classifyBusinessRequest(path, request.method).route?.protection;
       if (protection === 'immersive-sandbox-admin-upload' || protection === 'immersive-sandbox-admin-delete') {
         return canManageImmersiveSandbox(principal) && isImmersiveSandboxWriteOrigin(request);
       }
       if (protection !== 'immersive-sandbox-page-read') return false;
+      if (canUseDefaultSandboxPage(principal)) return true;
+      if (!isSignedInBusinessPrincipal(principal)) return false;
       const inherited = this.access.pagePermissions(principal.role, principal.accountId, principal.authorizationVersion).paths;
       return canReadPage(principal.role, IMMERSIVE_SANDBOX_PAGE, personalPermissionPagePaths(principal, inherited));
     }
@@ -264,6 +276,13 @@ export class UnifiedAccessGuard implements CanActivate {
       }
     }
     const classification = classifyBusinessRequest(permissionPath, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
+    if (correctionRequest) {
+      // The correction service verifies a personal binding and restricts records to the applicant and assigned approvers.
+      // General attendance and its data permissions do not decide access to these exact personal routes.
+      return classification.route?.protection === 'attendance-correction-verified-participant' &&
+        !!renewed?.principalFingerprint && !cookie.diagnostic && canUseOwnAttendanceCorrection(principal) &&
+        (!principal.effectiveAuthorization || validEffectiveAuthorization(principal.effectiveAuthorization, principal.role === 'admin'));
+    }
     const business = classification.permission;
     const legacySelector = !principal.effectiveAuthorization && classification.route?.selectorPermissions && principal.personalRules?.length
       ? classification.candidatePermissions?.find(permission => hasBusinessPermissionSomewhere(principal, permission) &&
@@ -323,12 +342,6 @@ export class UnifiedAccessGuard implements CanActivate {
     const binding = pageApiBinding(path);
     const pageAllowed = binding?.pages.some(page => permissions.paths.includes(page));
     const isRead = String(request.method || '').toUpperCase() === 'GET';
-    // These literal routes also require a verified identity binding, ownership
-    // or a current assigned task in the correction service itself.
-    if (classification.route?.protection === 'attendance-correction-verified-participant') {
-      return Boolean(renewed && principal.accountId && principal.role !== 'guest' &&
-        !principal.impersonation && (principal.role === 'admin' || pageAllowed || !permissions.configured));
-    }
     if (principal.role !== 'admin' && binding && (permissions.configured || principal.role === 'guest') && !pageAllowed) return false;
     if (renewed && !principal.effectiveAuthorization && classification.kind === 'business' && scopedBusiness &&
         (business?.module === 'file_publication' || business?.module === 'file_publication_table') &&
@@ -350,6 +363,14 @@ export class UnifiedAccessGuard implements CanActivate {
       if (request.method === 'POST' && path === '/api/bitable/nantong-assistant/chat' &&
           this.hasHandlerMetadata(GuestSubmittableMetadataKey, context)) {
         // The chat itself is read-only. Each business lookup runs its own original GET guard.
+        this.reserveGuestSubmission(context, request, now);
+        return true;
+      }
+      // Opening the public onboarding form from a signed-in schedule must
+      // keep the same handler and rate limit as the standalone visitor link.
+      if (request.method === 'POST' && path === '/api/bitable/employee-onboarding' &&
+          principal.accountId !== SITE_MEMBER_BACKUP_ACCOUNT_ID && !principal.impersonation &&
+          !this.hasMetadata(AdminOnlyMetadataKey, context) && this.hasHandlerMetadata(GuestSubmittableMetadataKey, context)) {
         this.reserveGuestSubmission(context, request, now);
         return true;
       }
@@ -438,7 +459,8 @@ export class UnifiedAccessGuard implements CanActivate {
             path === '/api/bitable/campus-certificate-dashboard' ||
             path.startsWith('/api/risk-inspection/'))) ||
         (method === 'PATCH' &&
-          /^\/api\/risk-inspection\/ali-monthly-quality\/issues\/[a-z0-9_-]{1,128}\/supplemental$/i.test(path))
+          (/^\/api\/risk-inspection\/ali-monthly-quality\/issues\/[a-z0-9_-]{1,128}\/supplemental$/i.test(path) ||
+            /^\/api\/risk-inspection\/ali\/issues\/[a-z0-9_-]{1,128}$/i.test(path)))
       );
     }
     if (principal.role === 'purchase_admin') {

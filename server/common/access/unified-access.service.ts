@@ -31,6 +31,7 @@ import { effectivePagePaths } from '../../../shared/page-access';
 import { AccessConfigurationService } from './access-configuration.service';
 import { AccessPersonnelSyncService } from './access-personnel-sync.service';
 import { PersonnelCredentialsService } from './personnel-credentials.service';
+import { AccessSessionRevocations } from './access-session-revocations';
 import { IMPERSONATION_TTL_MS, validImpersonationPayload, type ImpersonationPayload } from './access-impersonation';
 import {
   createHash,
@@ -42,6 +43,7 @@ import {
 } from 'node:crypto';
 
 export const ACCESS_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const SESSION_REVOCATION_RETENTION_MS = ACCESS_SESSION_TTL_MS + 5 * 60 * 1000;
 
 const ACCESS_SESSION_COOKIE_NAME = 'vnet_access_session';
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
@@ -163,7 +165,11 @@ export class UnifiedAccessService {
     @Optional() private readonly configuration?: AccessConfigurationService,
     @Optional() private readonly personnelSync?: AccessPersonnelSyncService,
     @Optional() private readonly credentials?: PersonnelCredentialsService,
-  ) {}
+  ) {
+    const directory = configuration?.sessionRevocationDirectory?.();
+    if (directory) this.sessionRevocations = new AccessSessionRevocations(directory, SESSION_REVOCATION_RETENTION_MS);
+  }
+  private readonly sessionRevocations?: AccessSessionRevocations;
   pagePermissions(role: AccessRole, accountId?: string, authorizationVersion?: number) { return this.configuration?.pagePermissions(role,accountId,authorizationVersion) ?? { paths: effectivePagePaths(role), revision: 0, configured: false }; }
 
   readonly cookieName = ACCESS_SESSION_COOKIE_NAME;
@@ -376,6 +382,18 @@ export class UnifiedAccessService {
     return this.readPayload(token, now)?.issuedAt ?? null;
   }
 
+  revokeSessionFamily(token: string | undefined, now = Date.now()): void {
+    if (!this.sessionRevocations || !token) return;
+    const payload = this.readSignedPayload(token);
+    if (validImpersonationPayload(payload, now)) {
+      // Logging out of an impersonation must not leave a reusable owner or target cookie.
+      this.sessionRevocations.revoke(this.fingerprintFor(payload.actorSessionFamilyId));
+      this.sessionRevocations.revoke(this.fingerprintFor(payload.sessionFamilyId));
+    } else if (validSessionPayload(payload, now)) {
+      this.sessionRevocations.revoke(this.fingerprintFor(this.sessionFamily(payload, token)));
+    }
+  }
+
   renew(token: string | undefined, now = Date.now()): AccessLoginResult | null {
     const payload = this.readPayload(token, now);
     if (!payload) return null;
@@ -445,9 +463,13 @@ export class UnifiedAccessService {
   }
 
   private readImpersonationPayload(token: string | undefined, now: number): ImpersonationPayload | undefined {
-    const payload = this.readSignedPayload(token);
-    if (!validImpersonationPayload(payload, now) || !this.accessControlEnabled || this.configuration?.currentPrincipal(payload.actorAccountId, payload.actorAuthorizationVersion)?.role !== 'admin') return undefined;
-    return payload;
+    try {
+      const payload = this.readSignedPayload(token);
+      if (!validImpersonationPayload(payload, now) || !this.accessControlEnabled ||
+        this.familyRevoked(payload.sessionFamilyId) || this.familyRevoked(payload.actorSessionFamilyId) ||
+        this.configuration?.currentPrincipal(payload.actorAccountId, payload.actorAuthorizationVersion)?.role !== 'admin') return undefined;
+      return payload;
+    } catch { return undefined; }
   }
 
   issueTrustedSession(
@@ -711,6 +733,12 @@ export class UnifiedAccessService {
     }
     return principalFingerprint(sessionFamilyId, this.sessionSecret);
   }
+  private sessionFamily(payload: AccessSessionPayload, token: string): string {
+    return payload.version !== 2 ? payload.sessionFamilyId : deriveLegacySessionFamilyId(token.split('.')[0], this.sessionSecret!);
+  }
+  private familyRevoked(family: string): boolean {
+    return this.sessionRevocations?.contains(this.fingerprintFor(family)) === true;
+  }
 
   private readSignedPayload(token: string | undefined): unknown {
     if (!this.sessionSecret || !token) return null;
@@ -747,15 +775,28 @@ export class UnifiedAccessService {
       const parsed = this.readSignedPayload(token);
       if (validImpersonationPayload(parsed, now)) {
         const target = this.configuration?.currentPrincipal(parsed.accountId, parsed.authorizationVersion);
-        if (!this.accessControlEnabled || parsed.expiresAt <= now || !target || this.configuration?.impersonationStopped(parsed.sessionFamilyId) ||
+        if (!this.accessControlEnabled || parsed.expiresAt <= now || !target || this.familyRevoked(parsed.sessionFamilyId) ||
+          this.familyRevoked(parsed.actorSessionFamilyId) || this.configuration?.impersonationStopped(parsed.sessionFamilyId) ||
           this.configuration?.currentPrincipal(parsed.actorAccountId, parsed.actorAuthorizationVersion)?.role !== 'admin') return null;
         return { ...target, issuedAt: parsed.issuedAt, expiresAt: parsed.expiresAt, sessionFamilyId: parsed.sessionFamilyId,
           impersonationSession: parsed, impersonation: { actorAccountId: parsed.actorAccountId, actorName: parsed.actorName, targetName: parsed.targetName, expiresAt: parsed.expiresAt } };
       }
       if (!validSessionPayload(parsed, now)) return null;
+      const sessionFamilyId = this.sessionFamily(parsed, token!);
+      if (this.familyRevoked(sessionFamilyId)) return null;
       if (parsed.version === 6 && this.configuration?.canUseFeishuGuestIdentity?.(parsed.accountId,parsed.feishuAppId) === false) return null;
       if ((parsed.version === 7 || parsed.version === 8 || (parsed.version === 9 || parsed.version === 10) || parsed.role === 'site_member') && !this.configuration) return null;
-      if (parsed.version !== 6 && this.configuration && !this.configuration.validateSession(parsed.version === 5 || parsed.version === 7 || parsed.version === 8 || (parsed.version === 9 || parsed.version === 10) ? parsed.accountId : undefined, parsed.version === 5 || parsed.version === 7 || parsed.version === 8 || (parsed.version === 9 || parsed.version === 10) ? parsed.authorizationVersion : undefined, parsed.role, parsed.purchaseBuilding, (parsed.version === 7 || parsed.version === 10) ? parsed.specialties : undefined, (parsed.version === 8 || parsed.version === 10) ? parsed.buildings : undefined)) return null;
+      const managed = 'authorizationVersion' in parsed ? parsed : undefined;
+      if (parsed.version !== 6 && this.configuration && !this.configuration.validateSession(
+        managed?.accountId, managed?.authorizationVersion, parsed.role, parsed.purchaseBuilding,
+        'specialties' in parsed ? parsed.specialties : undefined, 'buildings' in parsed ? parsed.buildings : undefined,
+      )) {
+        if (!this.accessControlEnabled || !managed || managed.role === 'admin') return null;
+        const current = this.configuration.refreshPolicySession?.(managed.accountId, managed.authorizationVersion);
+        if (!current || current.accountId !== managed.accountId || current.role === 'admin' || this.credentials?.requiresPasswordChange(current)) return null;
+        // Keep the signed session family and deadline, but never use the superseded role/rules.
+        return { ...current, issuedAt: parsed.issuedAt, expiresAt: parsed.expiresAt, sessionFamilyId };
+      }
       const canonicalPrincipal = this.configuration?.currentPrincipal?.('accountId' in parsed ? parsed.accountId : undefined, 'authorizationVersion' in parsed ? parsed.authorizationVersion : undefined);
       return {
         ...(canonicalPrincipal && this.credentials?.requiresPasswordChange(canonicalPrincipal) ? { requiresPasswordChange: true } : {}),
@@ -770,10 +811,7 @@ export class UnifiedAccessService {
         ...(canonicalPrincipal?.personalRules ? { personalRules: [...canonicalPrincipal.personalRules] } : {}),
         ...(canonicalPrincipal?.effectiveAuthorization ? { effectiveAuthorization: structuredClone(canonicalPrincipal.effectiveAuthorization) } : {}),
         ...(parsed.version === 6 ? { feishuAppId: parsed.feishuAppId, ...(parsed.accountId ? { accountId: parsed.accountId } : {}) } : {}),
-        sessionFamilyId:
-          parsed.version !== 2
-            ? parsed.sessionFamilyId
-            : deriveLegacySessionFamilyId(token!.split('.')[0], this.sessionSecret!),
+        sessionFamilyId,
       };
     } catch {
       return null;

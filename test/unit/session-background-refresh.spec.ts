@@ -36,7 +36,7 @@ jest.mock('@lark-apaas/client-toolkit/utils/getAxiosForBackend', () => ({
 }), { virtual: true });
 jest.mock('sonner', () => ({ toast: { success: jest.fn(), error: jest.fn(), warning: jest.fn(), dismiss: jest.fn() } }));
 
-import { getAccessSession, logoutAccess } from '../../client/src/api';
+import { getAccessSession, loginAccess, logoutAccess } from '../../client/src/api';
 import { AccessProvider } from '../../client/src/access/AccessProvider';
 import { UNIFIED_ACCESS_INVALIDATED_EVENT } from '../../client/src/access/access-events';
 import { toast } from 'sonner';
@@ -286,6 +286,96 @@ describe('background identity refresh', () => {
     await flush();
     expect(getSession).toHaveBeenCalledTimes(calls + 1);
     expect(dismissed).toHaveBeenCalledWith('access-background-session-warning');
+    cleanup();
+  });
+
+  it('applies new page paths and personal permissions to a signed-in tab on its foreground poll', async () => {
+    const current = { ...authenticated(), pagePermissionsRevision: 10, pagePaths: ['/monthly-schedule'] };
+    await openSession(current.expiresAt);
+    getSession.mockResolvedValueOnce(current);
+    const cleanup = attachSessionListeners();
+    await flush();
+    const effectiveAuthorization = { mode: 'follow', templateId: 'builtin-site_member', templateVersion: 2,
+      baseline: { nativeRole: 'site_member', pages: ['/monthly-schedule'], rules: [] },
+      overrides: { allowPages: [], denyPages: [], rules: [{ id: 'allow-selected-inventory', module: 'inventory', effect: 'allow', actions: ['read'], buildings: ['B楼'], specialties: null }] } };
+    getSession.mockResolvedValueOnce({ ...current, authorizationVersion: 2, pagePermissionsRevision: 11,
+      principalFingerprint: 'synthetic-updated-policy', pagePaths: ['/monthly-schedule', '/inventory-management'], effectiveAuthorization });
+    await jest.advanceTimersByTimeAsync(24_999);
+    expect(getSession).toHaveBeenCalledTimes(2);
+    await jest.advanceTimersByTimeAsync(1);
+    expect(render().props.value).toMatchObject({ ...current, authorizationVersion: 2, pagePermissionsRevision: 11,
+      principalFingerprint: 'synthetic-updated-policy', pagePaths: ['/monthly-schedule', '/inventory-management'], effectiveAuthorization,
+      isLoading: false, isLoginDialogOpen: false, sessionError: null });
+    expect(loginAccess).not.toHaveBeenCalled();
+    expect(warning).not.toHaveBeenCalled();
+    cleanup();
+  });
+
+  it('does not poll an inactive tab and silently refreshes when it becomes visible', async () => {
+    await openSession();
+    getSession.mockResolvedValueOnce(authenticated());
+    const cleanup = attachSessionListeners();
+    await flush();
+    Object.assign(doc, { visibilityState: 'hidden' });
+    await jest.advanceTimersByTimeAsync(26_000);
+    expect(getSession).toHaveBeenCalledTimes(2);
+    getSession.mockResolvedValueOnce({ ...authenticated(), authorizationVersion: 2, pagePaths: ['/monthly-schedule'] });
+    Object.assign(doc, { visibilityState: 'visible' });
+    doc.dispatchEvent(new Event('visibilitychange'));
+    win.dispatchEvent(new Event('focus'));
+    await flush();
+    expect(getSession).toHaveBeenCalledTimes(3);
+    expect(render().props.value.authorizationVersion).toBe(2);
+    expect(render().props.value.isLoginDialogOpen).toBe(false);
+    cleanup();
+  });
+
+  it('rejects an older read when another same-origin tab announces a policy update', async () => {
+    const existing = Object.getOwnPropertyDescriptor(globalThis, 'BroadcastChannel');
+    const channel = { onmessage: null as ((event: MessageEvent) => void) | null, close: jest.fn(), postMessage: jest.fn() };
+    Object.defineProperty(globalThis, 'BroadcastChannel', { configurable: true, value: function () { return channel; } });
+    let close: void | (() => void) = undefined;
+    try {
+      await openSession();
+      const effect = mockEffects.find(item => String(item).includes("new BroadcastChannel('vnet-access-session-changed')"))!;
+      close = effect();
+      let finish!: (value: unknown) => void;
+      getSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValueOnce({ ...authenticated(), authorizationVersion: 2, pagePaths: ['/monthly-schedule'] });
+      const pending = render().props.value.refreshSession(true);
+      channel.onmessage!(new MessageEvent('message', { data: 'policy-changed' }));
+      finish({ ...authenticated(), pagePaths: ['/inventory-management'] });
+      await pending; await flush();
+      expect(getSession).toHaveBeenCalledTimes(3);
+      expect(render().props.value).toMatchObject({ authorizationVersion: 2, pagePaths: ['/monthly-schedule'], isLoginDialogOpen: false });
+      expect(channel.postMessage).toHaveBeenCalledWith('policy-changed');
+      expect(loginAccess).not.toHaveBeenCalled();
+    } finally {
+      if (typeof close === 'function') close();
+      if (existing) Object.defineProperty(globalThis, 'BroadcastChannel', existing);
+      else Reflect.deleteProperty(globalThis, 'BroadcastChannel');
+    }
+  });
+
+  it('keeps a business 403 silent but removes identity after the session itself is rejected', async () => {
+    const current = { ...authenticated(), pagePaths: ['/monthly-schedule', '/inventory-management'] };
+    await openSession();
+    getSession.mockResolvedValueOnce(current);
+    const cleanup = attachSessionListeners();
+    await flush();
+    let finish!: (value: unknown) => void;
+    getSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    win.dispatchEvent(new CustomEvent(UNIFIED_ACCESS_INVALIDATED_EVENT, { detail: 403 }));
+    expect(render().props.value).toMatchObject({ role: 'site_member', isLoading: false, isLoginDialogOpen: false });
+    finish({ ...current, authorizationVersion: 2, principalFingerprint: 'restriction-policy', pagePaths: ['/monthly-schedule'] });
+    await flush();
+    expect(render().props.value).toMatchObject({ accountId: current.accountId, authorizationVersion: 2, pagePaths: ['/monthly-schedule'], isLoginDialogOpen: false });
+    expect(warning).not.toHaveBeenCalled();
+    getSession.mockResolvedValueOnce({ ...guest, sessionCookieStatus: 'rejected' });
+    win.dispatchEvent(new CustomEvent(UNIFIED_ACCESS_INVALIDATED_EVENT, { detail: 401 }));
+    await flush();
+    expect(render().props.value).toMatchObject({ role: 'guest', principalFingerprint: null });
+    expect(warning).toHaveBeenCalledWith('登录会话已失效，请重新登录。', expect.anything());
+    expect(loginAccess).not.toHaveBeenCalled();
     cleanup();
   });
 

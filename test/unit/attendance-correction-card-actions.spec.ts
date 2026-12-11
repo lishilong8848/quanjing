@@ -20,9 +20,9 @@ jest.mock('@nestjs/common', () => {
     Body: noop, Param: noop, Query: noop, Req: noop };
 });
 
-const owner: CorrectionMember = { accountId: 'fixture-owner', name: '测试申请人', openId: 'ou_correction_owner', dingId: 'ding-owner', approvers: ['fixture-reviewer'] };
-const reviewer: CorrectionMember = { accountId: 'fixture-reviewer', name: '测试审核人', openId: 'ou_correction_reviewer', dingId: 'ding-reviewer', approvers: [] };
-const manager: CorrectionMember = { accountId: 'fixture-manager', name: '测试复审人', openId: 'ou_correction_manager', dingId: 'ding-manager', approvers: [] };
+const reviewer: CorrectionMember = { accountId: 'feishu-' + 'b'.repeat(64), name: '测试审核人', openId: 'ou_correction_reviewer', dingId: 'ding-reviewer', approvers: [] };
+const owner: CorrectionMember = { accountId: 'feishu-' + 'a'.repeat(64), name: '测试申请人', openId: 'ou_correction_owner', dingId: 'ding-owner', approvers: [reviewer.accountId] };
+const manager: CorrectionMember = { accountId: 'feishu-' + 'c'.repeat(64), name: '测试复审人', openId: 'ou_correction_manager', dingId: 'ding-manager', approvers: [] };
 const personalCard = 'om_correction_draft';
 const reviewerCard = 'om_fixture_reviewer';
 const managerCard = 'om_fixture_manager';
@@ -606,7 +606,7 @@ describe('attendance correction Feishu callback integration (isolated SQLite)', 
     ding.createFlowTask.mockResolvedValue('task-custom-reviewer-fixture');
     const controller = new AttendanceCorrectionController(service);
     const requestFor = (member: CorrectionMember) => ({ headers: { origin: portal, 'sec-fetch-site': 'same-origin' },
-      accessPrincipal: { accountId: member.accountId, role: 'user' } }) as never;
+      accessPrincipal: { accountId: member.accountId, authorizationVersion: 1, role: 'guest', purchaseBuilding: null } }) as never;
 
     const applied = controller.submit(requestFor(owner), { clientMutationId: 'fixture-web-application-1',
       workDate, pointId: '3333', actualAt: `${workDate}T09:06`, reason: '模拟网页提交补卡并发待办', dingTalkTodo: true });
@@ -649,7 +649,7 @@ describe('attendance correction Feishu callback integration (isolated SQLite)', 
     ding.verifyApprovedCorrection.mockResolvedValue('applied');
     const controller = new AttendanceCorrectionController(service);
     const requestFor = (member: CorrectionMember) => ({ headers: { origin: portal, 'sec-fetch-site': 'same-origin' },
-      accessPrincipal: { accountId: member.accountId, role: 'user' } }) as never;
+      accessPrincipal: { accountId: member.accountId, authorizationVersion: 1, role: 'guest', purchaseBuilding: null } }) as never;
     const fromWeb = controller.submit(requestFor(owner), { clientMutationId: 'web-feishu-fixture', workDate: yesterday,
       pointId: '8581', actualAt: `${yesterday}T09:05`, reason: '网页发起飞书审批', approverAccountId: reviewer.accountId }).record;
     await drain();

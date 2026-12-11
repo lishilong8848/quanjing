@@ -1029,6 +1029,39 @@ describe('TodayAttendanceSnapshotService', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
+  it('reports a cold display as checking within 650 ms, then reuses one verified source result', async () => {
+    const source = deferred<any>();
+    const archive = { readArchivedAttendanceSummary: jest.fn().mockReturnValue(source.promise) };
+    const service = new TodayAttendanceSnapshotService(archive as any);
+    const first = service.getSnapshot(now, false, true);
+    await jest.advanceTimersByTimeAsync(650);
+    await expect(first).resolves.toMatchObject({ sourceStatus: 'checking', fetchedAt: '', entries: [], checkedTasks: [] });
+    const second = service.getSnapshot(new Date(), false, true);
+    expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledTimes(1);
+    source.resolve(archivedResult(3));
+    const fresh = await second;
+    expect(fresh).toMatchObject({ sourceStatus: 'fresh', summary: { normal: 3 } });
+    await expect(service.getSnapshot(new Date(), false, true)).resolves.toBe(fresh);
+    expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('returns the previous verified counts at 650 ms only for the same day and phase', async () => {
+    const midday = deferred<any>(), evening = deferred<any>();
+    const archive = { readArchivedAttendanceSummary: jest.fn()
+      .mockResolvedValueOnce(archivedResult(2)).mockReturnValueOnce(midday.promise).mockReturnValueOnce(evening.promise) };
+    const service = new TodayAttendanceSnapshotService(archive as any);
+    const verified = await service.getSnapshot(now);
+    await jest.advanceTimersByTimeAsync(16_000);
+    const again = service.getSnapshot(new Date(), false, true);
+    await jest.advanceTimersByTimeAsync(650);
+    await expect(again).resolves.toMatchObject({ sourceStatus: 'stale', summary: verified.summary, fetchedAt: verified.fetchedAt });
+    const otherPhase = service.getSnapshot(new Date('2026-09-05T18:35:00+08:00'), false, true);
+    await jest.advanceTimersByTimeAsync(650);
+    await expect(otherPhase).resolves.toMatchObject({ sourceStatus: 'checking', fetchedAt: '' });
+    evening.resolve(archivedResult(3)); midday.resolve(archivedResult(1));
+    await jest.advanceTimersByTimeAsync(0);
+  });
+
   it('returns only an explicitly stale same-phase verified cache at the wait limit without caching that fallback', async () => {
     const source = deferred<any>();
     const archive = { readArchivedAttendanceSummary: jest.fn().mockResolvedValueOnce(archivedResult(2)).mockReturnValueOnce(source.promise) };

@@ -31,6 +31,8 @@ import {
   createCampusOperationsScreenshotAccessToken,
   createMonthlyScheduleScreenshotAccessToken,
 } from '../../server/modules/duty-schedule/monthly-schedule-screenshot-access';
+import { EmployeeOnboardingController } from '../../server/modules/bitable-sync/employee-onboarding.controller';
+import { SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../shared/site-member-backup';
 
 class EmergencyDutyAccessProbeController {
   getSchedules() {}
@@ -385,6 +387,31 @@ describe('UnifiedAccessGuard', () => {
       ...target,
     });
     expectGuestSubmissionStatus(() => guard.canActivate(limited.context), 429);
+  });
+
+  it('admits the public onboarding POST from guest and signed-in member with the same limiter', () => {
+    const url = '/api/bitable/employee-onboarding';
+    const endpoint = {
+      method: 'POST',
+      controller: EmployeeOnboardingController,
+      handler: EmployeeOnboardingController.prototype.createEmployeeOnboarding,
+    };
+    const guest = makeContext(url, endpoint);
+    expect(guard.canActivate(guest.context)).toBe(true);
+
+    const principal: AccessPrincipal = { role: 'site_member', purchaseBuilding: null, accountId: `feishu-${'a'.repeat(64)}`, authorizationVersion: 1 };
+    renew.mockReturnValue({ principal, principalFingerprint: 'synthetic-member' });
+    expectGuestSubmissionStatus(() => guard.canActivate(makeContext(url, endpoint).context), 429);
+    releaseGuestSubmission(guest.response);
+    const member = makeContext(url, endpoint);
+    expect(guard.canActivate(member.context)).toBe(true);
+    releaseGuestSubmission(member.response);
+
+    expect(guard.canActivate(makeContext(`${url}/other`, endpoint).context)).toBe(false);
+    expect(guard.canActivate(makeContext(url, { method: 'POST' }).context)).toBe(false);
+    expect(guard.canActivate(makeContext(url, { ...endpoint, method: 'PATCH' }).context)).toBe(false);
+    renew.mockReturnValue({ principal: { ...principal, accountId: SITE_MEMBER_BACKUP_ACCOUNT_ID }, principalFingerprint: 'synthetic-backup' });
+    expect(guard.canActivate(makeContext(url, endpoint).context)).toBe(false);
   });
 
   it('allows only one in-flight guest submission per source', () => {
