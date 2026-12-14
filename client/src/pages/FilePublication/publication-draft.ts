@@ -1,4 +1,5 @@
 import type { PublicationPreview, PublicationRecipientPerson, PublicationSubmissionMode } from './api';
+import type { FilePublicationNotice } from '@shared/file-publication-notice';
 
 export type PublicationDraft = {
   link: string;
@@ -9,6 +10,7 @@ export type PublicationDraft = {
   legacyRecipientInputs?: string[];
   preview: PublicationPreview | null;
   fieldEdits: Record<string, { name: string; value: string }>;
+  notice?: Partial<FilePublicationNotice>;
   schemaStale: boolean;
   pendingRequestId: string | null;
   pendingMode?: PublicationSubmissionMode;

@@ -1,5 +1,6 @@
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import { isAxiosError } from 'axios';
+import type { FilePublicationNotice } from '@shared/file-publication-notice';
 import { getCurrentCsrfToken } from '@/api/csrf-token';
 
 const ROOT = '/api/file-publication';
@@ -54,6 +55,8 @@ export interface PublicationPreview {
   fields: Array<{ key: string; name: string; value: string; maxLength?: number; required?: true }>;
   code?: string;
   codeFieldKey?: string;
+  noticeVersionFieldKey?: string;
+  noticeNatureFieldKey?: string;
   attachmentField?: { key: string; name: string };
   batchField?: { key: string; name: string };
   schemaVersion?: string;
@@ -73,6 +76,10 @@ export interface PublicationBatch {
   publisher: string;
   submittedAt: string;
   status: 'syncing' | 'pending' | 'publishing' | 'published' | 'archived' | 'rejected' | 'failed';
+  mode?: 'archive' | 'publish';
+  notice?: FilePublicationNotice;
+  receiptStatus?: 'pending' | 'sent' | 'uncertain' | 'unavailable';
+  receiptMessage?: string;
   files: PublicationFile[];
   canReview: boolean;
   canDownload: boolean;
@@ -159,7 +166,7 @@ export async function loadPublicationOptions(signal?: AbortSignal) {
 
 export async function searchPublicationRecipientPeople(q: string, signal?: AbortSignal) {
   const { data } = await axiosForBackend<{ people: PublicationRecipientPerson[] }>({
-    url: `${ROOT}/recipient-people`, params: { q }, timeout: 8_000, signal,
+    url: `${ROOT}/recipient-people`, params: { q }, timeout: 25_000, signal,
   });
   return data.people;
 }
@@ -241,6 +248,7 @@ export async function submitPublication(
   requestId: string, link: string, groupIds: string[], metadata: Record<string, string>,
   files: File[], recipientInputs: string[] = [], schemaVersion?: string,
   mode: PublicationSubmissionMode = 'release',
+  notice?: FilePublicationNotice,
 ) {
   const body = new FormData();
   body.set('requestId', requestId);
@@ -250,6 +258,7 @@ export async function submitPublication(
   if (mode === 'archive') body.set('mode', mode);
   else if (recipientInputs.length) body.set('recipientInputs', JSON.stringify(recipientInputs));
   if (schemaVersion) body.set('schemaVersion', schemaVersion);
+  if (mode === 'release' && notice) body.set('notice', JSON.stringify(notice));
   for (const file of files) body.append('files', file);
   await axiosForBackend({ url: `${ROOT}/batches`, method: 'POST', headers: csrfHeaders(), data: body, timeout: 120_000 });
 }

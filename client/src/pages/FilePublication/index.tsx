@@ -12,6 +12,9 @@ import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import {
+  FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_NATURE, FILE_PUBLICATION_VERSION_LIMIT, type FilePublicationNotice,
+} from '@shared/file-publication-notice';
+import {
   createPublicationRequestId, downloadPublicationFile, loadPublicationBatch, loadPublicationHistory, loadPublicationOptions,
   lookupPublicationSubmission, parsePublication, publicationError, publicationResultUncertain, publicationSchemaChanged,
   publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
@@ -108,11 +111,15 @@ function recipientLabel(recipient: PublicationGroup) {
 }
 
 function batchStatusLabel(batch: PublicationBatch) {
+  if (batch.mode === 'publish') {
+    if (batch.status === 'syncing') return '存档中';
+    if (batch.status === 'published') return '已发布并存档';
+  }
   return batch.status === 'published' && batch.error ? '已发布 · 通知待核对' : STATUS[batch.status];
 }
 
 function batchIsActive(batch?: PublicationBatch) {
-  return !!batch && (batch.status === 'syncing' || batch.status === 'publishing');
+  return !!batch && (batch.status === 'syncing' || batch.status === 'publishing' || batch.receiptStatus === 'pending');
 }
 
 export default function FilePublicationPage() {
@@ -159,6 +166,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const [legacyRecipientInputs, setLegacyRecipientInputs] = useState<string[]>([]);
   const [preview, setPreview] = useState<PublicationPreview | null>(null);
   const [fieldEdits, setFieldEdits] = useState<Record<string, { name: string; value: string }>>({});
+  const [noticeDraft, setNoticeDraft] = useState<Partial<FilePublicationNotice>>({});
   const [editing, setEditing] = useState(false);
   const [formError, setFormError] = useState('');
   const [feedback, setFeedback] = useState('');
@@ -247,10 +255,21 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     ...[...new Set([...groupIds, ...manualGroupIds])].map(groupName)];
   const hasRecipients = recipientCount > 0;
   const metadata = Object.fromEntries((preview?.fields || []).map(field => [field.key, fieldEdits[field.key]?.value ?? field.value]));
+  const titleField = preview?.fields.find(field => field.required);
+  const codeFieldKey = preview?.codeFieldKey;
+  const fileName = titleField ? metadata[titleField.key] ?? '' : '';
+  const fileCode = codeFieldKey ? metadata[codeFieldKey] ?? preview?.code ?? '' : noticeDraft.code ?? preview?.code ?? '';
+  const nature = noticeDraft.nature && FILE_PUBLICATION_NATURE[noticeDraft.nature];
+  const noticeVersion = noticeDraft.version ?? (preview?.noticeVersionFieldKey ? metadata[preview.noticeVersionFieldKey] : undefined) ?? '';
+  const archiveUrl = preview && !parsing && !schemaStale && !sourceUnavailable && isFeishuLink(preview.sourceUrl) ? preview.sourceUrl : '';
+  const extraFields = preview?.fields.filter(field => ![
+    titleField?.key, codeFieldKey, preview?.noticeNatureFieldKey, preview?.noticeVersionFieldKey,
+  ].includes(field.key)) ?? [];
   const oldEdits = preview
     ? Object.entries(fieldEdits).filter(([key]) => !Object.prototype.hasOwnProperty.call(metadata, key))
     : [];
-  const missingTitle = preview?.fields.some(field => field.required && !metadata[field.key]?.trim()) ?? false;
+  const missingTitle = !!preview && !fileName.trim();
+  const missingNotice = !nature || !fileCode.trim() || (noticeDraft.nature === 'update' && !noticeVersion.trim());
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
     parsing || schemaStale || sourceUnavailable || !preview || !files.length || missingTitle;
   const visible = historyAuthorized && !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
@@ -273,6 +292,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setLegacyRecipientInputs(recipients.legacy);
     setPreview(draft.preview);
     setFieldEdits(draft.fieldEdits);
+    setNoticeDraft(draft.notice ?? {});
     setSchemaStale(draft.schemaStale);
     setPendingRequestId(draft.pendingRequestId);
     setPendingMode(draft.pendingMode === 'archive' && draft.pendingRequestId ? 'archive' : 'release');
@@ -297,13 +317,14 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
 
   useEffect(() => {
     if (!canPublish || !draftAccount || !draftReady || locked) return;
-    const hasDraft = link || files.length || recipientText || groupIds.length || recipientPeople.length || legacyRecipientInputs.length;
+    const hasDraft = link || files.length || recipientText || groupIds.length || recipientPeople.length || legacyRecipientInputs.length ||
+      noticeDraft.nature || noticeDraft.code || noticeDraft.version;
     if (!hasDraft && !hadVisibleDraft.current) return;
     hadVisibleDraft.current = !!hasDraft;
     setDraftSaved(false);
     let active = true;
     void updatePublicationDraft(draftAccount, hasDraft ? {
-      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits,
+      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits, notice: noticeDraft,
       schemaStale: schemaStale || parsing, pendingRequestId: null,
     } : null).then(result => {
       if (!active) return;
@@ -317,7 +338,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     });
     return () => { active = false; };
   }, [canPublish, draftAccount, draftReady, locked, link, files, groupIds, recipientText, recipientPeople,
-    legacyRecipientInputs, preview, fieldEdits, schemaStale, parsing, restoreDraft]);
+    legacyRecipientInputs, preview, fieldEdits, noticeDraft, schemaStale, parsing, restoreDraft]);
 
   const clearDraftState = useCallback(() => {
     parseRequest.current?.abort();
@@ -331,6 +352,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setRecipientPeople([]);
     setLegacyRecipientInputs([]);
     setFieldEdits({});
+    setNoticeDraft({});
     setPendingRequestId(null);
     setPendingMode('release');
     setParsing(false);
@@ -355,7 +377,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setDates({ from: '', to: '' });
     setHistoryPage(1);
     const accepted = reconciled ? '已核对原批次，服务器已受理。'
-      : mode === 'archive' ? '台账存入已受理。' : '批次已提交，服务器已受理。';
+      : mode === 'archive' ? '台账存入已受理。' : '发布已受理，通知送达后自动存档。';
     setFeedback(canReadPublication ? accepted + '可在发布历史查看进度。' : accepted);
     if (canReadPublication) {
       historyWriteAt.current = Date.now();
@@ -411,6 +433,16 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     } catch {
       setFavoriteFeedback('无法保存常用台账，请检查浏览器存储设置。');
     }
+  }
+
+  function editPublicationField(key: string, name: string, value: string) {
+    requestId.current = null;
+    setFieldEdits(current => ({ ...current, [key]: { name, value } }));
+  }
+
+  function editNotice(value: Partial<FilePublicationNotice>) {
+    requestId.current = null;
+    setNoticeDraft(current => ({ ...current, ...value }));
   }
 
   async function parse(nextLink = link, nextFiles = files) {
@@ -508,7 +540,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   async function submit(mode: PublicationSubmissionMode) {
     if (!canPublish || (mode === 'archive' && !canArchive) ||
         (submitUncertain && mode !== pendingMode) || !draftReady || draftResetting || !preview || !files.length ||
-        parsing || schemaStale || sourceUnavailable || missingTitle || (mode === 'release' && recipientError) ||
+        parsing || schemaStale || sourceUnavailable || missingTitle ||
+        (mode === 'release' && (recipientError || ((!hasRecipients || missingNotice || !archiveUrl) && !submitUncertain))) ||
         submitInFlight.current || original.isFetching || original.data) return;
     submitInFlight.current = true;
     setSendingMode(mode);
@@ -517,7 +550,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     const id = requestId.current ?? createPublicationRequestId();
     requestId.current = id;
     const draft: PublicationDraft = {
-      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits,
+      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits, notice: noticeDraft,
       schemaStale, pendingRequestId: id, pendingMode: mode,
     };
     try {
@@ -536,7 +569,12 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
         }
       }
       try {
-        await submitPublication(id, link.trim(), groupIds, metadata, files, recipientInputs, preview.schemaVersion, mode);
+        const notice = noticeDraft.nature ? {
+          nature: noticeDraft.nature,
+          ...(noticeDraft.nature === 'update' ? { version: noticeVersion.trim() } : {}),
+          ...(!codeFieldKey ? { code: fileCode.trim() } : {}),
+        } : undefined;
+        await submitPublication(id, link.trim(), groupIds, metadata, files, recipientInputs, preview.schemaVersion, mode, notice);
       } catch (error) {
         const uncertain = submitUncertain || publicationResultUncertain(error) || publicationVersionConflict(error);
         const needsReparse = !uncertain && publicationSchemaChanged(error);
@@ -657,7 +695,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                   </fieldset>
 
                   <fieldset disabled={locked} className="file-publication__source">
-                    <label className="file-publication__label" htmlFor="publication-bitable">台账多维表 <span>用于保存发布记录</span></label>
+                    <label className="file-publication__label" htmlFor="publication-bitable">存档多维链接 <span>发布时必选</span></label>
                     {sources.length > 0 && (
                       <PublicationSourcePicker key={scope} sources={sources} favoriteUrls={favoriteUrls} selectedUrl={selectedPresetUrl}
                         onSelect={url => { if (url !== link) changeLink(url); void parse(url); }}>
@@ -707,10 +745,50 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                     </p>}
                     {schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
                   </fieldset>
+                  {preview && archiveUrl && (
+                    <fieldset disabled={locked} className="file-publication__notice-fields">
+                      <legend className="file-publication__label">发布信息</legend>
+                      <div className="file-publication__metadata">
+                        <div className="file-publication__metadata-field">
+                          <label htmlFor="publication-nature">发布文件性质 <span>（发布时必填）</span></label>
+                          <select id="publication-nature" className="file-publication__select"
+                            value={noticeDraft.nature ?? ''} data-nature={noticeDraft.nature}
+                            onChange={event => editNotice({ nature: event.target.value === 'new' || event.target.value === 'update' ? event.target.value : undefined })}>
+                            <option value="">请选择新增或更新</option>
+                            {Object.entries(FILE_PUBLICATION_NATURE).map(([key, option]) =>
+                              <option key={key} value={key} data-nature={key}>{option.label}</option>)}
+                          </select>
+                        </div>
+                        <div className="file-publication__metadata-field">
+                          <label htmlFor="publication-file-name">文件名称 <span>（必填）</span></label>
+                          <Input id="publication-file-name" value={fileName} maxLength={titleField?.maxLength ?? 180}
+                            onChange={event => { if (titleField) editPublicationField(titleField.key, titleField.name, event.target.value); }} />
+                        </div>
+                        <div className="file-publication__metadata-field">
+                          <label htmlFor="publication-file-code">文件编号 <span>（发布时必填）</span></label>
+                          <Input id="publication-file-code" value={fileCode} maxLength={FILE_PUBLICATION_CODE_LIMIT}
+                            onChange={event => {
+                              if (codeFieldKey) editPublicationField(codeFieldKey, preview.fields.find(field => field.key === codeFieldKey)?.name ?? '文件编号', event.target.value);
+                              else editNotice({ code: event.target.value });
+                            }} />
+                        </div>
+                        {noticeDraft.nature === 'update' && <div className="file-publication__metadata-field">
+                          <label htmlFor="publication-update-version">更新的版本号 <span>（必填）</span></label>
+                          <Input id="publication-update-version" value={noticeVersion} maxLength={FILE_PUBLICATION_VERSION_LIMIT}
+                            placeholder="例如 V2.1" onChange={event => {
+                              const value = event.target.value;
+                              editNotice({ version: value });
+                              const field = preview.fields.find(item => item.key === preview.noticeVersionFieldKey);
+                              if (field) editPublicationField(field.key, field.name, value);
+                            }} />
+                        </div>}
+                      </div>
+                    </fieldset>
+                  )}
                 </div>
                 <div className="file-publication__form-stack">
                   <fieldset disabled={locked}>
-                    <legend className="file-publication__label">通知对象 <span>{hasRecipients ? `已选 ${recipientCount}/${MAX_RECIPIENTS}` : '可选'}</span></legend>
+                    <legend className="file-publication__label">通知对象 <span>{hasRecipients ? `已选 ${recipientCount}/${MAX_RECIPIENTS}` : '发布时必选'}</span></legend>
                     <RecipientPeoplePicker scope={scope} enabled={visibleTab === 'publication' && !locked}
                       selected={recipientPeople} atLimit={recipientCount >= MAX_RECIPIENTS} onToggle={toggleRecipientPerson} />
                     {(groupIds.length > 0 || legacyRecipientInputs.length > 0) && <div className="file-publication__recipient-chips" aria-label="原草稿通知对象">
@@ -739,15 +817,17 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                     <div className="file-publication__preview">
                       <h3><Megaphone aria-hidden="true" />文件发布通知</h3>
                       <dl>
-                        {!parsing && !schemaStale && !sourceUnavailable && preview?.fields.length ? preview.fields.map(field => (
-                          <div key={field.key}><dt>{field.name}</dt><dd>{metadata[field.key] || '—'}</dd></div>
-                        )) : <div><dt>资料信息</dt><dd>{sourceUnavailable ? '台账已移除' : parsing ? '解析中' : schemaStale ? '待重新解析' : '待解析'}</dd></div>}
-                        <div><dt>通知对象</dt><dd>{hasRecipients ? recipientNames.join('、') : '未选择，不发送通知'}</dd></div>
-                        {!parsing && !schemaStale && !sourceUnavailable && preview?.attachmentField && <div><dt>附件写入字段</dt><dd>{preview.attachmentField.name}</dd></div>}
+                        <div><dt>发布文件性质</dt><dd data-nature={noticeDraft.nature}>{nature ? nature.label : '—'}</dd></div>
+                        <div><dt>文件名称</dt><dd>{fileName || '—'}</dd></div>
+                        <div><dt>文件编号</dt><dd>{fileCode || '—'}</dd></div>
+                        <div><dt>更新的版本号</dt><dd>{noticeDraft.nature === 'update' ? noticeVersion || '—' : '—'}</dd></div>
+                        <div><dt>存档多维链接</dt><dd>{archiveUrl
+                          ? <a href={archiveUrl} target="_blank" rel="noreferrer">打开{preview?.tableName || '飞书台账'}</a> : '待解析'}</dd></div>
+                        <div><dt>通知对象</dt><dd>{hasRecipients ? recipientNames.join('、') : '待选择'}</dd></div>
                         <div><dt>附件</dt><dd>{files.length ? `${files.length} 个 · ${formatSize(totalSize)}` : '未选文件'}</dd></div>
                       </dl>
                       {files.length > 0 && <ul aria-label="通知所含文件">{files.map(file => <li key={fileKey(file)}>{file.name}</li>)}</ul>}
-                      {hasRecipients && <p><Download aria-hidden="true" />审核通过后，收件人可从卡片进入发布记录</p>}
+                      {hasRecipients && <p><Download aria-hidden="true" />收件人可从发布卡片进入发布记录</p>}
                     </div>
                   </details>
                 </div>
@@ -760,15 +840,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                     <p className="file-publication__label">
                       台账写入预览 <span>{schemaStale ? '待重新解析' : editing ? '手动编辑' : '上传后可调整自动识别内容'}</span>
                     </p>
-                    <Button type="button" size="sm" variant={editing ? 'outline' : 'ghost'} disabled={parsing || !preview.fields.length}
+                    <Button type="button" size="sm" variant={editing ? 'outline' : 'ghost'} disabled={parsing || !extraFields.length}
                       onClick={() => setEditing(value => !value)}>
                       {editing ? <Check aria-hidden="true" /> : <Pencil aria-hidden="true" />}
                       {editing ? '完成编辑' : '编辑资料'}
                     </Button>
                   </div>
-                  {preview.fields.length === 0 ? <p className="file-publication__state">该台账没有可预览的资料字段。</p> : (
+                  {extraFields.length > 0 && (
                     <div className="file-publication__metadata">
-                      {preview.fields.map((field, index) => {
+                      {extraFields.map((field, index) => {
                         const Editor = /备注|说明|描述/u.test(field.name) ? Textarea : Input;
                         return (
                           <div key={field.key} className="file-publication__metadata-field">
@@ -776,11 +856,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             <Editor id={`publication-field-${index}`} value={metadata[field.key] ?? ''}
                               readOnly={!editing} required={editing && field.required} maxLength={field.maxLength ?? 2000}
                               placeholder={files.length ? '空白' : '选择文件后自动填入'}
-                              onChange={event => {
-                                requestId.current = null;
-                                const value = event.target.value;
-                                setFieldEdits(current => ({ ...current, [field.key]: { name: field.name, value } }));
-                              }} />
+                              onChange={event => editPublicationField(field.key, field.name, event.target.value)} />
                           </div>
                         );
                       })}
@@ -799,8 +875,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                         ? <><strong>{preview.attachmentField.name}</strong><span>{files.length ? `本批 ${files.length} 个文件写入同一条记录` : '选择文件后可查看附件清单'}</span></>
                         : '当前服务未返回，无法预览附件列名称'}</dd>
                     </div>
-                    {preview.attachmentField && !preview.codeFieldKey && preview.code && (
-                      <div><dt>文件编号</dt><dd><strong>{preview.code}</strong><span>台账未配置编号列，此编号用于发布历史和通知。</span></dd></div>
+                    {preview.attachmentField && !preview.codeFieldKey && fileCode && (
+                      <div><dt>文件编号</dt><dd><strong>{fileCode}</strong><span>此台账无编号列，编号将显示在发布历史和通知里。</span></dd></div>
                     )}
                     {preview.batchField && <div><dt>批次标识字段</dt><dd><strong>{preview.batchField.name}</strong><span>提交时自动填入</span></dd></div>}
                   </dl>
@@ -819,18 +895,21 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                   onClick={() => void original.refetch()}>核对原批次</Button>
               </div>}
               {canArchive && !submitUncertain && <p className="file-publication__state">
-                直接存入台账仅保存文件和资料，无需审核，也不发送通知。
+                直接存入台账仅保存文件和资料。
               </p>}
               <div className="file-publication__footer">
                  <span>
-                   <ShieldCheck aria-hidden="true" />{hasRecipients ? '审核通过后向通知对象发送汇总卡片' : '本批次未选择通知对象'}
+                   <ShieldCheck aria-hidden="true" />{!archiveUrl ? '请先解析存档多维链接'
+                     : missingTitle || missingNotice ? '请补齐发布信息' : !hasRecipients ? '请选择通知人员或群后发布'
+                       : '先发送发布通知，存档完成后再向发布人发送回执'}
                  </span>
                 <div>
                   <Button type="button" variant="outline" disabled={locked} onClick={() => { void clearDraft(); setFeedback(''); }}>重置</Button>
                   {(!submitUncertain || pendingMode === 'release') &&
-                    <Button type="submit" disabled={submitDisabled || !!recipientError}>
+                    <Button type="submit" disabled={submitDisabled || !!recipientError ||
+                      ((!hasRecipients || missingNotice || !archiveUrl) && !submitUncertain)}>
                       {sendingMode === 'release' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
-                      {sendingMode === 'release' ? '提交中' : submitUncertain ? '重试提交原批次' : '提交发布'}
+                      {sendingMode === 'release' ? '提交中' : submitUncertain ? '重试提交原批次' : '发布'}
                     </Button>}
                   {((canArchive && !submitUncertain) || (submitUncertain && pendingMode === 'archive')) &&
                     <Button type="button" variant="outline" disabled={submitDisabled || !canArchive} onClick={() => void submit('archive')}>
@@ -1096,6 +1175,13 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
         <dl className="file-publication__batch-info">
           <div><dt>状态</dt><dd>{batchStatusLabel(batch)}</dd></div>
           <div><dt>批次 ID</dt><dd>{batch.id}</dd></div>
+          {batch.notice && <>
+            <div><dt>发布文件性质</dt><dd data-nature={batch.notice.nature}>{FILE_PUBLICATION_NATURE[batch.notice.nature].label}</dd></div>
+            <div><dt>更新的版本号</dt><dd>{batch.notice.version || '—'}</dd></div>
+          </>}
+          {batch.receiptStatus && <div><dt>发布人回执</dt><dd>{{
+            pending: '待发送', sent: '已发送', uncertain: '发送结果待核对', unavailable: batch.receiptMessage || '飞书未送达，可在此查看存档结果',
+          }[batch.receiptStatus]}</dd></div>}
           {batch.status === 'archived' ? <div><dt>保存方式</dt><dd>仅保存到多维表</dd></div> :
             !batch.groups.length && <div><dt>通知对象</dt><dd>未选择</dd></div>}
         </dl>

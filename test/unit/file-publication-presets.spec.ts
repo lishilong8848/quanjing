@@ -115,7 +115,7 @@ describe('shared publication presets', () => {
     expect(revision()).toBe(base.revision);
   });
 
-  it('serializes concurrent admins and keeps the table of a syncing batch intact', async () => {
+  it('serializes concurrent admins and keeps the table of a publishing batch intact', async () => {
     const seed = revision();
     const results = await Promise.allSettled([
       service.changePresets(admin, { revision: seed, action: 'add', label: '第一候选', url: secondary }),
@@ -124,10 +124,10 @@ describe('shared publication presets', () => {
     expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
     const f = join(root, 'fixture.pdf');
     await writeFile(f, 'test');
-    const batch = await service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: [] },
+    const batch = await service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-01' } },
       [{ id: randomUUID(), path: f, name: 'fixture.pdf', size: 4 }]);
-    expect(batch.status).toBe('syncing');
-    await expect(service.changePresets(admin, { revision: revision(), action: 'delete', currentUrl: original })).rejects.toThrow('正在同步');
+    expect(batch.status).toBe('publishing');
+    await expect(service.changePresets(admin, { revision: revision(), action: 'delete', currentUrl: original })).rejects.toThrow('正在处理');
     await expect(service.changePresets(admin, { revision: revision(), action: 'update', label: '只改名字', url: original, currentUrl: original })).resolves.toHaveProperty('presetRevision');
     expect((await store.read(batch.id))?.sourceUrl).toBe(original);
   });
@@ -146,7 +146,7 @@ describe('shared publication presets', () => {
       await continueAdmission;
       return preview;
     });
-    const rejected = expect(service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: [] },
+    const rejected = expect(service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-02' } },
       [{ id: randomUUID(), path: filePath, name: 'race.pdf', size: 4 }])).rejects.toThrow('不再可选');
     await parsed;
     try {

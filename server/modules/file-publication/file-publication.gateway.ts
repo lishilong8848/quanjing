@@ -5,10 +5,13 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import FormData = require('form-data');
+import { FILE_PUBLICATION_NATURE, type FilePublicationNotice } from '../../../shared/file-publication-notice';
+import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { withPersonnelDirectoryDeadline } from '../../common/access/personnel-directory-deadline';
 import { readEnv } from '../../common/config/external-services.config';
 import { readPublicApplicationUrl } from '../../common/config/public-application-url';
-import { fetchBitableRecords, getTenantAccessToken, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
+import { extractDisplayText, fetchBitableRecords, getTenantAccessToken, pickField, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
+import type { BitableRecordSearchFilterCondition } from '../../common/feishu/bitable-direct-read';
 import { activePersonnelSource, buildActivePersonnelDirectory, readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
 import { readEmployeeOnboardingConfig } from '../bitable-sync/employee-onboarding.config';
 import { filePublicationStateRoot, writeFilePublicationJson } from './file-publication.store';
@@ -23,9 +26,13 @@ const RECORD_ID = /^rec[\w-]{1,120}$/u;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,125}$/u;
 const OPEN_ID = /^ou_[A-Za-z0-9_-]{1,125}$/u;
-const RECIPIENT_PERSONNEL_FIELDS = ['姓名', '员工姓名', '机楼/专业', '岗位', '离职/异动情况'];
+const RECIPIENT_NAME_FIELDS = ['姓名', '员工姓名', '员工', '人员'];
+const RECIPIENT_OPEN_ID_FIELDS = ['飞书 open_id', 'open_id', 'Open ID'];
+const RECIPIENT_PERSONNEL_FIELDS = [
+  ...RECIPIENT_NAME_FIELDS, ...RECIPIENT_OPEN_ID_FIELDS, '机楼/专业', '机楼专业', '岗位', '离职/异动情况',
+];
 const RECIPIENT_PERSONNEL_TTL_MS = 5 * 60_000;
-const RECIPIENT_PERSONNEL_WAIT_MS = 8_000;
+const RECIPIENT_PERSONNEL_WAIT_MS = 20_000;
 const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
 const RECORD_MISSING_CODE = 1254043;
 const RECORD_PAGE_SIZE = 50;
@@ -65,6 +72,8 @@ export interface FilePublicationPreview {
   attachmentField: { key: string; name: string };
   batchField?: { key: string; name: string };
   codeFieldKey?: string;
+  noticeVersionFieldKey?: string;
+  noticeNatureFieldKey?: string;
   schemaVersion: string;
 }
 
@@ -126,6 +135,8 @@ interface TableField {
 const METADATA_NAMES = {
   title: ['资料名称', '文件名称', '文档名称', '文件名', '发布名称', '名称', '标题'],
   code: ['文件编号', '资料编号', '文档编号', '文件编码', '编号'],
+  nature: ['发布文件性质', '发布性质', '文件性质'],
+  version: ['更新的版本号', '更新版本号', '文件版本号', '版本号'],
   notes: ['备注', '文件备注', '发布说明', '备注说明', '说明', '摘要'],
   batch: ['文件发布批次ID', '发布批次ID', '发布批次编号'],
   attachment: ['发布文件', '文件附件', '附件', '上传文件', '文件', '资料'],
@@ -291,20 +302,35 @@ function selectOptions(value: unknown): NonNullable<TableField['options']> {
   return options;
 }
 
-export function buildFilePublicationCard(batch: {
+type FilePublicationCardData = {
   title: string; code: string; files: readonly FilePublicationFile[];
-}, pageUrl: string): Record<string, unknown> {
+  notice?: FilePublicationNotice;
+  sourceUrl?: string;
+};
+
+export function buildFilePublicationCard(batch: FilePublicationCardData, pageUrl: string): Record<string, unknown> {
   const line = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } });
+  const button = (content: string, url: string, type: 'default' | 'primary') => ({
+    tag: 'button', type, text: { tag: 'plain_text', content },
+    behaviors: [{ type: 'open_url', default_url: url }],
+  });
+  const notice = batch.notice && FILE_PUBLICATION_NATURE[batch.notice.nature];
+  const archiveLink = notice ? parseLink(batch.sourceUrl) : null;
   return {
     schema: '2.0',
     header: { template: 'blue', title: { tag: 'plain_text', content: '文件发布通知' } },
     body: { elements: [
-      line(batch.title),
+      ...(notice ? [{
+        tag: 'markdown',
+        content: `发布文件性质：<font color='${notice.color}'>${notice.label}</font>`,
+      }] : []),
+      line(notice ? `文件名称：${batch.title}` : batch.title),
       ...(batch.code ? [line(`文件编号：${batch.code}`)] : []),
+      ...(notice ? [line(`更新的版本号：${batch.notice?.version || '—'}`)] : []),
+      ...(archiveLink ? [button('存档多维链接', archiveLink.url, 'default')] : []),
       line(`附件 ${batch.files.length} 个`),
       ...batch.files.map(file => line(`${file.name}（${file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / (1024 * 1024)).toFixed(1)} MB`}）`)),
-      { tag: 'button', type: 'primary', text: { tag: 'plain_text', content: '查看并下载文件' },
-        behaviors: [{ type: 'open_url', default_url: pageUrl }] },
+      button('查看并下载文件', pageUrl, 'primary'),
     ] },
   };
 }
@@ -312,6 +338,8 @@ export function buildFilePublicationCard(batch: {
 @Injectable()
 export class FilePublicationGateway {
   private readonly presetPath = join(filePublicationStateRoot(), 'shared-table-presets.json');
+  private recipientFields?: { key: string; deadline: number; fields: Promise<string[]> };
+  private readonly recipientNames = new Map<string, string>();
 
   constructor(private readonly http: HttpService) {}
 
@@ -521,11 +549,13 @@ export class FilePublicationGateway {
     batchId: string; link: string; metadata: Record<string, string>;
     files: readonly (FilePublicationFile & { path: string })[];
     schemaVersion?: string;
+    notice?: FilePublicationNotice;
   }): Promise<PreparedFilePublication> {
     this.assertBatchId(input.batchId);
     checkFiles(input.files, false);
-    const { target, preview, attachment, title, code, batch } = await this.inspect(input.link, input.files);
-    if (input.schemaVersion && input.schemaVersion !== preview.schemaVersion) {
+    const { target, preview, attachment, title, code, batch, nature, version, legacySchemaVersion } = await this.inspect(input.link, input.files);
+    if (input.schemaVersion && input.schemaVersion !== preview.schemaVersion &&
+        (input.notice || input.schemaVersion !== legacySchemaVersion)) {
       throw new BadRequestException('多维表写入字段已变化，请重新解析后提交');
     }
     const metadata = object(input.metadata);
@@ -541,6 +571,12 @@ export class FilePublicationGateway {
     ]));
     const selectedTitle = String(fields[title.name] || '');
     if (!selectedTitle) throw new BadRequestException('请填写资料名称');
+    const selectedCode = code ? String(fields[code.name] || '') : input.notice?.code || preview.code;
+    if (input.notice) {
+      if (!selectedCode) throw new BadRequestException('请填写文件编号');
+      if (nature) fields[nature.name] = FILE_PUBLICATION_NATURE[input.notice.nature].label;
+      if (version) fields[version.name] = input.notice.version || '';
+    }
     if (batch) fields[batch.name] = input.batchId;
 
     const configured = await this.target(input.link);
@@ -555,7 +591,7 @@ export class FilePublicationGateway {
     fields[attachment.name] = attachments;
     return {
       tableName: preview.tableName, sourceUrl: preview.sourceUrl, title: selectedTitle,
-      code: code ? String(fields[code.name] || '') : preview.code,
+      code: selectedCode,
       appToken: target.appToken, tableId: target.tableId,
       ...(batch ? { batchField: batch.name } : {}),
       fields,
@@ -611,9 +647,9 @@ export class FilePublicationGateway {
     return row.record_id;
   }
 
-  private async recipientRoster() {
+  private async recipientRoster(criteria?: { query?: string; inputs?: readonly string[]; publisherId?: string }) {
     try {
-      return await withPersonnelDirectoryDeadline(this.loadRecipientRoster(), RECIPIENT_PERSONNEL_WAIT_MS);
+      return await withPersonnelDirectoryDeadline(this.loadRecipientRoster(criteria), RECIPIENT_PERSONNEL_WAIT_MS);
     } catch (error: unknown) {
       let message = '暂时无法读取在职人员表，请稍后重试';
       if (error instanceof ForbiddenException) message = '飞书应用无法读取在职人员表，请联系管理员核对多维表访问权限';
@@ -622,7 +658,7 @@ export class FilePublicationGateway {
     }
   }
 
-  private async loadRecipientRoster() {
+  private async loadRecipientRoster(criteria?: { query?: string; inputs?: readonly string[]; publisherId?: string }) {
     const source = activePersonnelSource();
     let { appToken, tableId } = source;
     if (!appToken) {
@@ -637,34 +673,91 @@ export class FilePublicationGateway {
     }
     const viewId = tableId === source.tableId ? source.viewId : '';
     const cached = await readCachedActivePersonnel({ appToken, tableId, viewId }).catch(() => null);
+    const cachedPeople = cached?.selectablePersonnel ?? cached?.personnel ?? [];
     if (cached && !cached.snapshot.stale && Date.now() - cached.snapshot.fetchedAt < RECIPIENT_PERSONNEL_TTL_MS) {
-      return cached.selectablePersonnel ?? cached.personnel;
+      if (cachedPeople.some(person => OPEN_ID.test(person.openId))) return cachedPeople;
     }
 
-    // The background sync can miss a refresh. Search and submission share this fresh read.
+    // 部分人员表使用别名或没有配置选填列。按实际存在的列读取。
+    const fieldNames = await this.loadRecipientFields(appToken, tableId);
+    const directIdField = RECIPIENT_OPEN_ID_FIELDS.find(field => fieldNames.includes(field));
+    const nameAvailable = fieldNames.includes('姓名');
+    const appId = readEnv('FEISHU_APP_ID');
+    const publisherId = criteria?.publisherId;
+    const cachedPublisher = publisherId && appId ? cachedPeople.find(person =>
+      OPEN_ID.test(person.openId) && `feishu-${feishuIdentityFingerprint(appId, person.openId)}` === publisherId) : undefined;
+    const inputs = cachedPublisher ? [cachedPublisher.openId] : criteria?.inputs ?? [];
+    const conditions: BitableRecordSearchFilterCondition[] = [];
+    if (criteria?.query && nameAvailable) {
+      conditions.push({ field_name: '姓名', operator: 'contains', value: [criteria.query] });
+    }
+    // 旧快照和搜索结果只提供姓名提示，实际发送前仍核对飞书记录及 Open ID。
+    let allInputsCovered = true;
+    for (const input of inputs) {
+      const directId = OPEN_ID.test(input);
+      const hint = directId ? this.recipientNames.get(input) ?? cachedPeople.find(person => person.openId === input)?.name : input;
+      if (nameAvailable && hint) conditions.push({ field_name: '姓名', operator: 'is', value: [hint] });
+      if (directId && directIdField) conditions.push({ field_name: directIdField, operator: 'is', value: [input] });
+      if (!(nameAvailable && hint) && !(directId && directIdField)) allInputsCovered = false;
+    }
     const records = await fetchBitableRecords(this.http, {
       appToken,
       tableId,
       viewId: viewId || undefined,
       tableName: '在职人员',
-      fieldNames: RECIPIENT_PERSONNEL_FIELDS,
+      fieldNames,
+      ...(allInputsCovered && conditions.length ? { filter: { conjunction: 'or', conditions } } : {}),
       cacheTtlMs: RECIPIENT_PERSONNEL_TTL_MS,
       strict: true,
       allowStale: false,
     });
     const now = Date.now();
-    const directory = buildActivePersonnelDirectory({ records, fetchedAt: now, expiresAt: now + RECIPIENT_PERSONNEL_TTL_MS }, now);
+    const identityRecords = records.map(record => {
+      const fields = record.fields ?? {};
+      const explicitId = extractDisplayText(pickField(fields, RECIPIENT_OPEN_ID_FIELDS), '').trim();
+      return OPEN_ID.test(explicitId)
+        ? { ...record, fields: { ...fields, 员工姓名: [{ id: explicitId, name: extractDisplayText(pickField(fields, RECIPIENT_NAME_FIELDS), '').trim() }] } }
+        : record;
+    });
+    const directory = buildActivePersonnelDirectory({ records: identityRecords, fetchedAt: now, expiresAt: now + RECIPIENT_PERSONNEL_TTL_MS }, now);
     return directory.selectablePersonnel ?? directory.personnel;
+  }
+
+  private loadRecipientFields(appToken: string, tableId: string): Promise<string[]> {
+    const key = `${appToken}:${tableId}`;
+    if (this.recipientFields?.key === key && Date.now() < this.recipientFields.deadline) return this.recipientFields.fields;
+    const fields = this.tenantToken().then(auth => this.listFields({ appToken, tableId }, auth, true)).then(schema => {
+      const available = new Set(schema.map(field => field.name));
+      const names = RECIPIENT_PERSONNEL_FIELDS.filter(name => available.has(name));
+      if (!RECIPIENT_NAME_FIELDS.some(name => available.has(name))) {
+        throw new ServiceUnavailableException('在职人员表没有可用的姓名字段，请核对人员表配置');
+      }
+      return names;
+    }).catch(error => {
+      if (this.recipientFields?.fields === fields) this.recipientFields = undefined;
+      throw error;
+    });
+    this.recipientFields = { key, deadline: Date.now() + RECIPIENT_PERSONNEL_TTL_MS, fields };
+    return fields;
+  }
+
+  async resolvePublisherOpenId(accountId: string): Promise<string | undefined> {
+    const appId = readEnv('FEISHU_APP_ID');
+    if (!appId) return;
+    return (await this.recipientRoster({ publisherId: accountId })).find(person => OPEN_ID.test(person.openId) &&
+      `feishu-${feishuIdentityFingerprint(appId, person.openId)}` === accountId)?.openId;
   }
 
   async searchRecipientPeople(query: string) {
     const seen = new Set<string>();
     const people: Array<{ openId: string; name: string; building: string; position: string }> = [];
-    for (const { openId, name, buildings, position } of await this.recipientRoster()) {
+    for (const { openId, name, buildings, position } of await this.recipientRoster({ query })) {
       if (!OPEN_ID.test(openId) || seen.has(openId)) continue;
       seen.add(openId);
       if (!name.normalize('NFC').toLowerCase().includes(query)) continue;
       people.push({ openId, name, building: buildings.map(value => value === '110' ? '110站' : `${value}楼`).join('、'), position });
+      if (this.recipientNames.size >= 500 && !this.recipientNames.has(openId)) this.recipientNames.clear();
+      this.recipientNames.set(openId, name);
       if (people.length === 20) break;
     }
     return people;
@@ -678,7 +771,7 @@ export class FilePublicationGateway {
     const peopleInputs = inputs.filter(input => !CHAT_ID.test(input));
     const people = new Map<string, FilePublicationGroup>();
     if (peopleInputs.length) {
-      const roster = await this.recipientRoster();
+      const roster = await this.recipientRoster({ inputs: peopleInputs });
       for (const input of peopleInputs) {
         const directId = OPEN_ID.test(input);
         const matches = roster.filter(person => directId
@@ -711,7 +804,7 @@ export class FilePublicationGateway {
     return inputs.map(input => (CHAT_ID.test(input) ? groups.get(input) : people.get(input))!);
   }
 
-  async notifyRecipient(batch: { id: string; title: string; code: string; files: readonly FilePublicationFile[] }, group: FilePublicationGroup): Promise<string> {
+  async notifyRecipient(batch: FilePublicationCardData & { id: string }, group: FilePublicationGroup, receipt = false): Promise<string> {
     this.assertBatchId(batch.id);
     checkFiles(batch.files, false);
     const idType = group.kind === 'person' ? 'open_id' : 'chat_id';
@@ -730,9 +823,13 @@ export class FilePublicationGateway {
     } catch {
       throw new FilePublicationDeliveryRejected('文件发布通知链接未配置');
     }
-    const content = JSON.stringify(buildFilePublicationCard(batch, page.toString()));
+    const card = buildFilePublicationCard(batch, page.toString());
+    const content = JSON.stringify(receipt ? {
+      ...card,
+      header: { template: 'green', title: { tag: 'plain_text', content: '文件已发布并存档' } },
+    } : card);
     if (Buffer.byteLength(content) > 30 * 1024) throw new FilePublicationDeliveryRejected('文件发布通知内容过长');
-    const uuid = createHash('sha256').update(`file-publication:${batch.id}:${group.id}`).digest('hex').slice(0, 45);
+    const uuid = createHash('sha256').update(`file-publication:${batch.id}:${group.id}${receipt ? ':archive-receipt' : ''}`).digest('hex').slice(0, 45);
     const auth = await this.tenantToken().catch(() => {
       throw new FilePublicationDeliveryRejected('文件发布飞书应用认证失败');
     });
@@ -766,9 +863,12 @@ export class FilePublicationGateway {
     const fields = await this.listFields(target, auth);
     const batch = namedField(fields, METADATA_NAMES.batch, 1);
     const code = namedField(fields, METADATA_NAMES.code, 1);
+    const nature = namedField(fields, METADATA_NAMES.nature, 1);
+    const version = namedField(fields, METADATA_NAMES.version, 1);
     const notes = namedField(fields, METADATA_NAMES.notes, 1);
     const title = namedField(fields, METADATA_NAMES.title, 1) ??
-      fields.find(field => field.primary && field.type === 1 && field !== batch && field !== code && field !== notes);
+      fields.find(field => field.primary && field.type === 1 &&
+        field !== batch && field !== code && field !== notes && field !== nature && field !== version);
     const attachments = fields.filter(field => field.type === 17);
     const attachment = namedField(attachments, METADATA_NAMES.attachment, 17) ??
       (attachments.length === 1 ? attachments[0] : undefined);
@@ -789,15 +889,22 @@ export class FilePublicationGateway {
       }
     }
     const mapping = (field: TableField) => ({ key: field.id, name: field.name });
-    const schemaVersion = createHash('sha256').update(JSON.stringify([
+    const schemaIdentity = [
       target.appToken, target.tableId, mapping(title), code && mapping(code),
       mapping(attachment), batch && mapping(batch), previewFields.map(({ key, name }) => [key, name]),
-    ])).digest('hex');
-    return { target, attachment, title, code, batch, preview: {
+    ];
+    const hashSchema = (identity: unknown[]) => createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+    const legacySchemaVersion = hashSchema(schemaIdentity);
+    const schemaVersion = nature || version
+      ? hashSchema([...schemaIdentity, [nature && mapping(nature), version && mapping(version)]])
+      : legacySchemaVersion;
+    return { target, attachment, title, code, batch, nature, version, legacySchemaVersion, preview: {
       tableName: target.label, sourceUrl: target.url,
       title: inferred.title, code: inferred.code, fields: previewFields,
       attachmentField: mapping(attachment), schemaVersion,
       ...(code ? { codeFieldKey: code.id } : {}),
+      ...(nature ? { noticeNatureFieldKey: nature.id } : {}),
+      ...(version ? { noticeVersionFieldKey: version.id } : {}),
       ...(batch ? { batchField: mapping(batch) } : {}),
     } };
   }

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, open, readFile, readdir, rename, rm, unlink } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import type { FilePublicationNotice } from '../../../shared/file-publication-notice';
 import type { FilePublicationGroup, PreparedFilePublication } from './file-publication.gateway';
 
 export const publicationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
@@ -39,7 +40,10 @@ export interface PublicationBatch {
   title: string;
   code: string;
   status: PublicationStatus;
-  mode?: 'archive';
+  mode?: 'archive' | 'publish';
+  notice?: FilePublicationNotice;
+  publisherFeishuAccountId?: string;
+  publisherReceipt?: Delivery;
   submittedAt: string;
   metadata: Record<string, string>;
   groups: FilePublicationGroup[];

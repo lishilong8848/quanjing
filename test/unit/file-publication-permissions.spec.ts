@@ -29,7 +29,7 @@ describe('file publication access', () => {
       ['GET', '/api/file-publication/batches/:id', 'read'],
       ['POST', '/api/file-publication/batches', 'create'],
       ['POST', '/api/file-publication/batches/:id/review', 'approve'],
-      ['POST', '/api/file-publication/batches/:id/deliveries/retry', 'approve'],
+      ['POST', '/api/file-publication/batches/:id/deliveries/retry', 'create'],
       ['GET', '/api/file-publication/batches/:id/files/:fileId', 'export'],
     ]);
     expect(pageApiBinding('/api/file-publication/batches/record/files/attachment')).toEqual({

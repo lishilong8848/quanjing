@@ -266,6 +266,15 @@
 }
 .file-publication__select:focus-visible { outline: 2px solid var(--fp-accent); outline-offset: 2px; }
 
+.file-publication__notice-fields .file-publication__metadata {
+  margin-top: .45rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+}
+
+.file-publication [data-nature="new"] { color: #b42318; }
+.file-publication [data-nature="update"] { color: #087443; }
+.file-publication__preview a { color: var(--fp-accent); text-decoration: underline; }
+
 .file-publication__metadata-heading,
 .file-publication__history-heading {
   display: flex;

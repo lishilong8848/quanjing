@@ -17,7 +17,7 @@ jest.mock('../../server/common/hotfix-runtime-activation', () => ({
 }));
 
 describe('file publication HTTP flow', () => {
-  it('accepts one multipart batch, requires an approver, and returns its published files', async () => {
+  it('accepts one multipart batch, publishes before archival, and returns its files', async () => {
     const stateRoot = await mkdtemp(join(tmpdir(), 'file-publication-http-'));
     const previousRoot = process.env.FILE_PUBLICATION_STATE_DIR;
     process.env.FILE_PUBLICATION_STATE_DIR = stateRoot;
@@ -87,6 +87,7 @@ describe('file publication HTTP flow', () => {
         data.set('groupIds', JSON.stringify(groups.map(group => group.id)));
         data.set('recipientInputs', JSON.stringify([people[0].openId, 'oc_custom', groups[0].id]));
         data.set('schemaVersion', version);
+        data.set('notice', JSON.stringify({ nature: 'update', version: 'V2.1' }));
         data.append('files', new Blob(['file one']), '巡检.pdf');
         data.append('files', new Blob(['file two']), '记录.xlsx');
         return data;
@@ -105,21 +106,23 @@ describe('file publication HTTP flow', () => {
       const [batch, repeated] = await Promise.all(submissions.map(response => response.json()));
       expect(repeated.id).toBe(batch.id);
       expect(batch.groups).toEqual([manualGroup, person, ...groups]);
+      expect(batch.notice).toEqual({ nature: 'update', version: 'V2.1' });
       expect(batch.files.map(file => file.name)).toEqual(['巡检.pdf', '记录.xlsx']);
       expect(await (await send('/batches', 'other-editor')).json()).toEqual({ batches: [] });
 
       await service.processPending();
       expect(prepareBatch).toHaveBeenCalledTimes(1);
       expect(commitBatch).toHaveBeenCalledTimes(1);
-      expect(notifyRecipient).not.toHaveBeenCalled();
+      expect(notifyRecipient).toHaveBeenCalledTimes(batch.groups.length);
+      expect(notifyRecipient.mock.calls[0][0]).toMatchObject({ notice: batch.notice, sourceUrl: link });
+      expect(Math.max(...notifyRecipient.mock.invocationCallOrder)).toBeLessThan(commitBatch.mock.invocationCallOrder[0]);
       expect(await (await send('/batches', 'reviewer')).json()).toMatchObject({
-        batches: [{ id: batch.id, title: '巡检指引（新版）', status: 'pending', canReview: true, groups: batch.groups }],
+        batches: [{ id: batch.id, title: '巡检指引（新版）', status: 'published', canReview: false, groups: batch.groups }],
       });
       const review = `/batches/${batch.id}/review`;
       const approve = JSON.stringify({ decision: 'approve' });
       expect((await send(review, 'other-editor', approve)).status).toBe(403);
-      expect((await send(review, 'reviewer', approve)).ok).toBe(true);
-      expect((await send(review, 'reviewer', approve)).ok).toBe(true);
+      expect((await send(review, 'reviewer', approve)).status).toBe(409);
 
       await service.processPending();
       await service.processPending();

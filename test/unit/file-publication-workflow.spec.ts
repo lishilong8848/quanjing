@@ -32,7 +32,8 @@ function prepareGateway(batchField?: string) {
     prepareBatch: jest.fn().mockResolvedValue(records),
     commitBatch: jest.fn(createRecord),
     findCommittedBatch: jest.fn(async (_body: PreparedFilePublication, id: string) => rows.get(id) ?? null),
-    notifyRecipient: jest.fn(async (_batch, group) => 'om_' + group.id),
+    notifyRecipient: jest.fn(async (_batch, group, _receipt?: boolean) => 'om_' + group.id),
+    resolvePublisherOpenId: jest.fn().mockResolvedValue('ou_publisher'),
   };
   return { gateway, records, rows, createRecord };
 }
@@ -53,7 +54,9 @@ describe('file publication durable workflow', () => {
     if (dirname(resolve(testDirectory)) === resolve(tmpdir())) await rm(testDirectory, { force: true, recursive: true });
   });
 
-  const input = (groupIds = groups.map(group => group.id)) => ({ requestId: randomUUID(), link: url, metadata: {}, groupIds });
+  const input = (groupIds = groups.map(group => group.id)) => ({
+    requestId: randomUUID(), link: url, metadata: {}, groupIds, notice: { nature: 'new' },
+  });
 
   async function upload(name: string, text: string) {
     const id = randomUUID();
@@ -65,7 +68,21 @@ describe('file publication durable workflow', () => {
   const service = (gateway: ReturnType<typeof prepareGateway>['gateway']) =>
     new FilePublicationService(new FilePublicationStore(), gateway as unknown as FilePublicationGateway);
 
-  it('replays the same prepared row after receipt loss, then sends one aggregate card per group', async () => {
+  it('validates the notice fields before admitting a new release', async () => {
+    const { gateway } = prepareGateway();
+    const app = service(gateway);
+    const files = [await upload('工作指引.pdf', 'file')];
+    const request = input();
+    await expect(app.submit(publisher, { ...request, notice: undefined }, files)).rejects.toThrow('发布文件性质');
+    await expect(app.submit(publisher, { ...request, notice: { nature: 'update', version: ' ' } }, files))
+      .rejects.toThrow('更新的版本号');
+    gateway.parse.mockResolvedValueOnce({ sourceUrl: url, title: '工作指引', code: '', fields: [] });
+    await expect(app.submit(publisher, request, files)).rejects.toThrow('文件编号');
+    expect(await app.submission(publisher, request.requestId)).toEqual({ batch: null });
+    expect(gateway.notifyRecipient).not.toHaveBeenCalled();
+  });
+
+  it('delivers first, reuses the prepared row after receipt loss, then notifies the publisher once', async () => {
     const { gateway, rows, createRecord } = prepareGateway();
     gateway.commitBatch.mockImplementationOnce(async (body, id) => {
       await createRecord(body, id);
@@ -76,27 +93,29 @@ describe('file publication durable workflow', () => {
       .mockRejectedValueOnce(new Error('Lost group B receipt'));
     const files = [await upload('巡视说明.pdf', 'first'), await upload('记录.xlsx', 'second')];
     const request = input();
+    const boundPublisher = { ...publisher, accountId: 'feishu-' + 'a'.repeat(64) };
     const original = service(gateway);
-    const batch = await original.submit(publisher, request, files);
-    await expect(original.submit(publisher, { ...request, groupIds: [] }, files)).rejects.toThrow('该申请已受理');
-    await expect(original.review(manager, batch.id, { decision: 'approve' })).rejects.toThrow('当前不可审核');
+    const batch = await original.submit(boundPublisher, request, files);
+    await expect(original.submit(boundPublisher, { ...request, groupIds: [] }, files)).rejects.toThrow('该申请已受理');
+    await expect(original.review(manager, batch.id, { decision: 'approve' })).rejects.toThrow('无需审核');
     expect(await original.list(viewer)).toEqual({ batches: [] });
     const now = Date.now();
     await original.processPending(now);
-    expect(rows.size).toBe(1);
-    expect(gateway.notifyRecipient).not.toHaveBeenCalled();
+    expect(rows.size).toBe(0);
+    expect(gateway.notifyRecipient.mock.calls.map(([, group]) => group.id)).toEqual(['oc_a', 'oc_b']);
     const restarted = service(gateway);
-    await restarted.processPending(now + 16_000);
+    await restarted.processPending(now + 30_000);
+    expect(rows.size).toBe(1);
+    expect(gateway.resolvePublisherOpenId).not.toHaveBeenCalled();
+    await restarted.processPending(now + 60_000);
     expect(gateway.prepareBatch).toHaveBeenCalledTimes(1);
     expect(gateway.commitBatch.mock.calls).toHaveLength(2);
     expect(gateway.commitBatch.mock.calls[0]).toEqual(gateway.commitBatch.mock.calls[1]);
     expect(rows.size).toBe(1);
-    await expect(restarted.review(viewer, batch.id, { decision: 'approve' })).rejects.toThrow('无权办理');
-    await restarted.review(manager, batch.id, { decision: 'approve' });
-    await restarted.processPending(now + 17_000);
-    await restarted.review(manager, batch.id, { decision: 'approve' });
-    await restarted.processPending(now + 35_000);
-    expect(gateway.notifyRecipient.mock.calls.map(([, group]) => group.id)).toEqual(['oc_a', 'oc_b', 'oc_b']);
+    await restarted.processPending(now + 90_000);
+    expect(gateway.notifyRecipient.mock.calls.map(([, group]) => group.id)).toEqual(['oc_a', 'oc_b', 'oc_b', 'ou_publisher']);
+    expect(gateway.notifyRecipient.mock.calls[3][2]).toBe(true);
+    expect(await restarted.detail(boundPublisher, batch.id)).toMatchObject({ batch: { receiptStatus: 'sent' } });
     expect(gateway.notifyRecipient.mock.calls[0][0]).toMatchObject({ id: batch.id, files: batch.files });
     expect(await restarted.list(viewer)).toMatchObject({ batches: [{ id: batch.id, status: 'published' }] });
     const download = await restarted.download(viewer, batch.id, batch.files[0].id);
@@ -109,13 +128,13 @@ describe('file publication durable workflow', () => {
     const { gateway } = prepareGateway();
     const app = service(gateway);
     const files = [await upload('部署手册.pdf', 'test')];
-    const request = input([]);
+    const request = input();
     expect(await app.submission(publisher, request.requestId)).toEqual({ batch: null });
     const first = await app.submit(publisher, request, files);
     expect(await app.submission(publisher, request.requestId)).toMatchObject({ batch: { id: first.id } });
     expect(await app.submission(viewer, request.requestId)).toEqual({ batch: null });
     await expect(app.detail(viewer, first.id)).rejects.toThrow('记录不存在');
-    await app.submit(publisher, input([]), [await upload('巡检附件.pdf', 'second')]);
+    await app.submit(publisher, input(), [await upload('巡检附件.pdf', 'second')]);
     const page = await app.list(publisher, { page: '1', pageSize: '1', q: '部署手册' });
     expect(page).toMatchObject({ total: 1, page: 1, pageSize: 1, batches: [{ id: first.id }] });
     expect(await app.list(viewer, { page: '1' })).toMatchObject({ total: 0, batches: [] });
@@ -131,8 +150,6 @@ describe('file publication durable workflow', () => {
     const batch = await initial.submit(publisher, input(), [await upload('规程.pdf', 'test')]);
     const now = Date.now();
     await initial.processPending(now);
-    await initial.review(manager, batch.id, { decision: 'approve' });
-    await initial.processPending(now);
     expect(await initial.detail(manager, batch.id)).toMatchObject({ batch: { deliveries: [
       { recipientId: 'oc_a', status: 'failed', canRetry: true }, { recipientId: 'oc_b', status: 'sending', canRetry: false },
     ] } });
@@ -145,15 +162,16 @@ describe('file publication durable workflow', () => {
     expect(await restarted.detail(manager, batch.id)).toMatchObject({ batch: { deliveries: [
       { recipientId: 'oc_a', status: 'failed', canRetry: true }, { recipientId: 'oc_b', status: 'uncertain', canRetry: false },
     ] } });
-    await restarted.retryDeliveries(manager, batch.id, { requestId, recipientIds: ['oc_a'] });
-    await restarted.retryDeliveries(manager, batch.id, { requestId, recipientIds: ['oc_a'] });
+    await restarted.retryDeliveries(publisher, batch.id, { requestId, recipientIds: ['oc_a'] });
+    await restarted.retryDeliveries(publisher, batch.id, { requestId, recipientIds: ['oc_a'] });
     await restarted.processPending(late + 1_000);
     expect(gateway.notifyRecipient.mock.calls.map(([, group]) => group.id)).toEqual(['oc_a', 'oc_b', 'oc_a']);
     expect(await restarted.detail(manager, batch.id)).toMatchObject({ batch: {
-      status: 'published', deliveries: [
+      status: 'failed', deliveries: [
         { recipientId: 'oc_a', status: 'sent', canRetry: false }, { recipientId: 'oc_b', status: 'uncertain', canRetry: false },
       ],
     } });
+    expect(gateway.commitBatch).not.toHaveBeenCalled();
     await expect(restarted.retryDeliveries(manager, batch.id, { requestId: randomUUID(), recipientIds: ['oc_a'] }))
       .rejects.toThrow('只有已确认发送失败');
   });
@@ -165,7 +183,7 @@ describe('file publication durable workflow', () => {
       throw new Error('Lost Bitable receipt');
     });
     const first = service(gateway);
-    const batch = await first.submit(publisher, input([]), [await upload('规程.docx', 'content')]);
+    const batch = await first.submit(publisher, input(['oc_a']), [await upload('规程.docx', 'content')]);
     const now = Date.now();
     await first.processPending(now);
     const restarted = service(gateway);
@@ -173,9 +191,9 @@ describe('file publication durable workflow', () => {
     expect(gateway.commitBatch).toHaveBeenCalledTimes(1);
     expect(gateway.findCommittedBatch).toHaveBeenCalledTimes(1);
     expect(rows.size).toBe(1);
-    expect(await restarted.review(manager, batch.id, { decision: 'approve' })).toMatchObject({ status: 'published' });
+    expect(await restarted.detail(manager, batch.id)).toMatchObject({ batch: { status: 'published' } });
     await restarted.processPending(now + 86_410_000);
-    expect(gateway.notifyRecipient).not.toHaveBeenCalled();
+    expect(gateway.notifyRecipient).toHaveBeenCalledTimes(1);
   });
 
   it('holds a cloud write with no receipt after automatic retry expires', async () => {
@@ -191,8 +209,7 @@ describe('file publication durable workflow', () => {
     expect(await restarted.list(publisher)).toMatchObject({
       batches: [{ id: batch.id, status: 'failed', error: '多维表写入结果待核对，请联系管理员检查原批次' }],
     });
-    await expect(restarted.review(manager, batch.id, { decision: 'approve' })).rejects.toThrow('当前不可审核');
-    expect(gateway.notifyRecipient).not.toHaveBeenCalled();
+    expect(gateway.notifyRecipient).toHaveBeenCalledTimes(groups.length);
   });
 
   it('does not resend an uncertain message beyond Feishu deduplication and records the warning', async () => {
@@ -200,15 +217,13 @@ describe('file publication durable workflow', () => {
     const original = service(gateway);
     const batch = await original.submit(publisher, input(['oc_a']), [await upload('巡视.pdf', 'audit')]);
     const now = Date.now();
-    await original.processPending(now);
-    await original.review(manager, batch.id, { decision: 'approve' });
     gateway.notifyRecipient.mockRejectedValueOnce(new Error('Lost message receipt'));
     await original.processPending(now + 10_000);
     const restarted = service(gateway);
     await restarted.processPending(now + 61 * 60_000);
     expect(gateway.notifyRecipient).toHaveBeenCalledTimes(1);
     expect(await restarted.list(viewer)).toMatchObject({
-      batches: [{ id: batch.id, status: 'published', error: '有通知投递结果待核对，请联系管理员' }],
+      batches: [{ id: batch.id, status: 'failed', error: '有通知未送达或结果待核对，存档将在送达后继续' }],
     });
   });
 
@@ -216,6 +231,9 @@ describe('file publication durable workflow', () => {
     const { gateway } = prepareGateway();
     const publication = service(gateway);
     const batch = await publication.submit(publisher, input(), [await upload('草拟.doc', 'draft')]);
+    const store = new FilePublicationStore();
+    const historical = (await store.read(batch.id))!;
+    await store.save({ ...historical, mode: undefined, status: 'syncing' });
     await publication.processPending();
     expect(await publication.review(manager, batch.id, { decision: 'reject', reason: '请补齐文件' }))
       .toMatchObject({ status: 'rejected', reason: '请补齐文件' });

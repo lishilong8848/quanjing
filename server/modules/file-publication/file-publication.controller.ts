@@ -101,8 +101,8 @@ export class FilePublicationController {
     limits: {
       fileSize: FILE_PUBLICATION_LIMITS.maxFileBytes,
       files: FILE_PUBLICATION_LIMITS.maxFiles,
-      fields: 7,
-      parts: FILE_PUBLICATION_LIMITS.maxFiles + 8,
+      fields: 8,
+      parts: FILE_PUBLICATION_LIMITS.maxFiles + 9,
       fieldSize: 128 * 1024,
       fieldNameSize: 32,
     },
@@ -111,7 +111,7 @@ export class FilePublicationController {
     @Req() request: AccessRequest,
     @Body() body: {
       requestId?: unknown; link?: unknown; groupIds?: unknown; metadata?: unknown;
-      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown;
+      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown; notice?: unknown;
     },
     @UploadedFiles() uploads: Express.Multer.File[] = [],
   ) {
@@ -130,6 +130,7 @@ export class FilePublicationController {
         recipientInputs: body?.recipientInputs === undefined ? undefined : decodeMultipartJson(body.recipientInputs),
         schemaVersion: body?.schemaVersion,
         mode: body?.mode,
+        notice: body?.notice === undefined ? undefined : decodeMultipartJson(body.notice),
       }, files);
     } finally {
       await Promise.allSettled(uploads.map(file => {

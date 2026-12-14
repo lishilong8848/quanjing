@@ -3,7 +3,7 @@ import { ForbiddenException } from '@nestjs/common';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
-import { FilePublicationDeliveryRejected, FilePublicationGateway } from './file-publication.gateway';
+import { buildFilePublicationCard, FilePublicationDeliveryRejected, FilePublicationGateway } from './file-publication.gateway';
 import { fetchBitableRecords, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
 import { readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
 import { readEmployeeOnboardingConfig } from '../bitable-sync/employee-onboarding.config';
@@ -32,6 +32,8 @@ const FILES = [
 const COLUMNS = [
   { field_id: 'fldName', field_name: '资料名称', type: 1, is_primary: true },
   { field_id: 'fldCode', field_name: '文件编号', type: 1 },
+  { field_id: 'fldVersion', field_name: '版本号', type: 1 },
+  { field_id: 'fldNature', field_name: '发布文件性质', type: 1 },
   { field_id: 'fldNote', field_name: '备注', type: 1 },
   { field_id: 'fldCustom', field_name: '专业分类', type: 1 },
   { field_id: 'fldBatch', field_name: '发布批次ID', type: 1 },
@@ -64,7 +66,13 @@ describe('file publication Feishu adapter', () => {
     process.env.FEISHU_ORG_APP_TOKEN = 'appDirectoryFixture';
     process.env.FEISHU_ORG_TABLE_ID = 'tblDirectoryFixture';
     process.env.FEISHU_ORG_VIEW_ID = 'vewDirectoryFixture';
-    http = { get: jest.fn(), post: jest.fn() };
+    http = { get: jest.fn(async (url: string) => {
+      if (url.includes('/tables/tblDirectoryFixture/fields') || url.includes('/tables/tblWikiDirectoryFixture/fields')) {
+        return ok({ items: ['姓名', '员工姓名', '机楼/专业', '岗位', '离职/异动情况', 'Open ID'].map((name, index) =>
+          ({ field_name: name, field_id: `fldDirectory${index}`, type: 1 })) });
+      }
+      throw new Error('Unexpected request');
+    }), post: jest.fn() };
     gateway = new FilePublicationGateway({ axiosRef: http } as unknown as HttpService);
   });
 
@@ -116,6 +124,15 @@ describe('file publication Feishu adapter', () => {
       }));
       http.get.mockResolvedValue(ok({ items: COLUMNS, has_more: false }));
       const preview = await gateway.parse(LINK, files);
+      http.get.mockResolvedValueOnce(ok({ items: COLUMNS.filter(column => !['fldVersion', 'fldNature'].includes(column.field_id)), has_more: false }));
+      const oldPreview = await gateway.parse(LINK, files);
+      await expect(gateway.prepareBatch({
+        batchId: UUID, link: LINK, files, metadata: { fldBatch: 'forged' }, schemaVersion: oldPreview.schemaVersion,
+      })).rejects.toThrow('资料字段');
+      await expect(gateway.prepareBatch({
+        batchId: UUID, link: LINK, files, metadata: {}, schemaVersion: oldPreview.schemaVersion,
+        notice: { nature: 'new' },
+      })).rejects.toThrow('多维表写入字段已变化');
       http.get.mockResolvedValueOnce(ok({ items: COLUMNS.map(column =>
         column.field_id === 'fldFiles' ? { ...column, field_name: '上传文件' } : column), has_more: false }));
       await expect(gateway.prepareBatch({
@@ -127,9 +144,11 @@ describe('file publication Feishu adapter', () => {
       http.post.mockResolvedValueOnce(ok({ file_token: 'box_second' }));
       const prepared = await gateway.prepareBatch({
         batchId: UUID, link: LINK, files, metadata: { fldName: '编辑后的标题', fldCustom: '电气' }, schemaVersion: preview.schemaVersion,
+        notice: { nature: 'update', version: 'V2.1' },
       });
       expect(prepared.fields).toMatchObject({
         资料名称: '编辑后的标题', 文件编号: 'GL-2026-038', 专业分类: '电气', 发布批次ID: UUID,
+        发布文件性质: '更新', 版本号: 'V2.1',
         附件: [{ file_token: 'box_first' }, { file_token: 'box_second' }],
       });
       expect(http.post.mock.calls.map(([url]) => url)).toEqual([
@@ -150,6 +169,23 @@ describe('file publication Feishu adapter', () => {
       if (!resolve(root).startsWith(resolve(tmpdir()) + sep) || !root.includes('file-publication-gateway-owned-')) throw Error('Unsafe test cleanup');
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it.each([
+    { nature: 'new', label: '新增', color: 'red', version: undefined },
+    { nature: 'update', label: '更新', color: 'green', version: 'V2.1' },
+  ] as const)('renders the $label notice with its colour, version and archive link', ({ nature, label, color, version }) => {
+    const card = buildFilePublicationCard({
+      title: '机房巡检指引', code: 'GL-2026-038', files: FILES, sourceUrl: LINK, notice: { nature, version },
+    }, 'https://portal.example.test/file-publication');
+    expect(card).toMatchObject({ body: { elements: expect.arrayContaining([
+      { tag: 'markdown', content: `发布文件性质：<font color='${color}'>${label}</font>` },
+      { tag: 'div', text: { tag: 'plain_text', content: '文件名称：机房巡检指引' } },
+      { tag: 'div', text: { tag: 'plain_text', content: '文件编号：GL-2026-038' } },
+      { tag: 'div', text: { tag: 'plain_text', content: `更新的版本号：${version ?? '—'}` } },
+      { tag: 'button', type: 'default', text: { tag: 'plain_text', content: '存档多维链接' },
+        behaviors: [{ type: 'open_url', default_url: LINK }] },
+    ]) } });
   });
 
   it('builds a single aggregate card per registered group with a stable send UUID and no public token', async () => {
@@ -212,16 +248,22 @@ describe('file publication Feishu adapter', () => {
     });
     jest.mocked(fetchBitableRecords).mockResolvedValue([
       { record_id: 'recActive', fields: { 姓名: '测试在职', 员工姓名: [{ id: 'ou_active' }], 岗位: '工程师', '机楼/专业': ['H楼'] } },
+      { record_id: 'recExplicit', fields: { 姓名: '测试已绑定', 'Open ID': 'ou_explicit' } },
       { record_id: 'recInactive', fields: { 姓名: '测试离职', 员工姓名: [{ id: 'ou_inactive' }], '离职/异动情况': true } },
       { record_id: 'recUnbound', fields: { 姓名: '测试未绑定', 员工姓名: [] } },
     ]);
     expect(await gateway.searchRecipientPeople('测试')).toEqual([
+      { name: '测试已绑定', openId: 'ou_explicit', building: '', position: '' },
       { name: '测试在职', openId: 'ou_active', building: 'H楼', position: '工程师' },
     ]);
     expect(fetchBitableRecords).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
       appToken: 'appDirectoryFixture', tableId: 'tblDirectoryFixture', viewId: 'vewDirectoryFixture',
-      fieldNames: ['姓名', '员工姓名', '机楼/专业', '岗位', '离职/异动情况'], strict: true, allowStale: false,
+      strict: true, allowStale: false,
+      filter: { conjunction: 'or', conditions: [{ field_name: '姓名', operator: 'contains', value: ['测试'] }] },
     }));
+    expect(jest.mocked(fetchBitableRecords).mock.calls[0][1].fieldNames).toEqual(
+      ['姓名', '员工姓名', 'Open ID', '机楼/专业', '岗位', '离职/异动情况'],
+    );
     await expect(gateway.resolveManualRecipients(['ou_active'])).resolves.toEqual([{ id: 'ou_active', name: '测试在职', kind: 'person' }]);
     await expect(gateway.resolveManualRecipients(['ou_inactive'])).rejects.toThrow('未找到通知人员');
     await expect(gateway.resolveManualRecipients(['ou_old'])).rejects.toThrow('未找到通知人员');
@@ -287,5 +329,10 @@ describe('file publication Feishu adapter', () => {
     expect(http.post.mock.calls.map(([, body, config]) => [body.receive_id, config.params.receive_id_type])).toEqual([
       ['ou_person_one', 'open_id'], ['oc_manual', 'chat_id'],
     ]);
+    await gateway.notifyRecipient(batch, result[0], true);
+    expect(http.post.mock.calls[2][1].uuid).not.toBe(http.post.mock.calls[0][1].uuid);
+    expect(JSON.parse(http.post.mock.calls[2][1].content)).toMatchObject({
+      header: { title: { content: '文件已发布并存档' } },
+    });
   });
 });
