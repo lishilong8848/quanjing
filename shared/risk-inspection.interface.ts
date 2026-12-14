@@ -29,6 +29,8 @@ export interface AliMonthlyQualityPersonReference {
 export interface AliMonthlyQualityIssue {
   id: string;
   specialty?: string;
+  /** 楼栋列可能有多个值，展示分组仅使用首个楼栋。 */
+  permissionBuildings?: string[];
   month: string;
   building: string;
   item: string;
@@ -138,6 +140,11 @@ export interface CrossInspectionIssue {
   sourceKind?: CrossIssueKind;
   canEdit?: boolean;
   canDraftRectification?: boolean;
+  inspectionItem?: string;
+  issueLevel?: string;
+  rectificationComplete?: boolean;
+  rectificationReviewed?: boolean;
+  specialty?: string;
   building: string;
   month: string;
   tag: string;

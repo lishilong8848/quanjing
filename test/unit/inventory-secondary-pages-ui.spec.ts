@@ -66,9 +66,12 @@ describe('inventory secondary pages UI', () => {
     expect(page).toMatch(
       /if \(\s*!result\s*\|\|\s*!Array\.isArray\(result\.items\)\s*\|\|\s*!Array\.isArray\(result\.categories\)\s*\|\|\s*!Number\.isFinite\(result\.total\)\s*\|\|\s*!Number\.isFinite\(result\.page\)\s*\|\|\s*!Number\.isFinite\(result\.totalPages\)\s*\)/,
     );
-    expect(
-      page.indexOf("throw new Error('Invalid inventory items response')"),
-    ).toBeLessThan(page.indexOf('setItemsResult({ key: itemsViewKey, value: response })'));
+    const invalid = page.indexOf("throw new Error('Invalid inventory items response')");
+    const versionCheck = page.indexOf('if (!isCurrent() || revision !== inventoryItemReads.revision) return;');
+    const publish = page.indexOf('{ key: itemsViewKey, revision, value: response }');
+    expect(invalid).toBeGreaterThan(-1);
+    expect(invalid).toBeLessThan(versionCheck);
+    expect(versionCheck).toBeLessThan(publish);
     expect(page).toContain('当前显示上次成功结果');
     expect(page).toContain('onRetry={() => void loadItems(false, true)}');
   });

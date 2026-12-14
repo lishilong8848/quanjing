@@ -787,6 +787,8 @@ export interface InventoryMovementItem {
   requiresReturn?: boolean;
   overdue: boolean;
   sourceKind?: 'manual' | 'purchase';
+  /** Only returned for an exact, hashed purchase-origin lookup. */
+  purchaseTraceKey?: string;
 }
 
 export type InventoryOutboundMovementItem = Omit<

@@ -41,6 +41,7 @@ import { FeishuCardCallbackFeedbackService } from '../../common/feishu-card-call
 import { PurchaseLifecycleReceiptImageRuntime } from './purchase-lifecycle-receipt-image-runtime';
 import { parsePurchaseReceiptImageMessage } from './purchase-receipt-image-message';
 import { AttendanceCorrectionCardActions } from '../attendance-correction/attendance-correction.card-actions';
+import { handleTrainingCard, isTrainingCard, trainingCardEnabled, trainingPending } from '../immersive-sandbox/training-card-action';
 
 const ACCEPTED_RESPONSE: FeishuCardActionResponse = {
   toast: { type: 'info', content: '审批操作已受理' },
@@ -53,6 +54,7 @@ const ERROR_RESPONSE: FeishuCardActionResponse = {
 };
 
 type CardActionKind =
+  | 'e_training_download'
   | 'attendance_correction'
   | 'profile_change'
   | 'leave'
@@ -93,6 +95,7 @@ export class FeishuCardActionRouter {
 
   isAnyEnabled(): boolean {
     return (
+      trainingCardEnabled() ||
       Boolean(this.profileReviews?.isEnabled()) ||
       Boolean(this.attendanceCorrections?.isEnabled()) ||
       this.overtimeWorkflowService.isEnabled() ||
@@ -111,8 +114,8 @@ export class FeishuCardActionRouter {
     if (!currentHotfixActivation().isAcceptingNewWork()) {
       return { toast: { type: 'error', content: '系统更新中，本次操作未受理，请稍后重试' } };
     }
+    let kind: CardActionKind | undefined;
     try {
-      let kind: CardActionKind | undefined;
       const phases = { guardMs: null as number | null, businessMs: null as number | null, toast: null as FeishuCardActionResponse['toast']['type'] | null };
       return await this.execution.run(requireObject(payload), async () => {
         const copyLookup = isReadonlyCopyCallback(payload);
@@ -128,12 +131,12 @@ export class FeishuCardActionRouter {
         phases.toast = result.toast.type;
         const source = kind === 'inventory_outbound' || kind === 'threshold_adjustment' ? 'inventory-outbound'
           : kind === 'today_operations_followup' || kind === 'today_operations_anomaly' ? 'today-operations' : kind;
-        if (source !== 'attendance_correction') void observeCardCallbackResult(source, payload, result);
+        if (source !== 'attendance_correction' && source !== 'e_training_download') void observeCardCallbackResult(source, payload, result);
         return result;
       }, {
         receivedAt,
-        onLateFailure: error => kind ? this.callbackFeedback?.enqueueLateFailure(payload, kind, error) : undefined,
-        onLateResult: result => kind && result.toast.type === 'error'
+        onLateFailure: error => kind && kind !== 'e_training_download' ? this.callbackFeedback?.enqueueLateFailure(payload, kind, error) : undefined,
+        onLateResult: result => kind && kind !== 'e_training_download' && result.toast.type === 'error'
           ? this.callbackFeedback?.enqueueLateFailure(payload, kind, new Error('CARD_CALLBACK_LATE_ERROR')) : undefined,
         onTiming: timing => {
           const totalMs = Math.round(performance.now() - receivedAt);
@@ -145,6 +148,7 @@ export class FeishuCardActionRouter {
         },
       });
     } catch (error) {
+      if (error instanceof FeishuCardActionDeadlineError && isTrainingCard(payload)) return trainingPending;
       this.logger.warn(`Feishu card action rejected: ${safeErrorMessage(error)}`);
       if (error instanceof FeishuCardActionDeadlineError && cardActionDiagnosticName(payload) === 'purchase_batch_order_submit') {
         return PURCHASE_ORDER_ACCEPTANCE_PENDING;
@@ -154,6 +158,7 @@ export class FeishuCardActionRouter {
   }
 
   private async dispatch(payload: unknown, kind: CardActionKind): Promise<FeishuCardActionResponse> {
+      if (kind === 'e_training_download') return handleTrainingCard(payload, this.accessConfiguration);
       if (kind === 'attendance_correction') {
         if (!this.attendanceCorrections?.isEnabled()) throw new ServiceUnavailableException('飞书补卡未启用');
         return this.attendanceCorrections.handle(payload);
@@ -626,6 +631,7 @@ function classifyCardAction(payload: unknown): CardActionKind {
     throw new Error('飞书卡片回调事件类型无效');
   }
   const action = requireObject(event.action);
+  if (isTrainingCard(payload)) return 'e_training_download';
   if (typeof action.name === 'string' && /^attendance_correction_(?:pick_date|pick_point|submit|reject):/u.test(action.name)) return 'attendance_correction';
   if (action.value && typeof action.value === 'object' && !Array.isArray(action.value)) {
     const value = action.value as Record<string, unknown>;
@@ -636,7 +642,7 @@ function classifyCardAction(payload: unknown): CardActionKind {
   if (typeof action.name === 'string' && action.name.startsWith('today_followup_submit:')) return 'today_operations_followup';
   if (
     typeof action.name === 'string' &&
-    action.name.startsWith('threshold_reject_submit:')
+    /^(?:threshold_reject_submit|threshold_batch_reject|threshold_batch_pick):/.test(action.name)
   ) {
     return 'threshold_adjustment';
   }

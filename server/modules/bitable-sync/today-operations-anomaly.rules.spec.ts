@@ -1,3 +1,5 @@
+import { buildTodayOperationsAnomalyCard } from './today-operations-anomaly.card';
+import { buildTodayOperationsAnomalyDescription } from './today-operations-anomaly.gateway';
 import type { TodayOperationsAlarmDashboardResponse } from '../../../shared/today-operations-alarm.interface';
 import type { TodayOperationsKpiResponse } from '../../../shared/today-operations-kpi.interface';
 import type { TodayOperationsOverviewResponse } from '../../../shared/today-operations-overview.interface';
@@ -122,7 +124,8 @@ describe('today operations anomaly rules', () => {
       previousValue: 1000,
       date: '2026-08-19',
     };
-    kpi.details.buildingMetrics!.averagePue.rows[1].previousValue = null;
+    kpi.details.buildingMetrics!.averagePue.rows[1].value = null;
+    kpi.details.buildingMetrics!.averagePue.rows[2].previousValue = null;
 
     const anomalies = detectTodayOperationsAnomalies({
       businessDate: '2026-08-20',
@@ -139,7 +142,7 @@ describe('today operations anomaly rules', () => {
           category: 'missing',
           metricKey: 'averagePue',
           scope: 'B楼',
-          details: expect.arrayContaining(['B楼缺少对比值']),
+          details: expect.arrayContaining(['B楼缺少当前值']),
         }),
         expect.objectContaining({
           category: 'decrease',
@@ -154,6 +157,34 @@ describe('today operations anomaly rules', () => {
     expect(anomalies.some((item) => item.metricKey === 'onDutyPeople')).toBe(
       false,
     );
+  });
+
+  it('uses yesterday per building, ignoring aggregate changes and missing comparison values', () => {
+    const kpi = buildKpi();
+    kpi.metrics.averagePue.previousValue = 0.01;
+    const pue = kpi.details.buildingMetrics!.averagePue;
+    pue.rows[1].previousValue = null;
+    pue.history = [{ date: '2026-08-19', rows: pue.rows.map(({ building }, i) => ({
+      building, value: [1, 1.5, 1.05, 1.6, 1.6][i],
+    })) }];
+    const detect = () => detectTodayOperationsAnomalies({
+      businessDate: '2026-08-20', detectedAt, thresholdPercent: 50, kpi,
+      overview: buildOverview(), alarms: buildAlarms(),
+    }).filter((item) => item.metricKey === 'averagePue');
+    expect(detect()).toEqual([expect.objectContaining({
+      category: 'out-of-range', scope: 'D楼', currentValue: 1.6, previousValue: null, changePercent: null,
+    })]);
+    pue.history[0].rows[3].value = 1.5;
+    pue.history[0].rows[4].value = 1.70001;
+    const anomalies = detect();
+    expect(anomalies).toHaveLength(1);
+    expect(anomalies[0].scope).toBe('E楼');
+    const event = { businessDate: '2026-08-20', detectedAt, anomalyEventId: 'b'.repeat(64), anomalies };
+    for (const text of [JSON.stringify(buildTodayOperationsAnomalyCard(event, 'recTest')), buildTodayOperationsAnomalyDescription(event)]) {
+      expect(text).toContain('1.70001');
+      expect(text).toContain('1.1～1.7');
+      expect(text).not.toMatch(/涨|下降|突增|变化|对比|→/u);
+    }
   });
 
   it('locates failed overview sources and stale dashboards as missing data', () => {

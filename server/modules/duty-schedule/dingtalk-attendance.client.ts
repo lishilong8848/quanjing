@@ -323,7 +323,19 @@ export class DingTalkAttendanceClient {
     return records;
   }
 
-  async listAttendanceDetails(
+  private readonly detailReads=new Map<string,Promise<DingTalkAttendanceRawDetail[]>>();
+  listAttendanceDetails(query:DingTalkAttendanceQuery,options?:{budgetPriority?:'evening-final'}):Promise<DingTalkAttendanceRawDetail[]>{
+    const ids=normalizeUserIds(query.userIds);
+    if(!ids.length)return Promise.resolve([]);
+    const key=JSON.stringify([query.start,query.end,[...ids].sort(),options?.budgetPriority]);
+    const current=this.detailReads.get(key);
+    if(current)return current;
+    const pending=this.fetchAttendanceDetails({...query,userIds:ids},options).finally(()=>this.detailReads.delete(key));
+    this.detailReads.set(key,pending);
+    return pending;
+  }
+
+  private async fetchAttendanceDetails(
     query: DingTalkAttendanceQuery,
     options?: { budgetPriority?: 'evening-final' },
   ): Promise<DingTalkAttendanceRawDetail[]> {
@@ -548,10 +560,11 @@ export class DingTalkAttendanceClient {
         '缺少钉钉考勤配置：请设置 DINGTALK_ATTENDANCE_CLIENT_ID 和 DINGTALK_ATTENDANCE_CLIENT_SECRET',
       );
     }
+    await reserveDingTalkApiCalls('legacyOther');
     const response = await this.httpService.axiosRef.post(
       TOKEN_URL,
       { appKey, appSecret },
-      { timeout: REQUEST_TIMEOUT_MS },
+      { timeout: REQUEST_TIMEOUT_MS, maxRedirects: 0 },
     );
     const value = text(response.data?.accessToken);
     if (!value)
@@ -573,6 +586,7 @@ export class DingTalkAttendanceClient {
     await reserveDingTalkApiCalls(meteredCategory(url) ?? 'legacyOther', 1, budgetPriority);
     const response = await this.httpService.axiosRef.post(url, body, {
       params: { access_token: token },
+      maxRedirects: 0,
       timeout: REQUEST_TIMEOUT_MS,
     });
     const data = asObject(response.data);

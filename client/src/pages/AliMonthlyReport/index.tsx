@@ -364,10 +364,8 @@ export default function AliMonthlyReportPage() {
   };
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadConfig(true);
-    }, 200);
-    return () => window.clearTimeout(timer);
+    void loadConfig(true);
+    return () => { configRequestRef.current += 1; };
   }, []);
 
   useEffect(() => {

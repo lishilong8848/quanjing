@@ -24,7 +24,7 @@ export interface OptimisticConfirmationMonitorOptions {
   ) => Promise<OptimisticConfirmationTaskState>;
   refresh: () => Promise<unknown>;
   isPending: () => boolean;
-  wait: () => Promise<unknown>;
+  wait: (attempt: number, readError: boolean) => Promise<unknown>;
   shouldStop: () => boolean;
 }
 
@@ -103,7 +103,7 @@ export async function monitorOptimisticConfirmation(
       return { status: 'confirmed' };
     }
     if (attempt < options.maxPolls - 1) {
-      await options.wait();
+      await options.wait(attempt, consecutiveTaskReadErrors > 0);
       if (options.shouldStop()) {
         return { status: 'cancelled' };
       }

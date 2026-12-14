@@ -1,3 +1,4 @@
+import { confirmationDelay } from '../../api/confirmation-delay';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowLeft, CalendarClock, Loader2, RefreshCw } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
@@ -37,15 +38,16 @@ function changedAccess(error: unknown) {
 
 type CorrectionSettings = NativeCorrectionSyncStatus & {
   enabled: boolean;
-  dingTalkTodoEnabled: boolean;
+  recentPunches?: number[];
   evidenceRequired: boolean;
   approverChoices?: CorrectionApproverChoices | null;
 };
 
 function CorrectionList({
-  records, selectedId, onSaved, section,
+  records, selectedId, onSaved, section, recentPunches,
 }: {
   records: CorrectionRecord[];
+  recentPunches?: number[];
   selectedId?: string;
   onSaved: (record: CorrectionRecord) => void;
   section?: typeof OWN_SECTION | typeof REVIEW_SECTION;
@@ -73,6 +75,15 @@ function CorrectionList({
             {group.label}
           </h2>
           <div className={section ? 'space-y-2 p-3' : 'space-y-3 p-4 sm:p-5'}>
+            {group.id === OWN_SECTION && !!recentPunches?.length && (
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-blue-50 px-3 py-2 text-xs text-slate-700">
+                <span className="whitespace-nowrap font-medium text-blue-800">最近打卡（北京时间）</span>
+                {recentPunches.map(at => {
+                  const iso = new Date(at).toISOString();
+                  return <time key={at} dateTime={iso} className="whitespace-nowrap tabular-nums">{formatCorrectionTime(iso).slice(5)}</time>;
+                })}
+              </div>
+            )}
             {group.records.length > 0
               ? group.records.map((record) => <CorrectionRecordCard key={record.id} record={record} onSaved={onSaved} />)
               : <p className="text-sm text-slate-600">{group.empty}</p>}
@@ -84,7 +95,8 @@ function CorrectionList({
 }
 
 function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { selectedId?: string; invalidLink: boolean; embedded?: boolean }) {
-  const { role, pagePaths } = useAccess();
+  const { role, pagePaths, impersonation } = useAccess();
+  const showOwnPunches = !selectedId && !impersonation;
   const showBackToAttendance = canAccessPage(role, '/monthly-schedule', pagePaths);
   const [records, setRecords] = useState<CorrectionRecord[]>([]);
   const [settings, setSettings] = useState<CorrectionSettings>();
@@ -101,6 +113,8 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
   const nativeCooldownUntil = useRef(0);
   const activity = useRef(0);
   const operations = useRef(new Map<string, number>());
+  const lastListRead = useRef(0);
+  const listReading = useRef(false);
 
   const nextSyncAt = Date.parse(settings?.nativeNextManualAt || '');
   const coolingDown = nextSyncAt > now;
@@ -129,13 +143,16 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
     if (invalidLink) return;
     const controller = new AbortController();
     const startedAt = activity.current;
+    listReading.current = true;
+    lastListRead.current = Date.now();
     void listAttendanceCorrections(selectedId, controller.signal).then(
       (result) => {
         if (controller.signal.aborted) return;
+        setError('');
         nativeCooldownUntil.current = Date.parse(result.nativeNextManualAt || '') || 0;
         setSettings({
           enabled: result.enabled,
-          dingTalkTodoEnabled: Boolean(result.dingTalkTodoEnabled),
+          recentPunches: showOwnPunches ? result.recentPunches : undefined,
           evidenceRequired: Boolean(result.evidenceRequired),
           approverChoices: result.approverChoices ?? undefined,
           nativeSyncAvailable: result.nativeSyncAvailable,
@@ -165,12 +182,34 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
         setError(correctionError(cause, selectedId ? '无法读取这笔补卡申请。' : '补卡记录读取失败。'));
       },
     ).finally(() => {
-      if (!controller.signal.aborted) setFetching(false);
+      if (!controller.signal.aborted) {
+        listReading.current = false;
+        setFetching(false);
+      }
     });
     return () => controller.abort();
-  }, [selectedId, invalidLink, attempt]);
+  }, [selectedId, invalidLink, attempt, showOwnPunches]);
 
-  // Status checks only read the in-flight records, not the list or attendance APIs.
+  // An approval can arrive from DingTalk or Feishu. Poll only the local ledger.
+  const hasPending = records.some(record => record.status === 'pending');
+  useEffect(() => {
+    if (invalidLink || fetching || !settings?.enabled) return;
+    const refreshLedger = () => {
+      if (document.visibilityState !== 'visible' || listReading.current || nativeSyncRequest.current || Date.now() - lastListRead.current < 1_000) return;
+      lastListRead.current = Date.now();
+      setAttempt(n => n + 1);
+    };
+    document.addEventListener('visibilitychange', refreshLedger);
+    window.addEventListener('focus', refreshLedger);
+    const interval = window.setInterval(refreshLedger, hasPending ? 5_000 : 45_000);
+    return () => {
+      document.removeEventListener('visibilitychange', refreshLedger);
+      window.removeEventListener('focus', refreshLedger);
+      window.clearInterval(interval);
+    };
+  }, [invalidLink, fetching, settings?.enabled, hasPending]);
+
+  // Short interval status checks only read the in-flight records.
   const transientKey = JSON.stringify(records.filter((record) => isCorrectionProcessing(record.status)).map((record) => record.id).sort());
   // Approvals are driven by the server's canApprove flag only, including one's own records.
   const pendingApprovals = records.filter((record) => record.canApprove).length;
@@ -178,12 +217,16 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
   const visibleTab = dialogTab === REVIEW_SECTION && !showReview ? OWN_SECTION : dialogTab;
   useEffect(() => {
     const ids = JSON.parse(transientKey) as string[];
-    if (!ids.length) return;
+    if (!ids.length || fetching) return;
     const controller = new AbortController();
     let timer: number;
     let checks = 0;
 
     async function readStatuses() {
+      if (document.visibilityState !== 'visible') {
+        timer = window.setTimeout(() => void readStatuses(), 2_500);
+        return;
+      }
       const current = await Promise.allSettled(ids.map((id) => getAttendanceCorrection(id, controller.signal)));
       if (controller.signal.aborted) return;
       for (let index = 0; index < current.length; index++) {
@@ -195,15 +238,22 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
         }
       }
       if (++checks >= 12) setPollWarning(true);
-      else timer = window.setTimeout(() => void readStatuses(), checks < 3 ? 2500 : 7500);
+      else {
+        // This GET checks the local correction ledger only. Keep the same
+        // twelve attempts and overall window, and do not speed up failed reads.
+        const wait = current.some(result => result.status === 'rejected')
+          ? (checks < 3 ? 2500 : 7500)
+          : confirmationDelay(checks, 2500, 12, 1500) + (checks < 3 ? 0 : 5000);
+        timer = window.setTimeout(() => void readStatuses(), wait);
+      }
     }
 
-    timer = window.setTimeout(() => void readStatuses(), 1500);
+    timer = window.setTimeout(() => void readStatuses(), confirmationDelay(0, 2500, 12, 1500));
     return () => {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [acceptRecord, attempt, transientKey]);
+  }, [acceptRecord, fetching, transientKey]);
 
   function refresh() {
     if (fetching || nativeSyncRequest.current) return;
@@ -253,7 +303,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
     </Button>
   );
   const form = !selectedId && settings?.enabled && (
-    <CorrectionForm compact={embedded} dingTalkTodoEnabled={settings.dingTalkTodoEnabled} evidenceRequired={settings.evidenceRequired}
+    <CorrectionForm compact={embedded} evidenceRequired={settings.evidenceRequired} records={records}
       approverChoices={settings.approverChoices} onSaved={acceptRecord} onViewRequests={() => {
         if (!embedded) return showSection(OWN_SECTION);
         setDialogTab(OWN_SECTION);
@@ -338,13 +388,13 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
                 {refreshButton}
               </div>
               <TabsContent value={APPLY_TAB} forceMount className="data-[state=inactive]:hidden">{form}</TabsContent>
-              <TabsContent value={OWN_SECTION}><CorrectionList records={records} section={OWN_SECTION} onSaved={acceptRecord} /></TabsContent>
+              <TabsContent value={OWN_SECTION}><CorrectionList records={records} section={OWN_SECTION} recentPunches={settings.recentPunches} onSaved={acceptRecord} /></TabsContent>
               {showReview && <TabsContent value={REVIEW_SECTION}><CorrectionList records={records} section={REVIEW_SECTION} onSaved={acceptRecord} /></TabsContent>}
             </Tabs>
           ) : (
             <div className={selectedId ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5' : 'grid items-start gap-5 lg:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]'}>
               {form}
-              <CorrectionList records={records} selectedId={selectedId} onSaved={acceptRecord} />
+              <CorrectionList records={records} selectedId={selectedId} recentPunches={settings.recentPunches} onSaved={acceptRecord} />
             </div>
           )}
         </>
@@ -356,7 +406,7 @@ function CorrectionWorkspace({ selectedId, invalidLink, embedded = false }: { se
 export function EmbeddedAttendanceCorrections() {
   const access = useAccess();
   if (!canAccessSessionPage(access.role, ATTENDANCE_CORRECTION_PATH, access.pagePaths, hasSignedInSelfServiceIdentity(access))) return null;
-  return <CorrectionWorkspace key={JSON.stringify([access.principalFingerprint, access.authorizationVersion])} invalidLink={false} embedded />;
+  return <CorrectionWorkspace key={JSON.stringify([access.accountId, access.principalFingerprint, access.authorizationVersion, access.impersonation?.actorAccountId])} invalidLink={false} embedded />;
 }
 
 export default function AttendanceCorrectionsPage() {
@@ -370,7 +420,7 @@ export default function AttendanceCorrectionsPage() {
     <main className="min-h-dvh bg-slate-50 px-3 py-4 sm:px-6 sm:py-6">
       <div className={`mx-auto space-y-4 ${selectedId || invalidLink ? 'max-w-2xl' : 'max-w-6xl'}`}>
         {hasSignedInSelfServiceIdentity(access) ? (
-          <CorrectionWorkspace key={`${access.principalFingerprint}:${access.authorizationVersion ?? ''}:${invalidLink ? 'invalid' : selectedId || ''}`} selectedId={selectedId} invalidLink={invalidLink} />
+          <CorrectionWorkspace key={JSON.stringify([access.accountId, access.principalFingerprint, access.authorizationVersion, access.impersonation?.actorAccountId, invalidLink, selectedId])} selectedId={selectedId} invalidLink={invalidLink} />
         ) : (
           <section className="rounded-lg border border-slate-200 bg-white p-5 text-sm text-slate-700">
             <p>请登录全景账号后办理考勤补卡。</p>

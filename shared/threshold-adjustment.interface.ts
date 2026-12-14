@@ -25,6 +25,17 @@ export interface ThresholdAdjustmentInput {
   plannedAt: string;
   engineerOpenId?: string;
 }
+export const THRESHOLD_BATCH_LIMIT = 100;
+export interface ThresholdBatchInput {
+  clientMutationId: string;
+  plannedAt: string;
+  reason: string;
+  items: Omit<ThresholdAdjustmentInput, 'clientMutationId' | 'plannedAt' | 'reason'>[];
+}
+export interface ThresholdBatchResult {
+  batchId: string;
+  items: ThresholdAdjustment[];
+}
 export interface ThresholdApprovalDecision {
   action: 'approve' | 'reject';
   actor: ThresholdPerson;
@@ -40,6 +51,7 @@ export interface ThresholdApprovalStage {
 }
 export interface ThresholdAdjustment {
   id: string;
+  batch?: { id: string; groupId: string; index: number; size: number };
   revision: number;
   policyVersion: 'threshold-dual-approval-v1';
   clientMutationId: string;

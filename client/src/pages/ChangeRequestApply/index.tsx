@@ -1,3 +1,4 @@
+import { confirmationDelay } from '../../api/confirmation-delay';
 import { useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { createChangeRequest, getChangeRequestSyncTaskStatus } from '@/api';
@@ -149,7 +150,7 @@ export default function ChangeRequestApplyPage() {
           setError('后台仍在同步，可安全离开，稍后查询结果');
           return;
         }
-        timer = window.setTimeout(() => void poll(), 1000);
+        timer = window.setTimeout(() => void poll(), confirmationDelay(attempts - 1, 1000, 29));
       } catch (failure) {
         if (!cancelled) setError(errorMessage(failure));
       }

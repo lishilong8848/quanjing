@@ -636,6 +636,26 @@ describe('LeaveWorkflowStore', () => {
     });
   });
 
+  it('appends card work without JSON-cloning the historical task queue and preserves old task payloads', async () => {
+    await store.acceptApplication(application());
+    await store.setPendingStage('rec_leave_1', { key: 'supervisor', version: 1, approverOpenIds: ['ou_supervisor'] });
+    await store.enqueueTask({ businessKey: 'historical-task-marker', recordId: 'rec_leave_1',
+      kind: 'sync_leave_shift_details', payload: { evidence: '历史明细'.repeat(512) } });
+    const original = await store.listTasks();
+    const parse = jest.spyOn(JSON, 'parse');
+    const input = { recordId: 'rec_leave_1', stageKey: 'supervisor' as const, stageVersion: 1,
+      actorOpenId: 'ou_supervisor', action: 'approve' as const, eventId: 'evt_append' };
+    const first = await store.claimStageAction(input);
+    const replay = await store.claimStageAction(input);
+    const clones = parse.mock.calls.filter(([source]) => source.startsWith('[') && source.includes('historical-task-marker')).length;
+    parse.mockRestore();
+    expect([first.accepted, replay.accepted]).toEqual([true, false]);
+    expect(clones).toBe(0);
+    const persisted = await new LeaveWorkflowStore(join(directory, 'ledger.json')).listTasks();
+    expect(persisted.slice(0, original.length)).toEqual(original);
+    expect(persisted.filter(task => task.kind === 'apply_stage_action')).toHaveLength(1);
+  });
+
   it('allows only the first legal action for the current approval stage', async () => {
     await store.acceptApplication(application());
     await store.setPendingStage('rec_leave_1', {

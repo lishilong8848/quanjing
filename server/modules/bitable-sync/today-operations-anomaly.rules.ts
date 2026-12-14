@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
+import { isNormalPue, PUE_BUILDINGS, pueRange } from './pue-range';
 import type { TodayOperationsAlarmDashboardResponse } from '../../../shared/today-operations-alarm.interface';
 import type {
   TodayOperationsKpiBuildingMetricDetails,
-  TodayOperationsKpiResponse,
 } from '../../../shared/today-operations-kpi.interface';
+import type { TodayOperationsKpiScan } from './today-operations-kpi.service';
 import type { TodayOperationsOverviewResponse } from '../../../shared/today-operations-overview.interface';
 import type {
   TodayOperationsAnomaly,
@@ -26,7 +27,7 @@ export interface DetectTodayOperationsAnomaliesInput {
   businessDate: string;
   detectedAt: string;
   thresholdPercent: number;
-  kpi?: TodayOperationsKpiResponse;
+  kpi?: TodayOperationsKpiScan;
   kpiError?: string;
   overview?: TodayOperationsOverviewResponse;
   overviewError?: string;
@@ -42,11 +43,6 @@ interface AnomalyDraft extends Omit<
 > {}
 
 const KPI_CHANGE_METRICS = {
-  averagePue: {
-    label: '平均PUE',
-    unit: '',
-    location: '今日航图 > 运行摘要 > 平均PUE',
-  },
   itLoadRate: {
     label: 'IT负载率',
     unit: '%',
@@ -251,13 +247,27 @@ function collectKpiAnomalies(
   }
 
   const buildingMetrics = input.kpi.details.buildingMetrics;
+  const pue = buildingMetrics?.averagePue;
+  const dataDate = previousShanghaiDate(input.businessDate);
+  const rows = pue?.history?.find((day) => day.date === dataDate)?.rows
+    ?? (pue?.date === dataDate ? pue.rows : []);
+  for (const scope of PUE_BUILDINGS) {
+    const value = rows.find((row) => row.building === scope)?.value;
+    const common = {
+      metricKey: 'averagePue', metricLabel: 'PUE', scope, dataDate,
+      location: `今日航图 > 运行摘要 > PUE > ${scope}`,
+    };
+    if (value == null || !Number.isFinite(value)) {
+      drafts.push(missingDraft({ ...common, details: [`${scope}缺少当前值`] }));
+    } else if (!isNormalPue(scope, value)) {
+      drafts.push({
+        ...common, category: 'out-of-range', currentValue: value, unit: '',
+        previousValue: null, comparisonDate: null, changePercent: null,
+        details: [`正常范围 ${pueRange(scope).label}`],
+      });
+    }
+  }
   if (!buildingMetrics) return;
-  collectBuildingMetricGaps(
-    'averagePue',
-    '平均PUE',
-    buildingMetrics.averagePue,
-    drafts,
-  );
   collectBuildingMetricGaps(
     'electricityKwh',
     '用电量',

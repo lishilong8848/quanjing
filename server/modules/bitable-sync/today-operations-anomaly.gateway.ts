@@ -302,6 +302,24 @@ export class TodayOperationsAnomalyGateway {
     return write.finally(() => { if (this.followUpWrites.get(input.recordId) === write) this.followUpWrites.delete(input.recordId); });
   }
 
+  async reconcileAttendanceIssue(current:TodayOperationsFollowUpRecord,before:TodayOperationsAnomalyEvent,
+    after:TodayOperationsAnomalyEvent|undefined,note:string){
+    if (current.source!=='考勤通晒'||current.date!==before.businessDate||current.issueKey!==before.anomalyEventId||
+        current.acknowledged||current.completed||current.handlerName||current.handledAt||current.treatmentMeasure)return;
+    const prior=buildTodayOperationsFollowUpObjectiveFields(before);
+    if(current.item!==prior.异常项 || current.description!==prior.异常说明)return;
+    if(after){
+      if(after.anomalyEventId!==current.issueKey)throw new Error('异常跟进标识不匹配');
+      const latest=await this.getFollowUp(current.recordId);
+      if(followUpRecordFingerprint(latest)!==followUpRecordFingerprint(current))return;
+      await this.writeEvent(current.recordId,after);
+      return;
+    }
+    return this.updateFollowUp({recordId:current.recordId,acknowledged:true,completed:true,
+      handlerName:'全景系统',treatmentMeasure:note.slice(0,500),
+      clientMutationId:'auto:'+createHash('sha256').update(JSON.stringify([current.issueKey,note])).digest('hex')},current);
+  }
+
   private async writeFollowUp(input: TodayOperationsFollowUpUpdate, expected?: TodayOperationsFollowUpRecord): Promise<TodayOperationsFollowUpRecord> {
     const fields = buildTodayOperationsFollowUpUpdateFields(input);
     const current = await this.getFollowUp(input.recordId);
@@ -638,6 +656,7 @@ function buildAnomalySummary(
   if (isScheduleConsistencyAnomaly(anomaly)) {
     return '排班信息不一致，待核验';
   }
+  if (anomaly.category === 'out-of-range') return `原始读数 ${anomaly.currentValue}，超出正常范围`;
   if (anomaly.category === 'missing') return '数据缺失';
   const change =
     anomaly.category === 'increase' &&
@@ -693,6 +712,7 @@ export function buildTodayOperationsAnomalyTerminalFields(
 function categoryLabel(
   category: TodayOperationsAnomalyEvent['anomalies'][number]['category'],
 ): string {
+  if (category === 'out-of-range') return '超出正常范围';
   if (category === 'missing') return '数据缺失';
   return category === 'increase' ? '异常上涨' : '异常下降';
 }

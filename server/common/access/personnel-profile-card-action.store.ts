@@ -1,5 +1,5 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { dirname, resolve, isAbsolute } from 'node:path';
 import { lockApprovalLedger, readApprovalLedger, writeApprovalLedger } from '../approval-ledger-io';
@@ -101,16 +101,19 @@ export class PersonnelProfileCardActionStore {
       throw unavailable();
     }
   }
-  update<T>(fn: (s: State) => T): Promise<T> {
+  update<T>(fn: (s: State) => T, interactive = false): Promise<T> {
     return this.mutations.enqueue(async () => {
       ordinary(this.filePath);
-      await mkdir(dirname(this.filePath), { recursive: true });
-      const release = await lockApprovalLedger(this.filePath + '.lock', ordinary);
+      if (!existsSync(dirname(this.filePath))) {
+        if (interactive) mkdirSync(dirname(this.filePath), { recursive: true });
+        else await mkdir(dirname(this.filePath), { recursive: true });
+      }
+      const release = await lockApprovalLedger(this.filePath + '.lock', ordinary, interactive);
       if (!release) throw unavailable();
       try {
-        let state: State;
+        let state: State, raw: string | undefined;
         try {
-          const raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024);
+          raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024, true, interactive);
           if (raw === undefined && this.persisted) throw unavailable();
           if (raw !== undefined) this.persisted = true;
           state = raw === undefined ? { version: 1, tasks: {} } : JSON.parse(raw);
@@ -120,15 +123,17 @@ export class PersonnelProfileCardActionStore {
         }
         const result = fn(state);
         if (!valid(state)) throw unavailable();
-        const bytes = Buffer.from(JSON.stringify(state));
+        const serialized = JSON.stringify(state);
+        if (serialized === raw) return structuredClone(result);
+        const bytes = Buffer.from(serialized);
         if (bytes.length > 8 * 1024 * 1024) throw unavailable();
-        await writeApprovalLedger(this.filePath, bytes);
+        await writeApprovalLedger(this.filePath, bytes, interactive);
         this.persisted = true;
         return structuredClone(result);
       } finally {
         await release();
       }
-    });
+    }, interactive);
   }
   async withTask(id: string, run: () => Promise<void>) {
     if (!/^[a-f0-9]{64}$/.test(id)) throw unavailable();

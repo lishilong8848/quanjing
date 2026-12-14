@@ -215,7 +215,7 @@ describe('TodayOperationsFollowUpCardStore', () => {
   it('does not claim or advance revision when atomic rename fails, and the queue remains retryable', async () => {
     await prepare();
     const before = await readFile(path, 'utf8');
-    jest.spyOn(disk, 'rename').mockRejectedValueOnce(new Error('simulated rename failure'));
+    jest.spyOn(require('node:fs'), 'renameSync').mockImplementationOnce(() => { throw new Error('simulated rename failure'); });
     await expect(store.claim(input())).rejects.toThrow('simulated rename failure');
     expect(await readFile(path, 'utf8')).toBe(before);
     expect(await store.pendingCommands()).toEqual([]);

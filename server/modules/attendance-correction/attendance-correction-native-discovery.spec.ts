@@ -77,7 +77,7 @@ describe('original DingTalk discovery with isolated durable SQLite retries', () 
     await tick(49 * hour);
     expect(gateway.listNativeApprovalIds.mock.calls[1][1]).toBeGreaterThan(Date.parse(original.createTime));
     expect(gateway.getNativeApproval).toHaveBeenNthCalledWith(2, original.instanceId, {
-      background: true, expectedProcessCode: template, proof: original.proof,
+      background: true, discovery: true, expectedProcessCode: template, proof: original.proof,
     });
     await tick();
     expect(store.native(original.instanceId)).toMatchObject({ status: 'pending', approvers: [late], nativeProof: original.proof });
@@ -145,6 +145,7 @@ describe('original DingTalk discovery with isolated durable SQLite retries', () 
 
   it('refreshes the original Feishu card on capability change and the recipient on binding change without approving', async () => {
     const original = source('fixture-same-tasks', owner.dingId);
+    original.formValues = [{id:'clock', name:'补卡时间', value:'2026-12-07 18:05', extValue:''}];
     directory(owner, manager);
     gateway.listNativeApprovalIds.mockResolvedValueOnce([original.instanceId]).mockResolvedValue([]);
     gateway.getNativeApproval.mockResolvedValue(original);

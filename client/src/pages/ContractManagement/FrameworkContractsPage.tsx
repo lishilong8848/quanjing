@@ -1,3 +1,4 @@
+import { useEntryRead } from '../../navigation/entry-reads';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -101,6 +102,7 @@ export default function FrameworkContractsPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshError, setRefreshError] = useState<string | null>(null);
   const dashboardRef = useRef<ContractManagementDashboard | null>(null);
+  const takeEntry = useEntryRead();
   const [requestCoordinator] = useState(createLatestRequestCoordinator);
   const relationshipRef = useRef<HTMLElement | null>(null);
 
@@ -122,7 +124,8 @@ export default function FrameworkContractsPage() {
       }
 
       await requestCoordinator.run(
-        getContractManagementDashboard(forceRefresh && canRefresh),
+        (!forceRefresh && takeEntry?.(getContractManagementDashboard)) ||
+          getContractManagementDashboard(forceRefresh && canRefresh),
         {
           onSuccess: (response) => {
             dashboardRef.current = response;
@@ -148,7 +151,7 @@ export default function FrameworkContractsPage() {
         },
       );
     },
-    [canRefresh, principalKey, requestCoordinator],
+    [canRefresh, principalKey, requestCoordinator, takeEntry],
   );
 
   useEffect(() => {

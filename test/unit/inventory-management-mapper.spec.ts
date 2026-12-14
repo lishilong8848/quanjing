@@ -162,6 +162,25 @@ const sectionStatus = Object.fromEntries(
 ) as Record<InventorySourceKey, InventoryManagementSourceStatus>;
 
 describe('inventory management mapper', () => {
+  it('sorts a large movement projection without parsing timestamps per comparison', () => {
+    const n = 300;
+    const rows = Array.from({ length: n }, (_, i) => record('item' + i, {
+      入库日期: Date.parse('2026-12-01T00:00:00Z') + ((i * 101) % n) * 1000,
+    }));
+    const spy = jest.spyOn(Date, 'parse');
+    try {
+      const result = projectInventoryMovementRows(rows, 'inbound', [], []);
+      expect(result[0].occurredAt).toBe('2026-12-01T00:04:59.000Z');
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(n);
+      spy.mockClear();
+      const page = queryInventoryMovements({ inbound: result }, { type: 'inbound', page: 2, pageSize: 10 }, 'page', 'newest-first');
+      expect(page.items).toEqual(result.slice(10, 20));
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('reuses movement snapshots while updating the overdue flag at its exact boundary', () => {
     const due = '2026-12-03T12:00:00.000Z';
     const records = [{ record_id: 'recBorrow', fields: {

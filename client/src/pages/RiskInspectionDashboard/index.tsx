@@ -1,4 +1,7 @@
+import { useEntryRead } from '../../navigation/entry-reads';
+import { isAxiosError } from 'axios';
 import { useAccess } from '@/access/AccessProvider';
+import { canReadPage, CROSS_INSPECTION_PAGE } from '@shared/page-access';
 import { canUsePageAction } from '../business-action-access';
 import {
   useCallback,
@@ -972,11 +975,27 @@ function formatSourceTime(data: {
   }).format(date);
 }
 
-export default function RiskInspectionDashboard({
+export default function RiskInspectionDashboard(props: RiskInspectionDashboardProps) {
+  const access = useAccess();
+  const canReadCross = !access.effectiveAuthorization?.overrides.denyPages.includes(CROSS_INSPECTION_PAGE) &&
+    canReadPage(access.role, CROSS_INSPECTION_PAGE, access.pagePaths);
+  if (props.standaloneCrossInspection && !canReadCross) {
+    return <p role="alert" className="p-6">当前账号没有交叉互查互纠查看权限。</p>;
+  }
+  // On revocation, discard the active tab, cached rows and any open editor
+  // together. Late reads cannot populate the replacement dashboard.
+  const viewScope = JSON.stringify([access.principalFingerprint, access.accountId, access.role, access.authorizationVersion,
+    access.buildings, access.purchaseBuilding, access.specialties, canReadCross]);
+  return <RiskDashboardContent key={viewScope}
+    {...props} access={access} canReadCross={canReadCross} />;
+}
+
+function RiskDashboardContent({
+  access,
+  canReadCross,
   standaloneQuality = false,
   standaloneCrossInspection = false,
-}: RiskInspectionDashboardProps) {
-  const access = useAccess();
+}: RiskInspectionDashboardProps & { access: ReturnType<typeof useAccess>; canReadCross: boolean }) {
   const canRefreshRisk = canUsePageAction(access, 'risk', 'refresh', true);
   const canRefreshQuality = canUsePageAction(access, 'quality', 'refresh', true);
   const { scale, viewportWidth, viewportHeight } = useFixedStage();
@@ -1004,11 +1023,24 @@ export default function RiskInspectionDashboard({
   const [qualityYear, setQualityYear] = useState('');
   const [qualityMonth, setQualityMonth] = useState('');
   const [qualityItem, setQualityItem] = useState('all');
-  const [detail, setDetail] = useState<RiskDetailPayload | null>(null);
+  const [otherDetail, setDetail] = useState<RiskDetailPayload | null>(null);
+  const [crossDetailId, setCrossDetailId] = useState<string | null>(null);
+  const detail = useMemo(() => {
+    if (!crossDetailId) return otherDetail;
+    const latest = crossData?.issues.find(issue => issue.id === crossDetailId);
+    return latest ? createCrossIssueDetail(latest) : null;
+  }, [crossDetailId, crossData, otherDetail]);
+  const closeDetail = () => { setDetail(null); setCrossDetailId(null); };
   const [issueEditor, setIssueEditor] = useState<RiskIssueEditorTarget | null>(null);
   const editTarget = detail?.issueToEdit;
   const aliReadRevision = useRef(0);
   const crossReadRevision = useRef(0);
+  const crossRequest = useRef<AbortController | null>(null);
+  const [crossRefreshing, setCrossRefreshing] = useState(false);
+  useEffect(() => () => {
+    crossRequest.current?.abort();
+    crossRequest.current = null;
+  }, []);
   const [metricListKey, setMetricListKey] = useState<AliMetricListKey | null>(
     null,
   );
@@ -1018,6 +1050,10 @@ export default function RiskInspectionDashboard({
     useState<CrossMetricListKey | null>(null);
   const [crossIssueListSelection, setCrossIssueListSelection] =
     useState<CrossIssueListSelection | null>(null);
+  const openCrossList = useCallback((selection: CrossIssueListSelection) => {
+    setCrossMetricListKey(null);
+    setCrossIssueListSelection(selection);
+  }, []);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(5);
   const [overduePage, setOverduePage] = useState(1);
@@ -1064,25 +1100,47 @@ export default function RiskInspectionDashboard({
 
   const loadCross = useCallback(
     async (options: { refresh?: boolean } = {}) => {
+      if (crossRequest.current) return;
       const revision = ++crossReadRevision.current;
+      const controller = new AbortController();
+      crossRequest.current = controller;
+      setCrossRefreshing(true);
       setCrossStatus((current) => (current === 'ready' ? current : 'loading'));
       setCrossError('');
       try {
         const nextData = await getRiskInspectionCrossDashboard({
+          signal: controller.signal,
           refresh: options.refresh && canRefreshRisk,
         });
-        if (revision !== crossReadRevision.current) return;
+        if (controller.signal.aborted || revision !== crossReadRevision.current) return;
         setCrossData(nextData);
+        setCrossDetailId(id => id && nextData.issues.some(issue => issue.id === id) ? id : null);
         setCrossStatus('ready');
-      } catch {
-        if (revision !== crossReadRevision.current) return;
-        setCrossError('无法读取交叉互查互纠多维表，请检查网络或飞书应用权限。');
-        setCrossStatus((current) => (current === 'ready' ? current : 'error'));
+      } catch (error) {
+        if (controller.signal.aborted || revision !== crossReadRevision.current) return;
+        if (isAxiosError(error) && [401, 403].includes(error.response?.status ?? 0)) {
+          setCrossData(null);
+          setCrossStatus('error');
+          setCrossMetricListKey(null);
+          setCrossIssueListSelection(null);
+          setCrossDetailId(null);
+          setIssueEditor(target => target?.mode === 'edit-ali' ? target : null);
+          setCrossError('当前账号无法读取互查数据，请核对登录状态及权限。');
+          return;
+        }
+        setCrossError('交叉互查数据读取失败，请稍后重试。');
+        setCrossStatus(current => current === 'ready' ? current : 'error');
+      } finally {
+        if (crossRequest.current === controller) {
+          crossRequest.current = null;
+          setCrossRefreshing(false);
+        }
       }
     },
     [canRefreshRisk],
   );
 
+  const takeEntry = useEntryRead();
   const loadQuality = useCallback(
     async (options: { refresh?: boolean } = {}) => {
       const requestRevision = qualityMutationRevisionRef.current;
@@ -1093,9 +1151,9 @@ export default function RiskInspectionDashboard({
       }
       setQualityError('');
       try {
-        const nextData = await getAliMonthlyQualityDataset({
+        const nextData = await ((!options.refresh && takeEntry?.(getAliMonthlyQualityDataset)) || getAliMonthlyQualityDataset({
           refresh: options.refresh && canRefreshQuality,
-        });
+        }));
         if (requestRevision !== qualityMutationRevisionRef.current) return;
         setQualityData(nextData);
         setQualityStatus('ready');
@@ -1124,7 +1182,7 @@ export default function RiskInspectionDashboard({
         setQualityRefreshing(false);
       }
     },
-    [qualityData, canRefreshQuality],
+    [qualityData, canRefreshQuality, takeEntry],
   );
 
   useEffect(() => {
@@ -1194,7 +1252,7 @@ export default function RiskInspectionDashboard({
       ? crossError
       : aliError;
   const crossSourceWarning = isCrossInspection && crossData
-    ? crossError || crossData.warnings.join(' · ')
+    ? crossError ? '刷新失败，当前展示最近一次成功同步的数据' : crossData.warnings.join(' · ')
     : '';
   const crossRows = isCrossInspection ? crossData?.issues : undefined;
   const crossClosure = useMemo(() => crossRows ? summarizeCrossClosure(crossRows) : null, [crossRows]);
@@ -1212,7 +1270,7 @@ export default function RiskInspectionDashboard({
     >
       <div
         className="risk-inspection-frame"
-        style={{
+        style={isCrossInspection ? undefined : {
           width: stageWidth * stageScale,
           height: stageHeight * stageScale,
         }}
@@ -1224,7 +1282,7 @@ export default function RiskInspectionDashboard({
           data-screenshot-target="risk-inspection-dashboard"
           data-screenshot-ready={activeStatus !== 'loading'}
           data-dashboard-view={activeView}
-          style={{
+          style={isCrossInspection ? undefined : {
             width: stageWidth,
             height: stageHeight,
             gridTemplateRows: isMonthlyQuality
@@ -1264,7 +1322,7 @@ export default function RiskInspectionDashboard({
               </div>
             </div>
 
-            {!standaloneQuality && !standaloneCrossInspection ? (
+            {!standaloneQuality && !standaloneCrossInspection && canReadCross ? (
               <div
                 className="risk-view-switch"
                 role="tablist"
@@ -1314,9 +1372,11 @@ export default function RiskInspectionDashboard({
                   size="icon"
                   className="risk-refresh-button"
                   aria-label="刷新交叉互查数据"
+                  disabled={crossRefreshing}
+                  aria-busy={crossRefreshing}
                   onClick={() => void loadCross({ refresh: true })}
                 >
-                  <RefreshCw aria-hidden="true" />
+                  <RefreshCw className={crossRefreshing ? "animate-spin" : undefined} aria-hidden="true" />
                 </Button>
               </div>
             ) : isMonthlyQuality ? (
@@ -1502,6 +1562,7 @@ export default function RiskInspectionDashboard({
                             ? `${rawValue.toFixed(1).replace(/\.0$/u, '')}%`
                             : rawValue.toLocaleString();
                       const openDetail = () => {
+                        if (!crossData) return;
                         setCrossIssueListSelection(null);
                         setCrossMetricListKey(key);
                       };
@@ -1510,7 +1571,8 @@ export default function RiskInspectionDashboard({
                           className={`risk-metric-card risk-metric-${tone} risk-clickable`}
                           key={key}
                           role="button"
-                          tabIndex={0}
+                          aria-disabled={!crossData}
+                          tabIndex={crossData ? 0 : -1}
                           aria-label={`查看${label}详情`}
                           onClick={openDetail}
                           onKeyDown={(event) =>
@@ -1610,11 +1672,9 @@ export default function RiskInspectionDashboard({
           ) : isCrossInspection && crossData ? (
             <CrossInspectionView
               data={crossData}
-              onOpenDetail={setDetail}
-              onOpenIssueList={(selection) => {
-                setCrossMetricListKey(null);
-                setCrossIssueListSelection(selection);
-              }}
+              onOpenDetail={setCrossDetailId}
+              onEdit={setIssueEditor}
+              onOpenIssueList={openCrossList}
             />
           ) : isMonthlyQuality && qualityData ? (
             <AliMonthlyQualityView
@@ -1769,13 +1829,13 @@ export default function RiskInspectionDashboard({
                   ? '缓存数据 · '
                   : '飞书数据 · '}
                 更新于 {formatSourceTime(activeData)} ·
-                {crossSourceWarning || (isMonthlyQuality && qualityRefreshing
+                {isCrossInspection && crossRefreshing ? '正在更新互查数据' : crossSourceWarning || (isMonthlyQuality && qualityRefreshing
                   ? '正在同步最新数据'
                   : isMonthlyQuality && qualityError
                     ? qualityError
                     : activeData.sourceStatus === 'stale'
                       ? activeData.warnings[0]
-                      : '筛选同步影响图表与问题清单')}
+                      : isCrossInspection ? '图表月份与台账筛选相互独立' : '筛选同步影响图表与问题清单')}
               </>
             ) : (
               activeError || '正在连接飞书多维表'
@@ -1796,6 +1856,7 @@ export default function RiskInspectionDashboard({
         onOpenIssue={(issue) => setDetail(createAliIssueDetail(issue))}
       />
       <CrossIssueListDialog
+        suspended={!!detail || !!issueEditor}
         dashboard={crossData}
         metricKey={crossMetricListKey}
         selection={crossIssueListSelection}
@@ -1805,7 +1866,7 @@ export default function RiskInspectionDashboard({
           setCrossMetricListKey(null);
           setCrossIssueListSelection(null);
         }}
-        onOpenIssue={(issue) => setDetail(createCrossIssueDetail(issue))}
+        onOpenIssue={issue => setCrossDetailId(issue.id)}
       />
       {issueEditor ? (
         <CrossIssueEditorDialog
@@ -1815,22 +1876,24 @@ export default function RiskInspectionDashboard({
             if (outcome.mode === 'edit-ali' && issueEditor.mode === 'edit-ali') {
               aliReadRevision.current += 1;
               setAliData(current => current && patchAliRiskIssue(current, issueEditor.issue.id, outcome.issue));
-            } else if (outcome.mode === 'edit-cross' && issueEditor.mode === 'edit-cross') {
+            } else if (outcome.mode === issueEditor.mode && issueEditor.mode !== 'edit-ali' && outcome.mode !== 'edit-ali') {
               crossReadRevision.current += 1;
-              setCrossData(current => current && patchCrossRiskIssue(current, issueEditor.issue.id, outcome.issue));
-            } else if (outcome.mode === 'create-cross' && issueEditor.mode === 'create-cross') {
-              crossReadRevision.current += 1;
-              setCrossData(current => current && patchCrossRiskIssue(current, outcome.issue.id, outcome.issue, true));
+              crossRequest.current?.abort();
+              crossRequest.current = null;
+              setCrossRefreshing(false);
+              const create = issueEditor.mode === 'create-cross';
+              const id = create ? outcome.issue.id : issueEditor.issue.id;
+              setCrossData(current => current && patchCrossRiskIssue(current, id, outcome.issue, create));
             } else return;
             toast.success(outcome.mode === 'create-cross' ? '问题已登记' : '原记录已更新');
             setIssueEditor(null);
-            setDetail(null);
+            closeDetail();
           }}
         />
       ) : (
         <RiskDetailDialog
           detail={detail}
-          onClose={() => setDetail(null)}
+          onClose={closeDetail}
           onEdit={editTarget ? () => setIssueEditor(editTarget) : undefined}
         />
       )}

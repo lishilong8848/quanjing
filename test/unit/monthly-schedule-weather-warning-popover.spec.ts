@@ -1047,7 +1047,7 @@ describe('getWeatherWarningTriggerPresentation', () => {
     expect(summarySource).not.toContain('mt-auto grid');
     expect(summarySource).not.toContain('lg:grid-cols-');
     expect(summarySource).toContain(
-      'flex flex-1 items-center justify-center p-3',
+      'flex flex-1 items-center justify-center p-2.5',
     );
     expect(summarySource).toContain('mx-auto w-full max-w-lg');
     expect(summarySource).toContain('aria-label="天气预警信息"');

@@ -1,5 +1,8 @@
+import { consumeInitialSession } from './initial-session';
+import { bindPageActions } from '../pages/business-action-access';
 import { businessModulesForPage, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { defaultCanAccessPage } from '@shared/page-access';
+import { canAccessCreateOnlyPage } from './create-only-applications';
 import {
   type AccessCapabilities,
   type AccessLoginAccountType,
@@ -219,7 +222,7 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
     [],
   );
 
-  const refreshSession = React.useCallback((silent = false): Promise<void> => {
+  const refreshSession = React.useCallback((silent = false, initialRead?: typeof getAccessSession): Promise<void> => {
     const lifecycle = refreshLifecycle.current!;
     if (lifecycle.signal.aborted || requiresFeishuIdentityRef.current || feishuConfirmation.isPending() || logoutPendingRef.current || impersonationPendingRef.current) return Promise.resolve();
     if (activityRenewalRef.current) {
@@ -252,7 +255,7 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
     };
     refreshRequestLifecycle.current = lifecycle;
     lastSessionReadAtRef.current = Date.now();
-    const pending = readSessionWithTransientRetry(getAccessSession, mayRetry, lifecycle.signal)
+    const pending = readSessionWithTransientRetry(initialRead ?? getAccessSession, mayRetry, lifecycle.signal)
       .then((nextSession) => {
         if (lifecycle.signal.aborted) return;
         if (!sessionCommitCoordinator.canCommit(refreshToken)) return;
@@ -409,7 +412,7 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
       UNIFIED_ACCESS_INVALIDATED_EVENT,
       handleInvalidated,
     );
-    void refreshSession();
+    void refreshSession(false, consumeInitialSession(getAccessSession));
     const checkPermissions = () => {
       if (document.visibilityState !== 'visible' || Date.now() - lastSessionReadAtRef.current < FOREGROUND_REFRESH_THROTTLE_MS) return;
       void refreshSession(true);
@@ -663,9 +666,10 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
         reauthenticationPendingRef.current = false;
         setDismissedLoginPath(null);
         clearBackgroundSessionWarning();
-        const targetPath = getPostLoginPath(
+        const requestedPath = dialog.requiredPath || location.pathname;
+        const targetPath = canAccessCreateOnlyPage(confirmedSession, requestedPath) ? requestedPath : getPostLoginPath(
           confirmedSession.role,
-          dialog.requiredPath || location.pathname,
+          requestedPath,
           confirmedSession.pagePaths,
         );
         flushSync(() => {
@@ -817,13 +821,25 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
   }, [sessionCommitCoordinator, clearBackgroundSessionWarning, requestLogin]);
   const mustChangePassword = session.requiresPasswordChange === true && !session.impersonation;
 
+  const pagePolicy = React.useMemo(() => {
+    const path = location.pathname;
+    const modules = businessModulesForPage(path);
+    const defaultAccess = defaultCanAccessPage(session.role, path);
+    const contextual = !!session.effectiveAuthorization || isProfessionalBusinessPrincipal(session);
+    const capabilities = contextual && modules.length ? professionalPageCapabilities(path, session) : undefined;
+    const profileCaps = session.effectiveAuthorization ? capabilities ?? professionalPageCapabilities(path, session) : undefined;
+    const readOnlyPage = profileCaps
+      ? !profileCaps.canEdit && !profileCaps.canDelete
+      : !defaultAccess && !modules.some(module => isProfessionalBusinessPrincipal({ ...session, permissionContext: { module, action: 'read' } }) &&
+          hasBusinessPermissionSomewhere(session, { module, action: 'read' }));
+    return { readOnlyPage, ...(capabilities ? { capabilities } : !defaultAccess
+      ? { capabilities: { canEdit: false, canDelete: false, canForceRefresh: false, canAccessContracts: false } } : {}) };
+  }, [session, location.pathname]);
+
   const value = React.useMemo<AccessContextValue>(
-    () => ({
+    () => bindPageActions<AccessContextValue>({
       ...normalizeAccessSession(session),
-      readOnlyPage: session.effectiveAuthorization
-        ? !professionalPageCapabilities(location.pathname,session).canEdit && !professionalPageCapabilities(location.pathname,session).canDelete
-        : !defaultCanAccessPage(session.role, location.pathname) && !businessModulesForPage(location.pathname).some(module => isProfessionalBusinessPrincipal({...session,permissionContext:{module,action:'read'}}) && hasBusinessPermissionSomewhere(session,{module,action:'read'})),
-      ...((session.effectiveAuthorization || isProfessionalBusinessPrincipal(session)) && businessModulesForPage(location.pathname).length ? { capabilities: professionalPageCapabilities(location.pathname, session) } : !defaultCanAccessPage(session.role, location.pathname) ? { capabilities: { canEdit: false, canDelete: false, canForceRefresh: false, canAccessContracts: false } } : {}),
+      ...pagePolicy,
       isLoading,
       isConfirmingIdentity: isConfirmingIdentity || callbackPending,
       isChangingIdentity: isLoggingIn || isLoggingOut || isImpersonating,
@@ -858,7 +874,7 @@ export function AccessProvider({ children }: React.PropsWithChildren) {
       requestLogin,
       session,
       sessionError,
-      location.pathname,
+      pagePolicy,
     ],
   );
 

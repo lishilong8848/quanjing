@@ -11,6 +11,7 @@ import { MeetingSourcesService } from './meeting.sources.service';
 @Module({
   imports: [HttpModule.register({ timeout: 10000, maxRedirects: 0 })],
   controllers: [MeetingController, WeeklyController],
+  exports: [MeetingService],
   providers: [
     MeetingService,
     MeetingSourcesService,

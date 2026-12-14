@@ -52,12 +52,18 @@ import {
   preferMoreCompleteLongWhiteDutyRows,
   type LongWhiteDutyStaffSourceRow,
 } from '../duty-schedule/long-white-duty-staff';
-import { exceedsPueChangeThreshold, shiftDate } from '../duty-schedule/daily-operations-patrol.rules';
+import { isNormalPue, PUE_BUILDINGS } from './pue-range';
+import { shiftDate } from '../duty-schedule/daily-operations-patrol.rules';
 import { resolveApprovalAwareDutyStaffFromFields } from '../duty-schedule/approved-leave-visibility';
 import {
   applyPatrolFacilityCorrection, DAILY_ENERGY_CATEGORIES, energyCategoryKey, ENERGY_NUMERIC_FIELDS, ENERGY_VALUE, NON_IT_VALUE, PUE_FIELD,
   readPatrolFacilityCorrections, savePatrolFacilityCorrection, WATER_DAILY_FIELDS,
 } from './patrol-facility-corrections';
+
+// Only the dashboard requires a complete A-C average. Both scans consume individual raw readings.
+export type TodayOperationsKpiScan = Omit<TodayOperationsKpiResponse, 'metrics'> & {
+  metrics: Omit<TodayOperationsKpiResponse['metrics'], 'averagePue'>;
+};
 
 const SOURCE_CACHE_TTL_MS = 5 * 60 * 1000;
 const APPROVAL_VISIBILITY_CACHE_TTL_MS = 30 * 1000;
@@ -67,7 +73,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const SHANGHAI_TIME_ZONE = 'Asia/Shanghai';
 const REQUIRED_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'] as const;
 type RequiredBuilding = (typeof REQUIRED_BUILDINGS)[number];
-const PUE_BUILDINGS: readonly RequiredBuilding[] = ['A楼', 'B楼', 'C楼'];
+const PUE_AVERAGE_BUILDINGS: readonly RequiredBuilding[] = ['A楼', 'B楼', 'C楼'];
 const DUTY_BUILDING_ORDER = [
   'building_h',
   'building_a',
@@ -273,7 +279,7 @@ export class TodayOperationsKpiService {
   /** Runs an uncached source read so anomaly detection can retain the exact failing source. */
   async getKpisForAnomalyScan(
     businessDate?: string,
-  ): Promise<TodayOperationsKpiResponse> {
+  ): Promise<TodayOperationsKpiScan> {
     const scanTime = businessDate
       ? new Date(`${businessDate}T12:00:00+08:00`)
       : new Date();
@@ -283,13 +289,13 @@ export class TodayOperationsKpiService {
     ) {
       throw new TypeError(`无效巡视日期：${businessDate}`);
     }
-    return this.loadKpis(scanTime, true, 4, true);
+    return this.loadKpis(scanTime, true, true);
   }
 
   async correctPatrolFacility(date: string, building: TodayOperationsKpiBuilding, rawValue: number): Promise<number> {
     const start = Date.parse(`${date}T00:00:00+08:00`);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(start) || formatShanghaiDate(start) !== date ||
-        !PUE_BUILDINGS.some((candidate) => candidate === building) || !Number.isFinite(rawValue)) {
+        !PUE_BUILDINGS.includes(building) || !Number.isFinite(rawValue) || isNormalPue(building, rawValue)) {
       throw new Error('PUE 修正条件无效');
     }
     const previousDate = shiftDate(date, -1);
@@ -309,25 +315,29 @@ export class TodayOperationsKpiService {
           ...extra,
         ] },
       });
-    const energyRows = () => scopedRows(source, '日期', 3, [
+    const energyRows = () => scopedRows(source, '日期', 2, [
       '类型', '汇总分类', 'PUE', '数值（3位小数点）', '非IT用电量（万）', ...ENERGY_NUMERIC_FIELDS,
     ]);
     const rowsFor = (rows: BitableRecordItem[], day: string, dateField = '日期') => rows.filter(({ fields }) =>
       extractBusinessDate(fields?.[dateField]) === day && extractDisplayText(fields?.['楼栋']) === building);
-    const earlierDate = shiftDate(date, -2);
-    const [rows, corrections] = await Promise.all([energyRows(), readPatrolFacilityCorrections(earlierDate, date)]);
+    const [rows, corrections] = await Promise.all([energyRows(), readPatrolFacilityCorrections(previousDate, date)]);
     const currentRows = rowsFor(rows, date);
     const previousRows = rowsFor(rows, previousDate);
     const pueRow = (dayRows: BitableRecordItem[]) => requireSingleFacilityRow(dayRows.filter(({ fields }) =>
       extractDisplayText(fields?.['汇总分类']) === 'PUE'));
     const target = pueRow(currentRows), previous = pueRow(previousRows);
-    const earlier = pueRow(rowsFor(rows, earlierDate));
     const previousCorrection = corrections.get(`${previousDate}:${building}`);
-    const recent = previousCorrection?.pue ?? positivePue(previous.fields?.[PUE_FIELD]) ?? positivePue(previous.fields?.PUE);
-    const older = corrections.get(`${earlierDate}:${building}`)?.pue ?? positivePue(earlier.fields?.[PUE_FIELD]) ?? positivePue(earlier.fields?.PUE);
-    if (extractNumberValue(target.fields?.PUE) !== rawValue || recent === null || older === null ||
-        !exceedsPueChangeThreshold(rawValue, (recent + older) / 2)) {
-      throw new Error('PUE 数据已变化或基准不足');
+    const yesterday = indexEnergyRows(previousRows);
+    if (extractNumberValue(target.fields?.PUE) !== rawValue) {
+      throw new Error('PUE 数据已变化');
+    }
+    const recent = effectivePue(previous.fields ?? {});
+    if (recent === null || !isNormalPue(building, recent)) {
+      throw new Error('前一日同楼 PUE 缺失或超限，不能自动修正');
+    }
+    if (previousCorrection && (previousCorrection.pue !== recent ||
+        !matchesFacilityEnergy(yesterday, previousCorrection.energyRecordIds, previousCorrection.energy))) {
+      throw new Error('前一日修正记录与当前日报不一致');
     }
     const [powerRows, waterRows] = await Promise.all([
       scopedRows(powerSource, '日期', 2, ['项目', '用电量'], [{ field_name: '项目', operator: 'is', value: ['变压器总进线'] }]),
@@ -339,8 +349,13 @@ export class TodayOperationsKpiService {
     const dailyWater = waterRows.filter(({ fields }) => extractDisplayText(fields?.['类型']) === '水耗' && extractDisplayText(fields?.['频次']) === '日');
     const electricityRecordId = getRecordId(requireSingleFacilityRow(rowsFor(power, date)));
     const waterRecordId = getRecordId(requireSingleFacilityRow(rowsFor(dailyWater, date, '执行日期')));
-    const electricity = previousCorrection?.electricity ?? extractNumberValue(requireSingleFacilityRow(rowsFor(power, previousDate)).fields?.['用电量']);
+    const previousPower = requireSingleFacilityRow(rowsFor(power, previousDate));
+    const electricity = previousCorrection?.electricity ?? extractNumberValue(previousPower.fields?.['用电量']);
     const previousWater = requireSingleFacilityRow(rowsFor(dailyWater, previousDate, '执行日期'));
+    if (previousCorrection && (previousCorrection.electricityRecordId !== getRecordId(previousPower) ||
+        previousCorrection.waterRecordId !== getRecordId(previousWater))) {
+      throw new Error('前一日用电或水耗记录已更换');
+    }
     const water = previousCorrection?.water ?? Object.fromEntries(WATER_DAILY_FIELDS.map((field) =>
       [field, extractNumberValue(previousWater.fields?.[field])],
     ));
@@ -349,7 +364,6 @@ export class TodayOperationsKpiService {
       throw new Error('前一日用电或水耗数据不完整');
     }
 
-    const yesterday = indexEnergyRows(previousRows);
     const today = indexEnergyRows(currentRows);
     const categories = new Set(currentRows.map(({ fields }) => extractDisplayText(fields?.['汇总分类'])));
     if (DAILY_ENERGY_CATEGORIES.some((category) => !categories.has(category)) ||
@@ -359,7 +373,7 @@ export class TodayOperationsKpiService {
     const energyRecordIds = Object.fromEntries([...today].map(([key, row]) => [key, getRecordId(row)]));
     const saved = corrections.get(`${date}:${building}`);
     if (saved) {
-      if (saved.rawPue !== rawValue || saved.electricityRecordId !== electricityRecordId || saved.waterRecordId !== waterRecordId ||
+      if (!isNormalPue(building, saved.pue) || saved.rawPue !== rawValue || saved.electricityRecordId !== electricityRecordId || saved.waterRecordId !== waterRecordId ||
           !matchesFacilityEnergy(today, saved.energyRecordIds, saved.energy)) {
         throw new Error('已修正的整栋日报发生变化，请核对原记录');
       }
@@ -405,12 +419,14 @@ export class TodayOperationsKpiService {
     return recent;
   }
 
+  private loadKpis(now: Date, forceRefresh: boolean): Promise<TodayOperationsKpiResponse>;
+  private loadKpis(now: Date, forceRefresh: boolean, rawPue: true): Promise<TodayOperationsKpiScan>;
   private async loadKpis(
     now: Date,
     forceRefresh: boolean,
-    historyLimit = 3,
     rawPue = false,
-  ): Promise<TodayOperationsKpiResponse> {
+  ): Promise<TodayOperationsKpiScan> {
+    const historyLimit = rawPue ? 4 : 3;
     const today = formatShanghaiDate(now.getTime());
     const state: SourceReadState = {
       businessDate: today,
@@ -432,7 +448,7 @@ export class TodayOperationsKpiService {
       this.readSourceRecords({ config: sources.safety, state }),
       this.readSourceRecords({ config: sources.personnel, state }),
       this.readSourceRecords({
-        config: sources.pue,
+        config: rawPue ? { ...sources.pue, viewId: undefined } : sources.pue,
         state,
         filter: {
           conjunction: 'and',
@@ -544,14 +560,14 @@ export class TodayOperationsKpiService {
       nightShiftRows,
       today,
     );
-    const pueValues = pue.map((row) => {
+    const pueValues = rawPue ? pue : pue.map((row) => {
       const fields = row.fields ?? {};
       const key = `${extractBusinessDate(fields['日期'])}:${extractDisplayText(fields['楼栋'])}`;
       const saved = corrections.get(key);
       const effective = saved && saved.energyRecordIds[energyCategoryKey(fields)] === getRecordId(row)
         ? saved.pue : positivePue(fields[PUE_FIELD]);
       if (effective === null) return row;
-      return { ...row, fields: { ...fields, [rawPue ? PUE_FIELD : 'PUE']: effective } };
+      return { ...row, fields: { ...fields, PUE: effective } };
     });
     return {
       sourceStatus: state.stale ? 'stale' : 'fresh',
@@ -562,7 +578,7 @@ export class TodayOperationsKpiService {
       metrics: {
         safeOperationDays: mapSafetyMetric(safety, today),
         onDutyPeople: mapOnDutyPeopleMetric(onDutyPeopleDetails),
-        averagePue: mapAverageMetric(pueValues, '日期', 'PUE', 3, PUE_BUILDINGS),
+        ...(rawPue ? {} : { averagePue: mapAverageMetric(pueValues, '日期', 'PUE', 3, PUE_AVERAGE_BUILDINGS) }),
         itLoadRate: mapItLoadMetric(itLoad),
         electricityKwh: mapSumMetric(electricity, '日期', '用电量', 0),
         waterTons: mapSumMetric(water, '执行日期', '当日耗水总量（实际）', 1),
@@ -570,13 +586,13 @@ export class TodayOperationsKpiService {
       details: {
         onDutyPeople: onDutyPeopleDetails,
         buildingMetrics: {
-          averagePue: mapBuildingMetricDetails(
+          averagePue: rawPue ? mapPueScan(pueValues, today, historyLimit) : mapBuildingMetricDetails(
             pueValues,
             '日期',
             'PUE',
-            rawPue ? null : 3,
-            PUE_BUILDINGS,
-            PUE_BUILDINGS,
+            3,
+            PUE_AVERAGE_BUILDINGS,
+            PUE_AVERAGE_BUILDINGS,
             historyLimit,
           ),
           electricityKwh: mapBuildingMetricDetails(
@@ -1166,6 +1182,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+// A partial day must not hide another building's raw reading or shift the scan to an older day.
+function mapPueScan(
+  records: BitableRecordItem[],
+  today: string,
+  historyLimit: number,
+): TodayOperationsKpiBuildingMetricDetails {
+  const date = shiftDate(today, -1);
+  const previousDate = shiftDate(date, -1);
+  const history = getCompletePeriods(records, '日期', [])
+    .filter((period) => period.date <= today)
+    .slice(0, historyLimit)
+    .map((period) => ({
+      date: period.date,
+      rows: PUE_BUILDINGS.flatMap((building) => {
+        const fields = period.records.get(building)?.fields;
+        const value = extractNumberValue(fields?.PUE);
+        if (!fields || value === null) return [];
+        const comparisonValue = extractNumberValue(fields[PUE_FIELD]);
+        return [comparisonValue === null ? { building, value } : { building, value, comparisonValue }];
+      }),
+    }));
+  const on = (day: string) => history.find((period) => period.date === day)?.rows ?? [];
+  const current = on(date);
+  const previous = on(previousDate);
+  return {
+    date,
+    previousDate,
+    history,
+    includedBuildings: [...PUE_BUILDINGS],
+    rows: PUE_BUILDINGS.map((building) => ({
+      building,
+      value: current.find((row) => row.building === building)?.value ?? null,
+      previousValue: previous.find((row) => row.building === building)?.value ?? null,
+    })),
+  };
+}
+
 function mapAverageMetric(
   records: BitableRecordItem[],
   dateField: string,
@@ -1227,10 +1280,7 @@ function mapBuildingMetricDetails(
           valueField,
           precision,
         );
-        const comparisonValue = precision === null
-          ? positivePue(period.records.get(building)?.fields?.[PUE_FIELD])
-          : null;
-        return comparisonValue === null ? { building, value } : { building, value, comparisonValue };
+        return { building, value };
       }),
     })),
   };
@@ -1349,7 +1399,7 @@ function getCompletePeriods(
     )
     .sort(([left], [right]) => right.localeCompare(left))
     .map(([date, items]) => ({ date, records: items }));
-  if (!complete[0]) {
+  if (requiredBuildings.length && !complete[0]) {
     throw new Error(
       `${dateField}近31日缺少完整的${requiredBuildings.join('、')}数据`,
     );
@@ -1465,6 +1515,12 @@ function formatShanghaiDate(timestamp: number): string {
 function round(value: number, precision: number): number {
   const factor = 10 ** precision;
   return Math.round((value + Number.EPSILON) * factor) / factor;
+}
+
+// An explicit invalid override (including zero) must never silently fall back to the raw formula.
+function effectivePue(fields: Record<string, unknown>): number | null {
+  const field = fields[PUE_FIELD];
+  return extractNumberValue(field == null || field === '' ? fields.PUE : field);
 }
 
 function positivePue(field: unknown): number | null {

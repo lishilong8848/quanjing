@@ -93,20 +93,20 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
       [
         '2026-08-31T00:55:00.000Z',
         'morning-off-duty-check',
-        '2026-08-31T01:30:00.000Z',
+        '2026-08-31T01:35:00.000Z',
       ],
       [
-        '2026-08-31T01:30:00.000Z',
+        '2026-08-31T01:35:00.000Z',
         'evening-on-duty-reminder',
         '2026-08-31T09:55:00.000Z',
       ],
       [
         '2026-08-31T09:55:00.000Z',
         'evening-off-duty-check',
-        '2026-08-31T10:35:00.000Z',
+        '2026-08-31T10:40:00.000Z',
       ],
       [
-        '2026-08-31T10:35:00.000Z',
+        '2026-08-31T10:40:00.000Z',
         'archive-yesterday',
         '2026-08-31T16:30:00.000Z',
       ],
@@ -189,7 +189,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it('queues the 09:30 final check when the 08:55 task finishes after its due time', async () => {
+  it('queues the 09:35 final check when the 08:55 task finishes after its due time', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-09T00:54:00.000Z'));
     process.env = {
       ...originalEnv,
@@ -217,7 +217,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     await jest.advanceTimersByTimeAsync(60_000);
     expect(run.mock.calls[0][0].task).toBe('morning-on-duty-reminder');
 
-    jest.setSystemTime(new Date('2026-09-09T01:31:00.000Z'));
+    jest.setSystemTime(new Date('2026-09-09T01:36:00.000Z'));
     finishMorningSync();
     await Promise.resolve();
     await jest.advanceTimersByTimeAsync(1_000);
@@ -226,12 +226,12 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     expect(run.mock.calls[1][0]).toEqual({
       task: 'morning-off-duty-check',
       date: '2026-09-09',
-      scheduledAt: new Date('2026-09-09T01:30:00.000Z'),
+      scheduledAt: new Date('2026-09-09T01:35:00.000Z'),
     });
     scheduler.onModuleDestroy();
   });
 
-  it('starts the 18:35 final check while the 17:55 sync is still running', async () => {
+  it('starts the 18:40 final check while the 17:55 sync is still running', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-09T09:54:00.000Z'));
     process.env = {
       ...originalEnv,
@@ -259,12 +259,12 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     await jest.advanceTimersByTimeAsync(60_000);
     expect(run.mock.calls[0][0].task).toBe('evening-on-duty-reminder');
 
-    await jest.advanceTimersByTimeAsync(40 * 60_000);
+    await jest.advanceTimersByTimeAsync(45 * 60_000);
     expect(run).toHaveBeenCalledTimes(2);
     expect(run.mock.calls[1][0]).toEqual({
       task: 'evening-off-duty-check',
       date: '2026-09-09',
-      scheduledAt: new Date('2026-09-09T10:35:00.000Z'),
+      scheduledAt: new Date('2026-09-09T10:40:00.000Z'),
     });
 
     scheduler.onModuleDestroy();
@@ -347,8 +347,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('does not start the 09:30 final check before it is due', async () => {
-    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:29:00.000Z'));
+  it('does not start the 09:35 final check before it is due', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:34:00.000Z'));
     process.env = {
       ...originalEnv,
       ATTENDANCE_AUTOMATION_ENABLED: 'true',
@@ -370,7 +370,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('catches up the 09:30 final check after restart even outside the generic grace window', async () => {
+  it('catches up the 09:35 final check after restart even outside the generic grace window', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-09T07:53:00.000Z'));
     process.env = {
       ...originalEnv,
@@ -393,7 +393,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     expect(run).toHaveBeenCalledWith({
       task: 'morning-off-duty-check',
       date: '2026-09-09',
-      scheduledAt: new Date('2026-09-09T01:30:00.000Z'),
+      scheduledAt: new Date('2026-09-09T01:35:00.000Z'),
     });
     scheduler.onModuleDestroy();
   });
@@ -421,12 +421,12 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
       {
         task: 'morning-off-duty-check',
         date: '2026-09-11',
-        scheduledAt: new Date('2026-09-11T01:30:00.000Z'),
+        scheduledAt: new Date('2026-09-11T01:35:00.000Z'),
       },
       {
         task: 'evening-off-duty-check',
         date: '2026-09-11',
-        scheduledAt: new Date('2026-09-11T10:35:00.000Z'),
+        scheduledAt: new Date('2026-09-11T10:40:00.000Z'),
       },
     ]);
     scheduler.onModuleDestroy();
@@ -450,9 +450,9 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
             state: 'failed' as const,
             task: 'evening-off-duty-check' as const,
             date: '2026-09-11',
-            scheduledAt: '2026-09-11T10:35:00.000Z',
-            firstAttemptAt: '2026-09-11T10:35:00.000Z',
-            lastAttemptAt: '2026-09-11T10:35:00.000Z',
+            scheduledAt: '2026-09-11T10:40:00.000Z',
+            firstAttemptAt: '2026-09-11T10:40:00.000Z',
+            lastAttemptAt: '2026-09-11T10:40:00.000Z',
             attemptCount: 1,
             maxAttempts: 1,
             finalFailure: true,
@@ -473,8 +473,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('reopens one legacy terminal 18:35 personal-delivery failure after deployment restart', async () => {
-    jest.useFakeTimers().setSystemTime(new Date('2026-09-11T10:36:00.000Z'));
+  it('reopens one legacy terminal 18:40 personal-delivery failure after deployment restart', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-11T10:41:00.000Z'));
     process.env = {
       ...originalEnv,
       ATTENDANCE_AUTOMATION_ENABLED: 'true',
@@ -491,9 +491,9 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
             state: 'failed' as const,
             task: 'evening-off-duty-check' as const,
             date: '2026-09-11',
-            scheduledAt: '2026-09-11T10:35:00.000Z',
-            firstAttemptAt: '2026-09-11T10:35:00.000Z',
-            lastAttemptAt: '2026-09-11T10:35:00.000Z',
+            scheduledAt: '2026-09-11T10:40:00.000Z',
+            firstAttemptAt: '2026-09-11T10:40:00.000Z',
+            lastAttemptAt: '2026-09-11T10:40:00.000Z',
             attemptCount: 1,
             maxAttempts: 1,
             failureReason: '个人异常接收人读取失败',
@@ -515,7 +515,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('reopens a legacy terminal 09:30 correction failure after deployment restart', async () => {
+  it('reopens a legacy terminal 09:35 correction failure after deployment restart', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-17T01:36:00.000Z'));
     process.env = {
       ...originalEnv,
@@ -533,7 +533,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
             state: 'failed' as const,
             task: 'morning-off-duty-check' as const,
             date: '2026-09-17',
-            scheduledAt: '2026-09-17T01:30:00.000Z',
+            scheduledAt: '2026-09-17T01:35:00.000Z',
             lastAttemptAt: '2026-09-17T01:35:00.000Z',
             attemptCount: 6,
             maxAttempts: 6,
@@ -556,8 +556,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('retries a failed 09:30 catch-up on the same day', async () => {
-    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:31:00.000Z'));
+  it('retries a failed 09:35 catch-up on the same day', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:36:00.000Z'));
     process.env = {
       ...originalEnv,
       ATTENDANCE_AUTOMATION_ENABLED: 'true',
@@ -589,8 +589,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('retries a failed 18:35 final check on the same day', async () => {
-    jest.useFakeTimers().setSystemTime(new Date('2026-09-11T10:36:00.000Z'));
+  it('retries a failed 18:40 final check on the same day', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-11T10:41:00.000Z'));
     process.env = {
       ...originalEnv,
       ATTENDANCE_AUTOMATION_ENABLED: 'true',
@@ -633,8 +633,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('stops the 09:30 recovery after the persisted retry policy is exhausted', async () => {
-    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:31:00.000Z'));
+  it('stops the 09:35 recovery after the persisted retry policy is exhausted', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:36:00.000Z'));
     process.env = {
       ...originalEnv,
       ATTENDANCE_AUTOMATION_ENABLED: 'true',
@@ -653,8 +653,8 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
         state: 'failed' as const,
         task: 'morning-off-duty-check' as const,
         date: '2026-09-09',
-        scheduledAt: '2026-09-09T01:30:00.000Z',
-        firstAttemptAt: '2026-09-09T01:31:00.000Z',
+        scheduledAt: '2026-09-09T01:35:00.000Z',
+        firstAttemptAt: '2026-09-09T01:36:00.000Z',
         lastAttemptAt: new Date().toISOString(),
         failedAt: new Date().toISOString(),
         attemptCount,
@@ -711,7 +711,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('drops the queued 09:30 catch-up if an earlier startup task finishes after midnight', async () => {
+  it('drops the queued 09:35 catch-up if an earlier startup task finishes after midnight', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-09T15:59:58.000Z'));
     process.env = {
       ...originalEnv,

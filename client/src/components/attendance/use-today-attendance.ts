@@ -1,3 +1,4 @@
+import { resolveFinalAttendanceTask } from './final-attendance-task';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getTodayAttendanceSnapshot, retryTodayAttendance } from '@/api';
 import type { TodayAttendanceSnapshot, TodayAttendanceFinalTask } from '@shared/today-attendance.interface';
@@ -15,6 +16,13 @@ const QUICK_VERIFIED_RESULT_RETAIN_MS = 2 * 60_000;
 const APPROVED_LEAVE_REFRESH_INTERVAL_MS = 60_000;
 export const MANUAL_SYNC_POLL_INTERVAL_MS = 2_000;
 const MANUAL_SYNC_TIMEOUT_MS = 2 * 60_000;
+// Final attendance verification runs at 09:35 (morning) and 18:40 (evening)
+// Shanghai time. 09:30 / 18:35 are the previous schedules and are still
+// accepted when reading snapshots produced before the shift.
+const MORNING_CHECK_HH_MM = '09:35';
+const EVENING_CHECK_HH_MM = '18:40';
+const MORNING_PHASE_START_MINUTE = 9 * 60 + 35;
+const EVENING_PHASE_START_MINUTE = 18 * 60 + 40;
 const RECOVERABLE_SOURCE_STATUSES = new Set([
   'not-run',
   'running',
@@ -86,13 +94,13 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
     setSnapshot((current) => {
       if (
         current?.sourceStatus !== 'pending' ||
-        Date.now() < Date.parse(`${current.date}T09:30:00+08:00`)
+        Date.now() < Date.parse(`${current.date}T${MORNING_CHECK_HH_MM}:00+08:00`)
       )
         return current;
       return {
         ...current,
         sourceStatus: 'not-run',
-        runStatus: { state: 'not-run', scheduledAt: `${current.date} 09:30` },
+        runStatus: { state: 'not-run', scheduledAt: `${current.date} ${MORNING_CHECK_HH_MM}` },
       };
     });
     setRequestToken((current) => current + 1);
@@ -110,7 +118,9 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
     manualExecutionIdRef.current = null;
     manualSyncStartedAtRef.current = Date.now();
     manualSyncDateRef.current = snapshotRef.current?.date;
-    manualSyncTaskRef.current = snapshotRef.current?.runStatus?.scheduledAt.slice(-5) === '18:35' ? 'evening-off-duty-check' : 'morning-off-duty-check';
+    // Prefer the explicit task from an old snapshot, then accept both the new
+    // and the previous evening schedule before falling back to the morning one.
+    manualSyncTaskRef.current = resolveFinalAttendanceTask(snapshotRef.current?.runStatus) ?? 'morning-off-duty-check';
     setManualSyncError(null);
     setManualSyncState('submitting');
     void retryTodayAttendance({ clientMutationId })
@@ -131,7 +141,7 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
               task: response.task,
               ...(executionId ? { executionId } : {}),
               scheduledAt: `${response.date} ${
-                response.task === 'evening-off-duty-check' ? '18:35' : '09:30'
+                response.task === 'evening-off-duty-check' ? EVENING_CHECK_HH_MM : MORNING_CHECK_HH_MM
               }`,
               firstAttemptAt: current.runStatus?.firstAttemptAt,
               lastAttemptAt: current.runStatus?.lastAttemptAt,
@@ -332,13 +342,13 @@ export function useTodayAttendanceSnapshot(enabled = true): UseTodayAttendanceSn
 function attendanceRefreshPhase(now: Date): string {
   const shanghai = new Date(now.getTime() + 8 * 60 * 60 * 1000);
   const minute = shanghai.getUTCHours() * 60 + shanghai.getUTCMinutes();
-  return `${shanghai.toISOString().slice(0, 10)}:${minute < 570 ? 'previous-day' : minute < 1115 ? 'morning' : 'evening'}`;
+  return `${shanghai.toISOString().slice(0, 10)}:${minute < MORNING_PHASE_START_MINUTE ? 'previous-day' : minute < EVENING_PHASE_START_MINUTE ? 'morning' : 'evening'}`;
 }
 
 export function getNextFinalAttendanceRefreshDelay(now: Date): number {
   const candidates = [
-    shanghaiBoundary(now, 9, 30),
-    shanghaiBoundary(now, 18, 35),
+    shanghaiBoundary(now, 9, 35),
+    shanghaiBoundary(now, 18, 40),
     shanghaiBoundary(new Date(now.getTime() + 24 * 60 * 60 * 1000), 0, 0),
   ];
   return Math.max(

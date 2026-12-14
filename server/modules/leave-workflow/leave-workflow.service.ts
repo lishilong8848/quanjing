@@ -438,6 +438,16 @@ export class LeaveWorkflowService {
     return { claimed: result.accepted, card };
   }
 
+  async personalApprovals(openId: string) {
+    if (!this.isEnabled()) return [];
+    return (await this.store.pendingFor(openId))
+      .filter(row => this.canConfirmStage(row, openId))
+      .map(({ recordId, currentStage, snapshot }) => ({
+        id: [recordId, currentStage!.key, currentStage!.version].join(':'),
+        building: snapshot.building, start: snapshot.startAt, applicant: snapshot.applicantName,
+      }));
+  }
+
   private canConfirmStage(application: LeaveWorkflowApplicationEntry, actorOpenId: string): boolean {
     if (!this.canActorContinue(actorOpenId) || !application.currentStage) return false;
     const resolver = this.accessConfiguration?.currentDutyRoutePeople;

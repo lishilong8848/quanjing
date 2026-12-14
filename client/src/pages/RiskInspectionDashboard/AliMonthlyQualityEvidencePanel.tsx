@@ -1,5 +1,4 @@
-import { canAccessBuilding } from '@shared/building-access';
-import { decideBusinessPermission, hasBusinessPermissionSomewhere } from '@shared/business-permissions';
+import { hasBusinessPermissionSomewhere } from '@shared/business-permissions';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   AlertTriangle,
@@ -45,9 +44,10 @@ import {
   TableRow,
 } from '@/components/ui/table';
 
-import type {
-  AliMonthlyQualityViewModel,
-  MonthlyQualitySelection,
+import {
+  createQualityFollowUpChecker,
+  type AliMonthlyQualityViewModel,
+  type MonthlyQualitySelection,
 } from './monthly-quality-model';
 import { AliMonthlyQualityImagePreviewDialog } from './AliMonthlyQualityImagePreviewDialog';
 import { formatMonthlyQualityImageTitle } from './monthly-quality-image';
@@ -74,7 +74,7 @@ export function AliMonthlyQualityEvidencePanel({
   onSupplementalUpdated,
 }: AliMonthlyQualityEvidencePanelProps) {
   const principal = useAccess();
-  const { role } = principal;
+  const canFollowUp = useMemo(() => createQualityFollowUpChecker(principal), [principal]);
   const [buildingFilter, setBuildingFilter] = useState(view.selectedBuilding);
   const [page, setPage] = useState(1);
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
@@ -91,11 +91,6 @@ export function AliMonthlyQualityEvidencePanel({
   const [pendingById, setPendingById] = useState<Record<string, string>>({});
   const pendingIds = useRef(new Set<string>());
   const [followUpStatus, setFollowUpStatus] = useState('');
-  const canFollowUp = (issue: AliMonthlyQualityIssue) =>
-    principal.effectiveAuthorization
-      ? decideBusinessPermission(principal, { module: 'quality', action: 'update', building: issue.building, specialty: issue.specialty }).allowed
-      : role === 'admin' || (role === 'professional_admin' || role === 'professional_engineer') || role === 'editor' ||
-        (role === 'building_admin' && canAccessBuilding(principal, issue.building));
   const openFollowUp = async (issue: AliMonthlyQualityIssue, draft = issue.supplemental) => {
     const generation = ++followUpReadGeneration.current;
     setFollowUp({ issue, draft, error: '', sourceLoading: true });

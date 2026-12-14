@@ -1,4 +1,5 @@
 import type { HttpService } from '@nestjs/axios';
+import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -174,6 +175,71 @@ describe('RiskInspectionService', () => {
         appSecret: 'risk-app-secret',
       },
     });
+  });
+
+  const qualityAdmin: AccessPrincipal = {
+    role: 'building_admin', purchaseBuilding: 'A楼', buildings: ['A楼'],
+    effectiveAuthorization: { mode: 'follow', templateId: 'builtin-building_admin', templateVersion: 1,
+      baseline: { nativeRole: 'building_admin', pages: ['/quality-assessment'], rules: [] },
+      overrides: { allowPages: [], denyPages: [], rules: [] } },
+  };
+  test('limits quality issues, ratings and evidence to the current building even without personal rules', async () => {
+    mockedFetch.mockImplementation(async (_httpService, options) => {
+      const make = options.tableId === 'tblNXLt8mIDaaB2e' ? monthlyQualityRatingRecord : monthlyQualityRecord;
+      return ['A楼', 'B楼', '', 'A楼、B楼'].map((building, index) => {
+        const record = make('recScope' + index);
+        record.fields!['楼栋'] = building;
+        return record;
+      });
+    });
+    const service = new RiskInspectionService(httpService);
+    const result = await service.getAliMonthlyQuality({}, qualityAdmin);
+    expect(result.issues.map(issue => issue.building)).toEqual(['A楼']);
+    expect(result.ratings.map(rating => rating.building)).toEqual(['A楼']);
+    for (const id of ['recScope1', 'recScope2', 'recScope3']) {
+      await expect(service.getAliMonthlyQualityEvidence(id, 'image', '0', qualityAdmin))
+        .rejects.toBeInstanceOf(ForbiddenException);
+    }
+    expect(mockedGetTenantAccessToken).not.toHaveBeenCalled();
+  });
+
+  test('keeps every authorized building for the follow-up button even when the list displays one', async () => {
+    const principal = structuredClone(qualityAdmin);
+    principal.effectiveAuthorization!.overrides.rules = [{ id: 'read-quality-b', module: 'quality',
+      actions: ['read'], effect: 'allow', buildings: ['B楼'], specialties: ['电气'] }];
+    const record = monthlyQualityRecord('recShared');
+    Object.assign(record.fields!, { 楼栋: '南通A楼、南通B楼', 专业: '电气' });
+    mockedFetch.mockResolvedValue([record]);
+    const service = new RiskInspectionService(httpService);
+    const result = await service.getAliMonthlyQuality({}, principal);
+    expect(result.issues[0]).toMatchObject({ building: 'A楼', permissionBuildings: ['A楼', 'B楼'], specialty: '电气' });
+  });
+
+  test('honors a personal quality update for one extra building and specialty without opening unrelated rows', async () => {
+    const principal = structuredClone(qualityAdmin);
+    principal.permissionContext = { module: 'quality', action: 'update' };
+    principal.effectiveAuthorization!.overrides.rules = [{ id: 'allow-quality-b', module: 'quality',
+      actions: ['update'], effect: 'allow', buildings: ['B楼'], specialties: ['电气'] }];
+    const record = monthlyQualityRecord('recQualityExtra');
+    const get = jest.fn(async () => ({ data: { code: 0, data: { record: structuredClone(record) } } }));
+    const put = jest.fn(async () => {
+      record.fields!['问题补充描述'] = '已核查';
+      return { data: { code: 0 } };
+    });
+    const service = new RiskInspectionService({ axiosRef: { get, put } } as unknown as HttpService);
+    const input = { clientMutationId: 'quality-extra-scope', supplemental: '已核查', expectedSupplemental: '已完成提醒谈话' };
+    Object.assign(record.fields!, { 楼栋: 'B楼', 专业: '电气' });
+    await expect(service.updateAliMonthlyQualitySupplemental('recQualityExtra', input, principal))
+      .resolves.toMatchObject({ syncStatus: 'success' });
+    for (const [楼栋, 专业] of [['B楼', '暖通'], ['B楼', ''], ['C楼', '电气'], ['', '电气'], ['B楼、C楼', '电气']]) {
+      Object.assign(record.fields!, { 楼栋, 专业 });
+      await expect(service.getAliMonthlyQualitySupplemental('recQualityExtra', principal)).rejects.toBeInstanceOf(ForbiddenException);
+    }
+    principal.effectiveAuthorization!.overrides.rules.push({ id: 'deny-quality-a', module: 'quality',
+      actions: ['update'], effect: 'deny', buildings: ['A楼'], specialties: null });
+    Object.assign(record.fields!, { 楼栋: 'A楼', 专业: '电气' });
+    await expect(service.getAliMonthlyQualitySupplemental('recQualityExtra', principal)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   test('reads the monthly quality wiki view with the exact table and view ids', async () => {
@@ -374,7 +440,8 @@ describe('RiskInspectionService', () => {
         });
         expect(store.get(accepted.taskId)).toMatchObject({ status: 'success', attempts: 2 });
         expect(put).toHaveBeenCalledTimes(1);
-        expect(get).toHaveBeenCalledTimes(failure === 'write-receipt-lost' ? 2 : 3);
+        // One scoped read before admission, then the worker's write and retry checks.
+        expect(get).toHaveBeenCalledTimes(failure === 'write-receipt-lost' ? 3 : 4);
         expect((await service.acceptAliMonthlyQualitySupplemental(record.record_id!, input, principal)).taskId)
           .toBe(accepted.taskId);
         expect(put).toHaveBeenCalledTimes(1);
@@ -385,13 +452,33 @@ describe('RiskInspectionService', () => {
     },
   );
 
+  test('refuses a cross-building follow-up before admitting a task, even when a cached row was local', async () => {
+    const record = monthlyQualityRecord('recMoved');
+    record.fields!['楼栋'] = 'B楼';
+    const get = jest.fn().mockResolvedValue({ data: { code: 0, data: { record } } });
+    const put = jest.fn();
+    const create = jest.fn();
+    const service = new RiskInspectionService({ axiosRef: { get, put } } as unknown as HttpService,
+      { create } as unknown as QualityFollowUpTaskStore);
+    mockedFetch.mockResolvedValue([monthlyQualityRecord('recMoved')]);
+    await service.getAliMonthlyQuality({}, qualityAdmin);
+    await expect(service.getAliMonthlyQualityEvidence('recMoved', 'attachment', '0', qualityAdmin))
+      .rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.acceptAliMonthlyQualitySupplemental('recMoved', {
+      supplemental: '跟进', expectedSupplemental: '', clientMutationId: 'quality-moved-1',
+    }, qualityAdmin)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(create).not.toHaveBeenCalled();
+    expect(put).not.toHaveBeenCalled();
+  });
+
   test('accepts a durable follow-up task and reports the confirmed result', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'quality-follow-up-service-'));
     const original = monthlyQualityRecord('recQualityTask1');
     const updated = { ...original, fields: { ...original.fields, 问题补充描述: '任务同步完成' } };
     const get = jest.fn()
       .mockResolvedValueOnce({ data: { code: 0, data: { record: original } } })
-      .mockResolvedValueOnce({ data: { code: 0, data: { record: updated } } });
+      .mockResolvedValueOnce({ data: { code: 0, data: { record: original } } })
+      .mockResolvedValue({ data: { code: 0, data: { record: updated } } });
     const put = jest.fn().mockResolvedValue({ data: { code: 0 } });
     const store = new QualityFollowUpTaskStore(join(directory, 'ledger.json'));
     const service = new RiskInspectionService({ axiosRef: { get, put } } as unknown as HttpService, store);
@@ -578,6 +665,7 @@ describe('RiskInspectionService', () => {
       tableId: 'tblskUG3o7nbJAoJ',
       tableName: '交叉互查互纠',
       cacheTtlMs: 300_000,
+      allowStale: false,
       forceRefresh: false,
       strict: true,
       auth: {
@@ -586,6 +674,123 @@ describe('RiskInspectionService', () => {
       },
     });
     expect(mockedFetch.mock.calls[0]?.[1]).not.toHaveProperty('viewId');
+  });
+
+  test('shares concurrent source reads while enforcing building scope separately for each request', async () => {
+    mockedFetch.mockImplementation(async (_http, options) => ['A楼', 'B楼'].map((building, i) =>
+      options.tableId === 'tblskUG3o7nbJAoJ'
+        ? { record_id: 'recSummary' + i, fields: { 楼栋: '南通' + building, 类型: '变更', 变更: ['recDetail' + i], 月份: '2026-11' } }
+        : { record_id: 'recDetail' + i, fields: { 飞检楼栋: building, 整改措施: building, 汇总表: ['recSummary' + i], 整改完成: true, 整改复核: true } },
+    ));
+    const service = new RiskInspectionService(httpService);
+    const [a, b] = await Promise.all((['A楼', 'B楼'] as const).map(purchaseBuilding =>
+      service.getCrossDashboard({ month: '2026-11' }, { role: 'building_admin', purchaseBuilding })));
+    expect(a.issues).toMatchObject([{ id: 'recSummary0', rectification: 'A楼', status: 'closed', canDraftRectification: true }]);
+    expect(b.issues).toMatchObject([{ id: 'recSummary1', rectification: 'B楼', status: 'closed', canDraftRectification: true }]);
+    expect(mockedFetch).toHaveBeenCalledTimes(2);
+    expect(mockedFetch.mock.calls[1][1]).toMatchObject({ tableId: 'tblD7RfQMIpu5LqA', allowStale: false,
+      fieldNames: ['飞检楼栋', '整改措施', '整改完成', '整改复核', '汇总表'] });
+  });
+
+  test('assistant reads the verified original item for each type without mutating or trusting foreign links', async () => {
+    const kinds = ['演练', '变更', '其他'];
+    const items = ['检查项', '检查范围', '检查范围-三级分类'];
+    const tables = ['tblA9o8L4eiAdCMU', 'tblD7RfQMIpu5LqA', 'tblVtDhdsRW4wKRr'];
+    mockedFetch.mockImplementation(async (_http, options) => {
+      const index = tables.indexOf(options.tableId);
+      if (index < 0) return kinds.map((kind,i) => ({record_id:'recSummary' + i,
+        fields:{楼栋:'南通A楼',月份:'2026-11',类型:kind,[kind]:['recIssue'+i]}}));
+      return [{record_id:'recIssue' + index, fields:{
+        飞检楼栋:'A楼', 汇总表:['recSummary'+index], [items[index]]: '样例项' + index,
+        问题等级:'一般', 整改措施:'已处理', 整改完成:true, 整改复核:false, 联系方式:'不得展示',
+      }}];
+    });
+    const service = new RiskInspectionService(httpService);
+    const dashboard = await service.getCrossDashboard({month:'2026-11',includeDetails:'1'}, {role:'admin',purchaseBuilding:null});
+    expect(dashboard.issues).toHaveLength(3);
+    for (const [i,kind] of kinds.entries()) {
+      expect(dashboard.issues.find(issue => issue.type === kind)).toMatchObject({
+        inspectionItem:'样例项'+i,issueLevel:'一般',rectificationComplete:true,rectificationReviewed:false,
+      });
+    }
+    expect(JSON.stringify(dashboard)).not.toContain('不得展示');
+    expect(mockedFetch).toHaveBeenCalledTimes(4);
+  });
+
+  test('does not project untrusted, shared, malformed or cross-specialty detail through the aggregate formula', async () => {
+    const cases = ['recOther', 'recShared', 'recMixed', 'recBroken', 'recSpecialty', 'recLocal'];
+    mockedFetch.mockImplementation(async (_http, options) => cases.map((id, i) => {
+      const key = 'recDetail' + i;
+      return options.tableId === 'tblskUG3o7nbJAoJ'
+        ? { record_id: id, fields: { 楼栋: '南通A楼', 专业: '电气', 类型: '演练', 月份: '2026-11',
+          演练: i === 3 ? [key, '???'] : [key], 其他: i === 2 ? ['recForeign'] : [], 整改情况: '隐藏的公式' } }
+        : { record_id: key, fields: { 飞检楼栋: '南通A楼', 专业: i === 4 ? '暖通' : '电气',
+          汇总表: i === 0 ? ['recDifferent'] : i === 1 ? [id, 'recMore'] : [id],
+          整改措施: i === 5 ? '本专业' : '隐藏的原文', 整改完成: true, 整改复核: true } };
+    }));
+    const service = new RiskInspectionService(httpService);
+    const dashboard = await service.getCrossDashboard({ month: '2026-11' }, {
+      role: 'professional_engineer', purchaseBuilding: 'A楼', specialties: ['电气'], permissionContext: { module: 'risk', action: 'read' },
+    });
+    expect(dashboard.issues.slice(0, 5)).toEqual(cases.slice(0, 5).map(id =>
+      expect.objectContaining({ id, rectification: '', status: 'unknown', canEdit: false })));
+    expect(dashboard.issues[5]).toMatchObject({ status: 'closed', rectification: '本专业', canDraftRectification: true });
+    expect(dashboard.summary.closureRate).toBe(16.7);
+    expect(JSON.stringify(dashboard)).not.toContain('隐藏');
+    expect(mockedFetch.mock.calls[1][1].fieldNames).toBeUndefined();
+  });
+
+  test('distinguishes a failed detail table from a real zero and preserves the other sources', async () => {
+    mockedFetch.mockImplementation(async (_http, opts) => {
+      if (opts.tableId === 'tblskUG3o7nbJAoJ') return [
+        { record_id: 'recDrill', fields: { 楼栋: 'A楼', 类型: '演练', 演练: ['recD'], 整改情况: '保密' } },
+        { record_id: 'recOther', fields: { 楼栋: 'A楼', 类型: '其他', 其他: ['recO'] } },
+      ];
+      if (opts.tableId === 'tblA9o8L4eiAdCMU') throw new Error('not-for-users');
+      return [{ record_id: 'recO', fields: { 飞检楼栋: 'A楼', 汇总表: ['recOther'], 整改完成: true, 整改复核: true } }];
+    });
+    const service = new RiskInspectionService(httpService);
+    const result = await service.getCrossDashboard({ refresh: '1' }, { role: 'admin', purchaseBuilding: null });
+    expect(result.sourceStatus).toBe('stale');
+    expect(result.issues.map(issue => issue.status)).toEqual(['unknown', 'closed']);
+    expect(result.warnings).toContainEqual(expect.stringContaining('演练整改明细读取失败'));
+    expect(JSON.stringify(result)).not.toMatch(/保密|not-for-users/);
+    expect(mockedFetch.mock.calls.every(([, opts]) => opts.forceRefresh && opts.allowStale === false)).toBe(true);
+  });
+
+  test('deduplicates overlapping pages by record ID before filtering the current building', async () => {
+    const old = { ...crossRecord('recMoved'), last_modified_time: 1 };
+    const latest = { ...old, fields: { ...old.fields, 楼栋: '南通B楼' }, last_modified_time: 2 };
+    mockedFetch.mockResolvedValue([latest, old, crossRecord('recLocal'), crossRecord('recLocal')]);
+    const service = new RiskInspectionService(httpService);
+    const result = await service.getCrossDashboard({}, { role: 'building_admin', purchaseBuilding: 'A楼' });
+    expect(result.summary.historyTotal).toBe(1);
+    expect(result.issues.map(issue => issue.id)).toEqual(['recLocal']);
+  });
+
+  test('a late normal read cannot replace a newer forced refresh or its fallback snapshot', async () => {
+    let release!: (records: BitableRecordItem[]) => void;
+    const delayed = new Promise<BitableRecordItem[]>(resolve => { release = resolve; });
+    mockedFetch.mockImplementationOnce(() => delayed).mockResolvedValueOnce([crossRecord('recCurrent')])
+      .mockRejectedValueOnce(new Error('unavailable'));
+    const service = new RiskInspectionService(httpService);
+    const original = service.getCrossDashboard({});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const fresh = await service.getCrossDashboard({ refresh: '1' });
+    release([crossRecord('recObsolete')]);
+    expect(fresh.issues[0].id).toBe('recCurrent');
+    expect((await original).issues[0].id).toBe('recCurrent');
+    expect((await service.getCrossDashboard({})).issues[0].id).toBe('recCurrent');
+  });
+
+  test('reapplies scope on a failed refresh and never falls back to a different source', async () => {
+    mockedFetch.mockResolvedValueOnce([crossRecord('recVisible')]).mockRejectedValue(new Error('unavailable'));
+    const service = new RiskInspectionService(httpService);
+    const first = await service.getCrossDashboard({});
+    const result = await service.getCrossDashboard({ refresh: '1' }, { role: 'building_admin', purchaseBuilding: 'B楼' });
+    expect(result).toMatchObject({ sourceStatus: 'stale', syncedAt: first.syncedAt, issues: [] });
+    process.env.FEISHU_RISK_INSPECTION_CROSS_SOURCE_URL = 'https://vnet.feishu.cn/base/Synthetic?table=tblDifferent';
+    await expect(service.getCrossDashboard({})).rejects.toBeInstanceOf(ServiceUnavailableException);
   });
 
   test('reads all three cross-inspection guide tables and returns a paged catalog', async () => {
@@ -665,6 +870,29 @@ describe('RiskInspectionService', () => {
         ),
       ),
     ).toHaveLength(3);
+  });
+
+  test('isolates guide sources, including a partial outage and a retry with one cached source', async () => {
+    const service = new RiskInspectionService(httpService);
+    const items = [
+      { record_id: 'recSearch', fields: { 风险编号: '001', 检查项: '测试检查', 是否适用: '机房适用' } },
+      { record_id: 'recOther', fields: { 风险编号: '002', 检查项: '第二项' } },
+    ];
+    mockedFetch.mockResolvedValueOnce(items);
+    const system = await service.getCrossGuides({ source: 'system', query: '机房适用' });
+    expect(system).toMatchObject({ total: 1, sourceStatus: 'fresh', items: [{ id: 'system:recSearch' }] });
+    expect(mockedFetch).toHaveBeenCalledTimes(1);
+    expect(mockedFetch.mock.calls[0][1].tableId).toBe('tblaK4n3JtsWDV3V');
+    mockedFetch.mockImplementation(async (_http, opts) => {
+      if (opts.tableId === 'tblZkw7z0DmCnMGl') return [{ record_id: 'recAli', fields: { 文本: '003' } }];
+      throw new Error('internal');
+    });
+    const partial = await service.getCrossGuides({ source: 'all', refresh: '1' });
+    expect(partial.items.map(item => item.code)).toEqual(['001', '002', '003']);
+    expect(partial.warnings).toEqual(['风险排查标准-体系读取失败，显示上次同步数据。', '环境检查标准暂不可用。']);
+    expect(partial.sourceStatus).toBe('stale');
+    await expect(service.getCrossGuides({ source: 'environment' })).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(mockedFetch).toHaveBeenCalledTimes(5);
   });
 
   test('projects only the rectification whose real DuplexLink points to the same building', async () => {

@@ -123,7 +123,101 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     expect(restored.authorizationBinding).toEqual(binding); expect(restored.authorizationOverrides).toEqual(body.authorizationOverrides); expect(restored.effectiveAuthorization).toEqual(checked.body.after);
     expect(bytes()).toEqual(persisted);
   });
-  it('enforces personal allow and deny on a followed role in the original browser session without mutating the template', async () => {
+  it('grants multiple functions to multiple people atomically after preview, including verification in an existing session', async () => {
+    const initial = await save(payload({role:'inventory_admin',building:'A楼',buildings:['A楼'],
+      authorizationBinding:{mode:'follow',templateId:'builtin-inventory_admin'},authorizationOverrides:overrides()}));
+    expect(initial.status).toBe(201);
+    const second = 'ou_batch_synthetic_second', identityHash = feishuIdentityFingerprint(appId,second);
+    const secondId = 'feishu-'+identityHash;
+    await store.mutate(store.read().revision,'seed-second-'+randomUUID(),'fixture-only-2',state=>{
+      state.accounts[secondId] = {...structuredClone(state.accounts[accountId]), id:secondId,openId:second,
+        name:'批量合成人员乙',identityHash};
+    });
+    const service = app!.get(UnifiedAccessService), config = app!.get(AccessConfigurationService);
+    const current = config.currentPrincipal(accountId,store.read().accounts[accountId].version)!;
+    if (current.role === 'guest') throw new Error('invalid fixture');
+    const member = service.cookieName+'='+service.issueTrustedSession(current).token;
+    const edit = async (id:string) => (await fetch(url+'/api/inventory-management/records/ledger/'+id+'/edit',
+      {headers:{cookie:member}})).status;
+    expect(await edit('recSyntheticBElectric')).toBe(403);
+    const endpoint = '/permissions/features';
+    const req = {clientMutationId:'feature-'+randomUUID(),expectedRevision:store.read().revision,accountIds:[accountId,secondId],
+      grants:[{module:'inventory',actions:['update'],buildings:['B楼'],specialties:['电气']},
+        {module:'knowledge',actions:['read'],buildings:null,specialties:null}]};
+    const before = bytes();
+    const preview = await post(endpoint+'/preview',req);
+    expect({status:preview.status,message:preview.body.message}).toEqual({status:201,message:undefined});
+    expect(preview.body.accounts).toHaveLength(2);
+    expect(preview.body.accounts.every((a:any)=>a.detached && a.changed)).toBe(true);
+    expect(await post(endpoint+'/preview',req,{cookie:member})).toMatchObject({status:403});
+    expect((await post(endpoint+'/preview',req,{origin:'https://example.invalid'})).status).toBe(403);
+    const confirmed = {...req,confirmation:preview.body.confirmation};
+    expect([400,409]).toContain((await post(endpoint,{...confirmed,accountIds:[secondId]})).status);
+    expect((await post(endpoint,req)).status).toBe(400);
+    expect((await post(endpoint+'/preview',{...req,accountIds:[accountId,'missing']})).status).toBe(400);
+    expect((await post(endpoint+'/preview',{...req,grants:[{...req.grants[0],actions:['export']}]})).status).toBe(400);
+    expect(bytes()).toEqual(before);
+    const result = await post(endpoint,confirmed);
+    expect({status:result.status,message:result.body.message}).toEqual({status:201,message:undefined});
+    const saved = store.read();
+    expect(saved.revision).toBe(req.expectedRevision+1);
+    expect(saved.audit.filter(item=>item.action==='按功能授权')).toHaveLength(2);
+    for (const id of req.accountIds) {
+      expect(saved.accounts[id].authorizationBinding?.mode).toBe('independent');
+      expect(saved.accounts[id].authorizationOverrides?.rules).toEqual(expect.arrayContaining([
+        expect.objectContaining({module:'knowledge',effect:'allow',actions:expect.arrayContaining(['read'])}),
+        expect.objectContaining({id:'personal-no-export',effect:'deny'}),
+      ]));
+    }
+    expect(await edit('recSyntheticBElectric')).toBe(200);
+    expect(await edit('recSyntheticBHvac')).toBe(403);
+    expect(await edit('recSyntheticAHvac')).toBe(200);
+    const after = bytes();
+    expect((await post(endpoint,confirmed)).status).toBe(201);
+    expect((await post(endpoint,{...confirmed,clientMutationId:'stale-'+randomUUID()})).status).toBe(409);
+    const duplicate = await post(endpoint+'/preview',{...req,expectedRevision:saved.revision,clientMutationId:'again-'+randomUUID()});
+    expect(duplicate.body.accounts.every((item:any)=>!item.changed)).toBe(true);
+    expect(bytes()).toEqual(after);
+  });
+
+  it('shows both verified logins, skips a namesake, and blocks the entire grant if one login is restricted', async () => {
+    const initial = await save(payload({role:'inventory_admin',building:'A楼',buildings:['A楼'],
+      authorizationBinding:{mode:'follow',templateId:'builtin-inventory_admin'},
+      authorizationOverrides:{rules:[],allowPages:[],denyPages:[]}}));
+    expect(initial.status).toBe(201);
+    const staff = 'local-external-'+'a'.repeat(64), other = 'ou_another_synthetic';
+    const another = feishuIdentityFingerprint(appId,other);
+    await store.mutate(store.read().revision,'seed-linked-'+randomUUID(),'fixture-only-linked',state=>{
+      const a=state.accounts[accountId];
+      state.accounts['feishu-'+another] = {...structuredClone(a),id:'feishu-'+another,openId:other,identityHash:another};
+      a.personnelIdentity=staff; a.siteMember=true;
+      const linked:stores.StoredAccount = {...structuredClone(a), id:staff, kind:'local',loginMethod:'personnel-password',
+        personnelAppId:appId, personnelActive:true, passwordHash:hashAccessPassword('synthetic-linked-only')};
+      delete linked.appId; delete linked.openId; delete linked.identityHash;
+      state.accounts[staff]=linked;
+    });
+    const endpoint = '/permissions/features';
+    const draft = {clientMutationId:'feature-'+randomUUID(),expectedRevision:store.read().revision,accountIds:[accountId],
+      grants:[{module:'inventory',actions:['update'],buildings:['B楼'],specialties:['电气']}]};
+    const preview = await post(endpoint+'/preview',draft);
+    expect({status:preview.status,message:preview.body.message}).toEqual({status:201,message:undefined});
+    expect(preview.body.accounts).toHaveLength(2);
+    expect(preview.body.accounts).toContainEqual(expect.objectContaining({id:staff,linked:true,detached:true}));
+    const before = store.read();
+    const result = await post(endpoint,{...draft,confirmation:preview.body.confirmation});
+    expect(result.status).toBe(201);
+    const saved=store.read();
+    expect(saved.accounts['feishu-'+another]).toEqual(before.accounts['feishu-'+another]);
+    expect(saved.accounts[staff].authorizationOverrides).toEqual(saved.accounts[accountId].authorizationOverrides);
+    expect(saved.accounts[staff].authorizationBinding?.mode).toBe('independent');
+    await store.mutate(saved.revision,'disable-fixture-'+randomUUID(),'disabled',state=>{state.accounts[staff].enabled=false;});
+    const blocked = bytes();
+    const invalid = await post(endpoint+'/preview',{...draft,expectedRevision:store.read().revision,clientMutationId:'blocked-'+randomUUID()});
+    expect(invalid.status).toBe(400);
+    expect(bytes()).toEqual(blocked);
+  });
+
+  it('previews and saves a personal grant as a detached snapshot in the original browser session without mutating the template', async () => {
     const templateId = 'builtin-inventory_admin';
     const templatePolicy = store.read().authorizationTemplates![templateId].policy;
     const binding = { mode: 'follow', templateId } as const;
@@ -146,7 +240,13 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
       { id: 'personal-B-electric-edit', effect: 'allow', module: 'inventory', actions: ['update'], buildings: ['B楼'], specialties: ['电气'] },
       { id: 'personal-A-hvac-deny', effect: 'deny', module: 'inventory', actions: ['update'], buildings: ['A楼'], specialties: ['暖通'] },
     ] };
-    expect((await save(payload({ ...draft, buildings: ['A楼'], authorizationOverrides: personal }))).status).toBe(201);
+    const body = payload({ ...draft, buildings: ['A楼'], authorizationOverrides: personal });
+    const before = bytes(), checked = await preview(body);
+    expect(checked.status).toBe(201);
+    expect(checked.body.after).toEqual({ mode: 'independent', baseline: templatePolicy, overrides: personal });
+    expect(bytes()).toEqual(before);
+    expect((await save(body)).status).toBe(201);
+    expect(store.read().accounts[accountId].effectiveAuthorization).toEqual(checked.body.after);
     const silentlyRefreshed = await session(original);
     expect(silentlyRefreshed.headers.get('X-Access-Session-Cookie')).toBe('valid');
     expect(silentlyRefreshed.headers.get('set-cookie') || '').not.toMatch(/vnet_access_session=/);
@@ -161,7 +261,7 @@ describe('V2 account preview and save through the actual UnifiedAccessModule HTT
     const currentSession = await session(original);
     expect(currentSession.headers.get('X-Access-Session-Cookie')).toBe('valid');
     expect(await currentSession.json()).toMatchObject({ accountId, pagePaths: expect.arrayContaining(['/inventory-management']),
-      effectiveAuthorization: { mode: 'follow', templateId, baseline: templatePolicy, overrides: personal } });
+      effectiveAuthorization: { mode: 'independent', baseline: templatePolicy, overrides: personal } });
     expect(await edit(original, 'recSyntheticAElectric')).toBe(200);
     expect(await edit(original, 'recSyntheticAHvac')).toBe(403);
     expect(await edit(original, 'recSyntheticBElectric')).toBe(200);

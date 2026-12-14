@@ -1,4 +1,5 @@
 import {
+  E_TRAINING_SCENE_ID,
   IMMERSIVE_SCENE_DOCUMENT_PREFIX,
   IMMERSIVE_SCENE_MAX_BYTES,
   IMMERSIVE_SCENE_MAX_MB,
@@ -81,6 +82,7 @@ export function getImmersiveSandboxCatalog(signal: AbortSignal, builtInOnly = fa
   return request(collection + (builtInOnly ? '?builtInOnly=1' : ''), signal, 20_000, async response => {
     const data = await response.json() as ImmersiveSandboxCatalog | null;
     if (!data || typeof data.canUpload !== 'boolean' || !Array.isArray(data.scenes) || !data.scenes.every(isScene) ||
+        (data.trainingAvailable !== undefined && typeof data.trainingAvailable !== 'boolean') ||
         (data.builtInRemoved !== undefined && typeof data.builtInRemoved !== 'boolean')) {
       throw new Error('场景目录响应无效。');
     }
@@ -123,10 +125,64 @@ export function removeImmersiveSandboxScene(id: string, signal: AbortSignal): Pr
 }
 
 export type ImmersiveSandboxSceneLabel = Pick<ImmersiveSandboxScene, 'title' | 'category'>;
-export type ImmersiveSandboxDocument = { blob: Blob; etag: string | null; label?: ImmersiveSandboxSceneLabel; model?: Blob };
+export type ImmersiveSandboxDocument = { blob: Blob; etag: string | null; label?: ImmersiveSandboxSceneLabel; model?: Blob; trainingVersion?: string };
+export type ImmersiveSandboxPrefetch = {
+  version: Promise<string | null>;
+  document: Promise<ImmersiveSandboxDocument | null>;
+};
+
+const trainingDocumentUrl = collection + '/' + E_TRAINING_SCENE_ID + '/document';
+const trainingRevision = /^[a-f0-9]{64}$/;
+
+function trainingAccess(value: string | null): string {
+  if (!value) return '';
+  const { origin, protocol, hostname } = window.location;
+  if (protocol !== 'https:' && !(protocol === 'http:' && hostname === '127.0.0.1')) return '';
+  const expected = origin + (base ? '/' + base : '') + '/e-training/access';
+  return value === expected ? expected : '';
+}
+
+export function getTrainingDocument(signal: AbortSignal): Promise<ImmersiveSandboxDocument> {
+  return request(trainingDocumentUrl, signal, 90_000, async response => {
+    const version = response.headers.get('x-training-version') ?? '';
+    if (!trainingRevision.test(version) || !response.headers.get('content-type')?.startsWith('text/html') ||
+      !response.headers.get('content-disposition')?.startsWith('attachment')) throw new Error('训练入口无效');
+    const page = await response.blob();
+    if (!page.size || page.size > IMMERSIVE_SCENE_MAX_BYTES) throw new Error('训练网页大小无效');
+    const download = trainingAccess(response.headers.get('x-training-access'));
+    // Allow the embedded UPS srcdoc here only. Uploaded documents keep their original policy.
+    const prefix = IMMERSIVE_SCENE_DOCUMENT_PREFIX.replace("default-src 'none'", "default-src 'none'; frame-src 'self' blob: data:");
+    const settings = '<script>window.trainingVersion=' + JSON.stringify(version) +
+      ';window.TRAINING_ACCESS_URL=' + JSON.stringify(download).replace(/</g, '\\u003c') + ';</script>';
+    return { blob: new Blob([prefix, settings, page], { type: 'text/html;charset=utf-8' }), etag: null, trainingVersion: version };
+  });
+}
+
+export function getTrainingModel(version: string, key: string, signal: AbortSignal): Promise<ArrayBuffer> {
+  if (!trainingRevision.test(version) || !/^(?:(?:E|FAST|LOD)-[0-9]{3}|E-base|UPS同屏|冷机操作)$/.test(key)) {
+    return Promise.reject(new Error('训练资源编号无效'));
+  }
+  return request(trainingDocumentUrl + '?' + new URLSearchParams({ version, key }), signal, 120_000, async response => {
+    if (response.headers.get('x-training-version') !== version ||
+        response.headers.get('content-type') !== 'application/gzip') throw new Error('训练资源不匹配');
+    return response.arrayBuffer();
+  });
+}
 
 // Only used with the bundled UPS HTML. Leave the original downloadable offline file byte-identical.
-const UPS_STAGE_OBSERVER = `<script>(()=>{
+const UPS_STAGE_OBSERVER = `<style>
+  html body{height:100vh;height:100dvh;min-height:0;min-width:0}
+  body>.top,.workbench>.session-status{flex:none}
+  body>.workbench{flex:1 0 auto;min-height:0}
+  .workbench>.stage{flex:1 0 180px;min-height:180px;height:auto}
+  @media(max-height:540px){
+    body>.top{padding:4px 8px;gap:4px 8px}
+    body>.workbench{gap:4px;padding:4px}
+    .top .scene-controls{gap:4px}
+    .workbench>.session-status{padding:4px 8px}
+    .workbench>.stage{flex-basis:140px;min-height:140px}
+  }
+</style><script>(()=>{
   // Safari without fromBase64 must not allocate a 15M-element JS array to decode the GLB.
   if(typeof Uint8Array.fromBase64!=='function')Object.defineProperty(Uint8Array,'fromBase64',{
     value:asset=>{
@@ -137,6 +193,35 @@ const UPS_STAGE_OBSERVER = `<script>(()=>{
     }
   });
   let finished=false, scheduled=false;
+  // Pause the trusted model's animation loop while the catalog is on screen.
+  // Never inject this handler into arbitrary uploaded HTML.
+  let paused=false,shown=false;
+  const waiting=[];
+  const raf=window.requestAnimationFrame?.bind(window);
+  if(raf)window.requestAnimationFrame=callback=>raf(t=>paused?waiting.push(callback):callback(t));
+  window.addEventListener('message',event=>{
+    if(event.source!==parent||event.data?.type!=='vnet-ups-visible'||!event.data.nonce||
+        event.data.nonce!==location.hash.slice(1)||!finished)return;
+    if(event.data.visible){
+      paused=false;
+      shown=true;
+      for(const callback of waiting.splice(0))window.requestAnimationFrame(callback);
+    }else{
+      if(shown){
+        const scenario=document.getElementById('scenario-choice');
+        const practice=document.querySelector('input[name="exercise-mode"][value="practice"]');
+        if(scenario&&practice){
+          practice.checked=true;
+          scenario.selectedIndex=0;
+          scenario.dispatchEvent(new Event('change'));
+          window.upsStage?.showOverview();
+          window.scrollTo(0,0);
+        }
+        shown=false;
+      }
+      paused=true;
+    }
+  });
   const report=state=>{
     if(finished)return;
     finished=true;
@@ -237,16 +322,28 @@ async function readUploadDocument(blob: Blob, response: Response, type: string):
 
 export async function getImmersiveSandboxDocument(
   id: string, signal: AbortSignal, cached?: ImmersiveSandboxDocument, storageScope?: string,
+  options: { prefetch?: (etag: string) => void; opening?: ImmersiveSandboxPrefetch } = {},
 ): Promise<ImmersiveSandboxDocument> {
   if (!isUploadedSceneId(id)) throw new Error('仿真场景编号无效。');
   const canPlayPacked = typeof globalThis.MessageChannel === 'function' && typeof globalThis.crypto?.randomUUID === 'function';
   const scope = canCacheSceneOnDevice(storageScope) ? storageScope : undefined;
-  const device = !cached?.etag && scope ? await readEncryptedScene(scope, id) : undefined;
+  // Revalidate as soon as the speculative response headers arrive, in
+  // parallel with receiving or decrypting the remaining model bytes.
+  const warming = options.opening && !cached ? await options.opening.version : null;
+  const device = !cached?.etag && !warming && scope ? await readEncryptedScene(scope, id) : undefined;
   signal.throwIfAborted();
   const load = (etag?: string) => request(collection + '/' + id + '/document', signal, 180_000, async response => {
     if (response.status === 304) {
+      const verified = response.headers.get('etag');
+      if (verified && verified !== etag) return undefined;
+      if (etag === warming && options.opening) {
+        const pending = await options.opening.document;
+        signal.throwIfAborted();
+        return pending?.etag === etag ? pending : undefined;
+      }
       if (cached?.etag) return cached;
       if (scope && device && etag === device.etag) {
+        options.prefetch?.(etag);
         // A stored file never reaches the iframe until this request verifies both permission and version.
         try {
           const blob = await unlockEncryptedScene(scope, id, device, response);
@@ -261,6 +358,14 @@ export async function getImmersiveSandboxDocument(
         !/^attachment(?:\s*;|$)/i.test(response.headers.get('content-disposition')?.trim() || '')) {
       throw new Error('响应不是有效的仿真网页。');
     }
+    const version = response.headers.get('etag');
+    if (options.prefetch) {
+      if (!version) {
+        await response.body?.cancel();
+        throw new Error('场景缺少版本，需在打开时加载。');
+      }
+      options.prefetch(version);
+    }
     const blob = await response.blob();
     const document = await readUploadDocument(blob, response, type);
     if (scope && document.etag && !signal.aborted) storeEncryptedScene(scope, id, blob, response, document.etag, type);
@@ -269,11 +374,11 @@ export async function getImmersiveSandboxDocument(
     etag,
     cache: etag ? 'no-store' : 'no-cache',
     accept: canPlayPacked ? 'text/html, ' + IMMERSIVE_UPS_PLAYBACK_TYPE : 'text/html',
-    priority: 'high',
+    priority: options.prefetch ? 'low' : 'high',
     privateCache: !!scope && !cached?.etag,
   });
   try {
-    const document = await load(cached?.etag ?? device?.etag) ?? await load();
+    const document = await load(cached?.etag ?? warming ?? device?.etag) ?? await load();
     if (!document) throw new Error('仿真网页版本未确认。');
     return document;
   } catch (error) {

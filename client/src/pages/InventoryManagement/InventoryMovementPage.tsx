@@ -1,3 +1,4 @@
+import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
 import { describePendingPurchaseReadFailure, pendingPurchaseReadDisplay, readPendingPurchaseWithRetry } from './pending-purchase-read-state';
 import { createInventoryInboundQueryPool } from './inventory-inbound-query-pool';
 import {
@@ -54,6 +55,7 @@ import {
   waitForManualInventoryInboundTask,
   waitForPurchaseInventoryInboundTask,
 } from '@/api';
+import { useTableLayout } from '../PurchaseInventoryManagement/use-table-layout';
 import { useAccess } from '@/access/AccessProvider';
 import {
   invalidateInventoryMovementReads,
@@ -788,7 +790,7 @@ export function InventoryMovementPage({
   const pendingRefreshNeeded = Boolean(pendingFallback);
   useEffect(() => {
     if (!pendingRefreshNeeded || pendingAccessDenied || pendingError) return;
-    const timers = [3_000, 8_000, 20_000, 40_000, 75_000].map(delay => window.setTimeout(() => {
+    const timers = [400, 3_000, 8_000, 20_000, 40_000, 75_000].map(delay => window.setTimeout(() => {
       if (document.visibilityState !== 'hidden') void loadPendingPurchases(false, true);
     }, delay));
     timers.push(window.setTimeout(() => {
@@ -2337,9 +2339,18 @@ export function InventoryMovementPage({
   useEffect(() => {
     const journal = batchJournals[type === 'outbound' ? 'outbound' : 'purchase'];
     if (!journal?.entries.some((entry) => entry.status === 'accepted' || entry.status === 'uncertain')) return;
-    void reconcileInventoryBatch(journal);
-    const timer = window.setInterval(() => void reconcileInventoryBatch(journal), 5_000);
-    return () => window.clearInterval(timer);
+    let stopped = false;
+    let attempt = 0;
+    let timer: number | undefined;
+    async function poll(current: InventoryBatchJournal) {
+      await reconcileInventoryBatch(current);
+      if (stopped) return;
+      const recent = current.entries.some(entry => entry.status === 'accepted');
+      const delay = inventoryTaskPollDelay(recent ? current.createdAt : null, attempt++, 5_000, Date.now());
+      timer = window.setTimeout(() => void poll(current), delay);
+    }
+    void poll(journal);
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [batchJournals, reconcileInventoryBatch, type]);
 
   const submitOutboundBatch = useCallback((submissions: InventoryOutboundSubmission[]): boolean =>
@@ -4036,6 +4047,7 @@ function PendingPurchaseRecords({
   onPageChange: (page: number) => void;
   onAction: (item: PurchasePendingInboundItem) => void;
 }) {
+  const tableLayout = useTableLayout('md');
   const selectable = items.filter(item => !item.preparedCategoryInvalid);
   return (
     <>
@@ -4057,7 +4069,7 @@ function PendingPurchaseRecords({
             </tr>
           </thead>
           <tbody>
-            {items.map((item) => (
+            {tableLayout && items.map((item) => (
               <tr
                 key={item.executionRecordId}
                 data-purchase-execution-id={item.executionRecordId}
@@ -4130,7 +4142,7 @@ function PendingPurchaseRecords({
       </div>
 
       <div className="grid gap-3 p-4 md:hidden">
-        {items.map((item) => (
+        {!tableLayout && items.map((item) => (
           <article
             key={item.executionRecordId}
             data-purchase-execution-id={item.executionRecordId}
@@ -4314,6 +4326,7 @@ function MovementRecords({
   uncertainOutboundMutationIds: ReadonlySet<string>;
 }) {
   const principal = useAccess();
+  const tableLayout = useTableLayout('md');
   const showOperations = type !== 'borrow' || response.items.some(item => canEditMovement(item) || canDeleteMovement(item));
   return (
     <>
@@ -4335,7 +4348,7 @@ function MovementRecords({
             </tr>
           </thead>
           <tbody>
-            {response.items.map((item) => {
+            {tableLayout && response.items.map((item) => {
               const outboundItem = asOutboundMovement(item);
               const pendingSyncUncertain =
                 item.pendingSync === true &&
@@ -4492,7 +4505,7 @@ function MovementRecords({
       </div>
 
       <div className="grid gap-3 p-4 md:hidden">
-        {response.items.map((item) => {
+        {!tableLayout && response.items.map((item) => {
           const outboundItem = asOutboundMovement(item);
           const pendingSyncUncertain =
             item.pendingSync === true &&
@@ -4908,24 +4921,25 @@ function hasUnboundLegacyOutboundCreateRecovery(): boolean {
   return recovery?.kind === 'create' && recovery.status === 'unknown';
 }
 
+const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 function formatNumber(value: number): string {
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(
-    value || 0,
-  );
+  return numberFormat.format(value || 0);
 }
 
 function formatDateTime(value: string | null): string {
   if (!value) return '未填写';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(date);
+  return dateTimeFormat.format(date);
 }
 
 function errorMessage(error: unknown, fallback: string): string {

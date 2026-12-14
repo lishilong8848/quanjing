@@ -116,6 +116,12 @@ export class InventoryOutboundApprovalService {
     );
   }
 
+  async personalApprovals(openId: string) {
+    if (!this.isEnabled()) return [];
+    assertFeishuBusinessIdentity(this.accessConfiguration,openId);
+    return this.store.pendingFor(openId);
+  }
+
   async registerPending(snapshot: InventoryOutboundApprovalSnapshot) {
     const registered = await this.store.registerPending(snapshot);
     return this.completePendingRegistration(registered);
@@ -203,6 +209,32 @@ export class InventoryOutboundApprovalService {
   ): Promise<InventoryOutboundApprovalCardActionResult> {
     const action = parseInventoryOutboundCardAction(payload);
     assertFeishuBusinessIdentity(this.accessConfiguration, action.actorOpenId);
+    if (action.kind === 'decision') {
+      // The claim validates the actor, message, version and registration while
+      // holding the ledger lock. Never send a callback straight to Base.
+      let claim;
+      try {
+        claim = await this.store.claimDecision({
+          recordId: action.recordId,
+          version: action.version,
+          actorOpenId: action.actorOpenId,
+          messageId: action.messageId,
+          eventId: action.eventId,
+          action: action.action,
+          reason: action.reason,
+        });
+      } catch (error) {
+        if (error instanceof NotFoundException) this.missingCallbackEntry(action.recordId, action.version);
+        if (!(error instanceof ConflictException)) throw error;
+        const raced = await this.requireBoundEntry(action.recordId, action.version, action.actorOpenId, action.messageId);
+        if (!raced.decision && !raced.personnelHandover) throw error;
+        return { claimed: false, card: await this.resultCard(raced, action.actorOpenId, action.messageId) };
+      }
+      return {
+        claimed: claim.claimed,
+        card: await this.resultCard(claim.entry, action.actorOpenId, action.messageId, claim.boundBatch),
+      };
+    }
     const current = await this.requireBoundEntry(
       action.recordId,
       action.version,
@@ -225,40 +257,14 @@ export class InventoryOutboundApprovalService {
       };
     }
 
-    if (action.kind === 'return_to_approval') {
-      const batchId = inventoryNotificationBatchId(current.snapshot.outboundNumber, 'outbound');
-      return {
-        claimed: false,
-        card: batchId && this.batchCardService
-          ? await this.batchCardService.render('outbound', batchId, action.actorOpenId)
-          : buildInventoryOutboundApprovalCard(current.snapshot),
-        toast: '已返回审批',
-      };
-    }
-
-    try {
-      const claim = await this.store.claimDecision({
-        recordId: action.recordId,
-        version: action.version,
-        actorOpenId: action.actorOpenId,
-        messageId: action.messageId,
-        eventId: action.eventId,
-        action: action.action,
-        reason: action.reason,
-      });
-      return {
-        claimed: claim.claimed,
-        card: await this.resultCard(claim.entry, action.actorOpenId, action.messageId),
-      };
-    } catch (error) {
-      if (!(error instanceof ConflictException)) throw error;
-      const raced = await this.store.find(action.recordId, action.version);
-      if (!raced?.decision && !raced?.personnelHandover) throw error;
-      return {
-        claimed: false,
-        card: await this.resultCard(raced, action.actorOpenId, action.messageId),
-      };
-    }
+    const batchId = inventoryNotificationBatchId(current.snapshot.outboundNumber, 'outbound');
+    return {
+      claimed: false,
+      card: batchId && this.batchCardService
+        ? await this.batchCardService.render('outbound', batchId, action.actorOpenId)
+        : buildInventoryOutboundApprovalCard(current.snapshot),
+      toast: '已返回审批',
+    };
   }
 
   async runPending(limit = 100): Promise<InventoryOutboundApprovalRunResult> {
@@ -731,11 +737,8 @@ export class InventoryOutboundApprovalService {
     actorOpenId: string,
     messageId: string,
   ): Promise<InventoryOutboundApprovalEntry> {
-    let entry = await this.store.find(recordId, version);
-    if (!entry) {
-      this.prepareCallbackRecovery(recordId, version);
-      throw new ConflictException('审批记录正在恢复，本次操作未受理，请稍后从原卡片重试');
-    }
+    const entry = await this.store.find(recordId, version);
+    if (!entry) this.missingCallbackEntry(recordId, version);
     const card = entry.approvalCards.find(
       (candidate) =>
         candidate.recipientOpenId === actorOpenId &&
@@ -744,6 +747,11 @@ export class InventoryOutboundApprovalService {
     );
     if (!card) throw new ForbiddenException('审批消息不属于当前审批人');
     return entry;
+  }
+
+  private missingCallbackEntry(recordId: string, version: number): never {
+    this.prepareCallbackRecovery(recordId, version);
+    throw new ConflictException('审批记录正在恢复，本次操作未受理，请稍后从原卡片重试');
   }
 
   private prepareCallbackRecovery(recordId: string, version: number): void {
@@ -793,13 +801,14 @@ export class InventoryOutboundApprovalService {
     entry: InventoryOutboundApprovalEntry,
     recipientOpenId: string,
     sourceMessageId: string,
+    boundBatch?: InventoryOutboundApprovalEntry[],
   ): Promise<Record<string, unknown>> {
     const replacementVersion = replacementVersionOf(entry);
     if (!entry.decision && replacementVersion === null) throw new Error('出库审批结果卡片缺少审批决定');
     const batchId = inventoryNotificationBatchId(entry.snapshot.outboundNumber, 'outbound');
     if (batchId) {
       const service = this.requireBatchCardService();
-      const boundEntries = (await this.store.listEntries()).filter(candidate =>
+      const boundEntries = boundBatch ?? (await this.store.listEntries()).filter(candidate =>
         inventoryNotificationBatchId(candidate.snapshot.outboundNumber, 'outbound') === batchId &&
         candidate.approvalCards.some(card => card.recipientOpenId === recipientOpenId && card.status === 'completed' && card.messageId === sourceMessageId));
       if (!boundEntries.some(candidate => candidate.snapshot.recordId === entry.snapshot.recordId && candidate.snapshot.version === entry.snapshot.version)) {

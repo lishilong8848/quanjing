@@ -88,7 +88,6 @@ interface ReviewWorkbenchProps {
   task: SystemMonthlyReportTask | null;
   onOpenChange: (open: boolean) => void;
   onTaskChange: (task: SystemMonthlyReportTask) => void;
-  onSynced: () => void;
 }
 
 export function ReviewWorkbench({
@@ -99,7 +98,6 @@ export function ReviewWorkbench({
   task,
   onOpenChange,
   onTaskChange,
-  onSynced,
 }: ReviewWorkbenchProps) {
   const access = useAccess();
   const canApprove = canUsePageAction(access, 'system_reports', 'approve', true);
@@ -123,10 +121,6 @@ export function ReviewWorkbench({
     setCompleted(false);
     setError('');
   }, [open, room?.recordId, round]);
-
-  useEffect(() => {
-    if (task?.status === 'success') onSynced();
-  }, [onSynced, task?.status]);
 
   const standardMap = useMemo(
     () => new Map(standards.map((standard) => [standard.key, standard])),

@@ -173,7 +173,7 @@ describe('contract management page', () => {
     expect(headerSource).not.toContain('UnifiedAccessControl');
     expect(headerSource).toContain('{actions}');
     expect(headerSource).toContain('{updatedAt}');
-    expect(navigationSource).toContain('getAccessibleNavigationDomains(role, pagePaths)');
+    expect(navigationSource).toContain('getAccessibleNavigationDomains(role, pagePaths, signedIn, access)');
     expect(navigationSource).toContain(
       "aria-current={active ? 'page' : undefined}",
     );
@@ -287,7 +287,8 @@ describe('contract management page', () => {
     expect(contractListSource).toContain('<colgroup>');
     expect(contractListSource).toContain('信息迭代');
     expect(contractListSource).toContain('ContractEditDialog');
-    expect(contractListSource).toContain('canManageContracts');
+    expect(pageSource).toContain("canEditContract={item=>canUseContractAction(principal,'update',item)}");
+    expect(contractListSource.match(/canEditContract\(item\)/g)).toHaveLength(2);
     expect(pageSource).toContain('dashboard?.unsignedContracts ?? []');
     expect(pageSource).toContain(
       'unsignedContracts={filteredUnsignedContracts}',

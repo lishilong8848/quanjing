@@ -1,7 +1,9 @@
 import { cancelHotfixInitialization, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { closeSync, mkdirSync, openSync, unlinkSync } from 'node:fs';
+import { mkdir, open, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { readApprovalLedgerBytes, writeApprovalLedger } from '../../common/approval-ledger-io';
 import { dirname, join, resolve } from 'node:path';
 import { InventoryOutboundApprovalGateway } from './inventory-outbound-approval.gateway';
 import type { InventoryNotificationBatchKind } from './inventory-batch-notification-id';
@@ -91,7 +93,8 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
     // The approval ledger already validated this original message. Rebind a missing
     // batch-card ledger to it; never send an extra card while returning its callback.
     const persisted = await this.persistItem(kind, batchId, recipientOpenId, item, sourceMessageId);
-    const card = await this.render(kind, batchId, recipientOpenId);
+    // Render the exact commit we just made, without a second lock or disk read.
+    const card = buildBatchCard(persisted);
     setImmediate(() => {
       void this.flushKey(persisted.key).catch(error => this.logger.warn(`批量通知更新待重试：${safeError(error)}`));
     });
@@ -104,7 +107,7 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
     recipientOpenId: string,
     item: InventoryBatchCardItem | InventoryBatchCardItem[],
     sourceMessageId?: string,
-  ): Promise<{ key: string; messageId?: string }> {
+  ): Promise<BatchCardEntry> {
     if (!/^[a-f0-9]{32}$/u.test(batchId) || !/^ou_[A-Za-z0-9_-]{1,124}$/u.test(recipientOpenId)) {
       throw new Error('批量通知标识或收件人无效');
     }
@@ -112,8 +115,9 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
     const normalizedItems = (Array.isArray(item) ? item : [item]).map(normalizeItem);
     if (!normalizedItems.length || normalizedItems.length > MAX_ITEMS || new Set(normalizedItems.map(value => value.id)).size !== normalizedItems.length) throw new Error('批量通知明细无效');
     const key = `${kind}:${batchId}:${recipientOpenId}`;
-    const existing = await this.withLock(async () => {
-      const entries = await this.read();
+    const interactive = !!sourceMessageId;
+    return this.withLock(async () => {
+      const entries = await this.read(interactive);
       let entry = entries.find(candidate => candidate.key === key);
       if (sourceMessageId && ((!entry && this.localFlights.has(key)) || entry?.inFlight?.kind === 'send' || (!!entry?.inFlight && !entry.messageId))) {
         throw new ServiceUnavailableException('原批卡发送结果待核对，请稍后重试');
@@ -165,10 +169,9 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
           changed = true;
         }
       }
-      if (changed) await this.write(entries);
-      return entry.messageId;
-    });
-    return { key, messageId: existing };
+      if (changed) await this.write(entries, interactive);
+      return entry;
+    }, interactive);
   }
 
   async upsertConfirmed(kind: InventoryNotificationBatchKind, batchId: string, recipientOpenId: string, item: InventoryBatchCardItem): Promise<string> {
@@ -190,10 +193,10 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
 
   async render(kind: InventoryNotificationBatchKind, batchId: string, recipientOpenId: string): Promise<Record<string, unknown>> {
     return this.withLock(async () => {
-      const entry = (await this.read()).find((candidate) => candidate.key === `${kind}:${batchId}:${recipientOpenId}`);
+      const entry = (await this.read(true)).find((candidate) => candidate.key === `${kind}:${batchId}:${recipientOpenId}`);
       if (!entry) throw new Error('批量通知卡片不存在');
       return buildBatchCard(entry);
-    });
+    }, true);
   }
 
   async flushPending(): Promise<void> {
@@ -277,34 +280,54 @@ export class InventoryBatchCardService implements OnModuleInit, OnModuleDestroy 
     }
   }
 
-  private async withLock<T>(operation: () => Promise<T>): Promise<T> {
-    await mkdir(dirname(this.ledgerPath), { recursive: true });
-    for (let attempt = 0; attempt < 200; attempt += 1) {
+  private async withLock<T>(operation: () => Promise<T>, interactive = false): Promise<T> {
+    if (interactive) mkdirSync(dirname(this.ledgerPath), { recursive: true });
+    else await mkdir(dirname(this.ledgerPath), { recursive: true });
+    const attempts = interactive ? 12 : 200;
+    let transientFailures = 0;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      let handle: number | Awaited<ReturnType<typeof open>>;
       try {
-        const handle = await open(this.lockPath, 'wx');
-        try { return await operation(); }
-        finally { await handle.close(); await unlink(this.lockPath).catch(() => undefined); }
+        handle = interactive ? openSync(this.lockPath, 'wx', 0o600) : await open(this.lockPath, 'wx', 0o600);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        const age = await stat(this.lockPath).then((value) => Date.now() - value.mtimeMs).catch(() => 0);
-        if (age > 30_000) await unlink(this.lockPath).catch(() => undefined);
+        // Windows can briefly deny exclusive creation while the previous handle
+        // is closing. Never retry the business operation or reclaim that lock.
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'EEXIST') transientFailures = 0;
+        else if (!['EPERM', 'EBUSY', 'EACCES'].includes(code || '') || ++transientFailures > 3) throw error;
+        if (!interactive && code === 'EEXIST') {
+          const age = await stat(this.lockPath).then((value) => Date.now() - value.mtimeMs).catch(() => 0);
+          if (age > 30_000) await unlink(this.lockPath).catch(() => undefined);
+        }
         await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+        continue;
+      }
+      try { return await operation(); }
+      finally {
+        if (typeof handle === 'number') {
+          closeSync(handle);
+          try { unlinkSync(this.lockPath); } catch { /* Background recovery reclaims stale locks. */ }
+        } else {
+          await handle.close();
+          await unlink(this.lockPath).catch(() => undefined);
+        }
       }
     }
     throw new ServiceUnavailableException('批量通知账本暂时繁忙');
   }
 
-  private async read(): Promise<BatchCardEntry[]> {
-    const raw = await readFile(this.ledgerPath, 'utf8').catch((error: NodeJS.ErrnoException) => {
+  private async read(interactive = false): Promise<BatchCardEntry[]> {
+    const raw = await readApprovalLedgerBytes(this.ledgerPath, interactive).catch((error: NodeJS.ErrnoException) => {
       if (error.code === 'ENOENT') return '[]';
       throw error;
     });
-    const parsed: unknown = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw.toString());
     if (!Array.isArray(parsed)) throw new Error('批量通知账本损坏');
     return parsed as BatchCardEntry[];
   }
 
-  private async write(entries: BatchCardEntry[]): Promise<void> {
+  private async write(entries: BatchCardEntry[], interactive = false): Promise<void> {
+    if (interactive) return writeApprovalLedger(this.ledgerPath, Buffer.from(JSON.stringify(entries)), true);
     const temporary = `${this.ledgerPath}.${randomUUID()}.tmp`;
     await writeFile(temporary, JSON.stringify(entries), { encoding: 'utf8', flag: 'wx' });
     try { await rename(temporary, this.ledgerPath); }

@@ -178,6 +178,7 @@ export interface InventoryOutboundApprovalDecisionClaimResult {
   idempotent: boolean;
   decision: InventoryOutboundApprovalDecision;
   entry: InventoryOutboundApprovalEntry;
+  boundBatch?: InventoryOutboundApprovalEntry[];
 }
 
 export interface InventoryOutboundApprovalWorkRef {

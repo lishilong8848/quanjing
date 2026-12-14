@@ -106,6 +106,7 @@ function NavigationPageButton({
       type="button"
       aria-current={active ? 'page' : undefined}
       onPointerEnter={(event) => { if (event.pointerType === 'mouse') scheduleIntent(); }}
+      onPointerDown={() => { cancelIntent(); warm(); }}
       onPointerLeave={cancelIntent}
       onFocus={(event) => { if (event.currentTarget.matches(':focus-visible')) scheduleIntent(); }}
       onBlur={cancelIntent}
@@ -246,7 +247,8 @@ export function GlobalNavigation() {
   const { role, pagePaths } = access;
   const location = useLocation();
   const navigate = useNavigate();
-  const domains = getAccessibleNavigationDomains(role, pagePaths, hasSignedInSelfServiceIdentity(access));
+  const signedIn = hasSignedInSelfServiceIdentity(access);
+  const domains = useMemo(() => getAccessibleNavigationDomains(role, pagePaths, signedIn, access), [role, pagePaths, signedIn, access]);
   const firstDomainKey = domains[0]?.key;
   const activePage = findNavigationPage(location.pathname);
   const activeDomainKey = activePage?.domainKey;

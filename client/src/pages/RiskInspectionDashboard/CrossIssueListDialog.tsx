@@ -1,10 +1,4 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type AnimationEvent as ReactAnimationEvent,
-} from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -15,7 +9,6 @@ import {
 import type {
   CrossInspectionDashboard,
   CrossInspectionIssue,
-  CrossRectificationStatus,
 } from '@shared/risk-inspection.interface';
 
 import { Badge } from '@/components/ui/badge';
@@ -45,7 +38,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 
-import { getPaginationWindow } from './dashboard-model';
+import { CROSS_STATUS_LABELS, getPaginationWindow } from './dashboard-model';
 import {
   filterCrossMetricIssues,
   selectCrossMetricIssues,
@@ -54,18 +47,9 @@ import {
 
 const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
-const STATUS_LABELS: Record<CrossRectificationStatus, string> = {
-  closed: '已整改',
-  pending: '待整改',
-  unresolved: '未解决',
-  verification: '待验收',
-  unknown: '待核对',
-};
-
 export interface CrossIssueListSelection {
-  title: string;
-  description: string;
-  issues: CrossInspectionIssue[];
+  month: string;
+  building: string;
 }
 
 interface CrossIssueListDialogProps {
@@ -74,6 +58,7 @@ interface CrossIssueListDialogProps {
   selection: CrossIssueListSelection | null;
   title: string;
   description: string;
+  suspended: boolean;
   onClose: () => void;
   onOpenIssue: (issue: CrossInspectionIssue) => void;
 }
@@ -84,6 +69,7 @@ export function CrossIssueListDialog({
   selection,
   title,
   description,
+  suspended,
   onClose,
   onOpenIssue,
 }: CrossIssueListDialogProps) {
@@ -91,19 +77,12 @@ export function CrossIssueListDialog({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] =
     useState<(typeof PAGE_SIZE_OPTIONS)[number]>(10);
-  const [pendingIssue, setPendingIssue] = useState<CrossInspectionIssue | null>(
-    null,
-  );
-  const openIssueFrameRef = useRef<number | null>(null);
-
-  const metricIssues = useMemo(
-    () =>
-      selection?.issues ||
-      (dashboard && metricKey
-        ? selectCrossMetricIssues(dashboard, metricKey)
-        : []),
-    [dashboard, metricKey, selection],
-  );
+  const metricIssues = useMemo(() => {
+    if (!dashboard) return [];
+    if (selection) return dashboard.issues.filter(issue =>
+      issue.month === selection.month && issue.building === selection.building);
+    return metricKey ? selectCrossMetricIssues(dashboard, metricKey) : [];
+  }, [dashboard, metricKey, selection]);
   const filteredIssues = useMemo(
     () => filterCrossMetricIssues(metricIssues, query),
     [metricIssues, query],
@@ -115,16 +94,13 @@ export function CrossIssueListDialog({
     (currentPage - 1) * pageSize,
     currentPage * pageSize,
   );
-  const dialogTitle = selection?.title || title;
-  const dialogDescription = selection?.description || description;
-  const metricScope =
-    metricKey === 'monthlyTotal'
-      ? dashboard?.selectedMonth
-      : metricKey === 'legacyTotal'
-        ? `${dashboard?.selectedMonth || '当前月份'}之前`
-        : metricKey
-          ? '全部月份'
-          : dashboard?.selectedMonth || '全部月份';
+  const dialogTitle = selection ? selection.building + ' · 问题清单' : title;
+  const dialogDescription = selection ? '楼栋问题与销项情况' : description;
+  const metricScope = selection?.month || (metricKey === 'monthlyTotal'
+    ? dashboard?.selectedMonth
+    : metricKey === 'legacyTotal'
+      ? (dashboard?.selectedMonth || '当前月份') + '之前'
+      : '全部月份');
   const normalizedQuery = query.trim();
 
   useEffect(() => {
@@ -132,52 +108,11 @@ export function CrossIssueListDialog({
 
     setQuery('');
     setPage(1);
-    setPendingIssue(null);
-    if (openIssueFrameRef.current !== null) {
-      window.cancelAnimationFrame(openIssueFrameRef.current);
-      openIssueFrameRef.current = null;
-    }
   }, [metricKey, selection]);
-
-  useEffect(
-    () => () => {
-      if (openIssueFrameRef.current !== null) {
-        window.cancelAnimationFrame(openIssueFrameRef.current);
-      }
-    },
-    [],
-  );
 
   useEffect(() => {
     setPage((current) => Math.min(current, totalPages));
   }, [totalPages]);
-
-  const selectIssue = (issue: CrossInspectionIssue) => {
-    setPendingIssue(issue);
-    onClose();
-  };
-
-  const handleExitAnimationEnd = (
-    event: ReactAnimationEvent<HTMLDivElement>,
-  ) => {
-    if (
-      event.target !== event.currentTarget ||
-      event.currentTarget.dataset.state !== 'closed' ||
-      !pendingIssue
-    ) {
-      return;
-    }
-
-    const issue = pendingIssue;
-    setPendingIssue(null);
-    if (openIssueFrameRef.current !== null) {
-      window.cancelAnimationFrame(openIssueFrameRef.current);
-    }
-    openIssueFrameRef.current = window.requestAnimationFrame(() => {
-      openIssueFrameRef.current = null;
-      onOpenIssue(issue);
-    });
-  };
 
   const emptyState =
     metricIssues.length === 0
@@ -192,7 +127,7 @@ export function CrossIssueListDialog({
 
   return (
     <Dialog
-      open={Boolean(dashboard && (metricKey || selection))}
+      open={!suspended && Boolean(dashboard && (metricKey || selection))}
       onOpenChange={(open) => {
         if (!open) onClose();
       }}
@@ -200,7 +135,6 @@ export function CrossIssueListDialog({
       <DialogContent
         className="risk-metric-list-dialog risk-cross-list-dialog"
         showCloseButton={false}
-        onAnimationEnd={handleExitAnimationEnd}
       >
         <DialogHeader className="risk-metric-list-header">
           <span className="risk-metric-list-icon" aria-hidden="true">
@@ -265,12 +199,12 @@ export function CrossIssueListDialog({
                   <TableRow
                     className="risk-metric-list-row"
                     key={issue.id}
-                    onClick={() => selectIssue(issue)}
+                    onClick={() => onOpenIssue(issue)}
                   >
                     <TableCell>{`南通${issue.building}`}</TableCell>
                     <TableCell>{issue.month || '—'}</TableCell>
                     <TableCell>
-                      <Badge className="risk-cross-badge risk-cross-badge-blue">
+                      <Badge title={issue.tag} className="risk-cross-badge risk-cross-badge-blue">
                         {issue.tag || '其他'}
                       </Badge>
                     </TableCell>
@@ -290,18 +224,18 @@ export function CrossIssueListDialog({
                         aria-label={`查看详情：${issue.description}`}
                         onClick={(event) => {
                           event.stopPropagation();
-                          selectIssue(issue);
+                          onOpenIssue(issue);
                         }}
                       >
                         <span>{issue.description || '—'}</span>
                       </Button>
                     </TableCell>
-                    <TableCell>{issue.owner || '—'}</TableCell>
+                    <TableCell title={issue.owner}>{issue.owner || '—'}</TableCell>
                     <TableCell>
                       <Badge
                         className={`risk-cross-badge risk-cross-badge-${issue.status}`}
                       >
-                        {issue.rectification || STATUS_LABELS[issue.status]}
+                        {CROSS_STATUS_LABELS[issue.status]}
                       </Badge>
                     </TableCell>
                   </TableRow>

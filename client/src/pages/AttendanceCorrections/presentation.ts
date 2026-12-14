@@ -1,4 +1,4 @@
-import type { CorrectionRecord, CorrectionStatus } from '@/api/attendance-corrections';
+import type { CorrectionPoint, CorrectionRecord, CorrectionStatus } from '@/api/attendance-corrections';
 
 const beijingTime = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai',
@@ -41,7 +41,7 @@ const correctionStatuses: Record<CorrectionStatus, { label: string; tone: string
   invalid: { label: '申请未通过核验', tone: 'bg-rose-50 text-rose-700' },
 };
 
-export function correctionStatus(record: Pick<CorrectionRecord, 'status' | 'source'>) {
+export function correctionStatus(record: Pick<CorrectionRecord, 'status' | 'source' | 'dingTalkNative'>) {
   // A native approval can be final while DingTalk is still applying the attendance change.
   if (record.status === 'completed' && record.source === 'dingtalk') {
     return { label: '钉钉原单已同意', tone: correctionStatuses.completed.tone };
@@ -51,6 +51,13 @@ export function correctionStatus(record: Pick<CorrectionRecord, 'status' | 'sour
 
 export function isCorrectionProcessing(status: CorrectionStatus): boolean {
   return status === 'validating' || status === 'processing' || status === 'approved_sync';
+}
+
+export function hasCurrentCorrection(records: readonly CorrectionRecord[], point: CorrectionPoint, savedId?: string): boolean {
+  const expected = formatCorrectionTime(point.expectedAt);
+  return records.some(record => record.isMine && record.workDate === point.workDate &&
+    !['invalid', 'rejected', 'cancelled'].includes(record.status) &&
+    (record.id === savedId || (record.pointLabel === point.label && expected !== '—' && expected === formatCorrectionTime(record.expectedAt))));
 }
 
 export function correctionReviewRecords<T extends Pick<CorrectionRecord, 'isMine' | 'canApprove'>>(records: readonly T[]): T[] {

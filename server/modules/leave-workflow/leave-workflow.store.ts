@@ -10,8 +10,9 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import type { BigIntStats } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, renameSync, statSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { INTERACTIVE_LEDGER_LIMIT, readApprovalLedgerBytes } from '../../common/approval-ledger-io';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { readEnv } from '../../common/config/external-services.config';
@@ -255,6 +256,12 @@ interface Ledger {
 type StoredLeaveApplication = Omit<LeaveWorkflowApplicationEntry, 'snapshot'> & { snapshot: SerializedLeaveWorkflowSnapshot };
 type StoredLeaveLedger = Omit<Partial<Ledger>, 'applications'> & { applications?: StoredLeaveApplication[] };
 type LedgerContents = { parsed: Partial<Ledger>; compactCandidates: boolean };
+type LedgerReadOptions = {
+  applicationRecordId?: string;
+  keepOtherApplications?: boolean;
+  validateOtherApplications?: boolean;
+  appendTasksOnly?: boolean;
+};
 
 interface LeaveStageActionReceipt {
   accepted: boolean;
@@ -304,7 +311,9 @@ export class LeaveWorkflowStore {
     return runHotfixInitialization(this, async () => {
       await this.enqueue(async () => {
         await this.mergeLegacyLedger();
-        const { ledger, compactCandidates } = await this.readPath(this.ledgerPath, undefined, true, true);
+        const { ledger, compactCandidates } = await this.readPath(this.ledgerPath, {
+          keepOtherApplications: true, validateOtherApplications: true,
+        });
         const timestamp = asDate(now).toISOString();
         let changed = false;
         ledger.tasks = ledger.tasks.map((task) => {
@@ -421,6 +430,24 @@ export class LeaveWorkflowStore {
     if (!Array.isArray(applications)) return null;
     const entry = applications.find(candidate => candidate?.recordId === normalizedRecordId && isApplication(candidate));
     return entry ? clone(this.normalizeApplicationForRead(entry)) : null;
+  }
+
+  async pendingFor(openId: string): Promise<LeaveWorkflowApplicationEntry[]> {
+    return this.enqueue(async () => {
+      const ledger = await this.read();
+      const decided = new Set(ledger.actions.map(row => [row.recordId,row.stageKey,row.stageVersion].join(':')));
+      const checking = new Set(ledger.tasks.filter(row => row.kind === 'validate_stage_approval' &&
+        ['pending','processing'].includes(row.status)).map(row => row.businessKey.split(':').slice(0,-1).join(':')));
+      return clone(ledger.applications.filter(row => {
+        const stage = row.currentStage;
+        if (!stage || row.status !== stage.key + '_pending' || !stage.approverOpenIds.includes(openId)) return false;
+        if (decided.has([row.recordId,stage.key,stage.version].join(':')) ||
+            checking.has(['leave',row.recordId,'validate-approval',stage.key,stage.version].join(':'))) return false;
+        const delivery = ['leave',row.recordId,'stage',stage.key,stage.version,openId].join(':');
+        return row.stageCards.some(card => card.recipientOpenId === openId && card.businessKey === delivery &&
+          card.messageId && !row.terminalCardMessageIds.includes(card.messageId));
+      }));
+    }, false);
   }
 
   async listApplications(): Promise<LeaveWorkflowApplicationEntry[]> {
@@ -1086,9 +1113,9 @@ export class LeaveWorkflowStore {
     };
     if (pendingSelections) return this.admitStageAction(decide);
     return this.enqueue(async () => {
-      const ledger = await this.read({ keepOtherApplications });
+      const ledger = await this.read({ keepOtherApplications, appendTasksOnly: true });
       const receipt = decide(ledger);
-      if (receipt.accepted) await this.write(ledger);
+      if (receipt.accepted) await this.write(ledger, true);
       return receipt;
     });
   }
@@ -1102,7 +1129,7 @@ export class LeaveWorkflowStore {
       const batch = [{ decide, resolve: resolveAdmission, reject: rejectAdmission }];
       this.stageAdmissionBatch = batch;
       void this.enqueue(async () => {
-        const before = await this.read({ keepOtherApplications: true });
+        const before = await this.read({ keepOtherApplications: true, appendTasksOnly: true });
         this.stageAdmissionBatch = null;
         let ledger = before;
         const results: Array<{ admission: QueuedStageAdmission; reply: LeaveStageActionReceipt }> = [];
@@ -1115,7 +1142,7 @@ export class LeaveWorkflowStore {
             results.push({ admission, reply });
           } catch (error) { admission.reject(error); }
         }
-        if (ledger !== before) await this.write(ledger);
+        if (ledger !== before) await this.write(ledger, true);
         for (const { admission, reply } of results) admission.resolve(reply);
       }).catch(error => {
         if (this.stageAdmissionBatch === batch) this.stageAdmissionBatch = null;
@@ -1172,8 +1199,8 @@ export class LeaveWorkflowStore {
     const normalized = normalizeSubstituteUpdateInput(input);
     return this.enqueue(async () => {
       const ledger = validation && 'selections' in validation
-        ? await this.readForApplicationUpdate(normalized.recordId)
-        : await this.read();
+        ? await this.readForApplicationUpdate(normalized.recordId, { appendTasksOnly: true })
+        : await this.read({ appendTasksOnly: true });
       const application = findApplication(ledger, normalized.recordId);
       const replay = ledger.substituteUpdates.find(
         (item) => item.eventId === normalized.eventId && item.recordId === normalized.recordId &&
@@ -1254,7 +1281,7 @@ export class LeaveWorkflowStore {
         // Older workers retry this validation envelope without writing an error to the source table.
         enqueueTask(ledger, { businessKey, recordId: normalized.recordId, kind: 'validate_stage_approval',
           payload: { ...receipt, validationType: 'substitute_update', shiftSelections } });
-        await this.write(ledger);
+        await this.write(ledger, true);
         return { accepted: true, reason: 'accepted', entry: clone(application), update: null, validationPending: 'own' };
       }
       if (ledger.substituteUpdates.length >= MAX_ACTIONS) {
@@ -1348,7 +1375,7 @@ export class LeaveWorkflowStore {
         kind: 'apply_substitute_update',
         payload: { revision },
       });
-      await this.write(ledger);
+      await this.write(ledger, true);
       return {
         accepted: true,
         reason: 'accepted',
@@ -1379,7 +1406,7 @@ export class LeaveWorkflowStore {
   async getScheduleAssignmentHistory(recordId: string): Promise<LeaveShiftSubstituteAssignment[]> {
     const id = requireRecordId(recordId);
     return this.enqueue(async () => {
-      const { ledger } = await this.readPath(this.ledgerPath, id);
+      const { ledger } = await this.readPath(this.ledgerPath, { applicationRecordId: id });
       const application = findApplication(ledger, id);
       const finalStage = application.approvalPlan?.stages.at(-1)?.key;
       const assignments = [
@@ -1616,24 +1643,24 @@ export class LeaveWorkflowStore {
     }
   }
 
-  private async read(options?: { keepOtherApplications: boolean }): Promise<Ledger> {
-    return (await this.readPath(this.ledgerPath, undefined, options?.keepOtherApplications)).ledger;
+  private async read(options?: LedgerReadOptions): Promise<Ledger> {
+    return (await this.readPath(this.ledgerPath, options)).ledger;
   }
 
-  private async readForApplicationUpdate(recordId: string): Promise<Ledger> {
-    return (await this.readPath(this.ledgerPath, recordId, true, true)).ledger;
+  private async readForApplicationUpdate(recordId: string, options?: Pick<LedgerReadOptions, 'appendTasksOnly'>): Promise<Ledger> {
+    return this.read({ ...options, applicationRecordId: recordId, keepOtherApplications: true, validateOtherApplications: true });
   }
 
   private async readPath(
     ledgerPath: string,
-    applicationRecordId?: string,
-    keepOtherApplications = false,
-    validateOtherApplications = false,
+    { applicationRecordId, keepOtherApplications, validateOtherApplications, appendTasksOnly }: LedgerReadOptions = {},
   ): Promise<{ exists: boolean; ledger: Ledger; compactCandidates: boolean }> {
     const contents = await this.readLedgerContents(ledgerPath);
     if (!contents) return { exists: false, compactCandidates: false, ledger: emptyLedger() };
-    // Applications are immutable; task leases must remain private to this operation.
-    const parsed = { ...contents.parsed, tasks: clone(contents.parsed.tasks || []) };
+    // normalizeLedger creates a separate array. Card decisions only append;
+    // workers that edit task leases still need private copies of every task.
+    const tasks = contents.parsed.tasks || [];
+    const parsed = { ...contents.parsed, tasks: appendTasksOnly ? tasks : clone(tasks) };
     if (applicationRecordId && !keepOtherApplications && Array.isArray(parsed.applications)) {
       parsed.applications = parsed.applications.filter(
         entry => isApplication(entry) && entry.recordId === applicationRecordId,
@@ -1652,17 +1679,17 @@ export class LeaveWorkflowStore {
   }
 
   private async readLedgerContents(ledgerPath: string): Promise<LedgerContents | null> {
-    const before = await readLedgerFileIdentity(ledgerPath);
+    const before = readLedgerFileIdentity(ledgerPath);
     const cached = this.ledgerReadCache;
     if (before && cached?.path === ledgerPath && cached.generation === before.generation) return cached;
     let source: Buffer;
     try {
-      source = await readFile(ledgerPath);
+      source = await readApprovalLedgerBytes(ledgerPath, true);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
       throw error;
     }
-    const after = before && await readLedgerFileIdentity(ledgerPath);
+    const after = before && readLedgerFileIdentity(ledgerPath);
     const generation = after && after.generation === before?.generation ? after.generation : undefined;
     const contents = cached?.path === ledgerPath && cached.source.equals(source) ? cached : parseLedgerContents(source);
     this.rememberLedgerRead(ledgerPath, source, contents, generation);
@@ -1730,8 +1757,8 @@ export class LeaveWorkflowStore {
     return encoded;
   }
 
-  private async write(ledger: Ledger): Promise<void> {
-    await mkdir(dirname(this.ledgerPath), { recursive: true });
+  private async write(ledger: Ledger, interactive = false): Promise<void> {
+    if (!interactive || !existsSync(dirname(this.ledgerPath))) await mkdir(dirname(this.ledgerPath), { recursive: true });
     const temporaryPath = `${this.ledgerPath}.${process.pid}.${Date.now()}.${randomUUID()}.tmp`;
     try {
       // Reuse immutable UTF-8 bytes, not just JSON strings. Re-encoding the
@@ -1748,15 +1775,15 @@ export class LeaveWorkflowStore {
       }
       parts.push(Buffer.from(`],${JSON.stringify(fields).slice(1)}`));
       const source = Buffer.concat(parts);
-      await writeFile(temporaryPath, source, {
-        encoding: 'utf8',
-        mode: 0o600,
-        flag: 'wx',
-      });
-      const candidate = source.byteLength <= LEDGER_READ_CACHE_BYTES && await readLedgerFileIdentity(temporaryPath);
+      const immediate = interactive && source.byteLength <= INTERACTIVE_LEDGER_LIMIT;
+      const options = { encoding: 'utf8', mode: 0o600, flag: 'wx', flush: true } as const;
+      if (immediate) writeFileSync(temporaryPath, source, options);
+      else await writeFile(temporaryPath, source, options);
+      const candidate = source.byteLength <= LEDGER_READ_CACHE_BYTES && readLedgerFileIdentity(temporaryPath);
       for (let attempt = 0; ; attempt += 1) {
         try {
-          await rename(temporaryPath, this.ledgerPath);
+          if (immediate) renameSync(temporaryPath, this.ledgerPath);
+          else await rename(temporaryPath, this.ledgerPath);
           break;
         } catch (error) {
           if (attempt >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes((error as NodeJS.ErrnoException).code || '')) throw error;
@@ -1764,7 +1791,7 @@ export class LeaveWorkflowStore {
         }
       }
       // Bind the shortcut to the file we published, not a replacement by a separate writer.
-      const installed = candidate && await readLedgerFileIdentity(this.ledgerPath);
+      const installed = candidate && readLedgerFileIdentity(this.ledgerPath);
       const generation = installed && candidate && installed.contentIdentity === candidate.contentIdentity
         ? installed.generation : undefined;
       this.rememberLedgerRead(this.ledgerPath, source, { parsed: ledger, compactCandidates }, generation);
@@ -1776,9 +1803,9 @@ export class LeaveWorkflowStore {
   }
 }
 
-async function readLedgerFileIdentity(path: string): Promise<{ contentIdentity: string; generation: string } | null> {
+function readLedgerFileIdentity(path: string): { contentIdentity: string; generation: string } | null {
   let info: BigIntStats;
-  try { info = await stat(path, { bigint: true }); }
+  try { info = statSync(path, { bigint: true }); }
   catch { return null; }
   if (!info.isFile() || !(info.ino > 0n && info.mtimeNs > 0n && info.ctimeNs > 0n)) return null;
   const contentIdentity = [info.dev, info.ino, info.size, info.mtimeNs].join(':');

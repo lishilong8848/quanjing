@@ -5,7 +5,7 @@ import { canReadPage } from '@shared/page-access';
 import type { NantongAssistantContext } from '@shared/nantong-assistant.interface';
 import { NantongAssistant } from './NantongAssistant';
 
-type PageSummary = { context?: NantongAssistantContext; label: string };
+type PageSummary = { context?: NantongAssistantContext; label: string; pathname: string };
 const PageSummarySetter = createContext<(summary: PageSummary | null) => void>(
   () => undefined,
 );
@@ -15,10 +15,11 @@ export function useNantongAssistantPageSummary(
   label: string,
 ) {
   const setSummary = useContext(PageSummarySetter);
+  const { pathname } = useLocation();
   useEffect(() => {
-    setSummary({ context, label });
+    setSummary({ context, label, pathname });
     return () => setSummary(null);
-  }, [context, label, setSummary]);
+  }, [context, label, pathname, setSummary]);
 }
 
 export function NantongAssistantHost({
@@ -31,6 +32,7 @@ export function NantongAssistantHost({
   const [summary, setSummary] = useState<PageSummary | null>(null);
   const location = useLocation();
   const access = useAccess();
+  const current = summary?.pathname === location.pathname ? summary : undefined;
   const identity = JSON.stringify([
     access.role, access.accountId, access.principalFingerprint, access.authorizationVersion, access.pagePermissionsRevision,
     access.impersonation?.actorAccountId, access.pagePaths, access.buildings, access.purchaseBuilding,
@@ -43,9 +45,10 @@ export function NantongAssistantHost({
       {visible && (
         <NantongAssistant
           key={identity}
-          context={summary?.context}
-          contextLabel={summary?.label || '项目业务查询'}
-          conversationKey={`${location.pathname}:${summary?.label || ''}`}
+          viewer={access}
+          context={current?.context}
+          contextLabel={current?.label || '项目业务查询'}
+          conversationKey={`${location.pathname}:${current?.label || ''}`}
           pagePath={location.pathname}
           canOpenSource={path => canReadPage(access.role, path, access.pagePaths)}
         />

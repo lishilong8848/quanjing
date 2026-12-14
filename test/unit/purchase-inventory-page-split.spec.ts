@@ -57,9 +57,9 @@ describe('purchase and inventory page split', () => {
       headerSource.indexOf('onClick={onRefresh}'),
     );
     expect(navigationSource).toContain('useAccess');
-    // 导航仍以当前身份和可访问页面做过滤，现同时传入 pagePaths。
+    // 单独授权的申请入口还需要登录状态和当前账号的业务权限。
     expect(navigationSource).toContain(
-      'getAccessibleNavigationDomains(role, pagePaths)',
+      'getAccessibleNavigationDomains(role, pagePaths, signedIn, access)',
     );
     expect(navigationSource).toContain(
       "aria-current={active ? 'page' : undefined}",

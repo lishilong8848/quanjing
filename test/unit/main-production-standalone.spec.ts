@@ -168,6 +168,9 @@ describe('production standalone bootstrap', () => {
     await bootstrap();
     expect(mockHttpActivationFactory).toHaveBeenCalledWith(mockActivation, '/tenant/api');
     expect(app.use.mock.calls[0]).toEqual([mockActivationMiddleware]);
+    expect(app.use.mock.calls[1][0].name).toBe('trainingGateway');
+    expect(app.use.mock.invocationCallOrder[1]).toBeLessThan(app.useBodyParser.mock.invocationCallOrder[0]);
+    expect(app.use.mock.invocationCallOrder[1]).toBeLessThan(mockConfigureApp.mock.invocationCallOrder[0]);
     expect(app.use.mock.invocationCallOrder[0]).toBeLessThan(app.useBodyParser.mock.invocationCallOrder[0]);
     expect(app.init).toHaveBeenCalledTimes(1);
     expect(app.init.mock.invocationCallOrder[0]).toBeLessThan(mockActivationMonitor.mock.invocationCallOrder[0]);
@@ -328,14 +331,12 @@ describe('production standalone bootstrap', () => {
     await bootstrap();
 
     expect(mockCompression).toHaveBeenCalledWith({ threshold: 1024 });
-    expect(app.use).toHaveBeenCalledWith(mockCompressionMiddleware);
-    expect(
-      app.use.mock.invocationCallOrder[
-        app.use.mock.calls.findIndex(
-          ([middleware]) => middleware === mockCompressionMiddleware,
-        )
-      ],
-    ).toBeLessThan(app.useStaticAssets.mock.invocationCallOrder[0]);
+    // Production selects the UPS compressor or the regular compressor in a wrapper.
+    const compress = app.use.mock.calls[4][0] as (req: object, res: object, next: jest.Mock) => void;
+    const next = jest.fn();
+    compress({ path: '/api/example' }, {}, next);
+    expect(mockCompressionMiddleware).toHaveBeenCalledWith({ path: '/api/example' }, {}, next);
+    expect(app.use.mock.invocationCallOrder[4]).toBeLessThan(app.useStaticAssets.mock.invocationCallOrder[0]);
   });
 
   it('caches hashed chunks immutably and revalidates entry scripts', async () => {
@@ -399,11 +400,11 @@ describe('production standalone bootstrap', () => {
 
     await bootstrap();
 
-    expect(app.use).toHaveBeenCalledTimes(7);
+    expect(app.use).toHaveBeenCalledTimes(9);
     expect(mockConfigureApp.mock.invocationCallOrder[0]).toBeLessThan(
-      app.use.mock.invocationCallOrder[1],
+      app.use.mock.invocationCallOrder[2],
     );
-    const compatibilityMiddleware = app.use.mock.calls[1][0] as ReturnType<
+    const compatibilityMiddleware = app.use.mock.calls[2][0] as ReturnType<
       typeof createStandaloneCsrfSeedMiddleware
     >;
     const existingToken = 'a'.repeat(43);
@@ -431,8 +432,8 @@ describe('production standalone bootstrap', () => {
 
     await bootstrap();
 
-    expect(app.use.mock.calls[2][0]).toBe('/api');
-    expect(app.use.mock.calls[2][1]).toEqual(expect.any(Function));
+    expect(app.use.mock.calls[3][0]).toBe('/api');
+    expect(app.use.mock.calls[3][1]).toEqual(expect.any(Function));
   });
 
   it.each([
@@ -466,8 +467,8 @@ describe('production standalone bootstrap', () => {
 
     await bootstrap();
 
-    expect(app.use.mock.calls[2][0]).toBe('/app/supply-chain/api');
-    expect(app.use.mock.calls[2][1]).toEqual(expect.any(Function));
+    expect(app.use.mock.calls[3][0]).toBe('/app/supply-chain/api');
+    expect(app.use.mock.calls[3][1]).toEqual(expect.any(Function));
   });
 
   it('does not seed a missing CSRF cookie in production database mode', async () => {
@@ -476,7 +477,7 @@ describe('production standalone bootstrap', () => {
     const app = createMockApp();
     mockNestCreate.mockResolvedValue(app);
     await bootstrap();
-    const compatibilityMiddleware = app.use.mock.calls[1][0] as ReturnType<
+    const compatibilityMiddleware = app.use.mock.calls[2][0] as ReturnType<
       typeof createStandaloneCsrfSeedMiddleware
     >;
     const request = { cookies: {}, headers: {}, method: 'GET' };
@@ -501,7 +502,7 @@ describe('production standalone bootstrap', () => {
     const app = createMockApp();
     mockNestCreate.mockResolvedValue(app);
     await bootstrap();
-    const compatibilityMiddleware = app.use.mock.calls[1][0] as ReturnType<
+    const compatibilityMiddleware = app.use.mock.calls[2][0] as ReturnType<
       typeof createStandaloneCsrfSeedMiddleware
     >;
     const request = {
@@ -533,7 +534,7 @@ describe('production standalone bootstrap', () => {
     const app = createMockApp();
     mockNestCreate.mockResolvedValue(app);
     await bootstrap();
-    const compatibilityMiddleware = app.use.mock.calls[1][0] as ReturnType<
+    const compatibilityMiddleware = app.use.mock.calls[2][0] as ReturnType<
       typeof createStandaloneCsrfSeedMiddleware
     >;
     const request = {
@@ -561,7 +562,7 @@ describe('production standalone bootstrap', () => {
 
     await bootstrap();
 
-    expect(app.use).toHaveBeenCalledTimes(3);
+    expect(app.use).toHaveBeenCalledTimes(4);
   });
 
   it('delegates database-mode SPA page requests to the platform view controller', async () => {
@@ -768,7 +769,7 @@ describe('production standalone bootstrap', () => {
     const app = createMockApp();
     mockNestCreate.mockResolvedValue(app);
     await bootstrap();
-    const seed = app.use.mock.calls[1][0] as ReturnType<
+    const seed = app.use.mock.calls[2][0] as ReturnType<
       typeof createStandaloneCsrfSeedMiddleware
     >;
     const fallback = app.use.mock.calls[app.use.mock.calls.length - 1][0] as (

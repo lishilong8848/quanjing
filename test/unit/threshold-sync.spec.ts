@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ThresholdStore } from '../../server/modules/threshold-management/threshold.store';
@@ -49,6 +50,96 @@ describe('阈值同步台账', () => {
     directory = mkdtempSync(join(tmpdir(), 'nt-threshold-sync-'));
   });
   afterEach(() => rmSync(directory, { recursive: true, force: true }));
+  test('空闲轮询不重复解析整表，其他实例写入、同大小损坏和删除都能即时看到', () => {
+    const path = join(directory, 'ledger.json');
+    const reader = new ThresholdStore(path, [record], [], true);
+    const writer = new ThresholdStore(path, [record], [], true);
+    expect(reader.pendingSync()).toEqual([]);
+    writer.mutate({ operation: 'delete', clientMutationId: 'sync-test-cached', id: record.id, expectedVersion: 1 }, 'admin:qa');
+    const first = reader.pendingSync()[0];
+    first.result.sync!.state = 'success';
+    first.before!.value = 'changed outside';
+    const parse = jest.spyOn(JSON, 'parse');
+    try {
+      const next = reader.pendingSync();
+      expect(parse).not.toHaveBeenCalled();
+      expect(next[0].before!.value).toBe(record.value);
+      expect(next[0].result.sync!.state).toBe('pending');
+    } finally { parse.mockRestore(); }
+    writer.finishSync('sync-test-cached', { state: 'success' });
+    expect(reader.pendingSync()).toEqual([]);
+    const metadata = statSync(path);
+    const content = readFileSync(path, 'utf8');
+    writeFileSync(path, content.replace('"schema":1', '"schema":2'));
+    utimesSync(path, metadata.atime, metadata.mtime);
+    expect(statSync(path).size).toBe(metadata.size);
+    expect(() => reader.pendingSync()).toThrow('台账读取失败');
+    rmSync(path);
+    expect(reader.pendingSync()).toEqual([]);
+  });
+  test('相同文件代次仍按当前时间唤醒重试和过期租约', () => {
+    const store = new ThresholdStore(join(directory, 'ledger.json'), [record], [], true);
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      store.mutate({ operation: 'delete', clientMutationId: 'sync-timed', id: record.id, expectedVersion: 1 }, 'admin:qa');
+      store.finishSync('sync-timed', { state: 'pending', nextAttemptAt: new Date(now + 2000).toISOString() });
+      expect(store.pendingSync()).toEqual([]);
+      clock.mockReturnValue(now + 2000);
+      expect(store.pendingSync()).toHaveLength(1);
+      expect(store.claimSync('sync-timed', 'worker')).toBe(true);
+      expect(store.pendingSync()).toEqual([]);
+      clock.mockReturnValue(now + 122001);
+      expect(store.pendingSync()).toHaveLength(1);
+    } finally { clock.mockRestore(); }
+  });
+  test('100 条工程师确认只提交一次台账，逐条隔离原值冲突、重复操作和重启恢复', () => {
+    const records = Array.from({ length: 100 }, (_, i) => ({ ...record, id: 'row-' + i }));
+    const commands = records.map(row => ({
+      operation: 'update' as const, id: row.id, expectedContent: thresholdContentFingerprint(row),
+      expectedVersion: 1, clientMutationId: 'approved-ta-' + randomUUID(), record: { ...row, value: '55%' },
+    }));
+    commands[3].expectedVersion = 2;
+    commands[4].expectedContent += 'stale';
+    const path = join(directory, 'ledger.json');
+    const store = new ThresholdStore(path, records, [], true);
+    const replace = jest.spyOn(require('node:fs'), 'renameSync');
+    try {
+      const result = store.mutateApprovedBatch(commands);
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(result.filter(row => 'result' in row)).toHaveLength(98);
+      expect(result[3]).toHaveProperty('error');
+      expect(result[4]).toHaveProperty('error');
+      expect(store.list().records.map(r => r.value)).toEqual(records.map((r, i) => [3,4].includes(i) ? r.value : '55%'));
+      const restarted = new ThresholdStore(path, records, [], true);
+      const replay = restarted.mutateApprovedBatch(commands);
+      expect(replay).toEqual(result);
+      expect(replace).toHaveBeenCalledTimes(1);
+      expect(restarted.pendingSync()).toHaveLength(98);
+      expect(restarted.pendingSync()[0].actor).toBe('threshold-approval:' + commands[0].clientMutationId.slice('approved-'.length));
+      expect(restarted.mutateApprovedBatch([{ ...commands[0], record: { ...record, value: '60%' } }])[0]).toHaveProperty('error');
+      expect(() => restarted.mutateApprovedBatch([commands[0], commands[0]])).toThrow('批量审批');
+      expect(() => restarted.mutateApprovedBatch([{ ...commands[0], operation: 'delete' }])).toThrow('批量审批');
+      expect(() => restarted.mutateApprovedBatch([{ ...commands[0], clientMutationId: 'threshold-direct-fake' }])).toThrow('批量审批');
+      expect(replace).toHaveBeenCalledTimes(1);
+    } finally { replace.mockRestore(); }
+  });
+  test('批量保存原子替换失败不留下任何部分更新，原批可安全重试', () => {
+    const records = [record, { ...record, id: 'other' }];
+    const path = join(directory, 'records.json');
+    const store = new ThresholdStore(path, records, [], true);
+    const commands = records.map(row => ({
+      operation: 'update' as const, id: row.id, expectedContent: thresholdContentFingerprint(row),
+      expectedVersion: 1, clientMutationId: 'approved-ta-' + randomUUID(), record: { ...row, value: '45%' },
+    }));
+    const rename = jest.spyOn(require('node:fs'), 'renameSync').mockImplementationOnce(() => { throw Error('synthetic failure'); });
+    try { expect(() => store.mutateApprovedBatch(commands)).toThrow('阈值保存失败'); }
+    finally { rename.mockRestore(); }
+    expect(store.list().records.map(r => r.value)).toEqual(['30%', '30%']);
+    expect(store.pendingSync()).toEqual([]);
+    expect(store.mutateApprovedBatch(commands).every(row => 'result' in row)).toBe(true);
+    expect(store.pendingSync()).toHaveLength(2);
+  });
   test('记录和 outbox 同次提交，受理后重启可继续；重复 mutation 不新增任务', () => {
     const path = join(directory, 'ledger.json');
     let store = new ThresholdStore(path, [record], [], true);

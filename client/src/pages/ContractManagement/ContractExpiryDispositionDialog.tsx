@@ -1,3 +1,4 @@
+import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
 import { useEffect, useMemo, useState } from 'react';
 import {
   Ban,
@@ -540,8 +541,11 @@ async function monitorBackgroundTask(
   taskId: string,
   onUpdated: () => void | Promise<void>,
 ): Promise<void> {
-  const deadline = Date.now() + TASK_POLL_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const deadline = startedAt + TASK_POLL_TIMEOUT_MS;
+  let attempt = 0;
   while (Date.now() < deadline) {
+    let delay = TASK_POLL_INTERVAL_MS;
     try {
       const response = await getContractExpiryDispositionTaskStatus(taskId);
       const task = response.task;
@@ -560,10 +564,11 @@ async function monitorBackgroundTask(
         refreshDashboardAfterTask(onUpdated);
         return;
       }
+      delay = inventoryTaskPollDelay(startedAt, attempt++, TASK_POLL_INTERVAL_MS, Date.now());
     } catch {
       // 后台任务仍会继续执行，下一次轮询再确认状态。
     }
-    await wait(TASK_POLL_INTERVAL_MS);
+    await wait(delay);
   }
   toast.warning('合同到期处置仍在后台同步，请稍后刷新确认结果');
 }

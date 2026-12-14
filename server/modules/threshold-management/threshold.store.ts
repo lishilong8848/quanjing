@@ -10,6 +10,7 @@ import {
   closeSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -19,6 +20,7 @@ import {
 } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { normalizeThresholdEquipment } from '../../../shared/threshold-equipment';
+import { THRESHOLD_BATCH_LIMIT } from '../../../shared/threshold-adjustment.interface';
 import {
   THRESHOLD_BITABLE_SCHEMA,
   thresholdContentFingerprint,
@@ -58,6 +60,7 @@ function mutationScopeRecords(ledger: Ledger, id: string): ThresholdRecord[] {
 }
 export class ThresholdStore {
   private readonly path: string;
+  private pendingCache?: { generation: string; rows: Ledger['mutations'][string][] };
   constructor(
     path: string,
     private readonly seed: ThresholdRecord[],
@@ -77,7 +80,10 @@ export class ThresholdStore {
     if (this.hasPendingSeeds(ledger))
       ledger = this.withLock(() => {
         const current = this.read();
-        this.importSeeds(current);
+        if (this.hasPendingSeeds(current)) {
+          this.importSeeds(current);
+          this.write(current);
+        }
         return current;
       });
     const { records, revision, updatedAt } = ledger;
@@ -97,7 +103,19 @@ export class ThresholdStore {
     };
   }
   pendingSync(): ThresholdSyncJob[] {
-    return Object.values(this.read().mutations)
+    // Every poll still checks for other writers and re-evaluates leases. A claim
+    // always re-reads the authoritative ledger under its exclusive lock.
+    const generation = this.pendingGeneration();
+    if (generation === 'no-ledger') {
+      this.pendingCache = undefined;
+      return [];
+    }
+    let rows = generation && this.pendingCache?.generation === generation ? this.pendingCache.rows : undefined;
+    if (!rows) {
+      rows = Object.values(this.read().mutations).filter(m => m.result.sync?.state === 'pending');
+      this.pendingCache = generation && this.pendingGeneration() === generation ? { generation, rows } : undefined;
+    }
+    return rows
       .filter(
         (m) =>
           m.result.sync?.state === 'pending' &&
@@ -108,9 +126,15 @@ export class ThresholdStore {
       )
       .map((m) => ({
         actor: m.actor || '',
-        before: m.before || null,
+        before: structuredClone(m.before || null),
         result: structuredClone(m.result),
       }));
+  }
+  private pendingGeneration(): string | undefined {
+    const stat = lstatSync(this.path, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return 'no-ledger';
+    if (!stat.isFile() || !stat.ino || !stat.ctimeNs || !stat.mtimeNs) return undefined;
+    return [stat.dev, stat.ino, stat.size, stat.birthtimeNs, stat.ctimeNs, stat.mtimeNs].join(':');
   }
   claimSync(id: string, owner: string): boolean {
     return this.withLock(() => {
@@ -296,6 +320,42 @@ export class ThresholdStore {
     });
   }
   mutate(command: ThresholdCommand, actor: string): ThresholdMutationResult {
+    const apply = this.prepareMutation(command, actor);
+    return this.withLock(() => {
+      const ledger = this.read();
+      const revision = ledger.revision;
+      this.importSeeds(ledger);
+      const result = apply(ledger);
+      if (ledger.revision !== revision) this.write(ledger);
+      return result;
+    });
+  }
+  mutateApprovedBatch(commands: readonly ThresholdCommand[]): Array<{ result: ThresholdMutationResult } | { error: Error }> {
+    if (!Array.isArray(commands) || !commands.length || commands.length > THRESHOLD_BATCH_LIMIT ||
+      commands.some(c => c?.operation !== 'update' || !c.expectedContent ||
+        !/^approved-ta-[a-f0-9-]{36}$/.test(c.clientMutationId)) ||
+      new Set(commands.map(c => c.id)).size !== commands.length ||
+      new Set(commands.map(c => c.clientMutationId)).size !== commands.length)
+      throw new BadRequestException('批量审批参数无效或重复');
+    return this.withLock(() => {
+      const ledger = this.read();
+      const revision = ledger.revision;
+      this.importSeeds(ledger);
+      const results = commands.map(command => {
+        const actor = 'threshold-approval:' + command.clientMutationId.slice('approved-'.length);
+        try {
+          return { result: this.prepareMutation(command, actor)(ledger) };
+        } catch (error) {
+          if (error instanceof NotFoundException) return { error: new ConflictException('阈值已删除，请刷新列表') };
+          if (error instanceof BadRequestException || error instanceof ConflictException) return { error };
+          throw error;
+        }
+      });
+      if (ledger.revision !== revision) this.write(ledger);
+      return results;
+    });
+  }
+  private prepareMutation(command: ThresholdCommand, actor: string): (ledger: Ledger) => ThresholdMutationResult {
     if (
       !command ||
       !['create', 'update', 'delete'].includes(command.operation) ||
@@ -339,9 +399,7 @@ export class ThresholdStore {
     const fingerprint = createHash('sha256')
       .update(JSON.stringify({ actor, ...normalized }))
       .digest('hex');
-    return this.withLock(() => {
-      const ledger = this.read();
-      this.importSeeds(ledger);
+    return (ledger: Ledger) => {
       const previous = ledger.mutations[command.clientMutationId];
       if (previous) {
         if (previous.fingerprint !== fingerprint)
@@ -424,9 +482,8 @@ export class ThresholdStore {
         actor,
         before,
       };
-      this.write(ledger);
       return result;
-    });
+    };
   }
   private hasPendingSeeds(ledger: Ledger) {
     return this.additions.some(
@@ -453,7 +510,6 @@ export class ThresholdStore {
     ledger.importedSeeds = [...imported];
     ledger.revision += 1;
     ledger.updatedAt = new Date().toISOString();
-    this.write(ledger);
   }
   private withLock<T>(action: () => T): T {
     mkdirSync(dirname(this.path), { recursive: true });
@@ -537,6 +593,7 @@ export class ThresholdStore {
       closeSync(descriptor);
       descriptor = undefined;
       renameSync(temporary, this.path);
+      this.pendingCache = undefined;
     } catch {
       throw new ServiceUnavailableException('阈值保存失败，请重试');
     } finally {

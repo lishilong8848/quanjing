@@ -95,7 +95,7 @@ export class PersonnelProfileChangesStore {
   async getForCardReview(requestId: string): Promise<StoredProfileChange | undefined> {
     try {
       ordinary(this.path);
-      const raw = await readApprovalLedger(this.path, 64 * 1024 * 1024, false);
+      const raw = await readApprovalLedger(this.path, 64 * 1024 * 1024, false, true);
       if (raw === undefined && !this.persisted) return undefined;
       if (raw === undefined) throw unavailable();
       this.persisted = true;

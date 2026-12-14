@@ -1,3 +1,4 @@
+import type { FeatureGrantRequest, FeatureGrantConfirmation } from '../../../shared/feature-access-request';
 import { Body, Controller, Get, Header, Post, Query, Req, UnauthorizedException, ForbiddenException } from '@nestjs/common';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
@@ -87,6 +88,16 @@ export class AccessConfigurationController {
   @Get('permissions/effective')
   @Header('Cache-Control', 'private, no-store')
   permissions(@Req() request: Request, @Query('accountId') accountId: string) { this.actor(request); return this.configuration.effectiveAuthorization(accountId); }
+  @Post('permissions/features/preview')
+  @Header('Cache-Control', 'private, no-store')
+  previewFeatureGrants(@Req() request:Request,@Body() body:FeatureGrantRequest) {
+    return this.configuration.previewFeatureGrants(body,this.actor(request,true));
+  }
+  @Post('permissions/features')
+  @Header('Cache-Control', 'private, no-store')
+  grantFeatures(@Req() request:Request,@Body() body:FeatureGrantConfirmation) {
+    return this.configuration.grantFeatures(body,this.actor(request,true));
+  }
   @Post('permissions/preview')
   @Header('Cache-Control', 'private, no-store')
   previewPermissions(@Req() request: Request, @Body() body: AuthorizationAccountChange) { this.actor(request,true); return this.configuration.previewAuthorization(body); }

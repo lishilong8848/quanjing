@@ -19,6 +19,7 @@ import { SystemMonthlyReportIdentityStore } from './system-monthly-report-identi
     BitableSyncModule,
   ],
   controllers: [SystemMonthlyReportController],
+  exports: [SystemMonthlyReportService],
   providers: [
     SystemMonthlyReportGateway,
     SystemMonthlyReportArchiveService,

@@ -19,8 +19,14 @@ import { canManageProfessionalRecord } from '../../../shared/professional-access
 import type {
   ThresholdAdjustmentInput,
   ThresholdAdjustmentContext,
+  ThresholdBatchInput,
+  ThresholdBatchResult,
   ThresholdPerson,
 } from '../../../shared/threshold-adjustment.interface';
+import { THRESHOLD_BATCH_LIMIT } from '../../../shared/threshold-adjustment.interface';
+import type { ThresholdRecord } from '../../../shared/threshold-management.interface';
+import { batchWorkDue, ThresholdBatchWorkflow } from './threshold-batch.workflow';
+import { parseThresholdBatchAction, type ThresholdBatchAction } from './threshold-batch.card';
 import { thresholdContentFingerprint } from '../../../shared/threshold-bitable';
 import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
@@ -46,6 +52,7 @@ export class ThresholdAdjustmentService
 {
   private readonly logger = new Logger(ThresholdAdjustmentService.name);
   readonly ledger: ThresholdAdjustmentStore;
+  private readonly batches: ThresholdBatchWorkflow;
   private timer?: NodeJS.Timeout;
   private stopSyncListener?: () => void;
   private draining?: Promise<void>;
@@ -76,6 +83,8 @@ export class ThresholdAdjustmentService
           'adjustments.json',
         ),
     );
+    this.batches = new ThresholdBatchWorkflow(this.ledger, records, sync, gateway, messages,
+      () => this.stopped, () => this.kick());
   }
   isEnabled() {
     try {
@@ -101,6 +110,7 @@ export class ThresholdAdjustmentService
     this.stopSyncListener?.();
     if (this.timer) clearInterval(this.timer);
     await this.draining;
+    await this.batches.stop();
     await Promise.allSettled(this.navigationUpdates.values());
   }
   kick() {
@@ -186,9 +196,66 @@ export class ThresholdAdjustmentService
       throw new ConflictException(
         this.recoveryError || '审批服务准备中，请稍后重试',
       );
-    const before = this.records
-      .list()
-      .records.find((r) => r.id === input.thresholdId);
+    const before = this.records.list().records.find((r) => r.id === input.thresholdId);
+    const entry = await this.ledger.reserve(this.prepareEntry(input, principal, before, this.gateway.peekContext(), fingerprint));
+    this.kick();
+    return entry.adjustment;
+  }
+
+  async submitBatch(input: ThresholdBatchInput, principal: AccessPrincipal): Promise<ThresholdBatchResult> {
+    if (!input || typeof input.clientMutationId !== 'string' || !/^threshold-[A-Za-z0-9_-]{8,140}$/.test(input.clientMutationId) ||
+      !Array.isArray(input.items) || !input.items.length || input.items.length > THRESHOLD_BATCH_LIMIT ||
+      typeof input.plannedAt !== 'string' || !Number.isFinite(Date.parse(input.plannedAt)) ||
+      typeof input.reason !== 'string' || !input.reason.trim() || input.reason.trim().length > 2000 ||
+      input.items.some(item => !item || typeof item.thresholdId !== 'string' || !item.thresholdId ||
+        !Number.isSafeInteger(item.expectedVersion) || typeof item.expectedContent !== 'string' ||
+        typeof item.value !== 'string' || item.value.length > 4000 ||
+        (item.engineerOpenId !== undefined && typeof item.engineerOpenId !== 'string')))
+      throw new BadRequestException(`每批可提交 1–${THRESHOLD_BATCH_LIMIT} 项，请核对阈值、原因和预计调整时间`);
+    if (new Set(input.items.map(i => i.thresholdId)).size !== input.items.length)
+      throw new BadRequestException('同一批次不能重复选择阈值');
+    if (!principal.accountId) throw new ForbiddenException('请使用本人飞书账号登录后提交');
+    const batchId = 'tb-' + adjustmentFingerprint(input.clientMutationId);
+    const fingerprint = adjustmentFingerprint({ input, actorId: principal.accountId });
+    const prior = this.ledger.existingBatch(batchId, principal.accountId, fingerprint);
+    if (prior) {
+      for (const { adjustment: { before } } of prior)
+        assertProfessionalRecordScope({ ...principal, permissionContext: { module: 'thresholds', action: 'create' } }, before.profession, before.building);
+      return { batchId, items: prior.map(e => e.adjustment) };
+    }
+    if (Date.parse(input.plannedAt) < Date.now() - 60000)
+      throw new BadRequestException('预计调整时间不能早于当前时间');
+    if (!this.recovered) throw new ConflictException(this.recoveryError || '审批服务准备中，请稍后重试');
+    const context = this.gateway.peekContext();
+    const applicant = context && resolveApplicant(context, principal);
+    if (context && !applicant) throw new ForbiddenException('请使用本人飞书账号登录后提交，申请人身份未确认');
+    const records = new Map(this.records.list().records.map(r => [r.id, r]));
+    const groups = new Map<string, ThresholdAdjustmentEntry[]>();
+    const entries = input.items.map((item, i) => {
+      const entry = this.prepareEntry({
+        ...item, plannedAt: input.plannedAt, reason: input.reason,
+        clientMutationId: 'threshold-batch-' + adjustmentFingerprint([batchId, i]),
+      }, principal, records.get(item.thresholdId), context, fingerprint, applicant);
+      entry.batchOrder = i;
+      entry.batchTotal = input.items.length;
+      const a = entry.adjustment;
+      const key = JSON.stringify([a.before.building, a.before.profession, a.engineer.openId, ...a.stages.map(s => s.approver.openId)]);
+      const group = groups.get(key) || [];
+      group.push(entry);
+      groups.set(key, group);
+      return entry;
+    });
+    for (const group of groups.values()) {
+      const groupId = 'tg-' + randomUUID();
+      group.forEach((e, index) => { e.adjustment.batch = { id: batchId, groupId, index, size: group.length }; });
+    }
+    const saved = await this.ledger.reserveBatch(entries);
+    setImmediate(() => this.kick());
+    return { batchId, items: saved.map(e => e.adjustment) };
+  }
+
+  private prepareEntry(input: ThresholdAdjustmentInput, principal: AccessPrincipal, before: ThresholdRecord | undefined,
+    context: ThresholdAdjustmentContext | undefined, fingerprint: string, applicant = context && resolveApplicant(context, principal)): ThresholdAdjustmentEntry {
     assertProfessionalRecordScope({ ...principal, permissionContext: { module: 'thresholds', action: 'create' } }, before?.profession, before?.building);
     if (
       !before ||
@@ -198,10 +265,8 @@ export class ThresholdAdjustmentService
       throw new ConflictException('原阈值已变化，请刷新后重新申请');
     if (before.value === input.value)
       throw new BadRequestException('新阈值与原阈值相同');
-    const context = this.gateway.peekContext();
     if (!context)
       throw new ConflictException('人员目录已过期，正在刷新，请重试');
-    const applicant = resolveApplicant(context, principal);
     const engineerId =
       principal.role === 'admin' ? input.engineerOpenId : applicant?.openId;
     const engineer = context.engineers.find(
@@ -274,16 +339,14 @@ export class ThresholdAdjustmentService
       managers,
       syncState: 'pending' as const,
     };
-    const entry = await this.ledger.reserve({
+    return {
       adjustment,
       fingerprint,
       actorId: principal.accountId!,
       cloudRevision: 0,
       messages: [],
       attempts: 0,
-    });
-    this.kick();
-    return entry.adjustment;
+    };
   }
   async retry(id: string, principal: AccessPrincipal) {
     const entry = this.ledger.get(id);
@@ -311,14 +374,20 @@ export class ThresholdAdjustmentService
     this.kick();
     return next.adjustment;
   }
-  async handleCardAction(payload: unknown) {
+  async handleCardAction(payload: unknown): Promise<{ claimed: boolean; card?: Record<string, unknown>; toast?: string }> {
     let input: ReturnType<typeof parseThresholdAdjustmentAction>;
+    let batch: ThresholdBatchAction | undefined;
     try {
-      input = parseThresholdAdjustmentAction(payload);
+      batch = parseThresholdBatchAction(payload);
+      if (!batch) input = parseThresholdAdjustmentAction(payload);
     } catch (error) {
       throw new BadRequestException(
         error instanceof Error ? error.message : '卡片回调无效',
       );
+    }
+    if (batch) {
+      assertFeishuBusinessIdentity(this.accessConfiguration, batch.actorOpenId);
+      return this.batches.handle(batch);
     }
     assertFeishuBusinessIdentity(this.accessConfiguration, input.actorOpenId);
     const eventId = `ws_threshold_${createHash('sha256').update(JSON.stringify(input)).digest('hex')}`;
@@ -328,7 +397,7 @@ export class ThresholdAdjustmentService
         eventId,
         completed: input.action === 'complete',
       });
-      setImmediate(() => this.kick());
+      if (result.claimed) setImmediate(() => this.kick());
       return {
         claimed: result.claimed,
         card: thresholdAdjustmentCard(
@@ -340,7 +409,7 @@ export class ThresholdAdjustmentService
     if (['open_reject', 'return'].includes(input.action)) {
       const entry = this.ledger.get(input.id);
       if (
-        !entry ||
+        !entry || entry.adjustment.batch ||
         !entry.adjustment.stages.some(
           (s) => s.role === input.role && s.approver.openId === input.actorOpenId,
         ) ||
@@ -365,7 +434,7 @@ export class ThresholdAdjustmentService
       action: input.action as 'approve' | 'reject',
     });
     this.navigation.delete(input.messageId);
-    setImmediate(() => this.kick());
+    if (result.claimed) setImmediate(() => this.kick());
     return {
       claimed: result.claimed,
       card: thresholdAdjustmentCard(result.entry.adjustment, input.actorOpenId),
@@ -432,8 +501,7 @@ export class ThresholdAdjustmentService
         if (Date.now() < this.recoveryRetryAt) return;
         try {
           await this.gateway.readContext();
-          for (const entry of await this.gateway.recover())
-            await this.ledger.recover(entry);
+          await this.ledger.recoverMany(await this.gateway.recover());
           this.recovered = true;
           this.recoveryError = '';
         } catch {
@@ -443,8 +511,21 @@ export class ThresholdAdjustmentService
           return;
         }
       }
+      const handledGroups = new Set<string>();
       for (const entry of this.ledger.list()) {
         if (this.stopped) break;
+        const groupId = entry.adjustment.batch?.groupId;
+        if (groupId) {
+          if (!handledGroups.has(groupId) && batchWorkDue(entry)) {
+            handledGroups.add(groupId);
+            try {
+              await this.batches.process(groupId, this.owner);
+            } catch (error) {
+              this.logger.warn(error instanceof Error ? error.message : '阈值批次暂不能同步，已保留申请');
+            }
+          }
+          continue;
+        }
         if (
           entry.adjustment.syncState === 'success' &&
           ['pending', 'completed', 'rejected', 'conflict'].includes(

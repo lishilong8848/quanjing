@@ -231,6 +231,25 @@ describe('NantongAssistantService', () => {
     } finally { read.mockRestore(); }
   });
 
+  it('does not turn a restricted inventory overview into a different, accessible ledger query', async () => {
+    const { req, access } = signed();
+    const grants = jest.spyOn(businessReader, 'assistantSourceAuthorizer')
+      .mockReturnValue(source => source.id === 'inventory-ledger');
+    const read = jest.spyOn(businessReader, 'readAssistantBusinessSource')
+      .mockRejectedValue(new Error('unexpected read'));
+    try {
+      const answer = await service.chat({ messages: [{role: 'user', content: '查库存总览'}] },
+        'restricted-overview', 'admin', req, access);
+      expect(answer.answer).toContain('当前账号没有');
+      expect(answer.sources).toBeUndefined();
+      expect(read).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    } finally {
+      grants.mockRestore();
+      read.mockRestore();
+    }
+  });
+
   it('keeps the selected historical alarm period when the logged-in user asks about the monthly panel', async () => {
     const read = jest.spyOn(businessReader, 'readAssistantBusinessSource').mockResolvedValue({
       text:'无匹配记录', source:{ id:'monthly-alarm-details', title:'告警明细', pagePath:'/monthly-operations', status:'ok', readAt:'2026-12-02T12:00:00Z' },
@@ -242,6 +261,62 @@ describe('NantongAssistantService', () => {
         'business-monthly', 'admin', req, access);
       expect(read.mock.calls[0][0].id).toBe('monthly-alarm-details');
       expect(read.mock.calls[0][1]).toMatchObject({ start:request.context.start, end:request.context.end, building:'A楼' });
+      expect(post).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
+  });
+
+  it('resolves local comparisons and purchase traces through guarded business reads without a provider', async () => {
+    const {req,access} = signed();
+    const ask = (content:string) => service.chat({ messages:[{role:'user',content}] }, 'analysis-route', 'admin', req, access);
+    const read = jest.spyOn(businessReader,'readAuthorizedAssistantData').mockImplementation(async (id, q) => {
+      const authorized = {actual:new Map([['month',q.month || '2026-12']]),detail:false};
+      if (id === 'cross-inspection') return {...authorized,data:{issues:[
+        {id:'recOne',building:'A楼',month:'2026年11月',status:'closed'},
+        {id:'recTwo',building:'A楼',month:'2026年12月',status:'verification'},
+      ]}};
+      if (id === 'purchase-orders') return {...authorized,data:{requests:[{
+        requestCode:'CG261120-601',building:'A楼',title:'测试物料',statusLabel:'待下单',quantity:2,unit:'个',
+      }]}};
+      return null;
+    });
+    try {
+      const comparison = await ask('2026年12月A楼互查销项率环比');
+      expect(comparison.answer).toContain('-100个百分点');
+      expect(read.mock.calls.map(([id])=>id)).toEqual(['cross-inspection']);
+      const trace = await ask('追踪采购单 CG261120-601 的下单、签收和入库');
+      expect(trace.answer).toContain('采购追踪');
+      expect(trace.answer).toContain('测试物料');
+      expect(trace.answer).not.toMatch(/recOne|recTwo/);
+      expect(post).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); }
+  });
+
+  it('does not fall back to a daily alarm or a provider when monthly access is missing', async () => {
+    const {req,access} = signed();
+    const grants = jest.spyOn(businessReader,'assistantSourceAuthorizer').mockReturnValue(s => s.id === 'daily-alarms');
+    const read = jest.spyOn(businessReader,'readAssistantBusinessSource').mockRejectedValue(new Error('unexpected'));
+    try {
+      const result = await service.chat({messages:request.messages, pagePath:'/monthly-operations',
+        periodHint:{scope:'monthly',start:request.context.start,end:request.context.end}},'no-month','admin',req,access);
+      expect(result.answer).toContain('当前账号没有');
+      expect(read).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    } finally { grants.mockRestore(); read.mockRestore(); }
+  });
+
+  it('discards an aggregate if permissions change while the source is loading', async () => {
+    const {req,access} = signed();
+    const read = jest.spyOn(businessReader,'readAuthorizedAssistantData').mockImplementation(async () => {
+      req.headers.cookie = '';
+      return { actual:new Map([['month','2026-12']]),detail:false,
+        data:{issues:[{id:'recHidden',building:'A楼',month:'2026年12月',status:'closed'}]} };
+    });
+    try {
+      const response = await service.chat({messages:[{role:'user',content:'2026年12月互查销项率环比'}]},
+        'revoked-analysis','admin',req,access);
+      expect(read).toHaveBeenCalled();
+      expect(response.answer).toContain('当前账号没有');
+      expect(response.sources).toBeUndefined();
       expect(post).not.toHaveBeenCalled();
     } finally { read.mockRestore(); }
   });

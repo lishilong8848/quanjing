@@ -1,5 +1,4 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-
+/* Use the local Inter/system stack below without a render-blocking external stylesheet. */
 :root {
   --background: hsl(0, 0%, 98%);
   --foreground: hsl(222, 47%, 11%);

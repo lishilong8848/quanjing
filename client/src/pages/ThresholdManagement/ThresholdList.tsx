@@ -3,10 +3,12 @@ import { Pencil, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import type { ThresholdRecord } from '@shared/threshold-management.interface';
+import { SelectFiltered, type BatchSelection } from './ThresholdBatch';
 
 export const needsThresholdReview = (record: ThresholdRecord) =>
   !record.value || !record.building || record.kind === '待核对';
 export const ThresholdList = memo(function ThresholdList({
+  batch,
   records,
   pending,
   canDelete,
@@ -15,6 +17,7 @@ export const ThresholdList = memo(function ThresholdList({
   editLabel = '申请调整',
   onDelete,
 }: {
+  batch?: BatchSelection;
   records: ThresholdRecord[];
   pending: Set<string>;
   canDelete: boolean;
@@ -24,6 +27,8 @@ export const ThresholdList = memo(function ThresholdList({
   onDelete?: (record: ThresholdRecord) => void;
 }) {
   return (
+    <>
+    {batch && <SelectFiltered batch={batch} records={records} />}
     <table className="threshold-table">
       <caption className="sr-only">设备阈值清单</caption>
       <thead>
@@ -33,7 +38,7 @@ export const ThresholdList = memo(function ThresholdList({
           <th>楼栋 / 类型</th>
           <th>设定值</th>
           <th>状态</th>
-          <th>操作</th>
+          <th>{batch ? '选择' : '操作'}</th>
         </tr>
       </thead>
       <tbody>
@@ -111,7 +116,12 @@ export const ThresholdList = memo(function ThresholdList({
             </td>
             <td>
               <div className="threshold-row-actions">
-                {onEdit && (
+                {batch && (
+                  <input type="checkbox" title={batch.blocked(record)} aria-label={`选择${record.parameter}`}
+                    checked={batch.selected.has(record.id)} disabled={!batch.selected.has(record.id) && !!batch.blocked(record)}
+                    onChange={() => batch.toggle([record])} />
+                )}
+                {!batch && onEdit && (
                   <Button
                     size="icon"
                     variant="ghost"
@@ -122,7 +132,7 @@ export const ThresholdList = memo(function ThresholdList({
                     <Pencil size={16} />
                   </Button>
                 )}
-                {canDelete && onDelete && (
+                {!batch && canDelete && onDelete && (
                   <Button
                     size="icon"
                     variant="ghost"
@@ -139,5 +149,6 @@ export const ThresholdList = memo(function ThresholdList({
         ))}
       </tbody>
     </table>
+    </>
   );
 });

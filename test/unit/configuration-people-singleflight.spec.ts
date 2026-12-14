@@ -45,4 +45,29 @@ describe('configuration people refresh coordination', () => {
     expect(render().peopleCache).toMatchObject({ snapshotAt: 123, stale: true, refreshing: false });
     expect(render().people).toEqual(directory.people);
   });
+  it('retains a verified internal identity through a permission edit without overwriting newer names', async () => {
+    const account = { id: 'member', version: 1, kind: 'feishu' as const, appId: configuration.appId,
+      identityHash: 'synthetic-identity', role: 'guest' as const, source: 'configuration' as const,
+      enabled: true, deleted: false, building: null, name: '新姓名' };
+    (loadConfigurationPeople as jest.Mock).mockResolvedValue({ ...directory,
+      accounts: [{ ...account, ...directory.people[0] }] });
+    const state = render();
+    await state.refreshPeople();
+    state.commit({ ...configuration, revision: 2, accounts: [{ ...account, version: 2 }] });
+    expect(render().data?.accounts[0]).toMatchObject({ openId: directory.people[0].openId, name: '新姓名', version: 2 });
+    state.commit({ ...configuration, revision: 3, accounts: [{ ...account, external: true }] });
+    expect(render().data?.accounts[0].openId).toBeUndefined();
+    state.commit({ ...configuration, revision: 4, accounts: [{ ...account, identityHash: 'different' }] });
+    expect(render().data?.accounts[0].openId).toBeUndefined();
+    state.commit({ ...configuration, revision: 5, appId: 'different', accounts: [account] });
+    expect(render().data?.accounts[0].openId).toBeUndefined();
+    expect(render().people).toEqual([]);
+  });
+  it('ignores a slower configuration reload from an older revision', async () => {
+    const state = render();
+    state.commit({ ...configuration, revision: 8 });
+    (loadConfiguration as jest.Mock).mockResolvedValue(configuration);
+    await state.refresh();
+    expect(render().data?.revision).toBe(8);
+  });
 });

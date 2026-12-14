@@ -18,7 +18,10 @@ import type { AccessRole } from '../../../shared/access-control.interface';
 import type { Request } from 'express';
 import type { UnifiedAccessService } from '../../common/access/unified-access.service';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES } from '../../../shared/nantong-assistant-business-sources';
-import { assistantSourceAuthorizer, hasVerifiedAssistantIdentity, readAssistantBusinessSource, type AssistantBusinessReadResult } from './nantong-assistant-business-reader';
+import { analyzeAssistantData } from './nantong-assistant-analysis';
+import { traceAssistantPurchase } from './nantong-assistant-purchase-trace';
+import type { NantongAssistantBusinessQuery } from '../../../shared/nantong-assistant.interface';
+import { readAuthorizedAssistantData, assistantSourceAuthorizer, hasVerifiedAssistantIdentity, readAssistantBusinessSource, type AssistantBusinessReadResult } from './nantong-assistant-business-reader';
 import { planAssistantBusinessQuery } from './nantong-assistant-query';
 import { businessModuleDefinition } from '../../../shared/business-permissions';
 import { readChatModelConfig } from '../../common/config/chat-model.config';
@@ -137,30 +140,49 @@ export class NantongAssistantService {
       ? body.previousSourceIds.slice(0, 20).filter((id): id is string => typeof id === 'string' && id.length <= 80) : [];
     const page = typeof body.pagePath === 'string' ? body.pagePath.slice(0, 240) : undefined;
     const question = messages[messages.length - 1].content;
-    const routingPlan = planAssistantBusinessQuery(messages, NANTONG_ASSISTANT_BUSINESS_SOURCES, previousIds, page);
-    let plan = planAssistantBusinessQuery(messages, catalog, previousIds, page);
+    const clock = new Date(now);
+    const routingPlan = planAssistantBusinessQuery(messages, NANTONG_ASSISTANT_BUSINESS_SOURCES, previousIds, page, clock);
+    let plan = planAssistantBusinessQuery(messages, catalog, previousIds, page, clock);
+    // Losing access to a specific source must not reroute a question to a looser keyword match.
+    if (plan.kind === 'read' && !plan.coverage && routingPlan.kind === 'read' && !routingPlan.coverage &&
+        plan.sources.some(source => !routingPlan.sources.includes(source))) {
+      return { answer: authenticated ? notAccessible : signIn };
+    }
     // The monthly alarm panel can show a historical range. A question about its
     // visible alarms must not silently switch to today's default alarm source.
     if (plan.kind === 'read' && periodHint?.scope === 'monthly' && page === '/monthly-operations' &&
         plan.sources.every(s => ['daily-alarms','monthly-alarm-details','monthly-alarms'].includes(s.id)) &&
         !plan.query.date && !plan.query.month && !plan.query.year && !plan.query.start) {
       const monthly = catalog.find(s => s.id === 'monthly-alarm-details');
-      if (monthly) plan = { ...plan, sources: [monthly], query: { ...plan.query, start: periodHint.start, end: periodHint.end } };
+      if (!monthly) return { answer: authenticated ? notAccessible : signIn };
+      plan = { ...plan, sources: [monthly], query: { ...plan.query, start: periodHint.start, end: periodHint.end } };
     }
     if (plan.kind === 'directory') {
       if (!authenticated) return { answer: signIn };
       const modules = [...new Set(catalog.filter(s => s.read).map(s => businessModuleDefinition(s.module).label))];
       if (!modules.length) return { answer: notAccessible };
       return { answer: '可以按业务名称、楼栋、时间或单号查询，例如“查 H 楼 C4019 的库存”或“查 D 楼上月培训完成率”。每次读取都按当前账号权限核验。\n\n已接入的业务\n' +
-        modules.join('、') + '。' };
+        modules.join('、') + '。\n\n' + modules.map(name => name + '　' + catalog
+          .filter(s => businessModuleDefinition(s.module).label === name).map(s => s.title).join('、')).join('\n') +
+        (catalog.some(s => s.id === 'cross-inspection') ? '\n可以问“对比 A、B 楼上月和本月的互查销项率”，或“查本月演练类互查的待验收问题”。' : '') +
+        (catalog.some(s => s.id === 'purchase-orders') ? '\n输入“追溯采购单”加完整单号，可逐步核对有权查看的入库和库存。' : '') };
     }
     if (plan.kind === 'clarify') return { answer: plan.text };
+    if (authenticated && routingPlan.kind === 'read' && routingPlan.sources.length === 1 && !routingPlan.sources[0].read) {
+      return { answer: routingPlan.sources[0].reason || notAccessible };
+    }
     if (plan.kind !== 'read' && routingPlan.kind === 'read') return { answer: authenticated ? notAccessible : signIn };
     if (plan.kind === 'unmatched') return { answer: authenticated ?
       '请写明要查的业务、物品或单号，例如“查 H 楼 C4019 的库存”或“查 D 楼上月培训情况”。' : signIn };
     if (plan.kind === 'read') {
       if (authenticated && request && access) {
         const { sources, query } = plan;
+        if (query.purchaseTrace || query.analysis) {
+          const read = (id:string, q:NantongAssistantBusinessQuery) => readAuthorizedAssistantData(id, q, request, access);
+          const result = query.purchaseTrace ? await traceAssistantPurchase(query, read) :
+            await analyzeAssistantData(sources[0], query, read);
+          return hasVerifiedAssistantIdentity(request, access) ? result : { answer:notAccessible };
+        }
         const results: AssistantBusinessReadResult[] = [];
         // Bound concurrent business reads, including searches across modules. Each route re-authenticates the caller.
         for (let i = 0; i < sources.length; i += 3) {
@@ -171,6 +193,7 @@ export class NantongAssistantService {
               source: { id: source.id, title: source.title, pagePath: source.pagePath, status: 'unavailable' as const, readAt: new Date().toISOString() },
             }; }
           }));
+          if (!hasVerifiedAssistantIdentity(request, access)) return { answer:notAccessible };
           results.push(...batch);
         }
         return {

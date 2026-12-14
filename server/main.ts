@@ -13,6 +13,11 @@ import compression from 'compression';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import type { NextFunction, Request, Response } from 'express';
 import { AppModule } from './app.module';
+import { createTrainingGateway } from './modules/immersive-sandbox/training-gateway';
+import { signTrainingSession } from './modules/immersive-sandbox/training-session';
+import { UnifiedAccessService } from './common/access/unified-access.service';
+import { AccessConfigurationService } from './common/access/access-configuration.service';
+import { AccessConfigurationDirectory } from './common/access/access-configuration.directory';
 import { staticAssetCacheControl } from './common/static-asset-cache';
 import { applyImmersiveAssetHeaders, servePrecompressedUps } from './common/immersive-static-asset';
 import { currentHotfixActivation } from './common/hotfix-runtime-activation';
@@ -304,6 +309,9 @@ export async function bootstrap() {
   app.getHttpServer().once('close', onShutdown);
   app.enableShutdownHooks();
   app.use(createHotfixActivationMiddleware(activation, apiMountPath));
+  app.use(createTrainingGateway((cookie, method, path) => signTrainingSession(
+    cookie, method, path, app.get(UnifiedAccessService), app.get(AccessConfigurationService), app.get(AccessConfigurationDirectory),
+  )));
   app.disable('x-powered-by');
   if (environmentFlag('ATTENDANCE_CORRECTION_ENABLED')) {
     // Enlarge the parser only for the single base64 image upload route.

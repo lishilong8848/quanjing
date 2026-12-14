@@ -26,7 +26,7 @@ describe('attendance snapshot display request budget', () => {
     await jest.advanceTimersByTimeAsync(delayMs);
     await result;
     expect(http).toHaveBeenCalledTimes(1);
-    expect(http).toHaveBeenCalledWith(expect.objectContaining({ url: '/api/attendance/today', method: 'GET', params: undefined }));
+    expect(http).toHaveBeenCalledWith(expect.objectContaining({ url: '/api/attendance/today', method: 'GET', params: { view: 'quick' } }));
   });
 
   it('receives the server display fallback before the transport deadline without retrying a business action', async () => {

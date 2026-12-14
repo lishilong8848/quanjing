@@ -10,6 +10,7 @@ module.exports = {
     '<rootDir>/test/unit/threshold-adjustments.spec.ts',
     '<rootDir>/test/unit/threshold-adjustment-gateway.spec.ts',
     '<rootDir>/test/unit/threshold-card-router.spec.ts',
+    '<rootDir>/test/unit/threshold-batch-*.spec.ts',
   ],
   transform: {
     '^.+\\.(t|j)s$': [

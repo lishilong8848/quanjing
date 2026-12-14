@@ -293,6 +293,19 @@ export class OvertimeWorkflowService {
     if (retired) await this.store.patchApplication(recordId, { lastError: '' });
   }
 
+  async personalTasks(openId: string) {
+    if (!this.isEnabled() || !this.canActorContinue(openId)) return [];
+    return (await this.store.pendingFor(openId)).filter(row =>
+      row.phase === 'approval_pending' ? this.currentDutyAllows(row,openId)
+        : overtimeConfirmationOwner(row) === openId && Date.parse(row.snapshot.plannedEndAt) <= Date.now()
+    ).map(row => ({
+      id: [row.recordId,row.phase,row.phase === 'approval_pending' ? row.approvalGeneration || 1 :
+        overtimeConfirmationGeneration(row)].join(':'),
+      building: row.snapshot.building, applicant: row.snapshot.applicantName,
+      start: row.snapshot.plannedStartAt, confirm: row.phase === 'awaiting_confirmation',
+    }));
+  }
+
   async acceptApprovalAction(
     input: OvertimeApprovalActionAcceptanceInput,
   ): Promise<{ claimed: boolean; card: Record<string, unknown> }> {
@@ -303,7 +316,7 @@ export class OvertimeWorkflowService {
     const claim = typeof this.accessConfiguration?.currentDutyRoutePeople === 'function'
       ? await this.store.claimApprovalAction(input,new Date(),(application,actorOpenId)=>this.currentDutyAllows(application,actorOpenId))
       : await this.store.claimApprovalAction(input);
-    const application = await this.requireApplication(input.recordId);
+    const { application } = claim;
     return {
       claimed: claim.claimed,
       card: buildOvertimeApprovalResolvedCard(application.snapshot, {

@@ -13,7 +13,8 @@ import {
 } from 'lucide-react';
 import * as React from 'react';
 import { useState } from 'react';
-import { Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { Outlet, useLocation, useMatch, useNavigate } from 'react-router-dom';
+import { IMMERSIVE_SANDBOX_PAGE } from '@shared/immersive-sandbox';
 import { toast } from 'sonner';
 import { twMerge } from 'tailwind-merge';
 
@@ -107,7 +108,7 @@ export function GlobalUserControl() {
   const roleLabel = !hasIdentity ? '游客' : role === 'admin'
     ? getAccessRoleLabel(role, purchaseBuilding, buildings)
     : effectiveAuthorization
-      ? effectiveAuthorization.mode === 'independent' ? '独立授权' : '跟随角色'
+      ? effectiveAuthorization.mode === 'independent' ? '自定义' : '跟随角色'
       : getAccessRoleLabel(role, purchaseBuilding, buildings);
   const identityLabel = confirming ? '正在确认身份' : hasIdentity ? displayName || '已登录用户' : '游客';
   const [menuOpen, setMenuOpen] = useState(false);
@@ -323,6 +324,9 @@ function Layout2Mobile() {
 
 export default function Layout2() {
   const isMobile = useIsMobile();
+  // Crossing the mobile breakpoint must not reset the simulation or discard its cache.
+  const sandbox = useMatch(IMMERSIVE_SANDBOX_PAGE + '/*');
+  if (sandbox) return <main><Outlet /></main>;
   if (!isMobile) {
     return <Layout2Desktop />;
   }

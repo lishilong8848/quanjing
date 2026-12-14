@@ -182,6 +182,7 @@ describe('risk inspection data mapper', () => {
       id: 'quality-a-july',
       month: '7月',
       building: 'A楼',
+      permissionBuildings: ['A楼'],
       specialty: '',
       item: '值班纪律',
       issue: '夜班人员瞌睡',
@@ -657,6 +658,38 @@ describe('risk inspection data mapper', () => {
     expect(result.issues.map(({ status }) => status)).toEqual(['closed', 'verification', 'pending', 'unknown']);
     expect(result.legacyIssues.map(({ id }) => id)).toEqual(['still-open']);
     expect(result.summary.closureRate).toBe(25);
+  });
+
+  test('keeps narrative formatting and uses the latest visible source modification', () => {
+    const text = [{ text: '核查，核查！\n' }, { text: 'A、B；A、B。' }];
+    const rows = [record('recOne', { 月份: '2026-12', 类型: '其他', 其他: ['recDetail'],
+      问题: text, 检查范围: '策略、策略', 创建时间: '2026-11-28T10:00:00Z', 更新时间: '2026-12-01T01:00:00Z' })];
+    const opts = { syncedAt: '2026-12-10T00:00:00Z', details: new Map([['other:recDetail', {
+      ...record('recDetail', { 整改措施: text, 整改完成: true, 整改复核: true }),
+      last_modified_time: Date.parse('2026-12-03T10:20:00Z'),
+    }]]) };
+    const visible = mapCrossInspectionDashboard(rows, opts);
+    expect(visible.issues[0]).toMatchObject({ description: '核查，核查！\nA、B；A、B。', tag: '策略、策略', rectification: '核查，核查！\nA、B；A、B。' });
+    expect(visible.sourceUpdatedAt).toBe('2026-12-03T10:20:00.000Z');
+    const masked = mapCrossInspectionDashboard(rows, { ...opts, canReadDetail: () => false });
+    expect(masked.sourceUpdatedAt).toBe('2026-12-01T01:00:00.000Z');
+    expect(masked.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
+  });
+
+  test('quarantines contradictory dates and review flags rather than counting them as closed', () => {
+    const options = { syncedAt: '2027-01-03T00:00:00Z', details: new Map([['other:recDetail',
+      record('recDetail', { 整改复核: true, 整改完成: false })]]) };
+    const result = mapCrossInspectionDashboard([
+      record('conflict', { 年度: '2027', 月份: '2026年1月', 整改情况: '整改中' }),
+      record('invalid-month', { 月份: '13月', 整改情况: '未解决' }),
+      record('pending', { 月份: '2026年12月', 整改情况: '待复核' }),
+      record('incomplete', { 月份: '2027-01', 类型: '其他', 其他: ['recDetail'] }),
+    ], options);
+    expect(result.options.months).toEqual(['2027年1月', '2026年12月']);
+    expect(result.issues.map(item => item.month)).toEqual(['', '', '2026年12月', '2027年1月']);
+    expect(result.issues.map(item => item.status)).toEqual(['pending', 'unresolved', 'verification', 'unknown']);
+    expect(result.summary).toEqual({ historyTotal: 4, monthlyTotal: 1, legacyTotal: 0, closureRate: 0 });
+    expect(result.warnings).toContainEqual(expect.stringContaining('2 项问题缺少可核对的年月'));
   });
 
   test('maps the three Base guide tables into one searchable guide contract', () => {

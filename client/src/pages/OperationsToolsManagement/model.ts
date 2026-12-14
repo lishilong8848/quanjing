@@ -30,11 +30,12 @@ export function dueLabel(date: string | null, today: string): string {
         ? '今日到期'
         : `剩余 ${days} 天`;
 }
-export function deriveTools(
+const toolNameOrder = new Intl.Collator('zh-CN');
+
+function visibleTools(
   snapshot: Pick<OperationsToolsSnapshot, 'tools' | 'flows'>,
   building: string,
   search: string,
-  today: string,
 ) {
   const keyword = search.trim().toLocaleLowerCase();
   const scopedTools = building
@@ -70,6 +71,28 @@ export function deriveTools(
       )
       .flatMap((f) => f.toolIds),
   );
+  const quality = tools.filter(
+    (tool) => !tool.scrapStatus && (tool.conclusion === '不合格' || activeQuality.has(tool.id)),
+  );
+  return { tools, flows, quality, qualityIds: new Set(quality.map(tool => tool.id)) };
+}
+
+function orderedConcerns(tools: OperationsTool[], qualityIds: Set<string>) {
+  return [...tools].sort(
+    (a, b) =>
+      Number(qualityIds.has(b.id)) - Number(qualityIds.has(a.id)) ||
+      b.issues.length - a.issues.length ||
+      toolNameOrder.compare(a.name, b.name),
+  );
+}
+
+export function deriveTools(
+  snapshot: Pick<OperationsToolsSnapshot, 'tools' | 'flows'>,
+  building: string,
+  search: string,
+  today: string,
+) {
+  const { tools, flows, quality, qualityIds } = visibleTools(snapshot, building, search);
   const borrowed = new Set(
     snapshot.flows
       .filter((f) => f.kind === 'borrow' && f.status === '工具已出库')
@@ -81,16 +104,11 @@ export function deriveTools(
   };
   const groups = {
     total: tools,
-    quality: tools.filter(
-      (t) =>
-        !t.scrapStatus &&
-        (t.conclusion === '不合格' || activeQuality.has(t.id)),
-    ),
+    quality,
     borrow: tools.filter((t) => borrowed.has(t.id)),
     maintenance: tools.filter((t) => !t.scrapStatus && near(t.maintenanceDue)),
     inspection: tools.filter((t) => !t.scrapStatus && near(t.inspectionDue)),
   };
-  const qualityIds = new Set(groups.quality.map((t) => t.id));
   const buildings = TOOL_BUILDINGS.filter((b) => !building || b === building)
     .map((b) => ({
       building: b,
@@ -98,12 +116,7 @@ export function deriveTools(
       quality: groups.quality.filter((t) => t.building === b),
     }))
     .sort((a, b) => b.tools.length - a.tools.length);
-  const concerns = [...tools].sort(
-    (a, b) =>
-      Number(qualityIds.has(b.id)) - Number(qualityIds.has(a.id)) ||
-      b.issues.length - a.issues.length ||
-      a.name.localeCompare(b.name, 'zh-CN'),
-  );
+  const concerns = orderedConcerns(tools, qualityIds);
   const checkNames = ['外观完好无破损', '配件齐全', '功能正常', '清洁情况'];
   const problemIds = new Map(
     checkNames.map((check) => [check, new Set<string>()]),
@@ -137,10 +150,10 @@ export function deriveToolsMonth(
   snapshot: Pick<OperationsToolsSnapshot, 'tools' | 'flows'>,
   building: string,
   search: string,
-  today: string,
+  _today: string,
   month: string,
 ) {
-  const visible = deriveTools(snapshot, building, search, today);
+  const visible = visibleTools(snapshot, building, search);
   const inMonth = (date: string | null) => date?.slice(0, 7) === month;
   const flows = visible.flows
     .filter(
@@ -175,13 +188,14 @@ export function deriveToolsMonth(
   const dueIds = new Set(
     [...maintenance, ...inspection].map((tool) => tool.id),
   );
-  const total = [...visible.concerns, ...linkedMatches].filter(
+  const monthVisible = visible.tools.filter(
     (tool) =>
       relatedIds.has(tool.id) ||
       dueIds.has(tool.id) ||
       inMonth(tool.maintenanceDate) ||
       inMonth(tool.inspectionDate),
   );
+  const total = [...orderedConcerns(monthVisible, visible.qualityIds), ...linkedMatches];
   const groups: MonthlyToolGroups = { total, maintenance, inspection };
   const byBuilding = new Map<ToolBuilding | null, MonthlyToolGroups>();
   for (const key of ['total', 'maintenance', 'inspection'] as const) {

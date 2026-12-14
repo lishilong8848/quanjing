@@ -23,11 +23,11 @@ export async function getSystemMonthlyReportIdentityDirectory(): Promise<SystemM
   return response.data;
 }
 
-export async function getSystemMonthlyReportIdentitySession(): Promise<SystemMonthlyReportIdentitySessionResponse> {
+export async function getSystemMonthlyReportIdentitySession(signal?: AbortSignal): Promise<SystemMonthlyReportIdentitySessionResponse> {
   const response =
     await axiosForBackend.get<SystemMonthlyReportIdentitySessionResponse>(
       '/api/system-monthly-report/identity-session',
-      { timeout: 15_000 },
+      { timeout: 15_000, signal },
     );
   return response.data;
 }
@@ -53,10 +53,11 @@ export async function logoutSystemMonthlyReportIdentity(): Promise<SystemMonthly
 
 export async function getSystemMonthlyReportDashboard(
   forceRefresh = false,
+  signal?: AbortSignal,
 ): Promise<SystemMonthlyReportDashboard> {
   const response = await axiosForBackend.get<SystemMonthlyReportDashboard>(
     '/api/system-monthly-report/dashboard',
-    { params: forceRefresh ? { refresh: '1' } : undefined },
+    { params: forceRefresh ? { refresh: '1' } : undefined, signal },
   );
   return response.data;
 }
@@ -106,9 +107,11 @@ export async function submitSystemMonthlyReportReview(
 
 export async function getSystemMonthlyReportTask(
   taskId: string,
+  signal?: AbortSignal,
 ): Promise<SystemMonthlyReportTask> {
   const response = await axiosForBackend.get<SystemMonthlyReportTask>(
     `/api/system-monthly-report/tasks/${encodeURIComponent(taskId)}`,
+    { signal, timeout: 15_000 },
   );
   return response.data;
 }
@@ -166,9 +169,11 @@ export async function createSystemMonthlyReportPackage(
 
 export async function getSystemMonthlyReportPackageTask(
   taskId: string,
+  signal?: AbortSignal,
 ): Promise<SystemMonthlyReportPackageTask> {
   const response = await axiosForBackend.get<SystemMonthlyReportPackageTask>(
     `/api/system-monthly-report/packages/${encodeURIComponent(taskId)}`,
+    { signal, timeout: 15_000 },
   );
   return response.data;
 }

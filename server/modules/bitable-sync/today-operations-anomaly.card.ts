@@ -189,7 +189,9 @@ function anomalySummary(
       `${anomaly.metricLabel} · ${anomaly.scope}`,
     ),
     detail(attendance ? '排班定位' : '定位', anomaly.location),
-    ...(scheduleConsistency || attendance
+    ...(anomaly.category === 'out-of-range' ? [detail('原始读数', String(anomaly.currentValue))] : []),
+    ...(scheduleConsistency || attendance || anomaly.category === 'out-of-range' ||
+        (anomaly.metricKey === 'averagePue' && anomaly.category === 'missing')
       ? []
       : [
           {
@@ -355,6 +357,7 @@ function isAttendanceAnomaly(anomaly: TodayOperationsAnomaly): boolean {
 }
 
 function categoryLabel(category: TodayOperationsAnomaly['category']): string {
+  if (category === 'out-of-range') return '超出正常范围';
   if (category === 'missing') return '数据缺失';
   return category === 'increase' ? '异常上涨' : '异常下降';
 }

@@ -17,7 +17,7 @@ import { ThresholdStore, type ThresholdMutationScopeCheck } from './threshold.st
 import { ThresholdSyncService } from './threshold-sync.service';
 import { Optional } from '@nestjs/common';
 import { ThresholdAdjustmentService } from './threshold-adjustment.service';
-import type { ThresholdAdjustmentInput } from '../../../shared/threshold-adjustment.interface';
+import type { ThresholdAdjustmentInput, ThresholdBatchInput } from '../../../shared/threshold-adjustment.interface';
 import { filterProfessionalRecords } from '../../common/access/professional-record-scope';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import { AdminOnly, ProfessionalScoped } from '../../common/access/unified-access.decorators';
@@ -97,12 +97,14 @@ export class ThresholdController {
   @Post('adjustments')
   @ProfessionalScoped()
   submitAdjustment(
-    @Body() body: ThresholdAdjustmentInput,
+    @Body() body: ThresholdAdjustmentInput | ThresholdBatchInput,
     @Req() request: Request & { accessPrincipal?: AccessPrincipal },
   ) {
     this.actor(request);
     if (!this.adjustments) throw new BadRequestException('阈值审批服务未接入');
-    return this.adjustments.submit(body, request.accessPrincipal!);
+    return body && typeof body === 'object' && 'items' in body
+      ? this.adjustments.submitBatch(body, request.accessPrincipal!)
+      : this.adjustments.submit(body as ThresholdAdjustmentInput, request.accessPrincipal!);
   }
   @Post('adjustments/retry')
   @ProfessionalScoped()

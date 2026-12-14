@@ -1,8 +1,11 @@
+import { AttendancePunchJournal, attendanceJournalSchema } from './attendance-punch-journal';
+import type { AttendancePunch } from './attendance-correction.stream';
 import { ConflictException, Injectable, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { readEnv } from '../../common/config/external-services.config';
 import type { DingTalkNativeApprovalProof } from './dingtalk-correction.gateway';
+import type { CorrectionEvent } from './attendance-correction.stream';
 
 export type CorrectionStatus = 'validating' | 'pending' | 'processing' | 'approved_sync' | 'completed' | 'rejected' | 'cancelled' | 'review' | 'invalid';
 export type AttendanceVerificationPhase = 'validate' | 'prewrite' | 'write' | 'prewithdraw' | 'withdraw';
@@ -49,6 +52,11 @@ export interface CorrectionRecord {
   nativeTasks?: { taskId: string; userId: string }[];
   decision?: { value: 'approve' | 'reject' | 'cancel'; actor: CorrectionMember; at: string; reason?: string; taskId?: string };
   dingTalkTodo: boolean;
+  dingTalkNative?: boolean;
+  oaScope?: string;
+  oaStarted?: boolean;
+  /** The OA decision has been applied. Attendance readback can still be pending. */
+  oaResolved?: boolean;
   flowId?: string;
   flowCreate?: 'sending' | 'unknown';
   flowTasks: Record<string, string>;
@@ -75,7 +83,7 @@ export interface CorrectionDraft {
   submittedId?: string;
 }
 interface DbStmt { get(...args: unknown[]): Record<string, unknown> | undefined; all(...args: unknown[]): Record<string, unknown>[]; run(...args: unknown[]): { changes: number | bigint } }
-interface Db { exec(sql: string): void; prepare(sql: string): DbStmt; close(): void }
+export interface Db { exec(sql: string): void; prepare(sql: string): DbStmt; close(): void }
 interface QueuedEffect { key: string; recordId: string; kind: string; state: 'queued' | 'claimed'; attempts: number }
 export interface DeferredNativeProbe {
   id: string;
@@ -97,6 +105,7 @@ export interface NativeScanSlice {
 @Injectable()
 export class AttendanceCorrectionStore implements OnModuleDestroy {
   private db?: Db;
+  readonly journal = new AttendancePunchJournal(()=>this.open(),work=>this.transaction(work));
   constructor() {}
   private path() { return resolve(readEnv('ATTENDANCE_CORRECTION_DB_PATH') || '.runtime/attendance-correction.sqlite'); }
   private open(): Db {
@@ -115,7 +124,9 @@ export class AttendanceCorrectionStore implements OnModuleDestroy {
       PRAGMA journal_mode=WAL;
       PRAGMA synchronous=FULL;
       PRAGMA busy_timeout=300;
+      ${attendanceJournalSchema}
       CREATE TABLE IF NOT EXISTS correction (id TEXT PRIMARY KEY, claim TEXT UNIQUE, native_id TEXT UNIQUE, updated TEXT NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS correction_owner_source ON correction(json_extract(body,'$.owner.dingId'),json_extract(body,'$.source'));
       CREATE TABLE IF NOT EXISTS participant (account TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account,id));
       CREATE TABLE IF NOT EXISTS mutation (account TEXT NOT NULL, key TEXT NOT NULL, fingerprint TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(account,key));
       CREATE TABLE IF NOT EXISTS effect (key TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL, next INTEGER NOT NULL, lease INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0);
@@ -124,6 +135,10 @@ export class AttendanceCorrectionStore implements OnModuleDestroy {
       CREATE TABLE IF NOT EXISTS draft_message (message TEXT PRIMARY KEY, draft_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS picture (id TEXT PRIMARY KEY, account TEXT NOT NULL, record_id TEXT, expires INTEGER NOT NULL, mime TEXT NOT NULL, bytes BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS native_scan (scope TEXT PRIMARY KEY, started INTEGER NOT NULL, checked_through INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS correction_event (key TEXT PRIMARY KEY, scope TEXT NOT NULL, instance TEXT NOT NULL, seen INTEGER NOT NULL, body TEXT);
+      CREATE INDEX IF NOT EXISTS by_correction_instance ON correction_event(scope,instance);
+      CREATE TABLE IF NOT EXISTS self_punch (member TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(member,at));
+      CREATE INDEX IF NOT EXISTS self_punch_expiry ON self_punch(at);
       CREATE TABLE IF NOT EXISTS native_scan_slice (scope TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS native_probe (scope TEXT NOT NULL, id TEXT NOT NULL, due INTEGER NOT NULL, PRIMARY KEY(scope,id));
       CREATE TABLE IF NOT EXISTS native_deferred (scope TEXT NOT NULL, id TEXT NOT NULL, due INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(scope,id));
@@ -149,6 +164,42 @@ export class AttendanceCorrectionStore implements OnModuleDestroy {
   }
   native(id: string): CorrectionRecord | undefined {
     return decode(this.open().prepare('SELECT body FROM correction WHERE native_id=?').get(id));
+  }
+  savePunches(entries: Array<{member:string; at:number}>, since: number, source?: {org:string; rows:AttendancePunch[]}) {
+    return this.transaction(() => {
+      const db = this.open();
+      db.prepare('DELETE FROM self_punch WHERE at < ?').run(since);
+      const write = db.prepare('INSERT OR IGNORE INTO self_punch(member,at) VALUES(?,?)');
+      for (const entry of entries) write.run(entry.member,entry.at);
+      return source ? this.journal.admit(source.org,source.rows,Date.now()) : 0;
+    });
+  }
+  recentPunches(member: string, since: number) {
+    if (!this.db && !existsSync(this.path())) return [];
+    return this.open().prepare('SELECT at FROM self_punch WHERE member=? AND at>=? ORDER BY at DESC LIMIT 6')
+      .all(member,since).map(row=>Number(row.at));
+  }
+  queueEvent(scope: string, key: string, hint: CorrectionEvent) {
+    this.transaction(() => {
+      const db = this.open();
+      db.prepare('DELETE FROM correction_event WHERE seen < ? AND body IS NULL').run(Date.now()-7*86400000);
+      const inserted = db.prepare('INSERT OR IGNORE INTO correction_event(key,scope,instance,seen,body) VALUES(?,?,?,?,?)')
+        .run(key,scope,hint.instance,Date.now(),JSON.stringify(hint));
+      if (inserted.changes) this.enqueue(key, 'event');
+    });
+  }
+  eventBatch(key: string) {
+    const db = this.open();
+    const first = db.prepare('SELECT * FROM correction_event WHERE key=? AND body IS NOT NULL').get(key);
+    if (!first) return [];
+    return db.prepare('SELECT * FROM correction_event WHERE scope=? AND instance=? AND body IS NOT NULL ORDER BY seen LIMIT 100')
+      .all(first.scope,first.instance).map(row => ({key:String(row.key), scope:String(row.scope), hint:decode<CorrectionEvent>(row)!}));
+  }
+  acknowledgeEvents(keys: string[]) {
+    this.transaction(() => {
+      const update = this.open().prepare('UPDATE correction_event SET body=NULL WHERE key=?');
+      for (const key of keys) update.run(key);
+    });
   }
   pendingNativeIds(scope: string, limit: number, now = Date.now(), verificationLimit?: number): string[] {
     return this.open().prepare(`SELECT c.native_id FROM correction c LEFT JOIN native_probe p ON p.scope=? AND p.id=c.native_id
@@ -223,6 +274,15 @@ export class AttendanceCorrectionStore implements OnModuleDestroy {
     return this.open().prepare('SELECT c.body FROM participant p JOIN correction c ON c.id=p.id WHERE p.account=? ORDER BY c.updated DESC LIMIT 100')
       .all(accountId).map(row => decode<CorrectionRecord>(row)!);
   }
+  // Conflict detection must never depend on the visible list's 100-row limit,
+  // which also includes other people's approvals.
+  ownerConflicts(dingId: string, source: CorrectionRecord['source']): CorrectionRecord[] {
+    return this.open().prepare(`SELECT body FROM correction
+      WHERE json_extract(body,'$.owner.dingId')=? AND json_extract(body,'$.source')=?
+        AND json_extract(body,'$.status') NOT IN ('rejected','cancelled','invalid')
+        AND (claim IS NOT NULL OR native_id IS NOT NULL)`)
+      .all(dingId,source).map(row=>decode(row)!);
+  }
   lookupMutation(accountId: string, key: string, fingerprint: string): CorrectionRecord | undefined {
     const row = this.open().prepare('SELECT fingerprint,id FROM mutation WHERE account=? AND key=?').get(accountId, key);
     if (!row) return undefined;
@@ -240,7 +300,13 @@ export class AttendanceCorrectionStore implements OnModuleDestroy {
     return this.transaction(() => {
       const db = this.open();
       // A reclaimed job may only read back an external effect marked sending.
-      const row = db.prepare("SELECT e.key,e.id AS recordId,e.kind,e.state,e.attempts FROM effect e WHERE ((e.state='queued' AND e.next<=?) OR (e.state='claimed' AND e.lease<=?)) AND NOT EXISTS(SELECT 1 FROM effect x WHERE x.id=e.id AND x.state='claimed' AND x.lease>?) ORDER BY e.next,e.key LIMIT 1").get(now, now, now);
+      // Order work admitted together ahead of its status notifications. This
+      // only ranks eligible jobs, never delays a card or bypasses retry limits.
+      const row = db.prepare(`SELECT e.key,e.id AS recordId,e.kind,e.state,e.attempts FROM effect e
+        WHERE ((e.state='queued' AND e.next<=?) OR (e.state='claimed' AND e.lease<=?))
+        AND NOT EXISTS(SELECT 1 FROM effect x WHERE x.id=e.id AND x.state='claimed' AND x.lease>?)
+        ORDER BY e.next + CASE WHEN e.kind IN ('event','native','write','oa-create') THEN -50 ELSE 0 END, e.key
+        LIMIT 1`).get(now, now, now);
       if (!row) return undefined;
       db.prepare("UPDATE effect SET state='claimed',lease=?,attempts=attempts+1 WHERE key=?").run(now + 240_000, row.key);
       return { ...row, attempts: Number(row.attempts) + 1 } as unknown as QueuedEffect;

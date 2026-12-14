@@ -1,3 +1,5 @@
+import { setImmediate as yieldToIO } from 'node:timers/promises';
+
 /** Keeps business operations serial while queued card work may overtake outbox bookkeeping. */
 export class FairOperationQueue {
   private readonly ordinary: Array<() => Promise<void>> = [];
@@ -30,7 +32,7 @@ export class FairOperationQueue {
         this.burst = interactive ? this.burst + 1 : 0;
         await (interactive ? this.interactive : this.ordinary).shift()!();
         // Return to timers/I/O even when a series of cached operations resolves immediately.
-        if (interactive) await new Promise<void>(resolve => setImmediate(resolve));
+        if (interactive) await yieldToIO();
       }
     } finally {
       this.draining = false;

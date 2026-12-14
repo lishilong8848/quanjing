@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
 import type { TodayAttendanceSnapshot } from '@shared/today-attendance.interface';
 import type { TodayAttendanceLoadState } from './use-today-attendance';
+import { resolveFinalAttendanceTask } from './final-attendance-task';
 import { AttendanceHistoryDialogButton } from './AttendanceHistoryDialogButton';
 import {
   AttendanceCorrectionEvidenceDialog,
@@ -72,14 +73,13 @@ export function TodayAttendanceAnomalyList({
     sourceStatus === 'failed' &&
     runStatus?.failureScope === 'personal-delivery';
   const isFailed = sourceStatus === 'failed' && !isPersonalDeliveryFailure;
+  const finalTask = resolveFinalAttendanceTask(runStatus);
   const hasRetainedAttendanceResult = Boolean(
     snapshot &&
     snapshot.summary.expected > 0 &&
     snapshot.summary.anomaly === anomalies.length &&
     snapshot.checkedTasks.includes(
-      runStatus?.scheduledAt.slice(-5) === '18:35'
-        ? 'evening-off-duty-check'
-        : 'morning-off-duty-check',
+      finalTask ?? 'morning-off-duty-check',
     ),
   );
   const isStale = sourceStatus === 'stale';
@@ -97,7 +97,10 @@ export function TodayAttendanceAnomalyList({
     : '';
   const lastSync =
     snapshot?.fetchedAt || snapshot?.runStatus?.lastAttemptAt || '—';
-  const checkTime = snapshot?.runStatus?.scheduledAt.slice(-5) || '09:30';
+  const fallbackCheckTime =
+    finalTask === 'evening-off-duty-check' ? '18:40' : '09:35';
+  const checkTime =
+    snapshot?.runStatus?.scheduledAt.slice(-5) || fallbackCheckTime;
   const attemptText =
     runStatus?.attemptCount && runStatus?.maxAttempts
       ? `${runStatus.attemptCount}/${runStatus.maxAttempts} 次`
@@ -300,7 +303,7 @@ export function TodayAttendanceAnomalyList({
           </div>
         ) : isPending ? (
           <div className="px-4 py-4 text-sm font-medium text-sky-700">
-            等待 09:30 考勤终检
+            等待 09:35 考勤终检
           </div>
         ) : isNotRun ? (
           <div className="px-4 py-4 text-sm font-medium text-amber-700">

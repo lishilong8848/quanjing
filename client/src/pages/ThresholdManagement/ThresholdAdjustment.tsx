@@ -25,6 +25,26 @@ import { thresholdContentFingerprint } from '@shared/threshold-bitable';
 import { isUncertainThresholdError, thresholdError } from './api';
 import { weakCurrentAlertType } from './matrix-model';
 
+export function defaultAdjustmentTime() {
+  const next = new Date(Date.now() + 3600000);
+  next.setMinutes(0, 0, 0);
+  return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(next.getDate()).padStart(2, '0')}T${String(next.getHours()).padStart(2, '0')}:00`;
+}
+
+export function adjustmentRoute(context: ThresholdAdjustmentContext, record: ThresholdRecord) {
+  const distinct = <T extends { openId: string }>(rows: T[]) =>
+    [...new Map(rows.map(row => [row.openId, row])).values()];
+  return {
+    engineers: distinct(context.engineers.filter(person =>
+      person.profession === record.profession && person.buildings.includes(record.building))),
+    buildingApprovers: distinct(context.roles.filter(person =>
+      ['设施运维主管', 'H楼值班主管'].includes(person.position) && person.buildings.includes(record.building))),
+    professionalApprovers: distinct(context.roles.filter(person =>
+      [`${record.profession}主管`, `${record.profession}专业主管`, `${record.profession}主管工程师`].includes(person.position) &&
+      person.professions.includes(record.profession))),
+  };
+}
+
 export function ThresholdAdjustmentForm({
   record,
   context,
@@ -42,42 +62,18 @@ export function ThresholdAdjustmentForm({
 }) {
   const [value, setValue] = useState(record.value),
     [reason, setReason] = useState(''),
-    [planned, setPlanned] = useState(() => {
-      const next = new Date(Date.now() + 3600000);
-      next.setMinutes(0, 0, 0);
-      return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(next.getDate()).padStart(2, '0')}T${String(next.getHours()).padStart(2, '0')}:00`;
-    });
+    [planned, setPlanned] = useState(defaultAdjustmentTime);
   const [engineer, setEngineer] = useState(''),
     [busy, setBusy] = useState(false),
     [error, setError] = useState(''),
     [uncertain, setUncertain] = useState(false);
   const request = useRef<ThresholdAdjustmentInput | undefined>(undefined);
   const inFlight = useRef(false);
-  const engineers = useMemo(
-    () =>
-      context.engineers.filter(
-        (p) =>
-          p.profession === record.profession &&
-          p.buildings.includes(record.building),
-      ),
-    [context.engineers, record.profession, record.building],
-  );
+  const { engineers, buildingApprovers, professionalApprovers } = useMemo(
+    () => adjustmentRoute(context, record), [context, record]);
   const selected = canDelegate
     ? engineer || engineers[0]?.openId || ''
     : context.applicant?.openId || '';
-  const buildingApprovers = context.roles.filter(
-    (p) =>
-      ['设施运维主管', 'H楼值班主管'].includes(p.position) &&
-      p.buildings.includes(record.building),
-  );
-  const professionalApprovers = context.roles.filter(
-    (p) =>
-      [
-        `${record.profession}主管`,
-        `${record.profession}专业主管`,
-        `${record.profession}主管工程师`,
-      ].includes(p.position) && p.professions.includes(record.profession),
-  );
   const eligible =
     context.applicant &&
     engineers.some((p) => p.openId === selected) &&
@@ -309,6 +305,7 @@ export function ThresholdAdjustmentHistory({
               <article key={a.id}>
                 <div className="threshold-adjustment-history-heading">
                   <strong>
+                    {a.batch && <span className="threshold-count">批次 {a.batch.id.slice(-6)} · {a.batch.index + 1}/{a.batch.size} </span>}
                     {a.before.building} · {a.before.device} ·{' '}
                     {a.before.parameter}
                     {a.before.profession === WEAK_CURRENT_PROFESSION && ` · ${weakCurrentAlertType(a.before.section)}`}

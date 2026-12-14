@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { closeSync, existsSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, parse, resolve } from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
@@ -52,14 +52,16 @@ export class FeishuCardMirrorStore {
     if (Object.values(this.defaults).some(value => !Number.isSafeInteger(value) || value < 1) || this.defaults.leaseMs > 3_600_000) throw problem('LIMIT_INVALID');
   }
   read(): MirrorStoreSnapshot { return structuredClone(this.readValidated().state); }
-  /** Always hash the actual file bytes: size/mtime alone cannot detect external replacement or damage. */
-  private readValidated() {
+  /** A claim or mutation always checks the actual bytes under lock. The idle
+   * poll may reuse a fully validated, unchanged file generation. */
+  private readValidated(idlePoll = false) {
     try {
-      ordinary(this.filePath);
-      if (!existsSync(this.filePath)) return this.validateBytes();
+      const stat = ordinary(this.filePath);
+      if (!stat) return this.validateBytes();
       this.persisted = true;
-      const stat = lstatSync(this.filePath, { bigint: true });
       this.assertCallbackFile(stat);
+      if (idlePoll && canCacheCallbackGeneration(stat) && this.callbackValidated?.generation === callbackFileGeneration(stat))
+        return this.callbackValidated.snapshot;
       const snapshot = this.validateBytes(readFileSync(this.filePath));
       if (canCacheCallbackGeneration(stat)) {
         const generation = callbackFileGeneration(stat);
@@ -89,15 +91,23 @@ export class FeishuCardMirrorStore {
   }
   private async readCallbackSnapshot() {
     try {
-      ordinary(this.filePath);
       for (let attempt = 0; attempt < 3; attempt++) {
-        const stat = await this.statCallbackFile();
+        // Path validation already inspects this file. A second lstat via the
+        // shared filesystem worker pool can queue behind unrelated writes.
+        const stat = ordinary(this.filePath);
         if (!stat) return this.validateBytes();
         this.persisted = true;
         this.assertCallbackFile(stat);
         const generation = callbackFileGeneration(stat);
         const cacheable = canCacheCallbackGeneration(stat);
         if (cacheable && this.callbackValidated?.generation === generation) return this.callbackValidated.snapshot;
+        if (stat.size <= 1024n * 1024n) {
+          // The first callback after an external replacement must also avoid
+          // waiting for unrelated libuv work. Never reuse a changed generation.
+          const snapshot = this.readSmallCallbackFile(generation, cacheable);
+          if (snapshot) return snapshot;
+          continue;
+        }
         let pending = this.pendingRead;
         if (pending?.generation !== generation) {
           pending = { generation, result: this.validateCallbackFile(generation, cacheable) };
@@ -123,6 +133,28 @@ export class FeishuCardMirrorStore {
 
   private assertCallbackFile(stat: BigIntStats): void {
     if (!stat.isFile() || stat.size > BigInt(this.defaults.maxBytes)) throw problem('LEDGER_SIZE');
+  }
+
+  private readSmallCallbackFile(generation: string, cacheable: boolean) {
+    let fd: number;
+    try { fd = openSync(this.filePath, 'r'); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    let bytes: Buffer;
+    try {
+      const opened = fstatSync(fd, { bigint: true });
+      this.assertCallbackFile(opened);
+      if (callbackFileGeneration(opened) !== generation) return;
+      bytes = readFileSync(fd);
+      if (callbackFileGeneration(fstatSync(fd, { bigint: true })) !== generation) return;
+    } finally { closeSync(fd); }
+    const current = ordinary(this.filePath);
+    if (!current?.isFile() || callbackFileGeneration(current) !== generation) return;
+    const snapshot = this.validateBytes(bytes);
+    if (cacheable) this.callbackValidated = { generation, snapshot };
+    return snapshot;
   }
 
   private async validateCallbackFile(generation: string, cacheable: boolean) {
@@ -161,7 +193,7 @@ export class FeishuCardMirrorStore {
   /** A read-only idle check; a racing enqueue is safely picked up by the next poll. Claims still recheck under lock. */
   hasPendingWork(nowValue?: string | Date, groupKey?: string): boolean {
     const now = timestamp(nowValue || new Date());
-    return Object.values(this.readValidated().state.groups).some(group =>
+    return Object.values(this.readValidated(true).state.groups).some(group =>
       !!group.claim && Date.parse(group.claim.leaseUntil) <= Date.parse(now) || ready(group, now, groupKey));
   }
   async enroll(input: MirrorEnrollmentInput): Promise<MirrorGroup | null> {
@@ -317,9 +349,15 @@ export class FeishuCardMirrorStore {
         const bytes = Buffer.from(JSON.stringify(state));
         if (Object.keys(state.groups).length > this.defaults.maxGroups || Object.keys(state.sources).length > this.defaults.maxSources || bytes.length > this.defaults.maxBytes) throw problem('LEDGER_CAPACITY');
         ordinary(this.filePath); const fd = openSync(temporary, 'wx', 0o600);
-        try { writeFileSync(fd, bytes); fsyncSync(fd); } finally { closeSync(fd); }
+        let written: BigIntStats;
+        try { writeFileSync(fd, bytes); fsyncSync(fd); written = fstatSync(fd, { bigint: true }); } finally { closeSync(fd); }
         renameSync(temporary, this.filePath); this.persisted = true;
         this.validated = validatedSnapshot(state, createHash('sha256').update(bytes).digest('hex'), bytes.toString('utf8'));
+        // The first click commonly follows delivery. Prime only the exact file we just installed.
+        const current = lstatSync(this.filePath, { bigint: true, throwIfNoEntry: false });
+        if (current?.isFile() && canCacheCallbackGeneration(current) && current.dev === written.dev &&
+          current.ino === written.ino && current.size === written.size && current.mtimeNs === written.mtimeNs)
+          this.callbackValidated = { generation: callbackFileGeneration(current), snapshot: this.validated };
         return structuredClone(result);
       } finally { if (existsSync(temporary)) unlinkSync(temporary); release(); }
     });
@@ -367,10 +405,17 @@ function claimGroup(state: MirrorStoreSnapshot, claim: MirrorClaim): MirrorGroup
   const group = own(state.groups, claim.groupKey);
   return group?.claim?.token === claim.token && group.claim.revision === claim.revision && group.claim.operation === claim.operation ? group : undefined;
 }
-function ordinary(file: string): void {
+function ordinary(file: string): BigIntStats | undefined {
   if (!isAbsolute(file) || file.slice(parse(file).root.length).includes(':')) throw problem('PATH_INVALID');
   let cursor = resolve(file);
-  while (true) { if (existsSync(cursor) && lstatSync(cursor).isSymbolicLink()) throw problem('PATH_INVALID'); const parent = dirname(cursor); if (parent === cursor) return; cursor = parent; }
+  const leaf = lstatSync(cursor, { bigint: true, throwIfNoEntry: false });
+  if (leaf?.isSymbolicLink()) throw problem('PATH_INVALID');
+  while (true) {
+    const parent = dirname(cursor);
+    if (parent === cursor) return leaf;
+    if (lstatSync(parent, { throwIfNoEntry: false })?.isSymbolicLink()) throw problem('PATH_INVALID');
+    cursor = parent;
+  }
 }
 function lockOwner(file: string) { try { return normalizeProcessLockOwner(JSON.parse(readFileSync(file, 'utf8'))); } catch { return null; } }
 function acquire(file: string): () => void {

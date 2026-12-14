@@ -1,3 +1,4 @@
+import { renderToStaticMarkup } from 'react-dom/server';
 import { createElement } from 'react';
 import type { RouteObject } from 'react-router-dom';
 import { lazyRoute, preloadRouteIntent } from '../../client/src/navigation/route-intent-preload';
@@ -50,4 +51,19 @@ test('a failed speculative read is retryable and never mounts the page or trigge
   await flush();
   expect(load).toHaveBeenCalledTimes(2);
   expect(RenderPage).not.toHaveBeenCalled();
+});
+
+test('a warmed module can render immediately, preserves route props, and never caches rendered contents', async () => {
+  const Page = ({ scope }: {scope: string}) => createElement('p', null, scope);
+  const load = jest.fn(async () => ({ default: Page }));
+  const Slot = lazyRoute(load);
+  const first = createElement(Slot, { scope: 'A' });
+  const routes = [{ path: '/ledger', element: first }];
+  expect(renderToStaticMarkup(first)).toBe('');
+  expect(load).not.toHaveBeenCalled();
+  preloadRouteIntent(routes, '/ledger');
+  await flush();
+  expect(renderToStaticMarkup(first)).toBe('<p>A</p>');
+  expect(renderToStaticMarkup(createElement(Slot, {scope: 'B'}))).toBe('<p>B</p>');
+  expect(load).toHaveBeenCalledTimes(1);
 });

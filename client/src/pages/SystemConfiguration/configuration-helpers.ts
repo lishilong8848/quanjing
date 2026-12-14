@@ -42,11 +42,17 @@ export function synchronizedAccounts(account: ManagedAccount, accounts: ManagedA
 }
 export function groupLinkedAccounts(selected: ManagedAccount[], all: ManagedAccount[], appId?: string) {
   const seen = new Set<string>();
+  const membersByKey = new Map<string, ManagedAccount[]>();
+  for (const item of all) {
+    const key = linkedAccountKey(item, appId);
+    const group = membersByKey.get(key);
+    if (group) group.push(item); else membersByKey.set(key, [item]);
+  }
   return selected.flatMap(account => {
     const key = linkedAccountKey(account, appId);
     if (seen.has(key)) return [];
     seen.add(key);
-    const members = linkedAccounts(account, all, appId);
+    const members = membersByKey.get(key) || [];
     return [{ key, name: account.name, accounts: members.length ? members : [account] }];
   });
 }

@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useEntryRead } from '../../navigation/entry-reads';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -201,6 +202,7 @@ function ResultCard({ item }: { item: OperationsKbDocument }) {
 }
 
 export default function OperationsKnowledgeBasePage() {
+  const takeEntry = useEntryRead();
   const location = useLocation();
   const navigate = useNavigate();
   const { recordId } = useParams();
@@ -211,11 +213,16 @@ export default function OperationsKnowledgeBasePage() {
   const [data, setData] = useState<OperationsKbSearchResponse | null>(null);
   const [detail, setDetail] = useState<OperationsKbDocumentDetail | null>(null);
   const [queryInput, setQueryInput] = useState(searchParams.get('q') || '');
-  const [query, setQuery] = useState(searchParams.get('q') || '');
-  const [filters, setFilters] = useState<Filters>(() => readFilters(searchParams));
-  const [page, setPage] = useState(() => readPage(searchParams));
-  const [sort, setSort] = useState<SortMode>(() => readSort(searchParams));
-  const [loading, setLoading] = useState(false);
+  const query = searchParams.get('q') || '';
+  const [draftFilters, setFilters] = useState<Filters>(() => readFilters(searchParams));
+  const activeFilters = useMemo(() => readFilters(searchParams), [searchParams]);
+  const filters = isResultsPage ? activeFilters : draftFilters;
+  const page = readPage(searchParams);
+  const sort = readSort(searchParams);
+  const [settledUrl, setSettledUrl] = useState('');
+  const requestedUrl = location.pathname + location.search;
+  const loading = (isRecordPage || isResultsPage) && settledUrl !== requestedUrl;
+  const [statsError, setStatsError] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const totalPages = useMemo(
@@ -224,63 +231,35 @@ export default function OperationsKnowledgeBasePage() {
   );
 
   useEffect(() => {
-    void getOperationsKbStats().then(setStats).catch(() => undefined);
-  }, []);
+    let active = true;
+    setStatsError(false);
+    void (takeEntry?.(getOperationsKbStats) ?? getOperationsKbStats()).then(result => {
+      if (active) setStats(result);
+    }).catch(() => { if (active) setStatsError(true); });
+    return () => { active = false; };
+  }, [takeEntry]);
 
   useEffect(() => {
-    const nextQuery = searchParams.get('q') || '';
-    const nextFilters = readFilters(searchParams);
-    const nextPage = readPage(searchParams);
-    const nextSort = readSort(searchParams);
-    setQuery(nextQuery);
-    setQueryInput(nextQuery);
-    setFilters(nextFilters);
-    setPage(nextPage);
-    setSort(nextSort);
-  }, [searchParams]);
-
-  const loadSearch = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const response = await searchOperationsKb({
-        q: query,
-        page,
-        pageSize: PAGE_SIZE,
-        sort,
-        ...filters,
-      });
-      setData(response);
-    } catch {
-      setError('检索服务暂时不可用，请稍后重试，或联系管理员检查 /api/operations-kb/search。');
-    } finally {
-      setLoading(false);
-    }
-  }, [filters, page, query, sort]);
+    setQueryInput(query);
+    setFilters(activeFilters);
+  }, [activeFilters, query]);
 
   useEffect(() => {
-    if (!isResultsPage) {
-      setLoading(false);
-      return;
-    }
-    void loadSearch();
-  }, [isResultsPage, loadSearch]);
-
-  useEffect(() => {
-    if (!recordId) return;
-    const loadDetail = async () => {
-      try {
-        setLoading(true);
-        setError(null);
-        setDetail(await getOperationsKbDocument(recordId));
-      } catch {
-        setError('条目详情加载失败，请返回检索结果重试。');
-      } finally {
-        setLoading(false);
-      }
-    };
-    void loadDetail();
-  }, [recordId]);
+    if (!recordId && !isResultsPage) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSettledUrl('');
+    setError(null);
+    // URL is the single source of the submitted query, including Back/Forward.
+    const request = recordId
+      ? getOperationsKbDocument(recordId, signal).then(result => { if (!signal.aborted) setDetail(result); })
+      : searchOperationsKb({ q: query, page, pageSize: PAGE_SIZE, sort, ...activeFilters }, signal)
+          .then(result => { if (!signal.aborted) setData(result); });
+    void request.catch(() => {
+      if (!signal.aborted) setError(recordId ? '条目详情加载失败，请返回检索结果重试。' : '检索服务暂时不可用，请稍后重试。');
+    }).finally(() => { if (!signal.aborted) setSettledUrl(requestedUrl); });
+    return () => controller.abort();
+  }, [recordId, isResultsPage, query, page, sort, activeFilters, requestedUrl]);
 
   const navigateToResults = (
     nextQuery = queryInput,
@@ -290,11 +269,7 @@ export default function OperationsKnowledgeBasePage() {
     nextSort: SortMode = sort,
   ) => {
     const trimmedQuery = nextQuery.trim();
-    setQuery(trimmedQuery);
     setQueryInput(trimmedQuery);
-    setFilters(nextFilters);
-    setPage(nextPage);
-    setSort(nextSort);
     const params = buildResultSearchParams(nextQuery, nextFilters, nextPage, nextSort);
     navigate(
       {
@@ -325,7 +300,6 @@ export default function OperationsKnowledgeBasePage() {
       return;
     }
     setFilters(emptyFilters);
-    setQuery('');
     setQueryInput('');
   };
 
@@ -401,11 +375,13 @@ export default function OperationsKnowledgeBasePage() {
         </div>
 
         <div className="okb-stats-strip" aria-label="知识库统计">
+          {statsError && !stats ? <span role="alert">知识库统计读取失败，请刷新重试</span> : <>
           <span className="okb-stat-kicker">知识库在线</span>
           <StatMetric label="资料" value={stats?.total ?? '加载中'} />
           <StatMetric label="模块" value={stats?.modules ?? '加载中'} />
           <StatMetric label="附件" value={stats?.attachments ?? '加载中'} />
-          <StatMetric label="最近更新" value={stats?.latestUpdatedAt ?? '加载中'} wide />
+          <StatMetric label="最近更新" value={stats ? stats.latestUpdatedAt || '—' : '加载中'} wide />
+          </>}
         </div>
       </section>
 
@@ -514,7 +490,7 @@ export default function OperationsKnowledgeBasePage() {
               <div className="okb-results-title">
                 <div>
                   <p>检索结果</p>
-                  <h2>{loading ? '正在检索资料...' : `共 ${data?.total || 0} 条资料`}</h2>
+                  <h2>{loading ? '正在检索资料...' : error ? '检索失败' : `共 ${data?.total || 0} 条资料`}</h2>
                 </div>
                 <span>第 {page} / {totalPages} 页</span>
               </div>

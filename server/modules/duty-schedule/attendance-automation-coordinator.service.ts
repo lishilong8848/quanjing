@@ -1,3 +1,7 @@
+import { currentHotfixActivation } from '../../common/hotfix-runtime-activation';
+import { canRepair, localTime, selectLiveSources, targetFor, time, uniqueDirectory, updatedSections, updateAnomalies, verifyPoint, type AttendanceDelivery, type Feed, type FinalTask, type Resolution, type WatchPoint } from './attendance-live-evidence';
+import type { Watch } from '../attendance-correction/attendance-punch-journal';
+import type { AttendanceMorningBriefInput } from './attendance-morning-brief.card';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -198,6 +202,7 @@ interface AttendanceArchiveJob {
 }
 
 interface LiveAttendanceExecutionResult {
+  correctionWatch?: AttendanceDelivery;
   success: true;
   task: Exclude<AttendanceAutomationTask, 'archive-yesterday'>;
   date: string;
@@ -549,6 +554,196 @@ export class AttendanceAutomationCoordinatorService {
     };
   }
 
+  private eventWork?:Promise<void>;
+  private eventTimer?:ReturnType<typeof setTimeout>;
+  private listening=false;
+  private wakeDue=0;
+  startAttendanceFeed(){
+    if(!this.attendanceCorrection?.attendanceFeed?.())return;
+    this.listening=true;
+    this.attendanceCorrection.onAttendanceEvent=()=>this.wakeAttendance();
+    this.wakeAttendance();
+  }
+  async stopAttendanceFeed(){
+    this.listening=false;
+    if(this.attendanceCorrection)this.attendanceCorrection.onAttendanceEvent=undefined;
+    clearTimeout(this.eventTimer);
+    await this.eventWork;
+  }
+  private wakeAttendance(delay=350){
+    if(!this.listening)return;
+    if(delay===350 && this.wakeDue && Date.now()<=this.wakeDue && this.wakeDue-Date.now()<=350)return;
+    this.wakeDue=Date.now()+delay;
+    clearTimeout(this.eventTimer);
+    this.eventTimer=setTimeout(()=>{
+      if(!this.listening)return;
+      if(this.eventWork){this.wakeAttendance(800);return;}
+      this.eventWork=this.drainAttendance().catch(()=>this.logger.warn('考勤事件待重试')).finally(()=>{
+        this.eventWork=undefined;
+        if(this.listening)this.wakeAttendance(this.wakeDue>Date.now()?350:3000);
+      });
+    },delay);
+    this.eventTimer.unref?.();
+  }
+  private persistWatch(body:AttendanceDelivery){
+    const feed=this.attendanceCorrection?.attendanceFeed?.();
+    if(!feed)return;
+    const id=[feed.org,body.date,body.task].join(':');
+    feed.journal.watch(id,body,body.points.map(point=>targetFor(feed.org,point)),body.from,
+      time(body.date+' 00:00:00')+3*86400000);
+    this.wakeAttendance();
+  }
+  private async drainAttendance(){
+    const feed=this.attendanceCorrection?.attendanceFeed?.();
+    if(!feed||this.activeTasks.size||!currentHotfixActivation().isAcceptingNewWork())return;
+    for(const job of feed.journal.due<AttendanceDelivery>()){
+      if(!this.listening||this.activeTasks.size)return;
+      if(!job.id.startsWith(feed.org+':'))continue;
+      if(!job.body.pending && job.body.executionId &&
+         this.getRunStatus(job.body.task,job.body.date)?.executionId!==job.body.executionId){
+        feed.journal.finish(job,false);
+        continue;
+      }
+      try{
+        const retry=await this.repairDelivery(feed,job);
+        feed.journal.finish(job,retry);
+      }catch(error){
+        feed.journal.finish(job,true);
+        this.logger.warn('考勤事件同步未完成，已保存原任务：'+job.body.date+' '+job.body.task+' '+(job.attempts+1)+' '+(error instanceof Error?error.name:'Error'));
+      }
+    }
+  }
+
+  private async repairDelivery(feed:Feed,job:Watch<AttendanceDelivery>){
+    const w=job.body;
+    const checkpoint=()=>feed.journal.checkpoint(job);
+    const {task,date}=w;
+    if(!w.pending){
+      if(!w.points.length)return false;
+      // The archive writer may still be inserting its first row. Never race it with a second create.
+      if(this.readAttendanceArchiveJob(task,date)?.stage==='pending')return true;
+      const users=await this.dingTalkClient.listAllUsers();
+      const find=uniqueDirectory(users);
+      const [leave,overtime]=await Promise.all([this.feishuGateway.readApprovedAttendanceLeave(),this.feishuGateway.readAttendanceOvertimeRecords()]);
+      const approval={verified:true as const,requests:[...leave]};
+      const [schedules,longWhite]=await Promise.all([
+        this.dutyScheduleService.getDutySchedules(shiftDate(date,-1),date,approval),
+        this.dutyScheduleService.getLongWhiteDutyStaff(date,true,approval)
+      ]);
+      const plan=buildFinalAttendanceExpectationPlan({task,date,schedules,longWhiteBuildings:longWhite.buildings,preciseLeave:true});
+      const latest=mergeOvertimeExpectations(plan.expectations,buildApprovedOvertimeExpectations(overtime,date,taskTime(task)+':59'));
+      const candidates=w.points.filter(({item:e,userId})=>find(e.name)===userId&&!excludesApprovedLeave(e,leave)&&
+        !excludesInactiveSubstitute(e,leave)&&latest.some(t=>t.key===e.key&&t.expectedAt===e.expectedAt)&&
+        latest.filter(t=>normalizeName(t.name)===normalizeName(e.name)&&t.direction===e.direction&&t.expectedAt===e.expectedAt).length===1);
+      if(!candidates.length)return false;
+      const ids=[...new Set(candidates.map(p=>p.userId))];
+      const end=localTime(Math.min(Date.now(),time(date+' 23:59:59')));
+      const details=await this.dingTalkClient.listAttendanceDetails({start:date+' 00:00:00',end,userIds:ids});
+      const changes=candidates.flatMap(point=>verifyPoint(point,details)??[]);
+      if(!changes.length)return job.attempts<2;
+      w.pending={changes};
+      checkpoint();
+    }
+    await this.applyVerifiedAttendance(w,checkpoint);
+    return w.points.length>0 && job.attempts<1;
+  }
+
+  // Internal only. Same delivery IDs for retries, never call the send path.
+  async applyVerifiedAttendance(w:AttendanceDelivery,checkpoint:()=>void){
+    const pending=w.pending;
+    if(!pending?.changes.length)return;
+    if(!pending.changes.every(c=>w.points.some(p=>p.userId===c.userId&&p.item.key===c.item.key&&
+      p.item.expectedAt===c.item.expectedAt&&p.item.direction===c.item.direction&&p.item.name===c.item.name)))
+      throw new Error('打卡点不属于本次核验');
+    const {changes}=pending;
+    const {date,task}=w;
+    const now=localTime(Date.now());
+    if(!pending.applied){
+      await this.dailySummaryStore.correctCheck(date,task,changes,w.executionId);
+      pending.applied=true;
+      checkpoint();
+    }
+    const errors:unknown[]=[];
+    if(!pending.archived){
+      try{
+        const users=changes.map(({userId,item})=>({name:item.name,userId}));
+        const results=tagAttendanceResults(changes.map(c=>{
+          const {reason:_reason,...expectation}=c.item;
+          const [result]=deriveAttendanceResults([expectation],[{userId:c.userId,name:c.item.name}],[]);
+          const actual=localTime(c.actual);
+          const check={expectation,timeResult:c.result,userCheckTime:actual,sourceType:c.source};
+          return {...result,timeResult:c.result,userCheckTime:actual,sourceType:c.source,original:{
+            ...result.original,attendanceChecks:[check],rawPunches:[{direction:c.item.direction,userCheckTime:c.actual,sourceType:c.source}],
+          }};
+        }),task);
+        await this.feishuGateway.archiveAttendance({businessDate:date,users,results,details:[],repairKeys:changes.map(c=>c.item.key)});
+        pending.archived=true;
+        checkpoint();
+      }catch(e){errors.push(e);}
+    }
+    const patched=pending.patched??(pending.patched=[]);
+    for(const receipt of w.personal){
+      if(patched.includes(receipt.messageId))continue;
+      const input=receipt.input;
+      const mine=changes.filter(c=>input.anomalies.some(e=>e.key===c.item.key&&
+        e.direction===c.item.direction&&e.expectedAt===c.item.expectedAt&&e.name===c.item.name));
+      if(!mine.length)continue;
+      const anomalies=updateAnomalies(input.anomalies,mine);
+      const keep=(key:string)=>anomalies.some(e=>e.key===key && !mine.some(c=>c.item.key===key));
+      const correctionActions=input.correctionActions?.filter((_,i)=>keep(receipt.actionKeys[i]));
+      const next={...input,anomalies,correctionActions,fetchedAt:now};
+      const card=buildPersonalAttendanceAnomalyCard(next);
+      if(!anomalies.length){
+        card.header.template='green';
+        card.header.title.content='考勤状态已更新';
+        card.body.elements=[{tag:'markdown',content:mine.map(c=>c.item.building+' · '+c.item.shiftLabel+' · '+(c.item.direction==='OnDuty'?'上班':'下班')+'\n应打 '+c.item.expectedAt+'\n实际 '+localTime(c.actual)).join('\n')+'\n考勤正常，无需补卡。'}];
+      }
+      try{
+        await this.feishuGateway.updatePersonalCard(receipt.messageId,card);
+        receipt.actionKeys=receipt.actionKeys.filter(keep);
+        receipt.input=next;
+        patched.push(receipt.messageId);
+        checkpoint();
+      }catch(e){errors.push(e);}
+    }
+    if(w.brief&&!patched.includes(w.brief.messageId)){
+      const {messageId,input}=w.brief;
+      const sections=updatedSections(input.sections,changes);
+      if(JSON.stringify(sections)!==JSON.stringify(input.sections)){
+        try{
+          const next={...input,sections,fetchedAt:now};
+          if(!this.patrolService)throw new Error('原群卡更新服务不可用');
+          await this.patrolService.correctAttendanceBrief(date,MORNING_BRIEF_DELIVERY_IDENTITY,messageId,
+            input.followUpCardId,buildAttendanceMorningBrief(next),input.sections,sections,
+            '全景系统核实实际打卡，自动关闭误报。'+changes.filter(c=>c.result==='Normal').map(c=>c.item.name+' '+localTime(c.actual)).join('、'));
+          w.brief.input=next;
+          patched.push(messageId);
+          checkpoint();
+        }catch(e){errors.push(e);}
+      }
+    }
+    if(errors.length)throw errors[0];
+    w.points=w.points.filter(p=>!changes.some(c=>c.item.key===p.item.key&&c.result==='Normal'));
+    for(const p of w.points){
+      const found=changes.find(c=>c.item.key===p.item.key);
+      if(found)p.item={...p.item,reason:found.result==='Late'?'迟到':'早退'};
+    }
+    delete w.pending;
+    checkpoint();
+    this.logger.log('考勤事件已纠正：'+date+' '+task+' 共'+changes.length+'项');
+  }
+
+  private warm?: {date:string;ready:ReturnType<DailyOperationsPatrolService['collectReport']>};
+  prepareFinal(run:AttendanceAutomationRun){
+    if(run.task==='morning-off-duty-check' && this.patrolService?.isEnabled()){
+      const ready=this.patrolService.collectReport(run.date);
+      void ready.catch(()=>undefined);
+      this.warm={date:run.date,ready};
+    }
+    const stats=this.attendanceCorrection?.attendanceFeed?.()?.journal.diagnostics();
+    if(stats)this.logger.log('考勤事件预核验 '+JSON.stringify(stats));
+  }
+
   private async execute(run: AttendanceExecutionRun): Promise<unknown> {
     return this.executeAttendance(run);
   }
@@ -571,7 +766,7 @@ export class AttendanceAutomationCoordinatorService {
         .filter(Boolean);
       if (invalidRecordIds.length > 0) {
         this.logger.warn(
-          `09:30 考勤已忽略 ${invalidRecordIds.length} 条缺少有效起止时间的历史请休假记录，不作为请假豁免：recordIds=${invalidRecordIds.slice(0, 20).join(',')}${invalidRecordIds.length > 20 ? ',...' : ''}`,
+          `09:35 考勤已忽略 ${invalidRecordIds.length} 条缺少有效起止时间的历史请休假记录，不作为请假豁免：recordIds=${invalidRecordIds.slice(0, 20).join(',')}${invalidRecordIds.length > 20 ? ',...' : ''}`,
         );
       }
     }
@@ -582,6 +777,7 @@ export class AttendanceAutomationCoordinatorService {
       approvedLeave,
       overtimeRecords,
     );
+    if(live.correctionWatch)this.persistWatch(live.correctionWatch);
     const managementSummary =
       run.task === 'morning-off-duty-check' && !run.manual
         ? await this.sendMorningManagementSummary(
@@ -967,10 +1163,22 @@ export class AttendanceAutomationCoordinatorService {
     }
 
     const query = buildLiveAttendanceWindow(task, date);
+    if(isFinalTask && getShanghaiDateKey(new Date())===date){
+      const current=localTime(Date.now());
+      if(current>query.end)query.end=current;
+    }
+    const feed=!run.manual && isFinalTask ? this.attendanceCorrection?.attendanceFeed?.() : undefined;
+    const captureStart=Date.now();
     const snapshot = await withAttendanceFailureReason(
       '钉钉考勤数据拉取失败',
-      () => this.loadOrCaptureSnapshot(run, query),
+      () => this.loadOrCaptureSnapshot(run, query,'details',isFinalTask?plan.expectations:undefined,feed),
     );
+    const identity=uniqueDirectory(snapshot.users);
+    if(isFinalTask){
+      const before=plan.expectations.length;
+      plan.expectations=plan.expectations.filter(item=>!!identity(item.name));
+      if(before>plan.expectations.length)this.logger.warn('终检未唯一绑定人员，已跳过提醒：'+(before-plan.expectations.length));
+    }
     let results = tagAttendanceResults(
       deriveAttendanceResults(
         plan.expectations,
@@ -1008,7 +1216,6 @@ export class AttendanceAutomationCoordinatorService {
     let queueCorrection = false;
     let queueCorrectionEvidenceOnly = false;
     const applyCorrections = (corrections: DingTalkCorrectionApproval[]) => {
-      if (corrections.length === 0) return;
       results = tagAttendanceResults(
         deriveAttendanceResults(
           plan.expectations,
@@ -1080,13 +1287,37 @@ export class AttendanceAutomationCoordinatorService {
             ? error
             : new AttendanceAutomationFailure('补卡记录及举证同步失败', error);
         this.logger.error(
-          `补卡记录及举证同步失败，考勤结果与09:30群卡继续保留：task=${task}, date=${date}, error=${safeAttendanceErrorMessage(correctionSyncFailure)}`,
+          `补卡记录及举证同步失败，考勤结果与09:35群卡继续保留：task=${task}, date=${date}, error=${safeAttendanceErrorMessage(correctionSyncFailure)}`,
         );
         if (isFinalTask) {
           queueCorrection = true;
         } else {
           this.queueCorrectionJob(run, correctionSyncFailure, discoveredCorrections);
         }
+      }
+    }
+    if(feed && all.anomalies.length){
+      const suspects=all.anomalies.flatMap(item=>{
+        const userId=identity(item.name);
+        if(!userId || !canRepair(item))return [];
+        const point={item,userId};
+        const fresh=feed.journal.punches(targetFor(feed.org,point)).some(row=>!row.replay&&
+          (!row.direction||row.direction===item.direction)&&
+          !snapshot.details.some(detail=>detail.userId===userId&&time(detail.userCheckTime)===Number(row.at)));
+        return fresh?[point]:[];
+      });
+      if(suspects.length){
+        const ids=[...new Set(suspects.map(p=>p.userId))];
+        const details=await this.dingTalkClient.listAttendanceDetails({start:query.start,end:localTime(Date.now()),userIds:ids});
+        const refreshed=new Set(details.map(d=>d.userId));
+        snapshot.details=[...snapshot.details.filter(row=>!refreshed.has(row.userId)),...details];
+        const present=suspects.filter(({userId,item})=>!snapshot.details.some(d=>d.userId===userId&&d.checkType===item.direction&&
+          time(d.baseCheckTime)===time(item.expectedAt)&&!!d.userCheckTime&&!d.invalidRecordMsg));
+        if(present.length)throw new AttendanceAutomationFailure('钉钉考勤数据拉取失败','打卡事件已收到，正式明细尚未确认');
+        attendanceArchiveInput.details=snapshot.details;
+        snapshot.capturedAt=new Date().toISOString();
+        this.writeSnapshot(run,snapshot);
+        applyCorrections(discoveredCorrections??existingCorrectionJob?.corrections??[]);
       }
     }
     if (isFinalTask) {
@@ -1116,6 +1347,14 @@ export class AttendanceAutomationCoordinatorService {
         }),
       );
     }
+    const points=all.anomalies.flatMap(item=>{
+      const userId=identity(item.name);
+      return userId&&canRepair(item)?[{userId,item}]:[];
+    });
+    const correctionWatch:AttendanceDelivery|undefined=feed&&points.length?{
+      date,task:task as FinalTask,executionId:run.executionId,
+      from:Math.min(captureStart,Date.parse(snapshot.capturedAt)),points,personal:[],
+    }:undefined;
     const personalDeliveryFailures: string[] = [];
     let personalRecipients: AttendancePersonalRecipient[] = [];
     if (
@@ -1206,6 +1445,7 @@ export class AttendanceAutomationCoordinatorService {
         continue;
       }
       const correctionActions: { label: string; value: Record<string, unknown> }[] = [];
+      const actionKeys:string[]=[];
       const included = new Set<string>();
       for (const anomaly of personalAnomalies) {
         const target = reminderTargets?.get(anomaly.key);
@@ -1214,6 +1454,7 @@ export class AttendanceAutomationCoordinatorService {
         if (included.has(logicalPoint)) continue;
         included.add(logicalPoint);
         const punchLabel = target.direction === 'OnDuty' ? '上班卡' : '下班卡';
+        actionKeys.push(anomaly.key);
         correctionActions.push({
           label: [target.expectedAt.slice(5, 10), target.expectedAt.slice(11, 16), punchLabel, '· 办理补卡'].join(' '),
           value: buildAttendanceCorrectionReminderValue({
@@ -1225,7 +1466,7 @@ export class AttendanceAutomationCoordinatorService {
         });
         if (correctionActions.length >= 6) break;
       }
-      const card = buildPersonalAttendanceAnomalyCard({
+      const personalInput = {
         date,
         fetchedAt,
         label: `${taskTime(task)} 个人`,
@@ -1235,7 +1476,8 @@ export class AttendanceAutomationCoordinatorService {
         leaveRequestUrl,
         scheduleUrl,
         correctionActions,
-      });
+      };
+      const card=buildPersonalAttendanceAnomalyCard(personalInput);
       let messageId = '';
       try {
         messageId = await this.feishuGateway.sendCard(
@@ -1251,6 +1493,10 @@ export class AttendanceAutomationCoordinatorService {
           `个人考勤异常卡片发送失败，核心考勤结果继续保留：recipient=${recipient.name}, error=${safeAttendanceErrorMessage(error)}`,
         );
         continue;
+      }
+      if(correctionWatch){
+        correctionWatch.personal.push({messageId,input:personalInput,actionKeys});
+        this.persistWatch(correctionWatch);
       }
       this.markCompleted(deliveryKey);
       deliveries.push({
@@ -1273,6 +1519,7 @@ export class AttendanceAutomationCoordinatorService {
       anomalies: all.anomalies.length,
       normal: all.normal.length,
       deliveries,
+      ...(correctionWatch?{correctionWatch}:{}),
       personalDeliveryFailures,
       classification: all,
       fetchedAt,
@@ -1317,19 +1564,35 @@ export class AttendanceAutomationCoordinatorService {
     }
     const scheduleUrl = buildAttendancePageUrl('/monthly-schedule');
     const patrol = this.patrolService.isEnabled()
-      ? await this.patrolService.collectReport(run.date).catch((error) => {
+      ? await (this.warm?.date===run.date?this.warm.ready:this.patrolService.collectReport(run.date)).catch((error) => {
           this.logger.warn(
             `巡视数据采集失败，简报标为待核验：${error instanceof Error ? error.message : '未知错误'}`,
           );
           return null;
         })
       : null;
-    const cardSections = sections.map((section) => ({
+    let cardSections = sections.map((section) => ({
       title: section.title,
       date: section.date,
       anomalies: section.anomalies,
       normalCount: section.normal.length,
     }));
+    const [alarmDashboard, monthlyProgress] = await Promise.all([
+      this.readMorningAlarmDashboard(archiveDate),
+      this.readMonthlyPatrolProgress(run.date),
+    ]);
+    const feed=this.attendanceCorrection?.attendanceFeed?.();
+    if(feed && live.correctionWatch){
+      const changed=live.correctionWatch.points.filter(point=>feed.journal.punches(targetFor(feed.org,point))
+        .some(p=>Number(p.received)>=live.correctionWatch!.from&&!p.replay));
+      if(changed.length){
+        const details=await this.dingTalkClient.listAttendanceDetails({
+          start:run.date+' 00:00:00',end:localTime(Date.now()),userIds:[...new Set(changed.map(p=>p.userId))]});
+        const confirmed=changed.flatMap(point=>verifyPoint(point,details)??[]);
+        cardSections=updatedSections(cardSections,confirmed);
+        if(confirmed.length)live.fetchedAt=formatShanghaiMinute(new Date());
+      }
+    }
     const followUp =
       typeof (
         this.patrolService as DailyOperationsPatrolService & {
@@ -1344,13 +1607,9 @@ export class AttendanceAutomationCoordinatorService {
             }),
           )
         : { recordIds: [], followUpCardId: undefined };
-    const [alarmDashboard, monthlyProgress] = await Promise.all([
-      this.readMorningAlarmDashboard(archiveDate),
-      this.readMonthlyPatrolProgress(run.date),
-    ]);
     const alarmDetailsUrl = new URL(buildAttendancePageUrl('/alarm-tag-anomalies'));
     alarmDetailsUrl.searchParams.set('date', archiveDate);
-    const card = buildAttendanceMorningBrief({
+    const briefInput:AttendanceMorningBriefInput = {
       reportDate: run.date,
       fetchedAt:
         rechecked.fetchedAt > live.fetchedAt ? rechecked.fetchedAt : live.fetchedAt,
@@ -1372,8 +1631,9 @@ export class AttendanceAutomationCoordinatorService {
         detailsUrl: alarmDetailsUrl.toString(),
       } : undefined,
       alarmTagsUnavailable: !alarmDashboard || alarmDashboard.sourceStatus !== 'fresh',
-    });
-    await withAttendanceFailureReason('09:30 群卡片发送失败', () =>
+    };
+    const card=buildAttendanceMorningBrief(briefInput);
+    const messageId=await withAttendanceFailureReason('09:35 群卡片发送失败', () =>
       this.patrolService!.sendMorningBriefCard(
         card,
         run.date,
@@ -1381,9 +1641,13 @@ export class AttendanceAutomationCoordinatorService {
         followUp.followUpCardId,
       ),
     );
+    if(live.correctionWatch && messageId){
+      live.correctionWatch.brief={messageId,input:briefInput};
+      this.persistWatch(live.correctionWatch);
+    }
     this.markCompleted(deliveryKey);
     this.logger.log(
-      `09:30 考勤与巡视简报群发完成：date=${run.date}, archiveDate=${archiveDate}, deliveries=1`,
+      `09:35 考勤与巡视简报群发完成：date=${run.date}, archiveDate=${archiveDate}, deliveries=1`,
     );
     return { reportDate: run.date, archiveDate, sent: 1 };
   }
@@ -1440,7 +1704,7 @@ export class AttendanceAutomationCoordinatorService {
           candidates.delete(original.key);
         }
       } catch {
-        this.logger.warn(`09:30 昨日疑似缺卡复核数据读取失败：date=${summary.businessDate}, targets=${targets.length}`);
+        this.logger.warn(`09:35 昨日疑似缺卡复核数据读取失败：date=${summary.businessDate}, targets=${targets.length}`);
       }
     }
     return { ...summary, fetchedAt, anomalies, normal, archiveRecheckUnresolved: candidates.size };
@@ -1540,7 +1804,7 @@ export class AttendanceAutomationCoordinatorService {
     }).catch(error => {
       if (!options) throw error;
       morningResultsComplete = false;
-      this.logger.warn(`09:30 昨日考勤汇总读取失败：date=${businessDate}, users=${users.length}`);
+      this.logger.warn(`09:35 昨日考勤汇总读取失败：date=${businessDate}, users=${users.length}`);
       return [];
     });
     if (options && results.some(record => !record.userId)) morningResultsComplete = false;
@@ -1563,7 +1827,7 @@ export class AttendanceAutomationCoordinatorService {
       : this.dingTalkClient.listAttendanceDetails({ ...query, userIds: detailUserIds })
         .then(rows => rows.map(toMorningPunchDetail))
         .catch(() => {
-          this.logger.warn(`09:30 昨日打卡明细读取失败：date=${businessDate}, users=${detailUserIds.length}`);
+          this.logger.warn(`09:35 昨日打卡明细读取失败：date=${businessDate}, users=${detailUserIds.length}`);
           return undefined;
         });
     const [corrections, morningDetails] = await Promise.all([correctionRead, detailRead]);
@@ -1615,6 +1879,7 @@ export class AttendanceAutomationCoordinatorService {
     run: AttendanceAutomationRun,
     query: { start: string; end: string },
     mode: AttendanceAutomationSnapshot['mode'] = 'details',
+    expected?: AttendanceExpectation[],feed?: Feed,
   ): Promise<AttendanceAutomationSnapshot> {
     const correctionQuery =
       mode === 'archive'
@@ -1623,15 +1888,16 @@ export class AttendanceAutomationCoordinatorService {
     let snapshot = this.readSnapshot(run, query, mode, correctionQuery);
     if (!snapshot) {
       const users = await this.dingTalkClient.listAllUsers();
+      const scoped=expected?selectLiveSources(expected,users,feed):undefined;
       const attendanceQuery = {
         ...query,
-        userIds: users.map((user) => user.userId),
+        userIds: scoped?.userIds ?? users.map((user) => user.userId),
       };
       const [results, details] = await Promise.all([
         mode === 'archive'
           ? this.dingTalkClient.listAttendanceResults(attendanceQuery)
           : Promise.resolve([]),
-        run.task === 'evening-off-duty-check'
+        !attendanceQuery.userIds.length?Promise.resolve([]):run.task === 'evening-off-duty-check'
           ? this.dingTalkClient.listAttendanceDetails(attendanceQuery, {
               budgetPriority: 'evening-final',
             })
@@ -1647,7 +1913,7 @@ export class AttendanceAutomationCoordinatorService {
         ...(correctionQuery ? { correctionQuery } : {}),
         users,
         results,
-        details,
+        details: scoped ? [...details,...scoped.confirmed] : details,
         corrections: [],
       };
       this.writeSnapshot(run, snapshot);
@@ -3002,9 +3268,9 @@ function taskTime(
 ): string {
   return {
     'morning-on-duty-reminder': '08:55',
-    'morning-off-duty-check': '09:30',
+    'morning-off-duty-check': '09:35',
     'evening-on-duty-reminder': '17:55',
-    'evening-off-duty-check': '18:35',
+    'evening-off-duty-check': '18:40',
   }[task];
 }
 

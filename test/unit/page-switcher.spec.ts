@@ -2,6 +2,8 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { createPermissionCatalog } from '../../shared/permission-catalog';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { CREATE_ONLY_APPLICATIONS } from '../../client/src/access/create-only-applications';
 import { canReadPage, PAGE_ACCESS_ROLES } from '../../shared/page-access';
 import { IMMERSIVE_SCENE_CSP, UPS_BYPASS_SCENE } from '../../shared/immersive-sandbox';
 import { canAccessSessionPage, hasSignedInSelfServiceIdentity } from '../../client/src/access/access-policy';
@@ -24,6 +26,22 @@ const EXPECTED_DOMAIN_LABELS = [
   '采‑供‑存',
   '知识交付',
 ] as const;
+
+it.each(CREATE_ONLY_APPLICATIONS)('exposes the exact $module application across both menus without granting the list', ({module,path}) => {
+  const actor: AccessPrincipal = {role:'guest',purchaseBuilding:null,accountId:'fixture',effectiveAuthorization:{
+    mode:'independent',baseline:{nativeRole:null,pages:[],rules:[]},
+    overrides:{allowPages:[],denyPages:[],rules:[{id:'allow',effect:'allow',module,actions:['create'],buildings:null,specialties:null}]},
+  }};
+  const parent=path.split('/apply/')[0];
+  const menu=(signedIn:boolean, pages:string[]=[])=>getAccessibleSwitcherPages(actor.role,pages,signedIn,actor).map(row=>row.path);
+  expect(menu(true)).toEqual([path]);
+  expect(getAccessibleNavigationDomains(actor.role,[],true,actor).flatMap(domain=>domain.pages.map(row=>row.path))).toEqual([path]);
+  expect(menu(false)).toEqual([]);
+  expect(canReadPage(actor.role,parent,[])).toBe(false);
+  expect(menu(true,[parent])).toEqual([parent]);
+  actor.effectiveAuthorization!.overrides.denyPages=[parent];
+  expect(menu(true)).toEqual([]);
+});
 
 it('registers the training sandbox as a separately grantable knowledge-delivery page', () => {
   const path = '/immersive-sandbox';

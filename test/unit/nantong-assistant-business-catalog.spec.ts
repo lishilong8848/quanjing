@@ -1,6 +1,7 @@
 import { BUSINESS_PERMISSION_CATALOG } from '../../shared/business-permissions';
 import { NANTONG_ASSISTANT_BUSINESS_SOURCES as sources } from '../../shared/nantong-assistant-business-sources';
 import { PERMISSION_ROUTE_CLASSIFICATIONS } from '../../shared/permission-route-classification';
+import { readRouteMatches } from '../../server/modules/bitable-sync/nantong-assistant-business-reader';
 import { assistantDetailDirectory, resolveAssistantDetailTarget } from '../../server/modules/bitable-sync/nantong-assistant-detail-lookup';
 import { planAssistantBusinessQuery } from '../../server/modules/bitable-sync/nantong-assistant-query';
 
@@ -16,14 +17,43 @@ describe('assistant business sources', () => {
     }
   });
 
-  test('each lookup uses an explicitly classified read GET in its original permission module', () => {
+  test('each lookup passes the runtime GET guard with only the declared page-specific exceptions', () => {
     for (const source of sources) {
       const read = source.read;
       if (!read) continue;
       const route = PERMISSION_ROUTE_CLASSIFICATIONS.find(route => route.method === 'GET' && route.path === read.path);
-      expect({ source: source.id, kind: route?.kind, permission: route?.permission }).toEqual({
-        source: source.id, kind: 'business', permission: { module: source.module, action: 'read' },
-      });
+      // Date placeholders have strict runtime patterns. Exercise a real target, including defaults.
+      const path = read.path.replace(':year', '2026').replace(':month', '12')
+        .replace(':source', 'organization').replace(':recordId', 'recFixture');
+      expect(readRouteMatches('/api/bitable/records',source)).toBe(false);
+      const target = path + (read.defaults ? '?' + new URLSearchParams(read.defaults) : '');
+      expect({ source: source.id, accepted: readRouteMatches(target, source) }).toEqual({ source: source.id, accepted: true });
+      if (source.id === 'ali-drill-review' || source.id === 'immersive-sandbox') {
+        const drill = source.id === 'ali-drill-review';
+        expect(source.module).toBe(drill ? 'risk' : 'knowledge');
+        expect(route).toMatchObject({
+          kind: 'auxiliary',
+          path: drill ? '/api/risk-inspection/ali-drill-review' : '/api/immersive-sandbox/scenes',
+          protection: drill ? 'ali-drill-review-member-read' : 'immersive-sandbox-page-read',
+        });
+        expect(readRouteMatches('/api/immersive-sandbox/scenes/fixture/document', source)).toBe(false);
+      } else if (source.id === 'work-calendar' || source.id.startsWith('weather-')) {
+        expect(source.module).toBe('monthly_schedule');
+        expect(route?.kind).toBe('auxiliary');
+      } else if (source.id === 'equipment-unbound-repairs') {
+        expect(route).toMatchObject({ kind: 'business', path: '/api/equipment-ledger/unbound-repairs',
+          permission: { module: 'equipment_ledger', action: 'update' } });
+        expect(readRouteMatches('/api/equipment-ledger/repair-asset-candidates', source)).toBe(false);
+      } else if (source.id === 'publication-presets') {
+        expect(route).toMatchObject({ kind: 'business', path: '/api/file-publication/options',
+          permission: { module: 'file_publication', action: 'read' }, selectorPermissions: [
+            { module: 'file_publication', action: 'read' }, { module: 'file_publication', action: 'create' },
+            { module: 'file_publication_table', action: 'read' },
+          ] });
+        expect(readRouteMatches('/api/file-publication/records/assistant', source)).toBe(false);
+      } else {
+        expect(route).toMatchObject({ kind: 'business', permission: { module: source.module, action: 'read' } });
+      }
       expect(read.path).toMatch(/^\/api\/(?:[a-z0-9-]+\/?|:[a-zA-Z]+\/?)+$/u);
       expect([...Object.values(read.params), ...Object.keys(read.defaults || {})]).not.toContainEqual(
         expect.stringMatching(/force|refresh|retry|notify|recheck|url|token|file/i),
@@ -68,7 +98,25 @@ describe('assistant business sources', () => {
     expect(findSource('knowledge-stats')?.read).toMatchObject({
       path: '/api/operations-kb/stats', result: { rows: [], summary: '$' },
     });
-    for (const id of ['equipment-unbound-repairs', 'inventory-storage-locations', 'operations-anomaly-followup', 'publication-table', 'lighthouse-stocktake']) {
+    expect(findSource('equipment-unbound-repairs')).toMatchObject({
+      module: 'equipment_ledger', read: { path: '/api/equipment-ledger/unbound-repairs',
+        params: { page: 'page', keyword: 'search' }, result: { rows: ['assistantOperations'], total: 'total' } },
+    });
+    expect(findSource('inventory-storage-locations')).toMatchObject({
+      module: 'inventory', read: { path: '/api/inventory-management/storage-locations', defaults: { limit: '100' },
+        params: { building: 'building', keyword: 'query' }, result: { rows: ['assistantOperations'], more: 'hasMore' } },
+    });
+    expect(findSource('publication-presets')).toMatchObject({
+      module: 'file_publication', read: { path: '/api/file-publication/options', result: { rows: ['assistantOperations'] } },
+    });
+    expect(findSource('publication-table')).toMatchObject({
+      module: 'file_publication_table', read: { path: '/api/file-publication/records/assistant',
+        params: { keyword: 'table' }, result: { rows: ['items'], more: 'hasMore' } },
+    });
+    expect(findSource('ali-report')).toMatchObject({
+      module: 'monthly_reports', read: { path: '/api/ali-monthly-report/config', result: { rows: ['assistantOperations'] } },
+    });
+    for (const id of ['operations-anomaly-followup', 'lighthouse-stocktake']) {
       expect(findSource(id)).toMatchObject({ read: null, reason: expect.any(String) });
     }
   });

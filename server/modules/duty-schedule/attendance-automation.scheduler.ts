@@ -38,7 +38,7 @@ const TASKS: readonly AttendanceAutomationTaskDefinition[] = [
   {
     task: 'morning-off-duty-check',
     hour: 9,
-    minute: 30,
+    minute: 35,
     businessDateOffset: 0,
   },
   {
@@ -50,7 +50,7 @@ const TASKS: readonly AttendanceAutomationTaskDefinition[] = [
   {
     task: 'evening-off-duty-check',
     hour: 18,
-    minute: 35,
+    minute: 40,
     businessDateOffset: 0,
   },
 ] as const;
@@ -128,9 +128,9 @@ export function buildLiveAttendanceWindow(
     string
   > = {
     'morning-on-duty-reminder': '08:55:59',
-    'morning-off-duty-check': '09:30:59',
+    'morning-off-duty-check': '09:35:59',
     'evening-on-duty-reminder': '17:55:59',
-    'evening-off-duty-check': '18:35:59',
+    'evening-off-duty-check': '18:40:59',
   };
   return { start: `${date} 00:00:00`, end: `${date} ${endTime[task]}` };
 }

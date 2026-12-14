@@ -1,4 +1,5 @@
-import { createContext, isValidElement, lazy, type ComponentType } from 'react';
+import { createContext, createElement, isValidElement, memo, useContext, useEffect, useState,
+  type ComponentType, type ReactNode } from 'react';
 import { matchRoutes, parsePath, type RouteObject } from 'react-router-dom';
 import { FEISHU_AUTH_QUERY_KEY } from './feishu-auth-route';
 
@@ -6,19 +7,40 @@ type LoadCode = () => Promise<unknown>;
 type ConnectionHint = { saveData?: boolean; effectiveType?: string };
 const routeCode = new WeakMap<object, LoadCode>();
 
+export const RoutePendingContext = createContext<ReactNode>(null);
 export const RouteIntentPreloadContext = createContext<((href: string) => void) | null>(null);
 
 export function rememberRouteCode(component: object, load: LoadCode): void {
   routeCode.set(component, load);
 }
 
-export function lazyRoute<T extends ComponentType<never>>(load: () => Promise<{ default: T }>) {
-  let pending: Promise<{ default: T }> | undefined;
-  const start = () => (pending ??= Promise.resolve().then(load).catch(error => {
-    pending = undefined;
-    throw error;
-  }));
-  const component = lazy(start);
+// Keep the code cache separate from mounted pages. A resolved import can be
+// mounted on this render instead of suspending the entire route a second time.
+export function lazyRoute<Props extends object>(load: () => Promise<{ default: ComponentType<Props> }>) {
+  type Page = ComponentType<Props>;
+  let ready: Page | undefined;
+  let pending: Promise<Page> | undefined;
+  const start = () => (pending ??= Promise.resolve().then(load).then(
+    module => (ready = module.default),
+    error => { pending = undefined; throw error; },
+  ));
+
+  const component = memo(function RoutePage(props: Props) {
+    const fallback = useContext(RoutePendingContext);
+    const [page, setPage] = useState<Page | undefined>(() => ready);
+    const [failure, setFailure] = useState<{ error: unknown }>();
+    useEffect(() => {
+      if (page) return;
+      let active = true;
+      void start().then(
+        loaded => { if (active) setPage(() => loaded); },
+        error => { if (active) setFailure({ error }); },
+      );
+      return () => { active = false; };
+    }, [page]);
+    if (failure) throw failure.error;
+    return page ? createElement(page, props) : fallback;
+  });
   rememberRouteCode(component, start);
   return component;
 }

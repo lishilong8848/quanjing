@@ -92,7 +92,7 @@ export class TodayAttendanceSnapshotService {
         : currentDate;
     const taskReferenceTime =
       displayScope === 'previous-day' ? shanghaiEndOfDay(date) : now;
-    const phase = `${displayScope}:${getTodayAttendanceFinalTasks(taskReferenceTime).join(',')}`;
+    const phase = `${this.dailySummaryStore?.revision ?? 0}:${displayScope}:${getTodayAttendanceFinalTasks(taskReferenceTime).join(',')}`;
     const cacheIsFresh =
       this.cache?.date === date &&
       this.cache.phase === phase &&
@@ -523,7 +523,7 @@ function pendingSnapshot(
     sourceStatus: 'pending',
     runStatus: {
       state: 'waiting',
-      scheduledAt: `${date} 09:30`,
+      scheduledAt: `${date} 09:35`,
     },
     checkedTasks: [],
     summary: { expected: 0, normal: 0, anomaly: 0, excluded: 0 },
@@ -558,7 +558,7 @@ function buildRunStatus(
     formatShanghaiMinute(persisted?.scheduledAt || '') ||
     (task === 'archive-yesterday'
       ? `${shiftDateKey(date, 1)} 00:30`
-      : `${date} ${task === 'evening-off-duty-check' ? '18:35' : '09:30'}`);
+      : `${date} ${task === 'evening-off-duty-check' ? '18:40' : '09:35'}`);
   if (!persisted) return { state: 'not-run', scheduledAt, task };
   const failureScope =
     persisted.failureScope ||

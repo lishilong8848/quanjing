@@ -1,3 +1,4 @@
+import { isNormalPue, PUE_BUILDINGS } from './pue-range';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -20,7 +21,7 @@ const DAY_FORMAT = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai',
 
 export interface PatrolFacilityCorrection {
   date: string;
-  building: string;
+  building: (typeof PUE_BUILDINGS)[number];
   previousDate: string;
   rawPue: number;
   pue: number;
@@ -60,7 +61,7 @@ export async function readPatrolFacilityCorrections(start: string, end: string):
     throw error;
   }
   const entries = await Promise.all(names.flatMap((name) => {
-    const match = /^(\d{4}-\d{2}-\d{2})-([ABC])\.json$/u.exec(name);
+    const match = /^(\d{4}-\d{2}-\d{2})-([ABCDE])\.json$/u.exec(name);
     if (!match || match[1] < start || match[1] > end) return [];
     const [, date, letter] = match;
     return [readFile(join(directory, name), 'utf8').then((body) => {
@@ -83,7 +84,8 @@ function hasNumericFields(fields: Record<string, number | null> | undefined, nam
 }
 
 export async function savePatrolFacilityCorrection(item: PatrolFacilityCorrection): Promise<void> {
-  if (!/^\d{4}-\d{2}-\d{2}$/u.test(item.date) || !/^[ABC]楼$/u.test(item.building)) throw new Error('巡视能耗修正标识无效');
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(item.date) || !PUE_BUILDINGS.includes(item.building) ||
+      !isNormalPue(item.building, item.pue)) throw new Error('巡视能耗修正标识无效');
   const directory = stateDirectory();
   await mkdir(directory, { recursive: true });
   const file = join(directory, `${item.date}-${item.building[0]}.json`);

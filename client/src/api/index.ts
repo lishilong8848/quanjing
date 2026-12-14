@@ -849,7 +849,7 @@ function normalizeAliMonthlyQualityDataset(
 }
 
 export async function getRiskInspectionCrossDashboard(
-  options: { month?: string; refresh?: boolean } = {},
+  options: { month?: string; refresh?: boolean; signal?: AbortSignal } = {},
 ): Promise<CrossInspectionDashboard> {
   try {
     const response = await axiosForBackend({
@@ -859,11 +859,12 @@ export async function getRiskInspectionCrossDashboard(
         month: options.month,
         refresh: options.refresh ? '1' : undefined,
       },
-      timeout: 120_000,
+      signal: options.signal,
+      timeout: 30_000,
     });
     return response.data;
   } catch (error) {
-    logger.error('获取交叉互查互纠数据失败', error);
+    if (!options.signal?.aborted) logger.error('获取交叉互查互纠数据失败', error);
     throw error;
   }
 }
@@ -871,6 +872,7 @@ export async function getRiskInspectionCrossDashboard(
 export async function getRiskInspectionCrossGuides(
   options: {
     source?: 'all' | CrossInspectionGuideSource;
+    signal?: AbortSignal;
     query?: string;
     page?: number;
     pageSize?: number;
@@ -888,11 +890,12 @@ export async function getRiskInspectionCrossGuides(
         pageSize: options.pageSize,
         refresh: options.refresh ? '1' : undefined,
       },
-      timeout: 120_000,
+      signal: options.signal,
+      timeout: 30_000,
     });
     return response.data;
   } catch (error) {
-    logger.error('获取互查互纠标准与指引失败', error);
+    if (!options.signal?.aborted) logger.error('获取互查互纠标准与指引失败', error);
     throw error;
   }
 }
@@ -4086,31 +4089,34 @@ export async function searchOperationsKb(params: {
   scenario?: string;
   level?: string;
   sort?: 'relevance' | 'latest';
-}): Promise<OperationsKbSearchResponse> {
+}, signal?: AbortSignal): Promise<OperationsKbSearchResponse> {
   try {
     const response = await axiosForBackend({
       url: '/api/operations-kb/search',
+      signal,
       method: 'GET',
       params,
     });
     return response.data;
   } catch (error) {
-    logger.error('检索运维藏经阁失败', error);
+    if (!signal?.aborted) logger.error('检索运维藏经阁失败', error);
     throw error;
   }
 }
 
 export async function getOperationsKbDocument(
   id: string,
+  signal?: AbortSignal,
 ): Promise<OperationsKbDocumentDetail> {
   try {
     const response = await axiosForBackend({
       url: `/api/operations-kb/documents/${encodeURIComponent(id)}`,
+      signal,
       method: 'GET',
     });
     return response.data;
   } catch (error) {
-    logger.error('获取运维藏经阁条目失败', error);
+    if (!signal?.aborted) logger.error('获取运维藏经阁条目失败', error);
     throw error;
   }
 }

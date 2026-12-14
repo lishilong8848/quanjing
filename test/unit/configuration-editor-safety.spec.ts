@@ -42,7 +42,9 @@ jest.mock('../../client/src/pages/SystemConfiguration/api', () => ({ loadAccount
 jest.mock('../../client/src/pages/SystemConfiguration/permission-matrix.css', () => ({}));
 
 import { isValidElement } from 'react';
+import { DiscardPermissionDraft } from '../../client/src/pages/SystemConfiguration/DiscardPermissionDraft';
 import { AccountEditor } from '../../client/src/pages/SystemConfiguration/AccountEditor';
+import { PersonPicker } from '../../client/src/pages/SystemConfiguration/PersonPicker';
 import { PermissionEditor } from '../../client/src/pages/SystemConfiguration/PermissionEditor';
 import { PermissionMatrixPanel } from '../../client/src/pages/SystemConfiguration/PermissionMatrixPanel';
 import { PermissionComparison, PersonnelPreviewPanel, permissionTemplateSummary } from '../../client/src/pages/SystemConfiguration/PersonnelPreviewPanel';
@@ -103,9 +105,65 @@ describe('unified configuration editor safety boundaries', () => {
     if (originalFrame) Object.defineProperty(globalThis, 'requestAnimationFrame', originalFrame); else Reflect.deleteProperty(globalThis, 'requestAnimationFrame');
     if (originalCancelFrame) Object.defineProperty(globalThis, 'cancelAnimationFrame', originalCancelFrame); else Reflect.deleteProperty(globalThis, 'cancelAnimationFrame');
   });
+  it('keeps the feature selected on edit and protects an unsaved personal grant on cancel or close', () => {
+    const props = fixture();
+    const draw = () => AccountEditor({ ...props, initialPage: '/inventory-management', initialModule: 'inventory' });
+    const prompt = (tree: ReactNode) => nodes(tree).find(node => node.type === DiscardPermissionDraft)!.props;
+    const start = editor(render(draw));
+    expect(start.props).toMatchObject({ initialPage: '/inventory-management', initialModule: 'inventory' });
+    const previous = props.account.effectiveAuthorization!;
+    const overrides = { ...previous.overrides, allowPages: ['/architecture'] };
+    start.props.onChange({ ...previous, overrides });
+    button(render(draw), '取消').props.onClick();
+    const warning = prompt(render(draw));
+    expect(warning.open).toBe(true);
+    expect(props.onClose).not.toHaveBeenCalled();
+    warning.onResume();
+    const resumed = render(draw);
+    expect(prompt(resumed).open).toBe(false);
+    expect(editor(resumed).props.value.overrides).toEqual(overrides);
+    field(resumed, '关闭').props.onClick();
+    const final = prompt(render(draw));
+    expect(final.open).toBe(true);
+    final.onDiscard();
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(saveAccount).not.toHaveBeenCalled();
+  });
+  it('separates the permitted building from the rest of the scope in the personal editor', () => {
+    const tree = render(() => PermissionEditor({
+      initialPage: '/inventory-management',
+      principal: { role: 'inventory_admin', purchaseBuilding: 'A楼', buildings: ['A楼'] },
+      value: { mode: 'follow', baseline: { nativeRole: 'inventory_admin', pages: ['/inventory-management'], rules: [] }, overrides: empty() },
+    }));
+    const inventory = nodes(tree).find(item => item.props.module?.id === 'inventory')!;
+    mockSlots.length = 0;
+    const detail = words(render(() => (inventory.type as (props: any) => ReactNode)(inventory.props)));
+    expect(detail).toContain('来自角色 · 其余未授权');
+    expect(detail).toContain('A楼 · 全部专业');
+  });
+  it('previews scoped inventory access on a role before a specific person is chosen', () => {
+    const tree = render(() => PermissionEditor({
+      template: true, initialPage: '/inventory-management',
+      principal: { role: 'inventory_admin', purchaseBuilding: null },
+      value: { mode: 'independent', baseline: { nativeRole: 'inventory_admin', pages: ['/inventory-management'], rules: [] }, overrides: empty() },
+    }));
+    expect(words(tree)).toContain('按任职范围开放');
+    expect(words(tree)).not.toContain('不可进入');
+  });
+  it('shows automatic customization before saving and can restore the unedited role and original restrictions', () => {
+    const props = fixture(), draw = () => AccountEditor(props);
+    const previous = props.account.effectiveAuthorization!;
+    editor(render(draw)).props.onChange({...previous,overrides:{...previous.overrides,
+      rules:[{id:'extra-test',module:'training',actions:['read'],buildings:null,specialties:null,effect:'allow'}]}});
+    const draft=render(draw);
+    expect(button(draft,'自定义（保存后生效）').props.disabled).toBe(true);
+    button(draft,'跟随角色').props.onClick();
+    expect(editor(render(draw)).props.value).toEqual(previous);
+    expect(saveAccount).not.toHaveBeenCalled();
+  });
   it('detaches the complete baseline, layered grants, scopes and personal exceptions without a live template link', () => {
     const props = fixture(), tree = render(() => AccountEditor(props));
-    button(tree, '转为独立配置').props.onClick();
+    button(tree, '转为自定义').props.onClick();
     const value = editor(render(() => AccountEditor(props))).props.value as EffectiveAuthorization;
     expect(value).toEqual({ mode: 'independent', baseline: props.account.effectiveAuthorization!.baseline, overrides: props.account.effectiveAuthorization!.overrides });
     expect(value.baseline).not.toBe(props.account.effectiveAuthorization!.baseline);
@@ -144,6 +202,25 @@ describe('unified configuration editor safety boundaries', () => {
     expect(words(updated)).toContain('该账号已发生变化');
     expect(nodes(updated).find(node => node.props.type === 'submit')!.props.disabled).toBe(true);
     expect(saveAccount).not.toHaveBeenCalled();
+  });
+  it('shows the new account version conflict instead of repeating an obsolete refresh prompt', async () => {
+    const props = fixture(), tree = render(() => AccountEditor(props));
+    (saveAccount as jest.Mock).mockRejectedValueOnce(Object.assign(new Error('请刷新配置'), {status: 409}));
+    nodes(tree).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
+    expect(words(render(() => AccountEditor(props)))).toContain('请刷新配置');
+    props.data = { ...props.data, revision: 8, accounts: [{ ...props.account, version: 4 }] };
+    const updated = render(() => AccountEditor(props));
+    expect(words(updated)).toContain('请关闭并重新打开后编辑');
+    expect(words(updated)).not.toContain('请刷新配置');
+    expect(nodes(updated).find(node => node.props.type === 'submit')!.props.disabled).toBe(true);
+  });
+  it('cannot replace an existing authorization with empty overrides while its effective profile is unavailable', () => {
+    const props = fixture();
+    props.account.effectiveAuthorization = undefined;
+    const tree = render(() => AccountEditor(props));
+    expect(field(tree, '选择角色模板').props.disabled).toBe(true);
+    expect(button(tree, '自定义').props.disabled).toBe(true);
+    expect(nodes(tree).find(node => node.props.type === 'submit')!.props.disabled).toBe(true);
   });
   it.each([
     [400, '请求包含服务端不支持的字段，请确认页面与服务端版本一致后重试'],
@@ -200,6 +277,31 @@ describe('unified configuration editor safety boundaries', () => {
     expect(saveAccount).toHaveBeenCalledTimes(1);
     expect((saveAccount as jest.Mock).mock.calls[0][0]).not.toHaveProperty('external');
   });
+  it('keeps the stable account locked while delayed personnel data fills its identity, preserving the draft', async () => {
+    const props = fixture();
+    props.account.appId = props.data.appId;
+    const account = { ...props.account, openId: undefined };
+    const tree = render(() => AccountEditor({ ...props, account, data: { ...props.data, accounts: [account] } }));
+    expect(nodes(tree).find(node => node.type === PersonPicker)!.props.locked).toBe(true);
+    const draft = { ...original(), overrides: { ...empty(), allowPages: ['/operations-architecture'] } };
+    editor(tree).props.onChange(draft);
+    const people = [{ openId: props.account.openId!, name: '目录姓名' }];
+    const enriched = render(() => AccountEditor({ ...props, account, people }));
+    expect(nodes(enriched).find(node => node.type === PersonPicker)!.props.name).toBe('目录姓名');
+    expect(editor(enriched).props.value).toEqual(draft);
+    nodes(enriched).find(node => node.type === 'form')!.props.onSubmit({ preventDefault: jest.fn() }); await flush();
+    expect((saveAccount as jest.Mock).mock.calls[0][0]).toMatchObject({
+      id: account.id, name: '目录姓名', openId: people[0].openId, authorizationOverrides: draft.overrides,
+    });
+  });
+  it('prevents assigning an administrator template to a non-administrator through the editor', () => {
+    const props = fixture();
+    props.roles.roles.push({ ...props.roles.roles[1], id: 'admin', policy: { nativeRole: 'admin', pages: [], rules: [] } });
+    const tree = render(() => AccountEditor(props));
+    expect(nodes(tree).find(node => node.type === 'option' && node.props.value === 'admin')!.props.disabled).toBe(true);
+    field(tree, '选择角色模板').props.onChange({ target: { value: 'admin' } });
+    expect(editor(render(() => AccountEditor(props))).props.value.templateId).toBe('synthetic-role-a');
+  });
   it.each([
     ['inventory', '/inventory-management', 'update', '操作已允许，但主页面未开放'],
     ['purchase', '/purchase-inventory-management', 'create', '可从独立申请入口提交本人申请'],
@@ -217,7 +319,7 @@ describe('unified configuration editor safety boundaries', () => {
     const props = fixture();
     props.roles.roles[1].name = props.roles.roles[0].name;
     let tree = render(() => AccountEditor(props));
-    button(tree, '转为独立配置').props.onClick();
+    button(tree, '转为自定义').props.onClick();
     tree = render(() => AccountEditor(props));
     button(tree, '跟随角色').props.onClick();
     tree = render(() => AccountEditor(props));

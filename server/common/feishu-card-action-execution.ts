@@ -121,9 +121,14 @@ function fingerprint(identity: object): string {
   }
   const serialized = JSON.stringify(stable, (_key, value: unknown) => {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
-      return Object.fromEntries(
-        Object.entries(value).sort(([a], [b]) => a.localeCompare(b)),
-      );
+      // Compare literal field names. Distinct keys may collate equally in a locale.
+      const keys = Object.keys(value);
+      for (let i = 1; i < keys.length; i++) {
+        if (keys[i - 1] > keys[i]) {
+          const fields = value as Record<string, unknown>;
+          return Object.fromEntries(keys.sort().map(key => [key, fields[key]]));
+        }
+      }
     }
     return value;
   });

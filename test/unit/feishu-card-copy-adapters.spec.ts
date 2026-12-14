@@ -132,7 +132,7 @@ describe('transport registration and explicit source coverage', () => {
     } finally { unregister(); }
   });
 
-  it('uses explicit adapters for copied IM cards and keeps file publication delivery scoped to its recipients', () => {
+  it('uses explicit adapters for copied IM cards and keeps file publication and private corrections scoped to their recipients', () => {
     const root = resolve(__dirname, '../../server/modules');
     const expected = [
       'purchase-inventory/purchase-workflow.gateway.ts', 'inventory-outbound-approval/inventory-outbound-approval.gateway.ts',
@@ -141,7 +141,7 @@ describe('transport registration and explicit source coverage', () => {
       'bitable-sync/today-operations-anomaly.gateway.ts', 'duty-schedule/daily-operations-patrol.gateway.ts',
       'duty-schedule/attendance-automation-feishu.gateway.ts', 'duty-schedule/duty-screenshot.service.ts',
       'weather-warning/weather-warning-notification.service.ts', 'ali-monthly-report/ali-monthly-report.service.ts',
-      'file-publication/file-publication.gateway.ts',
+      'file-publication/file-publication.gateway.ts', 'attendance-correction/attendance-correction.feishu.ts',
     ].sort();
     const detected: string[] = [];
     function visit(directory: string) {
@@ -155,6 +155,10 @@ describe('transport registration and explicit source coverage', () => {
             detected.push(file);
             if (file === 'file-publication/file-publication.gateway.ts') {
               expect(source).not.toContain('observedCardPost');
+            } else if (file === 'attendance-correction/attendance-correction.feishu.ts') {
+              expect(source).toContain('receive_id_type=open_id');
+              expect(source).toContain('receive_id: openId');
+              expect(source).not.toMatch(/observedCardPost|observedCardPatch|receive_id_type=chat_id/);
             } else expect(source).toMatch(/observedCardPost\(this\.httpService\.axiosRef,/);
           }
         }

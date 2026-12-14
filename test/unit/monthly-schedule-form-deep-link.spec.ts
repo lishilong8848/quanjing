@@ -50,7 +50,7 @@ describe('monthly schedule form deep links', () => {
 
   it('opens the leave dialog from the direct form parameter', () => {
     expect(monthlySchedulePageSource).toContain(
-      "if (directForm === 'leave')",
+      "if (directForm === 'leave' && canCreateLeaveRequest)",
     );
     expect(monthlySchedulePageSource).toContain(
       'setLeaveRequestDialogOpen(true)',
@@ -72,7 +72,7 @@ describe('monthly schedule form deep links', () => {
 
   it('opens the overtime dialog from the direct form parameter', () => {
     expect(monthlySchedulePageSource).toContain(
-      "if (directForm === 'overtime')",
+      "if (directForm === 'overtime' && canCreateOvertimeRequest)",
     );
     expect(monthlySchedulePageSource).toContain(
       'overtimeRequestDialogRef.current?.open()',

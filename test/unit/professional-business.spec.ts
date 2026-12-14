@@ -7,7 +7,10 @@ import { InventoryStocktakeStore } from '../../server/modules/inventory-manageme
 import { stocktakeFingerprint, stocktakeMonth } from '../../server/modules/inventory-management/inventory-stocktake.rules';
 import { InventoryStocktakeSource } from '../../server/modules/inventory-management/inventory-stocktake.source';
 import { InventoryMovementCommandService } from '../../server/modules/inventory-management/inventory-movement-command.service';
+import { buildInventoryNewLedgerFields, INVENTORY_LEDGER_SPECIALTY_FIELD } from '../../server/modules/inventory-management/inventory-inbound-catalog.rules';
+import { getWarehouseInventoryLocationFieldName } from '../../server/common/config/warehouse-inventory-location.config';
 import { RiskInspectionService } from '../../server/modules/risk-inspection/risk-inspection.service';
+import * as bitable from '../../server/common/feishu/bitable-direct-read';
 import { DutyScheduleService } from '../../server/modules/duty-schedule/duty-schedule.service';
 import { canAccessPage } from '../../client/src/access/access-policy';
 import { isConstructionManualReviewAutoApprovalRole } from '../../shared/construction-manual-review-policy';
@@ -85,27 +88,49 @@ describe('professional server boundary', () => {
       .toEqual(['recChild', 'recOther', 'recOwn']);
     expect(service.getFeishuTenantAccessToken).toHaveBeenCalledTimes(1);
   });
-  it('new catalog persists typed specialty and rejects missing schema before creating records', async () => {
+  it('new inventory persists the ledger specialty and rejects missing schema before creating records', async () => {
     const command = Object.create(InventoryMovementCommandService.prototype);
-    command.gateway = { getFieldSchemas: jest.fn().mockResolvedValue([{ fieldName: '专业', type: 4, writable: true }]) };
-    const config = { appToken: 'test', catalogTableId: 'catalog' };
-    expect(await command.professionalCatalogFields(config, { specialty: '暖通' })).toEqual({ 专业: ['暖通'] });
-    command.gateway.getFieldSchemas.mockResolvedValue([]);
-    await expect(command.professionalCatalogFields(config, { specialty: '暖通' })).rejects.toThrow('专业字段未配置');
+    const fields = buildInventoryNewLedgerFields({ building: 'A楼', sku: 'A1001', newItem: {
+      primaryCategory: '样例', secondaryCategory: '样例A1', name: '测试', specification: '模拟',
+      location: '测试库位', specialty: '暖通',
+    } });
+    expect(fields[INVENTORY_LEDGER_SPECIALTY_FIELD]).toBe('暖通');
+    const schema = [getWarehouseInventoryLocationFieldName(), '一级分类', '二级分类', '名称', '规格型号、设备序列号', '品牌', '计数单位']
+      .map(fieldName => ({ fieldName, type: 3, writable: true }));
+    command.gateway = { getFieldSchemas: jest.fn().mockResolvedValue(schema), createRecord: jest.fn() };
+    command.validateInboundMaterialSchema = jest.fn().mockResolvedValue({});
+    const config = { appToken: 'test', inventoryTableId: 'inventory', inboundTableId: 'inbound' };
+    await expect(command.ensureStrictInboundFields(config, true)).rejects.toThrow(INVENTORY_LEDGER_SPECIALTY_FIELD);
+    expect(command.gateway.createRecord).not.toHaveBeenCalled();
   });
   it('quality follow-up refuses changed specialty before persisting acceptance', async () => {
     const service = Object.create(RiskInspectionService.prototype);
     service.qualityTaskStore = { create: jest.fn() };
-    service.fetchRecords = jest.fn().mockResolvedValue([{ record_id: 'recIssue', fields: { 问题归属: '电气' } }]);
-    service.lastGoodAliMonthlyQualityIssueRecords = [{ record_id: 'recIssue', fields: { 问题归属: '暖通' } }];
-    await expect(service.acceptAliMonthlyQualitySupplemental('recIssue', { supplemental: 'Test', expectedSupplemental: '', clientMutationId: 'professional-quality-test' }, actor)).rejects.toBeInstanceOf(ForbiddenException);
-    expect(service.qualityTaskStore.create).not.toHaveBeenCalled();
+    service.fetchRecords = jest.fn();
+    service.lastGoodAliMonthlyQualityIssueRecords = [{ record_id: 'recIssue', fields: { 楼栋: 'A楼', 问题归属: '暖通' } }];
+    const get = jest.fn().mockResolvedValue({ data: { code: 0, data: { record: {
+      record_id: 'recIssue', fields: { 楼栋: 'A楼', 问题归属: '电气' },
+    } } } });
+    service.httpService = { axiosRef: { get } };
+    const resolve = jest.spyOn(bitable, 'resolveBitableAppToken').mockResolvedValue('synthetic');
+    const token = jest.spyOn(bitable, 'getTenantAccessToken').mockResolvedValue('synthetic');
+    try {
+      await expect(service.acceptAliMonthlyQualitySupplemental('recIssue', { supplemental: 'Test', expectedSupplemental: '', clientMutationId: 'professional-quality-test' }, actor)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(get).toHaveBeenCalledTimes(1);
+      expect(get).toHaveBeenCalledWith(expect.stringMatching(/\/records\/recIssue$/), expect.anything());
+      expect(service.fetchRecords).not.toHaveBeenCalled();
+      expect(service.qualityTaskStore.create).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+      token.mockRestore();
+    }
   });
   it('stocktake rechecks changed catalog specialty', async () => {
     const source = Object.create(InventoryStocktakeSource.prototype);
     const previous = { recordId: 'inventory', sku: 'SKU', building: 'A楼', specialty: '暖通' };
-    source.snapshot = jest.fn().mockResolvedValue({ items: [{ ...previous, specialty: '电气' }], movements: [] });
+    source.readSnapshot = jest.fn().mockResolvedValue({ items: [{ ...previous, specialty: '电气' }], movements: [] });
     await expect(source.current(previous, actor)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(source.readSnapshot).toHaveBeenCalledWith(undefined, undefined, [previous.recordId], false);
   });
 });
 

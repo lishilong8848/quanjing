@@ -9,10 +9,12 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { readEnv } from '../../common/config/external-services.config';
 import { assertOvertimeApplicationCoverage } from '../../common/access/personnel-handover.coverage';
+import { existsSync } from 'node:fs';
+import { readApprovalLedgerBytes, writeApprovalLedger } from '../../common/approval-ledger-io';
 import { FairOperationQueue } from '../../common/fair-operation-queue';
 import type {
   OvertimeApplicationSnapshot,
@@ -239,6 +241,7 @@ export class OvertimeWorkflowStore {
   private readonly operation = new FairOperationQueue();
   private readCache: { path: string; source: Buffer; ledger: OvertimeWorkflowLedger } | undefined;
   private readOnlyOperation = false;
+  private interactiveOperation = false;
 
   constructor(
     @Optional() @Inject(OVERTIME_WORKFLOW_LEDGER_PATH) ledgerPath?: string,
@@ -433,6 +436,22 @@ export class OvertimeWorkflowStore {
       );
       if (entry) return clone(entry);
       return this.recoverLegacyApplication(ledger, normalized);
+    });
+  }
+
+  async pendingFor(openId: string): Promise<OvertimeWorkflowApplicationEntry[]> {
+    return this.enqueueRead(async () => {
+      const ledger = await this.read();
+      const decided = new Set(ledger.approvalActions.map(row => row.recordId));
+      const confirmed = new Set(ledger.confirmations.map(row => row.recordId));
+      return clone(ledger.applications.filter(row => {
+        if (row.sourceDeletedAt || row.confirmedAt || row.rejectedAt) return false;
+        if (row.phase === 'approval_pending') return !decided.has(row.recordId)
+          && row.approvers.some(person => person.openId === openId)
+          && row.approvalCards.some(card => card.recipientOpenId === openId && card.messageId);
+        return row.phase === 'awaiting_confirmation' && !confirmed.has(row.recordId)
+          && row.confirmationCards.some(card => card.recipientOpenId === openId && card.messageId);
+      }));
     });
   }
 
@@ -883,6 +902,7 @@ export class OvertimeWorkflowStore {
   ): Promise<{
     claimed: boolean;
     entry: OvertimeWorkflowApprovalActionEntry;
+    application: OvertimeWorkflowApplicationEntry;
   }> {
     return this.enqueueCard(async () => {
       const normalized = normalizeApprovalAction(input);
@@ -902,7 +922,7 @@ export class OvertimeWorkflowStore {
         ) {
           throw new ConflictException('加班审批回调事件与已有内容冲突');
         }
-        return { claimed: false, entry: clone(eventReplay) };
+        return { claimed: false, entry: clone(eventReplay), application: clone(application) };
       }
       if (
         !constantTimeIncludes(
@@ -923,7 +943,7 @@ export class OvertimeWorkflowStore {
       const existing = ledger.approvalActions.find(
         (entry) => entry.recordId === normalized.recordId,
       );
-      if (existing) return { claimed: false, entry: clone(existing) };
+      if (existing) return { claimed: false, entry: clone(existing), application: clone(application) };
       if (application.phase !== 'approval_pending') {
         throw new ConflictException('当前加班申请不在待审批状态');
       }
@@ -957,7 +977,7 @@ export class OvertimeWorkflowStore {
         resolveNow(now),
       );
       await this.write(ledger);
-      return { claimed: true, entry: clone(entry) };
+      return { claimed: true, entry: clone(entry), application: clone(application) };
     });
   }
 
@@ -1143,7 +1163,7 @@ export class OvertimeWorkflowStore {
   }
 
   private enqueueCard<T>(operation: () => Promise<T>): Promise<T> {
-    return this.operation.enqueue(() => this.withReadSnapshot(operation), true);
+    return this.operation.enqueue(() => this.withReadSnapshot(operation, false, true), true);
   }
 
   private enqueueRead<T>(operation: () => Promise<T>): Promise<T> {
@@ -1151,14 +1171,15 @@ export class OvertimeWorkflowStore {
   }
 
   private enqueueCardRead<T>(operation: () => Promise<T>): Promise<T> {
-    return this.operation.enqueue(() => this.withReadSnapshot(operation, true), true);
+    return this.operation.enqueue(() => this.withReadSnapshot(operation, true, true), true);
   }
 
-  private async withReadSnapshot<T>(operation: () => Promise<T>, readOnly = false): Promise<T> {
+  private async withReadSnapshot<T>(operation: () => Promise<T>, readOnly = false, interactive = false): Promise<T> {
     this.readOnlyOperation = readOnly;
+    this.interactiveOperation = interactive;
     try {
       return await operation();
-    } finally { this.readOnlyOperation = false; }
+    } finally { this.readOnlyOperation = false; this.interactiveOperation = false; }
   }
 
   private async read(): Promise<OvertimeWorkflowLedger> {
@@ -1167,9 +1188,13 @@ export class OvertimeWorkflowStore {
 
   private async readFrom(path: string): Promise<OvertimeWorkflowLedger> {
     try {
-      const source = await readFile(path);
+      const source = await readApprovalLedgerBytes(path, this.interactiveOperation);
       if (this.readCache?.path === path && this.readCache.source.equals(source)) {
-        return structuredClone(this.readCache.ledger);
+        // The queue is serial. Readers clone their selected results; writers take
+        // exclusive ownership so a failed write cannot change the cached bytes.
+        const { ledger } = this.readCache;
+        if (!this.readOnlyOperation) this.readCache = undefined;
+        return ledger;
       }
       const parsed = JSON.parse(source.toString('utf8')) as Partial<OvertimeWorkflowLedger>;
       const ledger: OvertimeWorkflowLedger = {
@@ -1199,7 +1224,7 @@ export class OvertimeWorkflowStore {
           : [],
       };
       if (this.readOnlyOperation) this.readCache = source.byteLength <= 16 * 1024 * 1024
-        ? { path, source, ledger: structuredClone(ledger) } : undefined;
+        ? { path, source, ledger } : undefined;
       return ledger;
     } catch (error) {
       this.readCache = undefined;
@@ -1231,6 +1256,8 @@ export class OvertimeWorkflowStore {
       throw new ConflictException('加班工作流本地账本已满');
     }
 
+    // A missing-record read can become a legacy import.
+    this.readCache = undefined;
     ledger.applications.push(application);
     ledger.tasks = uniqueBy(
       [
@@ -1266,6 +1293,12 @@ export class OvertimeWorkflowStore {
   }
 
   private async write(ledger: OvertimeWorkflowLedger): Promise<void> {
+    if (this.interactiveOperation) {
+      if (!existsSync(dirname(this.ledgerPath))) await mkdir(dirname(this.ledgerPath), { recursive: true });
+      await writeApprovalLedger(this.ledgerPath, Buffer.from(JSON.stringify(ledger) + '\n'), true);
+      this.readCache = undefined;
+      return;
+    }
     await mkdir(dirname(this.ledgerPath), { recursive: true });
     const temporaryPath = `${this.ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
     try {

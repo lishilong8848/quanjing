@@ -78,37 +78,39 @@ export function CrossInspectionGuideDialog({
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
+    const controller = new AbortController();
 
     setLoading(true);
     setError('');
     void getRiskInspectionCrossGuides({
+      signal: controller.signal,
       source,
       query,
       page,
       pageSize: 12,
     })
       .then((response) => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setData(response);
         setPage(response.page);
       })
       .catch(() => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         setError('标准与指引加载失败，请稍后重试。');
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [open, page, query, retryKey, source]);
 
   const submitSearch = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setPage(1);
+    if (page === 1 && queryInput.trim() === query) setRetryKey(key => key + 1);
     setQuery(queryInput.trim());
   };
   const pageNumbers = getPaginationWindow(
@@ -124,7 +126,7 @@ export function CrossInspectionGuideDialog({
       }}
     >
       <DialogContent
-        className="risk-cross-guide-dialog"
+        className="risk-metric-list-dialog risk-cross-guide-dialog"
         showCloseButton={false}
       >
         <DialogHeader className="risk-metric-list-header">
@@ -133,8 +135,8 @@ export function CrossInspectionGuideDialog({
           </span>
           <div>
             <DialogTitle>互查互纠标准与指引</DialogTitle>
-            <DialogDescription>
-              来源于多维表中的体系、阿里及环境检查标准
+            <DialogDescription className={data?.warnings.length && !loading && !error ? 'risk-source-warning' : 'sr-only'}>
+              {data?.warnings.length && !loading && !error ? data.warnings.join(' · ') : '体系、阿里及环境检查标准'}
             </DialogDescription>
           </div>
           <DialogClose asChild>
@@ -155,6 +157,7 @@ export function CrossInspectionGuideDialog({
             value={source}
             onValueChange={(value) => {
               setSource(value as GuideSourceFilter);
+              setQuery(queryInput.trim());
               setPage(1);
             }}
           >
@@ -178,20 +181,19 @@ export function CrossInspectionGuideDialog({
               onChange={(event) => setQueryInput(event.currentTarget.value)}
             />
           </label>
-          <Button type="submit" variant="outline" size="sm">
+          <Button type="submit" variant="outline" size="sm" disabled={loading}>
             查询
           </Button>
-          <span className="risk-cross-guide-result-count">
-            {data ? `共 ${data.total} 条` : '正在读取标准'}
+          <span className="risk-cross-guide-result-count" role="status">
+            {loading ? '正在查询…' : error ? '查询失败' : '共 ' + (data?.total ?? 0) + ' 条'}
           </span>
         </form>
 
         <div className="risk-cross-guide-table-wrap">
-          {loading && !data ? (
+          {loading ? (
             <div className="risk-cross-guide-state">
               <RefreshCw className="risk-cross-guide-loading" />
               <strong>正在读取标准与指引</strong>
-              <span>首次加载会读取三张多维表，请稍候。</span>
             </div>
           ) : error ? (
             <div className="risk-cross-guide-state">
@@ -238,11 +240,11 @@ export function CrossInspectionGuideDialog({
                         <span>{guide.subcategory}</span>
                       ) : null}
                     </TableCell>
-                    <TableCell title={guide.item}>{guide.item}</TableCell>
-                    <TableCell title={guide.standard || guide.item}>
+                    <TableCell data-label="检查项目" title={guide.item}>{guide.item}</TableCell>
+                    <TableCell data-label="参考标准" title={guide.standard || guide.item}>
                       {guide.standard || '按检查项目执行'}
                     </TableCell>
-                    <TableCell>
+                    <TableCell data-label="方法 / 周期">
                       <strong>{guide.method || '现场检查'}</strong>
                       {guide.cycle || guide.level ? (
                         <span>

@@ -1,5 +1,9 @@
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
+import { canReadPage, CROSS_INSPECTION_PAGE } from '../../shared/page-access';
+import { personalPermissionPagePaths } from '../../shared/business-permissions';
+import type { AccessPrincipal } from '../../shared/access-control.interface';
+import { getAccessibleSwitcherPages } from '../../client/src/navigation/page-switcher';
 
 function readSource(relativePath: string): string {
   const path = join(process.cwd(), relativePath);
@@ -7,6 +11,34 @@ function readSource(relativePath: string): string {
 }
 
 describe('risk inspection dashboard UI', () => {
+  it('revokes cross-inspection on both the standalone and parent routes without removing a separate risk grant', () => {
+    const parent = '/risk-inspection-dashboard';
+    const member: AccessPrincipal = {
+      role: 'site_member', purchaseBuilding: null, accountId: 'feishu-' + 'a'.repeat(64),
+      effectiveAuthorization: {
+        mode: 'follow', baseline: { nativeRole: 'site_member', pages: [CROSS_INSPECTION_PAGE], rules: [] },
+        overrides: { allowPages: [], denyPages: [], rules: [
+          { id: 'risk-read', module: 'risk', actions: ['read'], effect: 'allow', buildings: null, specialties: null },
+        ] },
+      },
+    };
+    const pages = () => personalPermissionPagePaths(member, []);
+    expect(canReadPage(member.role, CROSS_INSPECTION_PAGE, pages())).toBe(true);
+    member.effectiveAuthorization!.overrides.denyPages = [CROSS_INSPECTION_PAGE];
+    const revoked = pages();
+    expect(canReadPage(member.role, parent, revoked)).toBe(true);
+    for (const path of [CROSS_INSPECTION_PAGE, CROSS_INSPECTION_PAGE + '/?source=menu', CROSS_INSPECTION_PAGE + '/detail']) {
+      expect(canReadPage(member.role, path, revoked)).toBe(false);
+    }
+    member.effectiveAuthorization!.overrides.denyPages = [];
+    expect(canReadPage(member.role, CROSS_INSPECTION_PAGE, pages())).toBe(true);
+    const crossOnly = [CROSS_INSPECTION_PAGE];
+    expect(canReadPage(member.role, parent, crossOnly)).toBe(false);
+    expect(getAccessibleSwitcherPages(member.role, crossOnly).map(p => p.path)).toEqual(crossOnly);
+    expect(canReadPage('building_admin', CROSS_INSPECTION_PAGE, [parent])).toBe(true);
+    expect(canReadPage('admin', CROSS_INSPECTION_PAGE, [])).toBe(true);
+  });
+
   it('registers the dashboard as a standalone protected page with a navigation entry', () => {
     const appSource = readSource('client/src/app.tsx');
     const navigationSource = readSource(
@@ -147,7 +179,11 @@ describe('risk inspection dashboard UI', () => {
     expect(pageSource).toContain('standaloneQuality = false');
     expect(pageSource).toContain("standaloneQuality ? 'monthly-quality' : standaloneCrossInspection ? 'cross-inspection' : 'inspection'");
     expect(pageSource).toContain("!standaloneQuality && !standaloneCrossInspection && aliStatus === 'idle'");
-    expect(pageSource).toContain('{!standaloneQuality && !standaloneCrossInspection ? (');
+    expect(pageSource).toContain('canReadPage(access.role, CROSS_INSPECTION_PAGE, access.pagePaths)');
+    expect(pageSource).toContain('props.standaloneCrossInspection && !canReadCross');
+    expect(pageSource).toContain('key={viewScope}');
+    expect(pageSource).toMatch(/const viewScope = JSON.stringify\(\[access.principalFingerprint, access.accountId, access.role, access.authorizationVersion,[\s\S]*?canReadCross\]\)/);
+    expect(pageSource).toContain('{!standaloneQuality && !standaloneCrossInspection && canReadCross ? (');
     expect(pageSource).toContain('aria-label="切换风险排查看板"');
     expect(pageSource).toContain("setActiveView('inspection')");
     expect(pageSource).toContain("setActiveView('cross-inspection')");
@@ -166,7 +202,7 @@ describe('risk inspection dashboard UI', () => {
     expect(crossViewSource).toContain('role="search"');
     expect(styles).toContain('.risk-view-switch');
     expect(styles).toMatch(
-      /\.risk-cross-dashboard-body\s*\{[^}]*grid-template-rows:\s*300px 344px;/s,
+      /\.risk-cross-dashboard-body\s*\{[^}]*grid-template-rows:\s*minmax\(288px, auto\) auto;/s,
     );
   });
 
@@ -241,7 +277,7 @@ describe('risk inspection dashboard UI', () => {
     );
     const ledgerSource = crossViewSource.slice(
       crossViewSource.indexOf('function RiskLedgerPanel'),
-      crossViewSource.indexOf('export function CrossInspectionView'),
+      crossViewSource.indexOf('export const CrossInspectionView'),
     );
 
     expect(pageSource).not.toContain('risk-cross-filters');
@@ -267,16 +303,18 @@ describe('risk inspection dashboard UI', () => {
 
     expect(legacySource).not.toContain('filterCrossLedgerIssues');
     expect(legacySource).not.toContain('matchesHeaderFilters');
-    expect(legacySource).toMatch(
-      /data\.legacyIssues\s*\.filter\(\(issue\) =>\s*issue\.description\.includes\(query\.trim\(\)\)\)/s,
-    );
+    expect(legacySource).toContain('filterCrossMetricIssues(data.legacyIssues, query)');
+    expect(legacySource).toContain('历史遗留下一页');
+    expect(legacySource).not.toContain('.slice(0, 4)');
     expect(legacySource).toContain('暂无已核对的历史遗留未解决问题');
     expect(legacySource).toContain('未找到匹配的历史遗留问题');
     expect(legacySource).toContain('请尝试调整搜索关键词');
     expect(legacySource).not.toContain('当前筛选条件');
 
     expect(ledgerSource).toContain('aria-label="风险台账筛选条件"');
-    expect(ledgerSource.match(/<Select\s+value=/g) ?? []).toHaveLength(3);
+    expect(ledgerSource.match(/<Select\s+value=/g) ?? []).toHaveLength(4);
+    expect(ledgerSource).toContain('aria-label="整改状态筛选"');
+    expect(ledgerSource).toContain('aria-label="重置台账筛选"');
     expect(ledgerSource).toContain('aria-label="楼栋筛选"');
     expect(ledgerSource).toContain('aria-label="月份筛选"');
     expect(ledgerSource).toContain('aria-label="类型筛选"');
@@ -291,7 +329,7 @@ describe('risk inspection dashboard UI', () => {
     );
     const ledgerSource = crossViewSource.slice(
       crossViewSource.indexOf('function RiskLedgerPanel'),
-      crossViewSource.indexOf('export function CrossInspectionView'),
+      crossViewSource.indexOf('export const CrossInspectionView'),
     );
 
     expect(ledgerSource).toContain(
@@ -301,7 +339,7 @@ describe('risk inspection dashboard UI', () => {
       /useEffect\(\(\) => \{\s*setPage\(\(current\) => Math\.min\(current, totalPages\)\);\s*\}, \[totalPages\]\);/s,
     );
     expect(ledgerSource).toMatch(
-      /useEffect\(\(\) => \{\s*setPage\(1\);\s*\}, \[building, month, query, type\]\);/s,
+      /useEffect\(\(\) => \{\s*setPage\(1\);\s*\}, \[building, month, query, type, status\]\);/s,
     );
     expect(ledgerSource).toContain('pageNumbers.map((pageNumber) => (');
     expect(ledgerSource).not.toContain('{Array.from(');
@@ -318,13 +356,13 @@ describe('risk inspection dashboard UI', () => {
     expect(crossViewSource).toContain('Area,');
     expect(crossViewSource).toContain('id="risk-cross-rate-area-fill"');
     expect(crossViewSource).toContain('<Area');
-    expect(crossViewSource).toContain('baseValue={54}');
+    expect(crossViewSource).toContain('baseValue={0}');
     expect(crossViewSource).toContain('type="monotone"');
     expect(crossViewSource).toContain(
-      '<YAxis yAxisId="count" domain={[0, 20]} hide />',
+      '<YAxis yAxisId="count" domain={[0, (max: number) => Math.max(1, max * 2.6)]} hide />',
     );
     expect(crossViewSource).toContain(
-      '<YAxis yAxisId="rate" domain={[-50, 112]} hide />',
+      '<YAxis yAxisId="rate" domain={[-145, 100]} hide />',
     );
     expect(crossViewSource.indexOf('<Area')).toBeLessThan(
       crossViewSource.indexOf('<Bar'),
@@ -577,7 +615,10 @@ describe('risk inspection dashboard UI', () => {
     );
 
     expect(pageSource).toContain(
-      'const [detail, setDetail] = useState<RiskDetailPayload | null>(null)',
+      'const [crossDetailId, setCrossDetailId] = useState<string | null>(null)',
+    );
+    expect(pageSource).toContain(
+      'crossData?.issues.find(issue => issue.id === crossDetailId)',
     );
     expect(pageSource).toContain('<RiskDetailDialog');
     expect(pageSource).toContain('<RiskMetricListDialog');
@@ -606,8 +647,10 @@ describe('risk inspection dashboard UI', () => {
     expect(crossDialogSource).toContain('selectCrossMetricIssues');
     expect(crossDialogSource).toContain('filterCrossMetricIssues');
     expect(crossDialogSource).toContain('查看详情');
-    expect(crossDialogSource).toContain("dataset.state !== 'closed'");
-    expect(crossDialogSource).toContain('requestAnimationFrame');
+    expect(crossDialogSource).toContain('issue.month === selection.month && issue.building === selection.building');
+    expect(crossDialogSource).toContain('onOpenIssue(issue)');
+    expect(crossDialogSource).not.toContain('onAnimationEnd=');
+    expect(crossDialogSource).toContain('selection?.month');
     expect(styles).toContain('.risk-clickable');
     expect(styles).toContain('.risk-detail-dialog');
     expect(styles).toContain('.risk-detail-fields');
@@ -665,7 +708,7 @@ describe('risk inspection dashboard UI', () => {
     expect(crossViewSource).toContain('className="risk-cross-tag-badge"');
     expect(crossViewSource).toContain('title={issue.tag}');
     expect(crossViewSource).toContain('<CrossIssueColumns />');
-    expect(crossViewSource).toContain('<CrossIssueColumns ledger />');
+    expect(crossViewSource).toContain('<CrossIssueColumns ledger showAction={showAction} />');
     expect(styles).toMatch(
       /\.risk-cross-cell-text\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;[^}]*white-space:\s*nowrap;/s,
     );

@@ -74,14 +74,8 @@ import {
 } from './chart-geometry';
 import { TrainingDetailDialog } from './TrainingDetailDialog';
 import {
-  buildMetricDetail,
-  buildNewHireDetail,
-  buildNewHirePlanListDetail,
-  buildOverviewDetail,
-  buildParticipationDetail,
   buildParticipationRows,
-  buildProgressDetail,
-  buildSharingDetail,
+  createTrainingDetailCache,
   type TrainingDetail,
 } from './training-detail-model';
 import type { TrainingCertificationHeaderStateChange } from '../TrainingCertificationManagement';
@@ -1218,7 +1212,7 @@ export default function CampusTrainingDashboard({
       visibleRequestIdRef.current += 1;
       silentRequestIdRef.current += 1;
     };
-  }, [link, loadDashboard]);
+  }, [link.month, link.building, loadDashboard]);
 
   const dashboardMonth = dashboard?.month;
   const dashboardSourceStatus = dashboard?.sourceStatus;
@@ -1255,57 +1249,13 @@ export default function CampusTrainingDashboard({
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const detailCache = useMemo(() => {
-    const metricDetails = new Map<TrainingMetricKey, TrainingDetail>();
-    const participationDetails = new Map<string, TrainingDetail>();
-    const newHireDetails = new Map<string, TrainingDetail>();
-    if (!dashboard) {
-      return {
-        metricDetails,
-        participationDetails,
-        newHireDetails,
-        overviewDetail: null,
-        progressDetail: null,
-        newHirePlanListDetail: null,
-        sharingDetail: null,
-      };
-    }
-
-    METRIC_DEFINITIONS.forEach((definition) => {
-      metricDetails.set(
-        definition.key,
-        buildMetricDetail(definition.key, dashboard),
-      );
-    });
-    dashboard.participation.forEach((item) => {
-      participationDetails.set(
-        item.building,
-        buildParticipationDetail(item.building, dashboard),
-      );
-    });
-    dashboard.newHirePlans.forEach((item) => {
-      newHireDetails.set(item.id, buildNewHireDetail(item));
-    });
-
-    return {
-      metricDetails,
-      participationDetails,
-      newHireDetails,
-      overviewDetail: buildOverviewDetail(dashboard),
-      progressDetail: buildProgressDetail(dashboard),
-      newHirePlanListDetail: buildNewHirePlanListDetail(
-        dashboard.newHirePlans,
-        dashboard,
-      ),
-      sharingDetail: buildSharingDetail(dashboard),
-    };
-  }, [dashboard]);
+  const detailCache = useMemo(() => createTrainingDetailCache(dashboard), [dashboard]);
 
   useEffect(() => {
     const target = linkedDetailRef.current;
     if (!target || !dashboard || dashboard.month !== target.month || dashboard.sourceStatus === 'refreshing') return;
     linkedDetailRef.current = null;
-    setDetail(detailCache.participationDetails.get(target.building) ?? buildParticipationDetail(target.building, dashboard));
+    setDetail(detailCache.participationDetails.get(target.building));
   }, [dashboard, detailCache.participationDetails]);
 
   const participationRows = useMemo(
@@ -1592,11 +1542,7 @@ export default function CampusTrainingDashboard({
                     value={dashboard.summary[definition.key]}
                     comparison={dashboard.metricComparisons[definition.key]}
                     trend={dashboard.metricTrends[definition.key]}
-                    onOpen={() =>
-                      setDetail(
-                        detailCache.metricDetails.get(definition.key) ?? null,
-                      )
-                    }
+                    onOpen={() => setDetail(detailCache.metricDetails.get(definition.key))}
                   />
                 ))}
               </section>
@@ -1608,18 +1554,8 @@ export default function CampusTrainingDashboard({
                 />
                 <ParticipationPanel
                   data={participationRows}
-                  onRowOpen={(item) =>
-                    setDetail(
-                      detailCache.participationDetails.get(item.building) ??
-                        null,
-                    )
-                  }
-                  onOpenAll={() =>
-                    setDetail(
-                      detailCache.metricDetails.get('monthlyParticipants') ??
-                        null,
-                    )
-                  }
+                  onRowOpen={(item) => setDetail(detailCache.participationDetails.get(item.building))}
+                  onOpenAll={() => setDetail(detailCache.metricDetails.get('monthlyParticipants'))}
                 />
               </section>
 
@@ -1629,7 +1565,7 @@ export default function CampusTrainingDashboard({
                   expanded={showAllNewHires}
                   onToggle={() => setShowAllNewHires((current) => !current)}
                   onRowOpen={(item) =>
-                    setDetail(detailCache.newHireDetails.get(item.id) ?? null)
+                    setDetail(detailCache.newHireDetails.get(item))
                   }
                   onOpenAll={() => setDetail(detailCache.newHirePlanListDetail)}
                 />

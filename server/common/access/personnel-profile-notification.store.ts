@@ -175,7 +175,7 @@ export class PersonnelProfileNotificationStore {
   async getForCardReview(requestId: string) {
     try {
       ordinary(this.filePath);
-      const raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024);
+      const raw = await readApprovalLedger(this.filePath, 8 * 1024 * 1024, true, true);
       if (raw === undefined && !this.persisted) return undefined;
       if (raw === undefined) throw unavailable();
       this.persisted = true;

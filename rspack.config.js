@@ -33,6 +33,43 @@ function normalizeBasePath(value) {
   return `/${trimmed.replace(/^\/+|\/+$/g, '')}`;
 }
 
+// Only the shared application shell. Route scripts and business data remain lazy.
+function preloadShellAssets(chunks) {
+  var pathname = location.pathname.toLowerCase().replace(/\/+$/, '');
+  var network = navigator.connection;
+  if (pathname === '/monthly-schedule/apply/change' || pathname === '/employee-onboarding' ||
+      pathname === '/alarm-tag-anomalies' || /[?&]feishu_auth(?:=|&|$)/.test(location.search) ||
+      (network && (network.saveData || /2g$/.test(network.effectiveType)))) return;
+  chunks.forEach(function (file) {
+    var hint = document.createElement('link');
+    hint.rel = 'preload';
+    hint.as = /\.css$/.test(file) ? 'style' : 'script';
+    hint.href = '/' + file;
+    document.head.appendChild(hint);
+  });
+}
+
+class ShellAssetHints {
+  apply(compiler) {
+    compiler.hooks.thisCompilation.tap('ShellAssetHints', compilation => {
+      compilation.hooks.processAssets.tap({
+        name: 'ShellAssetHints', stage: Compilation.PROCESS_ASSETS_STAGE_REPORT + 1,
+      }, () => {
+        const index = compilation.getAsset('index.html');
+        const shell = compilation.chunkGroups.find(group =>
+          !group.isInitial() && group.origins.some(origin => origin.request === './app-entry'));
+        if (!index || !shell || clientBasePath) return;
+        const chunks = shell.getFiles().filter(file =>
+          /^chunks\/[\w-]+\.[\da-f]{8}\.(?:js|css)$/i.test(file) && compilation.getAsset(file));
+        if (!chunks.length) return;
+        const hints = '<script>(' + preloadShellAssets.toString() + ')(' + JSON.stringify(chunks) + ');</script>';
+        const html = index.source.source().toString();
+        compilation.updateAsset(index.name, new sources.RawSource(html.replace('</head>', () => hints + '</head>')));
+      });
+    });
+  }
+}
+
 const precompressScenario = {
   apply(compiler) {
     compiler.hooks.thisCompilation.tap('PrecompressBuiltinScenario', compilation => {
@@ -58,7 +95,7 @@ const precompressScenario = {
   },
 };
 
-module.exports = util.cleverMerge({ ...safePreset, plugins: isDev ? safePreset.plugins : [...safePreset.plugins, precompressScenario] }, {
+module.exports = util.cleverMerge({ ...safePreset, plugins: isDev ? safePreset.plugins : [...safePreset.plugins, new ShellAssetHints(), precompressScenario] }, {
   entry: {
     main: './client/src/index.tsx',
   },

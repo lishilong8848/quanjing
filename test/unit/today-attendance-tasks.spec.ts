@@ -12,7 +12,7 @@ describe('today attendance task selection', () => {
     ['2026-08-31T00:55:00.000Z', ['morning-on-duty-reminder']],
     ['2026-08-31T01:05:00.000Z', ['morning-on-duty-reminder']],
     [
-      '2026-08-31T01:30:00.000Z',
+      '2026-08-31T01:35:00.000Z',
       ['morning-on-duty-reminder', 'morning-off-duty-check'],
     ],
     [
@@ -44,7 +44,7 @@ describe('today attendance task selection', () => {
       ],
     ],
     [
-      '2026-08-31T10:35:00.000Z',
+      '2026-08-31T10:40:00.000Z',
       [
         'morning-on-duty-reminder',
         'morning-off-duty-check',
@@ -57,11 +57,11 @@ describe('today attendance task selection', () => {
   });
 
   it.each([
-    ['2026-08-31T01:29:59.000Z', []],
-    ['2026-08-31T01:30:00.000Z', ['morning-off-duty-check']],
-    ['2026-08-31T10:34:59.000Z', ['morning-off-duty-check']],
+    ['2026-08-31T01:34:59.000Z', []],
+    ['2026-08-31T01:35:00.000Z', ['morning-off-duty-check']],
+    ['2026-08-31T10:39:59.000Z', ['morning-off-duty-check']],
     [
-      '2026-08-31T10:35:00.000Z',
+      '2026-08-31T10:40:00.000Z',
       ['morning-off-duty-check', 'evening-off-duty-check'],
     ],
   ])('selects final page checks at %s', (now, expected) => {
@@ -100,16 +100,16 @@ describe('today attendance task selection', () => {
         'morning-off-duty-check',
         '2026-09-12',
       ).toISOString(),
-    ).toBe('2026-09-12T01:30:00.000Z');
+    ).toBe('2026-09-12T01:35:00.000Z');
     expect(
       getTodayAttendanceTaskScheduledAt(
         'evening-off-duty-check',
         '2026-09-12',
       ).toISOString(),
-    ).toBe('2026-09-12T10:35:00.000Z');
+    ).toBe('2026-09-12T10:40:00.000Z');
   });
 
-  it('keeps an explicitly requested 09:30 final check selectable after 18:35', () => {
+  it('keeps an explicitly requested 09:35 final check selectable after 18:40', () => {
     const now = new Date('2026-09-15T11:00:00.000Z');
 
     expect(resolveTodayAttendanceFinalTask(now)).toBe('evening-off-duty-check');

@@ -1,6 +1,8 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readApprovalLedgerBytes, writeApprovalLedger } from '../../common/approval-ledger-io';
+import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { readEnv } from '../../common/config/external-services.config';
 import { resolveDutyDailyReportStateFilePath } from '../duty-schedule/duty-daily-report-state-path';
@@ -82,7 +84,7 @@ export class TodayOperationsFollowUpCardStore {
   }
 
   getSnapshot(batchId: string, messageId?: string): Promise<FollowUpCardSnapshot> {
-    return this.run(ledger => snapshot(ledger, batchId, messageId));
+    return this.run(ledger => snapshot(ledger, batchId, messageId), true);
   }
 
   setView(batchId: string, messageId: string, view: FollowUpCardView): Promise<void> {
@@ -92,8 +94,8 @@ export class TodayOperationsFollowUpCardStore {
       assertView(view, current.records.length);
       if (JSON.stringify(current.message!.view) === JSON.stringify(view)) return;
       ledger.messages[messageId].view = view;
-      await this.write(ledger);
-    });
+      await this.write(ledger, true);
+    }, true);
   }
 
   refreshRecord(batchId: string, messageId: string, record: TodayOperationsFollowUpRecord): Promise<FollowUpCardSnapshot> {
@@ -144,9 +146,9 @@ export class TodayOperationsFollowUpCardStore {
       };
       ledger.commands[id] = command;
       entry.pendingCommandId = id;
-      await this.write(ledger);
+      await this.write(ledger, true);
       return { claimed: true, command, snapshot: snapshot(ledger, input.batchId, input.messageId) };
-    });
+    }, true);
   }
 
   pendingCommands(now = Date.now()): Promise<FollowUpCardCommand[]> {
@@ -232,15 +234,15 @@ export class TodayOperationsFollowUpCardStore {
     });
   }
 
-  private run<T>(action: (ledger: Ledger) => T | Promise<T>): Promise<T> {
-    const result = this.operation.then(async () => structuredClone(await action(await this.read())));
+  private run<T>(action: (ledger: Ledger) => T | Promise<T>, interactive = false): Promise<T> {
+    const result = this.operation.then(async () => structuredClone(await action(await this.read(interactive))));
     this.operation = result.then(() => undefined, () => undefined);
     return result;
   }
 
-  private async read(): Promise<Ledger> {
+  private async read(interactive: boolean): Promise<Ledger> {
     let value: unknown;
-    try { value = JSON.parse(await readFile(this.ledgerPath, 'utf8')); }
+    try { value = JSON.parse((await readApprovalLedgerBytes(this.ledgerPath, interactive)).toString('utf8')); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, batches: {}, records: {}, messages: {}, commands: {} };
       throw error;
@@ -249,8 +251,10 @@ export class TodayOperationsFollowUpCardStore {
     return value;
   }
 
-  private async write(ledger: Ledger): Promise<void> {
+  private async write(ledger: Ledger, interactive = false): Promise<void> {
     assertLedger(ledger);
+    if (interactive && existsSync(dirname(this.ledgerPath)))
+      return writeApprovalLedger(this.ledgerPath, Buffer.from(JSON.stringify(ledger) + '\n'), true);
     await mkdir(dirname(this.ledgerPath), { recursive: true });
     const temporary = `${this.ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
     try {

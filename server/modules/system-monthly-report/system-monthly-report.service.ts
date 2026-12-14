@@ -109,6 +109,14 @@ export class SystemMonthlyReportService implements OnModuleInit {
     }
   }
 
+  /** No archive discovery, recovery or submission jobs on a workbench read. */
+  async readTodoDashboard(): Promise<SystemMonthlyReportDashboard> {
+    const [sources, organizationPeople] = await Promise.all([
+      this.gateway.loadSources(false), this.loadOrganizationPeople(),
+    ]);
+    return mapSystemMonthlyReportSources({ ...sources, organizationPeople, now: new Date() });
+  }
+
   async getDashboard(
     forceRefresh: boolean,
     publicRead: boolean,

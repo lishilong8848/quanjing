@@ -38,6 +38,20 @@ describe('immersive sandbox shared scene store', () => {
     await expect(stat(root)).rejects.toHaveProperty('code', 'ENOENT');
   });
 
+  it('rechecks both metadata and external deletion on a warm conditional request', async () => {
+    const store = isolate();
+    const scene = await store.create({ title: '仿真甲' }, await fixture(Buffer.from('<!doctype html><html>scene</html>')));
+    const { etag, stream } = await store.document(scene.id);
+    await body(stream!);
+    const meta = join(root, scene.id, 'scene.json');
+    const before = await readFile(meta, 'utf8');
+    await writeFile(meta, before.replace('仿真甲', '仿真乙'));
+    await utimes(meta, new Date(1000), new Date(1000));
+    expect((await store.document(scene.id, etag)).scene.title).toBe('仿真乙');
+    await writeFile(join(root, 'removed-' + scene.id), '');
+    await expect(store.document(scene.id, etag)).rejects.toHaveProperty('status', 404);
+  });
+
   it('publishes atomic metadata and keeps the upload unchanged across restart', async () => {
     const bytes = Buffer.from('\uFEFF<!doctype html><html lang="zh"><head><title>测试</title></head><body></body></html>');
     const scene = await isolate().create({ title: '  桌面练习  ', description: '操作步骤' }, await fixture(bytes));

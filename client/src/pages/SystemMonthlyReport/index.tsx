@@ -76,6 +76,8 @@ import {
   logoutSystemMonthlyReportIdentity,
   selectSystemMonthlyReportIdentity,
 } from './api';
+import { canPerformBusinessAction, isSignedInBusinessPrincipal } from '@shared/business-permissions';
+import { readReportEntry, restoreReportTasks } from './first-read';
 import { PersonIdentityGate } from './PersonIdentityGate';
 import { useAccess } from '@/access/AccessProvider';
 import { canUsePageAction } from '../business-action-access';
@@ -100,6 +102,7 @@ import {
   getSystemMonthlyReportAuthorizedAction,
   getSystemMonthlyReportTaskPresentation,
   shouldCommitSystemMonthlyReportResponse,
+  watchReportProgress,
 } from './system-monthly-report.logic';
 
 type PageTab = 'overview' | 'submissions' | 'reviews' | 'schedule' | 'history';
@@ -118,10 +121,24 @@ export default function SystemMonthlyReportPage() {
   const applicant = useMemo(() => resolveSelfServiceApplicant(access, hasAuthenticatedAccessIdentity(access), '进入体系月报'),
     [access.role, access.accountId, access.displayName, access.expiresAt, access.principalFingerprint]);
   const personalIdentity = applicant.mode === 'automatic';
-  const identityScope = `${access.accountId || ''}:${access.principalFingerprint || ''}:${access.role}:${access.displayName || ''}`;
+  const identityScope = JSON.stringify([access.accountId, access.principalFingerprint, access.role, access.displayName,
+    access.authorizationVersion, access.pagePermissionsRevision, access.impersonation?.actorAccountId]);
+  const identityPending = access.isLoading || access.isChangingIdentity || access.isConfirmingIdentity;
+  const canReadFirst = !!access.principalFingerprint && !identityPending &&
+    (access.expiresAt === null || access.expiresAt > Date.now()) && isSignedInBusinessPrincipal(access) &&
+    (personalIdentity || ['admin', 'editor', 'professional_admin'].includes(access.role)) &&
+    canPerformBusinessAction(access, { module: 'system_reports', action: 'read' });
+  const initialDashboard = useRef<SystemMonthlyReportDashboard | null>(null);
+  const identityRead = useRef<AbortController | null>(null);
   const identityScopeRef = useRef(identityScope);
-  const [identitySession, setIdentitySession] =
-    useState<SystemMonthlyReportIdentitySessionResponse | null>(null);
+  const [identity, setIdentity] = useState<{
+    scope: string;
+    session: SystemMonthlyReportIdentitySessionResponse;
+  } | null>(null);
+  const identitySession = !identityPending && identity?.scope === identityScope ? identity.session : null;
+  const setIdentitySession = useCallback((session: SystemMonthlyReportIdentitySessionResponse | null) => {
+    setIdentity(session ? { scope: identityScope, session } : null);
+  }, [identityScope]);
   const [identityOptions, setIdentityOptions] = useState<
     SystemMonthlyReportIdentityOption[]
   >([]);
@@ -201,23 +218,34 @@ export default function SystemMonthlyReportPage() {
 
   const loadIdentity = useCallback(async () => {
     const scope = identityScope;
+    identityRead.current?.abort();
+    const controller = new AbortController();
+    identityRead.current = controller;
+    const current = () => !controller.signal.aborted && scope === identityScopeRef.current;
     setIdentityLoading(true);
     setIdentityError('');
     try {
-      const session = await getSystemMonthlyReportIdentitySession();
-      if (scope !== identityScopeRef.current) return;
+      const result = await readReportEntry(
+        canReadFirst,
+        () => getSystemMonthlyReportDashboard(false, controller.signal),
+        () => getSystemMonthlyReportIdentitySession(controller.signal),
+        controller.signal,
+      );
+      if (!current()) return;
+      initialDashboard.current = result.dashboard ?? null;
+      const session = result.session;
       setIdentitySession(session);
       if (session.selected) {
         setIdentityOptions([]);
       } else if (!personalIdentity) {
         const directory = await getSystemMonthlyReportIdentityDirectory();
-        if (scope !== identityScopeRef.current) return;
+        if (!current()) return;
         setIdentityOptions(directory.identities);
       } else {
         setIdentityError('登录本人尚未匹配到月报人员，请联系管理员核对');
       }
     } catch (identityFailure) {
-      if (scope !== identityScopeRef.current) return;
+      if (!current()) return;
       setIdentityError(
         readErrorMessage(identityFailure, '人员读取失败，请重试。'),
       );
@@ -228,11 +256,12 @@ export default function SystemMonthlyReportPage() {
         expiresAt: null,
       });
     } finally {
-      if (scope === identityScopeRef.current) setIdentityLoading(false);
+      if (current()) setIdentityLoading(false);
     }
-  }, [identityScope, personalIdentity]);
+  }, [identityScope, personalIdentity, canReadFirst, setIdentitySession]);
 
   useEffect(() => {
+    initialDashboard.current = null;
     setIdentitySession(null);
     setIdentityOptions([]);
     dashboardRef.current = null;
@@ -245,9 +274,13 @@ export default function SystemMonthlyReportPage() {
     setSubmissionLauncherOpen(false);
     setPackageOpen(false);
     backgroundRefreshIdentityRef.current = '';
-    if (access.isLoading) return;
+    if (identityPending) return;
     void loadIdentity();
-  }, [loadIdentity, access.isLoading]);
+    return () => {
+      identityRead.current?.abort();
+      requestIdRef.current += 1;
+    };
+  }, [loadIdentity, identityPending, setIdentitySession]);
 
   const loadDashboard = useCallback(async (forceRefresh = false) => {
     forceRefresh = forceRefresh && allowRefresh;
@@ -256,7 +289,9 @@ export default function SystemMonthlyReportPage() {
     if (forceRefresh) setRefreshing(true);
     else if (!dashboardRef.current) setLoading(true);
     try {
-      const loaded = await getSystemMonthlyReportDashboard(forceRefresh);
+      const prepared = initialDashboard.current;
+      initialDashboard.current = null;
+      const loaded = !forceRefresh && prepared ? prepared : await getSystemMonthlyReportDashboard(forceRefresh);
       const next = { ...loaded, rooms: loaded.rooms.map(room => ({ ...room, access: room.access ? { ...room.access, canSubmit: room.access.canSubmit && allowCreate, canDownload: room.access.canDownload && allowExport, reviewRounds: allowApprove ? room.access.reviewRounds : [] } : room.access })) };
       if (scope !== identityScopeRef.current) return;
       if (
@@ -314,17 +349,12 @@ export default function SystemMonthlyReportPage() {
     const taskIds = readStoredTaskIds();
     if (!taskIds.length) return;
     const scope = identityScope;
-    void Promise.allSettled(
-      taskIds.map((taskId) => getSystemMonthlyReportTask(taskId)),
-    ).then((results) => {
-      if (scope !== identityScopeRef.current) return;
-      const restored: Record<string, SystemMonthlyReportTask> = {};
-      for (const result of results) {
-        if (result.status === 'fulfilled')
-          restored[result.value.targetRecordId] = result.value;
-      }
-      setTasks(restored);
+    const controller = new AbortController();
+    void restoreReportTasks(taskIds, getSystemMonthlyReportTask, controller.signal).then(restored => {
+      if (controller.signal.aborted || scope !== identityScopeRef.current) return;
+      setTasks(current => ({ ...restored, ...current }));
     });
+    return () => controller.abort();
   }, [identitySession?.selected, identitySession?.person?.id, identityScope]);
 
   const busyTaskIds = Object.values(tasks)
@@ -335,49 +365,35 @@ export default function SystemMonthlyReportPage() {
 
   useEffect(() => {
     if (!busyTaskIds) return;
-    let disposed = false;
     const scope = identityScope;
-    const poll = async () => {
+    return watchReportProgress(async signal => {
       const results = await Promise.allSettled(
         busyTaskIds
           .split('|')
-          .map((taskId) => getSystemMonthlyReportTask(taskId)),
+          .map((taskId) => getSystemMonthlyReportTask(taskId, signal)),
       );
-      if (disposed || scope !== identityScopeRef.current) return;
-      let completed = false;
+      if (signal.aborted || scope !== identityScopeRef.current) return;
       setTasks((current) => {
         const next = { ...current };
         for (const result of results) {
           if (result.status !== 'fulfilled') continue;
           const previous = next[result.value.targetRecordId];
-          next[result.value.targetRecordId] = result.value;
-          if (
-            previous?.status !== 'success' &&
-            result.value.status === 'success'
-          )
-            completed = true;
+          if (previous?.id === result.value.id && previous.status !== 'success')
+            next[result.value.targetRecordId] = result.value;
         }
         return next;
       });
-      if (completed) void loadDashboard(canForceRefresh);
-    };
-    void poll();
-    const timer = window.setInterval(poll, 1800);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
+      if (results.some(result => result.status === 'fulfilled' && result.value.status === 'success'))
+        void loadDashboard(canForceRefresh);
+    }, true);
   }, [busyTaskIds, canForceRefresh, loadDashboard, identityScope]);
 
   const handleTaskChange = useCallback((task: SystemMonthlyReportTask) => {
     if (identityScope !== identityScopeRef.current) return;
     setTasks((current) => ({ ...current, [task.targetRecordId]: task }));
+    if (task.status === 'success') void loadDashboard(canForceRefresh);
     storeTaskId(task.id);
-  }, [identityScope]);
-
-  const handleSynced = useCallback(() => {
-    void loadDashboard(canForceRefresh);
-  }, [canForceRefresh, loadDashboard]);
+  }, [identityScope, canForceRefresh, loadDashboard]);
 
   const openSubmission = (
     room: SystemMonthlyReportRoom,
@@ -417,23 +433,17 @@ export default function SystemMonthlyReportPage() {
       )
     )
       return;
-    let disposed = false;
-    const poll = async () => {
+    return watchReportProgress(async signal => {
       try {
-        const next = await getSystemMonthlyReportPackageTask(packageTask.id);
-        if (!disposed) setPackageTask(next);
+        const next = await getSystemMonthlyReportPackageTask(packageTask.id, signal);
+        if (!signal.aborted && next.id === packageTask.id) setPackageTask(next);
       } catch (pollError) {
-        if (!disposed)
+        if (!signal.aborted)
           setPackageError(
             readErrorMessage(pollError, '打包任务状态读取失败。'),
           );
       }
-    };
-    const timer = window.setInterval(() => void poll(), 1800);
-    return () => {
-      disposed = true;
-      window.clearInterval(timer);
-    };
+    });
   }, [packageTask?.id, packageTask?.status]);
 
   const downloadPackage = useCallback(async (taskId: string) => {
@@ -536,7 +546,11 @@ export default function SystemMonthlyReportPage() {
     setIdentityAcceptingId(personId);
     setIdentityError('');
     try {
+      const scope = identityScopeRef.current;
       const session = await selectSystemMonthlyReportIdentity(personId);
+      if (scope !== identityScopeRef.current) return;
+      requestIdRef.current += 1;
+      initialDashboard.current = null;
       clearStoredTaskIds();
       backgroundRefreshIdentityRef.current = '';
       setTasks({});
@@ -555,7 +569,11 @@ export default function SystemMonthlyReportPage() {
 
   const handleIdentityLogout = async () => {
     try {
+      const scope = identityScopeRef.current;
       const session = await logoutSystemMonthlyReportIdentity();
+      if (scope !== identityScopeRef.current) return;
+      requestIdRef.current += 1;
+      initialDashboard.current = null;
       clearStoredTaskIds();
       backgroundRefreshIdentityRef.current = '';
       setTasks({});
@@ -792,7 +810,6 @@ export default function SystemMonthlyReportPage() {
         reportMonth={dashboard?.period.month || new Date().getMonth() + 1}
         onOpenChange={(open) => !open && setSubmission(null)}
         onTaskChange={handleTaskChange}
-        onSynced={handleSynced}
       />
       <SubmissionLauncherDialog
         open={submissionLauncherOpen}
@@ -840,7 +857,6 @@ export default function SystemMonthlyReportPage() {
         task={review ? tasks[review.room.recordId] || null : null}
         onOpenChange={(open) => !open && setReview(null)}
         onTaskChange={handleTaskChange}
-        onSynced={handleSynced}
       />
       <RoomDetailSheet
         room={detailRoom}

@@ -85,6 +85,60 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+it('charges one stream connection and one native OA submission with the selected authorized actors', async () => {
+  const { gateway, request } = mockGateway(req=>req.url.endsWith('/connections/open') ?
+    {endpoint:'wss://wss-open-connection.dingtalk.com/connect',ticket:'fixture'} : {instanceId:'oa_01'});
+  const link = await gateway.openCorrectionStream();
+  expect(new URL(link.url).searchParams.get('ticket')).toBe('fixture');
+  const input = {processCode:'PROC-fixture',originator:'worker',approvers:['A','B','A'],fields:{'全景补卡单号':'local-fixture'},
+    canDispatch:()=>true,fingerprint:link.fingerprint};
+  expect(await gateway.startCorrectionApproval(input)).toBe('oa_01');
+  expect(request.mock.calls.at(-1)?.[0]).toMatchObject({
+    method:'POST',url:'https://api.dingtalk.com/v1.0/workflow/processInstances',
+    data:{processCode:'PROC-fixture',originatorUserId:'worker',approvers:[{actionType:'OR',userIds:['A','B']}],
+      formComponentValues:[{name:'全景补卡单号',value:'local-fixture'}]},
+  });
+  expect(reserve.mock.calls).toEqual([['supplementBackground'],['legacyOther'],['supplementInteractive']]);
+  await expect(gateway.startCorrectionApproval({...input,canDispatch:()=>false})).rejects.toThrow();
+  expect(reserve).toHaveBeenCalledTimes(3);
+});
+it.each([
+  'processSetupNoPermission', 'processCodeError', 'processInstanceInvalidParameter',
+  'formConverterError', 'illegalComponent', 'targetSelectApproverScopeError', 'targetSelectApproverMissing',
+])('treats HTTP 400 %s as definitely refused only for OA creation', async code => {
+  const { gateway, request } = mockGateway(() => {
+    throw { response: { status: 400, data: { code } } };
+  });
+  const processCode = 'PROC-fixture';
+  await expect(gateway.startCorrectionApproval({
+    processCode, originator:'worker', approvers:['A'], fields:{ '全景补卡单号':'fixture' },
+    canDispatch:()=>true, fingerprint:gateway.nativeApprovalListFingerprint(processCode)!,
+  })).rejects.toMatchObject({ outcome: 'not-written' });
+  expect(request.mock.calls.filter(([req]) => req.url.endsWith('/processInstances'))).toHaveLength(1);
+  await expect(gateway.cancelApprovedCorrection({ userId:'worker', approveId:proof.approveId }))
+    .rejects.toMatchObject({ outcome: 'unknown' });
+});
+it.each([
+  [400, 'serverInternalError'], [502, 'processCodeError'], [429, 'processSetupNoPermission'],
+] as const)('retains an uncertain verdict for native creation %i %s', async (status, code) => {
+  const { gateway, request } = mockGateway(() => {
+    throw { response: { status, data: { code } } };
+  });
+  const processCode = 'PROC-fixture';
+  await expect(gateway.startCorrectionApproval({
+    processCode, originator:'worker', approvers:['A'], fields:{ '全景补卡单号':'fixture' },
+    canDispatch:()=>true, fingerprint:gateway.nativeApprovalListFingerprint(processCode)!,
+  })).rejects.toMatchObject({ outcome: 'unknown' });
+  expect(request.mock.calls.filter(([req]) => req.url.endsWith('/processInstances'))).toHaveLength(1);
+});
+it('does not dispatch an OA action or open a socket after refusal or invalid endpoints',async()=>{
+  const { gateway, request } = mockGateway(()=>({endpoint:'wss://dingtalk.com.evil.test',ticket:'fixture'}));
+  reserve.mockRejectedValueOnce(new DingTalkApiBudgetError('test','monthly'));
+  await expect(gateway.openCorrectionStream()).rejects.toBeInstanceOf(DingTalkApiBudgetError);
+  expect(request).not.toHaveBeenCalled();
+  await expect(gateway.openCorrectionStream()).rejects.toThrow('地址无效');
+});
+
 it('requests only the employee and shift work day, and keeps overnight results paired correctly', async () => {
   const row = {
     user_id: 'worker',
@@ -217,6 +271,13 @@ it('does not execute a cross-user or cross-template action even if the remote in
   expect(
     request.mock.calls.filter(([req]) => req.url.endsWith('/execute')),
   ).toHaveLength(0);
+});
+
+it('does not approve a form that changed after the card was sent', async () => {
+  const { gateway, request } = mockGateway(() => nativeResponse());
+  await expect(gateway.executeNativeTask({ ...nativeAction, matchesForm: () => false }))
+    .rejects.toMatchObject({ outcome: 'not-written' });
+  expect(request.mock.calls.some(([req]) => req.url.endsWith('/execute'))).toBe(false);
 });
 
 it('reconciles a lost HTTP receipt by re-reading the original task and never replays it', async () => {
@@ -542,7 +603,7 @@ it('deduplicates user lookups, bypasses cached card points for fresh checks, and
   jest.advanceTimersByTime(120_001);
   await gateway.listPunchPoints('worker', date);
   expect(request).toHaveBeenCalledTimes(4);
-  expect(reserve).toHaveBeenCalledTimes(3);
+  expect(reserve).toHaveBeenCalledTimes(4);
 });
 
 it('does not reuse a card-point result across credential change, write, or cancelled mutation', async () => {
@@ -571,11 +632,7 @@ it('does not reuse a card-point result across credential change, write, or cance
   ).rejects.toMatchObject({ outcome: 'unknown' });
   await gateway.listPunchPoints('worker', date);
   expect(reads).toBe(4);
-  expect(reserve).toHaveBeenCalledTimes(
-    request.mock.calls.filter(
-      ([req]) => !req.url.endsWith('/oauth2/accessToken'),
-    ).length,
-  );
+  expect(reserve).toHaveBeenCalledTimes(request.mock.calls.length);
 });
 
 it('lets a later schedule lookup retry a failed read without caching the failure', async () => {
@@ -592,7 +649,7 @@ it('lets a later schedule lookup retry a failed read without caching the failure
   expect(reads).toBe(2);
 });
 
-it('exempts only token retrieval and meters every background list and detail plus the interactive native read', async () => {
+it('meters token refresh, discovery list and detail, live event and interactive reads separately', async () => {
   const { gateway, request } = mockGateway((req) =>
     req.url.endsWith('/instanceIds/query')
       ? { success: true, result: { list: ['native-1'] } }
@@ -603,13 +660,29 @@ it('exempts only token retrieval and meters every background list and detail plu
     1795300000000,
     1795400000000,
   );
+  await gateway.getNativeApproval('native-1', { background: true, discovery: true });
   await gateway.getNativeApproval('native-1', { background: true });
   await gateway.getNativeApproval('native-1');
-  expect(request).toHaveBeenCalledTimes(4);
+  expect(request).toHaveBeenCalledTimes(5);
+  expect(request.mock.calls.every(([req]) => req.maxRedirects === 0)).toBe(true);
   expect(reserve.mock.calls.map(([bucket]) => bucket)).toEqual([
-    'supplementBackground',
+    'legacyOther',
+    'supplementDiscovery',
+    'supplementDiscovery',
     'supplementBackground',
     'supplementInteractive',
+  ]);
+});
+
+it('blocks the token request at the shared cap, then coalesces concurrent workflow refreshes', async () => {
+  const { gateway, request } = mockGateway(() => nativeResponse());
+  reserve.mockRejectedValueOnce(new DingTalkApiBudgetError('cap','monthly'));
+  await expect(gateway.getNativeApproval('native-1')).rejects.toMatchObject({ code:'monthly' });
+  expect(request).not.toHaveBeenCalled();
+  await Promise.all([gateway.getNativeApproval('native-1'), gateway.getNativeApproval('native-2')]);
+  expect(request.mock.calls.filter(([req]) => req.url.endsWith('/accessToken'))).toHaveLength(1);
+  expect(reserve.mock.calls.map(([bucket])=>bucket)).toEqual([
+    'legacyOther', 'legacyOther', 'supplementInteractive', 'supplementInteractive',
   ]);
 });
 
@@ -772,7 +845,7 @@ it('honors a scope or write-switch change while the fresh original detail is bei
   await expect(gateway.executeNativeTask({
     ...nativeAction, canDispatch: () => allowed,
   })).rejects.toMatchObject({ outcome: 'not-written' });
-  expect(reserve).toHaveBeenCalledTimes(1);
+  expect(reserve.mock.calls).toEqual([['legacyOther'], ['supplementInteractive']]);
   expect(request.mock.calls.some(([req]) => req.url.endsWith('/execute'))).toBe(false);
 });
 
@@ -791,17 +864,17 @@ it('checks the scope again after waiting for a refreshed workflow token', async 
   await expect(gateway.executeNativeTask({ ...nativeAction, canDispatch: () => authorized }))
     .rejects.toMatchObject({ outcome: 'not-written' });
   expect(tokens).toBe(2);
-  expect(reserve).toHaveBeenCalledTimes(1);
+  expect(reserve.mock.calls).toEqual([['legacyOther'], ['supplementInteractive'], ['legacyOther']]);
   expect(request.mock.calls.some(([req]) => req.url.endsWith('/execute'))).toBe(false);
 });
 
 it('does not reach HTTP if the workflow credential changes during asynchronous POST quota reservation', async () => {
   const { gateway, request } = mockGateway(() => nativeResponse());
-  reserve.mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+  reserve.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
     process.env.DINGTALK_CORRECTION_WORKFLOW_CLIENT_SECRET = 'rotated-fixture-secret';
   });
   await expect(gateway.executeNativeTask(nativeAction)).rejects.toMatchObject({ outcome: 'not-written' });
-  expect(reserve).toHaveBeenCalledTimes(2);
+  expect(reserve).toHaveBeenCalledTimes(3);
   expect(request.mock.calls.some(([req]) => req.url.endsWith('/execute'))).toBe(false);
 });
 

@@ -1,3 +1,4 @@
+import { updateAnomalies, type Resolution, type FinalTask } from './attendance-live-evidence';
 import { Injectable, Logger } from '@nestjs/common';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -41,6 +42,7 @@ interface AttendanceDailySummaryLedger {
 @Injectable()
 export class AttendanceDailySummaryStore {
   private readonly logger = new Logger(AttendanceDailySummaryStore.name);
+  revision = 0;
   private operation: Promise<unknown> = Promise.resolve();
 
   async read(businessDate: string): Promise<AttendanceDailySummary | null> {
@@ -85,6 +87,7 @@ export class AttendanceDailySummaryStore {
         ledger.summaries[summary.businessDate] = archived;
       }
       await this.writeLedger(ledger);
+      this.revision++;
     });
   }
 
@@ -147,7 +150,36 @@ export class AttendanceDailySummaryStore {
       const summary = aggregateChecks(input.businessDate, checks);
       ledger.summaries[input.businessDate] = summary;
       await this.writeLedger(ledger);
+      this.revision++;
       return structuredClone(summary);
+    });
+  }
+
+  async correctCheck(date:string,task:FinalTask,changes:Resolution[],executionId?:string){
+    return this.enqueue(async()=>{
+      const ledger=await this.readLedger();
+      const summary=ledger.summaries[date];
+      const check=summary?.checks?.[task];
+      if(!check || !summary.checks || (executionId && check.executionId!==executionId))
+        throw new Error('考勤终检版本已变化，停止覆盖');
+      for(const {item,result} of changes){
+        if(check.excludedKeys.includes(item.key)||!check.expectedKeys.includes(item.key))throw new Error('打卡点已失效');
+        const current=check.anomalies.find(e=>e.key===item.key);
+        if(!current && result==='Normal' && check.normalKeys.includes(item.key))continue;
+        if(!current||current.expectedAt!==item.expectedAt||current.name!==item.name||
+            (current.reason!==item.reason&&current.reason!==(result==='EarlyLeave'?'早退':result==='Late'?'迟到':'')))
+          throw new Error('考勤结果已变化，停止覆盖');
+        if(result==='Normal'&&!check.normalKeys.includes(item.key))check.normalKeys.push(item.key);
+      }
+      check.anomalies=updateAnomalies(check.anomalies,changes);
+      check.generatedAt=new Date().toISOString();
+      // Preserve archive totals and other shift results when nightly reconciliation has already run.
+      const before=summary.anomalies.length;
+      summary.anomalies=updateAnomalies(summary.anomalies,changes);
+      summary.normal+=before-summary.anomalies.length;
+      summary.generatedAt=check.generatedAt;
+      await this.writeLedger(ledger);
+      this.revision++;
     });
   }
 

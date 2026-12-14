@@ -1,5 +1,6 @@
+import { getSystemMonthlyReportPrimaryAction } from '@shared/system-monthly-report-todos';
+export * from '@shared/system-monthly-report-todos';
 import type {
-  SystemMonthlyReportReviewRound,
   SystemMonthlyReportRoom,
   SystemMonthlyReportStage,
   SystemMonthlyReportTask,
@@ -8,18 +9,6 @@ import {
   SYSTEM_MONTHLY_REPORT_MAX_REPORT_BYTES,
   buildSystemMonthlyReportVersionedFileName as buildSharedSystemMonthlyReportVersionedFileName,
 } from '@shared/system-monthly-report.interface';
-
-export type SystemMonthlyReportPrimaryAction =
-  | {
-      kind: 'submit';
-      stage: SystemMonthlyReportStage;
-      label: string;
-    }
-  | {
-      kind: 'review';
-      round: SystemMonthlyReportReviewRound;
-      label: string;
-    };
 
 export interface SystemMonthlyReportTaskPresentation {
   label: string;
@@ -35,11 +24,6 @@ export interface SystemMonthlyReportSubmissionStageOption {
   canDelete: boolean;
 }
 
-export interface SystemMonthlyReportPersonalTodo {
-  room: SystemMonthlyReportRoom;
-  action: SystemMonthlyReportPrimaryAction;
-}
-
 const SUBMISSION_STAGES: Array<
   Pick<SystemMonthlyReportSubmissionStageOption, 'stage' | 'label'>
 > = [
@@ -47,49 +31,6 @@ const SUBMISSION_STAGES: Array<
   { stage: 'recheck', label: '复审月报' },
   { stage: 'final', label: '终版月报' },
 ];
-
-export function getSystemMonthlyReportPrimaryAction(
-  room: Pick<SystemMonthlyReportRoom, 'status'>,
-): SystemMonthlyReportPrimaryAction | null {
-  switch (room.status) {
-    case 'initial_pending':
-      return { kind: 'submit', stage: 'initial', label: '提交初版' };
-    case 'initial_review':
-      return { kind: 'review', round: 'initial', label: '审核初版' };
-    case 'recheck_pending':
-      return {
-        kind: 'submit',
-        stage: 'recheck',
-        label: '提交复审版（初版修改稿）',
-      };
-    case 'recheck_review':
-      return { kind: 'review', round: 'recheck', label: '审核复审版' };
-    case 'final_pending':
-      return { kind: 'submit', stage: 'final', label: '提交终版' };
-    case 'completed':
-      return null;
-  }
-}
-
-export function getSystemMonthlyReportAuthorizedAction(
-  room: Pick<SystemMonthlyReportRoom, 'status' | 'access'>,
-) {
-  const action = getSystemMonthlyReportPrimaryAction(room);
-  if (!action || !room.access) return null;
-  if (action.kind === 'submit') {
-    return room.access.canSubmit ? action : null;
-  }
-  return room.access.reviewRounds.includes(action.round) ? action : null;
-}
-
-export function buildSystemMonthlyReportPersonalTodos(
-  rooms: SystemMonthlyReportRoom[],
-): SystemMonthlyReportPersonalTodo[] {
-  return rooms.flatMap((room) => {
-    const action = getSystemMonthlyReportAuthorizedAction(room);
-    return action ? [{ room, action }] : [];
-  });
-}
 
 export function buildSystemMonthlyReportSubmissionStageOptions(
   room: Pick<SystemMonthlyReportRoom, 'status'>,
@@ -253,3 +194,29 @@ export function shouldCommitSystemMonthlyReportResponse(
 
 export const buildSystemMonthlyReportVersionedFileName =
   buildSharedSystemMonthlyReportVersionedFileName;
+
+export function watchReportProgress(read: (signal: AbortSignal) => Promise<void>, immediate = false) {
+  const controller = new AbortController();
+  let reading = false;
+  const tick = async () => {
+    if (reading || controller.signal.aborted) return;
+    reading = true;
+    try {
+      await read(controller.signal);
+    } finally {
+      reading = false;
+    }
+  };
+  if (immediate) void tick();
+  // A newly accepted write can finish before the first normal poll. Bound
+  // early checks and preserve the existing cadence for long operations.
+  const early = [350, 850].map(delay => setTimeout(() => {
+    if (typeof document === 'undefined' || !document.hidden) void tick();
+  }, delay));
+  const timer = setInterval(tick, 1800);
+  return () => {
+    controller.abort();
+    for (const pending of early) clearTimeout(pending);
+    clearInterval(timer);
+  };
+}

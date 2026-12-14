@@ -12,10 +12,11 @@ import type { Request, Response } from 'express';
 import { diskStorage } from 'multer';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import {
-  IMMERSIVE_SCENE_CSP, IMMERSIVE_SCENE_MAX_BYTES, IMMERSIVE_UPS_PLAYBACK_TYPE, type ImmersiveSandboxCatalog,
+  E_TRAINING_SCENE_ID, IMMERSIVE_SCENE_CSP, IMMERSIVE_SCENE_MAX_BYTES, IMMERSIVE_UPS_PLAYBACK_TYPE, type ImmersiveSandboxCatalog,
 } from '../../../shared/immersive-sandbox';
 import { canManageImmersiveSandbox, isImmersiveSandboxWriteOrigin } from '../../common/access/immersive-sandbox-access';
 import { AdminOnly } from '../../common/access/unified-access.decorators';
+import { activeTrainingVersion, trainingDocument } from './training-document';
 import { ImmersiveSandboxService } from './immersive-sandbox.service';
 
 type SceneRequest = Request & {
@@ -60,8 +61,12 @@ export class ImmersiveSandboxController {
   @Header('Cache-Control', 'private, no-store')
   async list(@Req() request: SceneRequest, @Query('builtInOnly') builtInOnly?: string): Promise<ImmersiveSandboxCatalog> {
     const principal = this.principal(request);
-    const [scenes, builtInRemoved] = await Promise.all([builtInOnly === '1' ? [] : this.service.list(), this.service.builtInRemoved()]);
-    return { scenes, canUpload: canManageImmersiveSandbox(principal), ...(builtInRemoved && { builtInRemoved }) };
+    const [scenes, builtInRemoved, training] = await Promise.all([
+      builtInOnly === '1' ? [] : this.service.list(), this.service.builtInRemoved(),
+      builtInOnly === '1' ? undefined : activeTrainingVersion(this.service.trainingRoot()),
+    ]);
+    return { scenes, canUpload: canManageImmersiveSandbox(principal), ...(builtInRemoved && { builtInRemoved }),
+      ...(training && { trainingAvailable: true }) };
   }
 
   @AdminOnly()
@@ -116,6 +121,7 @@ export class ImmersiveSandboxController {
   @Header('Referrer-Policy', 'no-referrer')
   async document(@Req() request: SceneRequest, @Param('id') id: string, @Res({ passthrough: true }) response: Response) {
     this.principal(request);
+    if (id === E_TRAINING_SCENE_ID) return trainingDocument(this.service.trainingRoot(), request, response);
     const acceptsBrotli = !!request.get('Accept-Encoding') && !!request.acceptsEncodings('br');
     const acceptsPrepared = acceptsBrotli &&
       request.get('Accept')?.split(',').some(type => type.trim().toLowerCase() === IMMERSIVE_UPS_PLAYBACK_TYPE);
@@ -152,6 +158,14 @@ export class ImmersiveSandboxController {
     const file = packed
       ? new StreamableFile(packed, { type: IMMERSIVE_UPS_PLAYBACK_TYPE, length: packed.length })
       : new StreamableFile(stream!, { type: 'text/html; charset=utf-8', length: encodedBytes });
+    // Choosing a scene cancels other prefetches. A disconnected client can no
+    // longer receive a response. Keep logging storage and encoding failures.
+    const logFailure = file.errorLogger;
+    file.setErrorLogger(error => {
+      if (response.destroyed && !response.writableFinished &&
+          (error as NodeJS.ErrnoException).code === 'ERR_STREAM_PREMATURE_CLOSE') return;
+      logFailure(error);
+    });
     return file.setErrorHandler(() => writeDocumentFailure(response, 503, '仿真文件暂时无法读取，请重试'));
   }
 

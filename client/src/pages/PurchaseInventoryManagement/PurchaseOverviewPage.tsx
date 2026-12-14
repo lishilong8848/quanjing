@@ -58,6 +58,7 @@ import type {
   PurchaseApplicationSubmitResponse,
 } from '@shared/purchase-application.interface';
 
+import { useTableLayout } from './use-table-layout';
 import { ManagementHeader } from './ManagementHeader';
 import { ComparisonNoticeRecovery } from './ComparisonNoticeRecovery';
 import { PurchaseApplicationDialog } from './PurchaseApplicationDialog';
@@ -213,36 +214,40 @@ const activeStages: Array<{
   },
 ];
 
+const currencyFormat = new Intl.NumberFormat('zh-CN', {
+  style: 'currency',
+  currency: 'CNY',
+  maximumFractionDigits: 0,
+});
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 function formatCurrency(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'CNY',
-    maximumFractionDigits: 0,
-  }).format(value);
+  return currencyFormat.format(value);
 }
 
 function formatDate(value: string | null): string {
   if (!value) return '未填写';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '未填写';
-  return date.toLocaleDateString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
+  return dateFormat.format(date);
 }
 
 function formatUpdatedAt(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '时间待同步';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return updatedAtFormat.format(date);
 }
 
 function formatQuantity(item: PurchaseInventoryRequestItem): string {
@@ -538,12 +543,13 @@ export default function PurchaseOverviewPage() {
   useEffect(() => {
     if (!dashboardSyncPending) return;
     let cancelled = false;
-    let delay = 1500;
-    let timer = window.setTimeout(recheck, delay);
+    const delays = [350, 2_500, 6_000, 12_000];
+    let attempt = 0;
+    let timer = window.setTimeout(recheck, delays[attempt]);
     async function recheck() {
       if (document.visibilityState !== 'hidden') await loadDashboard(false);
-      delay *= 2;
-      if (!cancelled && delay < ACTIVE_AUTO_REFRESH_MS) timer = window.setTimeout(recheck, delay);
+      attempt += 1;
+      if (!cancelled && attempt < delays.length) timer = window.setTimeout(recheck, delays[attempt]);
     }
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [dashboardSyncPending, loadDashboard, principalKey]);
@@ -1318,6 +1324,7 @@ function ActivityPanel({
   const [page, setPage] = useState(1);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const pageSize = 10;
+  const tableLayout = useTableLayout('md');
   const purchaseGroups = useMemo(() => groupPurchaseOrderItems(items), [items]);
   const totalPages = Math.max(1, Math.ceil(purchaseGroups.length / pageSize));
   const visibleGroups = purchaseGroups.slice(
@@ -1325,10 +1332,11 @@ function ActivityPanel({
     page * pageSize,
   );
   const visibleItems = visibleGroups.flatMap((group) => group.items);
-  const deletableItems = items.filter(canDeleteItem);
+  const deletableItems = useMemo(() => items.filter(canDeleteItem), [items, canDeleteItem]);
+  const deletable = useMemo(() => new Set(deletableItems), [deletableItems]);
   const deletableIds = deletableItems.map((item) => item.recordId);
   const visibleDeletableIds = visibleItems
-    .filter(canDeleteItem)
+    .filter(item => deletable.has(item))
     .map((item) => item.recordId);
   const selectedItems = deletableItems.filter((item) =>
     selectedIds.has(item.recordId),
@@ -1341,11 +1349,9 @@ function ActivityPanel({
     visibleSelectedCount === visibleDeletableIds.length;
   const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
   const hasDeletableItems = deletableItems.length > 0;
-  const hasRecordActions = items.some(
-    (item) =>
-      canEditItem(item) ||
-      canDeleteItem(item) ||
-      Boolean(canApproveItem?.(item)),
+  const hasRecordActions = useMemo(() =>
+    hasDeletableItems || items.some(item => canEditItem(item) || Boolean(canApproveItem?.(item))),
+    [canApproveItem, canEditItem, hasDeletableItems, items],
   );
   const isApplication = mode === 'application';
   const isInbound = mode === 'inbound';
@@ -1540,9 +1546,9 @@ function ActivityPanel({
                 </tr>
               </thead>
               <tbody>
-                {visibleGroups.flatMap((group) =>
+                {tableLayout && visibleGroups.flatMap((group) =>
                   group.items.map((item, itemIndex) => {
-                    const itemCanDelete = canDeleteItem(item);
+                    const itemCanDelete = deletable.has(item);
                     const itemCanEdit = canEditItem(item);
                     const itemCanApprove = Boolean(canApproveItem?.(item));
                     const itemCanOrder = Boolean(canOrderItem?.(item));
@@ -1775,7 +1781,7 @@ function ActivityPanel({
                 </span>
               </div>
             )}
-            {visibleGroups.map((group) => (
+            {!tableLayout && visibleGroups.map((group) => (
               <section
                 key={group.requestCode || group.items[0]?.recordId}
                 className="overflow-hidden rounded-lg border border-slate-200 bg-slate-50/70"
@@ -1795,7 +1801,7 @@ function ActivityPanel({
                 </div>
                 <div className="grid gap-3 p-3">
                   {group.items.map((item) => {
-                    const itemCanDelete = canDeleteItem(item);
+                    const itemCanDelete = deletable.has(item);
                     const itemCanEdit = canEditItem(item);
                     const itemCanApprove = Boolean(canApproveItem?.(item));
                     const itemCanOrder = Boolean(canOrderItem?.(item));
@@ -2233,9 +2239,11 @@ function PurchaseAnomalyPanel({
   onDeleteSelected: (items: PurchaseInventoryRequestItem[]) => void;
 }) {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const deletableAnomalies = anomalies.filter((anomaly) =>
-    canDeleteItem(anomaly.item),
+  const deletableAnomalies = useMemo(
+    () => anomalies.filter(anomaly => canDeleteItem(anomaly.item)),
+    [anomalies, canDeleteItem],
   );
+  const deletable = useMemo(() => new Set(deletableAnomalies), [deletableAnomalies]);
   const anomalyIds = deletableAnomalies.map((anomaly) => anomaly.item.recordId);
   const selectedItems = deletableAnomalies
     .filter((anomaly) => selectedIds.has(anomaly.item.recordId))
@@ -2313,7 +2321,7 @@ function PurchaseAnomalyPanel({
       {anomalies.length ? (
         <div className="max-h-80 overflow-y-auto">
           {anomalies.map((anomaly) => {
-            const itemCanDelete = canDeleteItem(anomaly.item);
+            const itemCanDelete = deletable.has(anomaly);
             const itemCanEdit = canEditItem(anomaly.item);
             return (
               <div

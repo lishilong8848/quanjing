@@ -267,7 +267,14 @@ describe('TodayOperationsKpiService', () => {
     jest.useRealTimers();
   });
 
-  it.each(['already-corrected', 'lost-write-receipt', 'partial-retry', 'duplicate', 'missing-category'])('handles %s for the whole building day', async (caseName) => {
+  it.each([
+    ['already-corrected', 'A楼', 1.125], ['lost-write-receipt', 'D楼', 1.5],
+    ['partial-retry', 'E楼', 1.7], ['lower-bound', 'E楼', 1.1], ['lower-bound', 'A楼', 1],
+    ['duplicate', 'A楼', 1.125], ['missing-category', 'A楼', 1.125],
+    ['invalid-prior', 'E楼', 1.05], ['invalid-prior', 'D楼', 1.6],
+    ['invalid-prior', 'E楼', 1.70001], ['invalid-prior', 'D楼', 0],
+    ['missing-prior', 'E楼', 1.3], ['changed-raw', 'E楼', 1.3],
+  ] as const)('handles %s for the whole building day in %s with prior PUE %p', async (caseName, building, priorPue) => {
     const directory = await mkdtemp(join(tmpdir(), 'nt-facility-test-'));
     const original = process.env.DUTY_DAILY_REPORT_STATE_DIR;
     process.env.DUTY_DAILY_REPORT_STATE_DIR = directory;
@@ -275,27 +282,30 @@ describe('TodayOperationsKpiService', () => {
     const timestamp = (day: string) => Date.parse(`${day}T00:00:00+08:00`);
     const pueField = 'PUE（数值）', numberField = '数值（3位小数点）-可编辑';
     const summary = (id: string, day: string, category: string, raw: number, metric: number, pue: number) => record(id, {
-      日期: timestamp(day), 楼栋: 'A楼', 类型: '总览指标', 汇总分类: category, PUE: formulaNumber(raw),
+      日期: timestamp(day), 楼栋: building, 类型: '总览指标', 汇总分类: category, PUE: formulaNumber(raw),
       [pueField]: pue, [numberField]: metric,
       ...(category === '总用电量' ? { 总用电量数值: metric } : {}),
     });
     const same = caseName === 'already-corrected';
     const table = [
-      summary('today-pue', date, 'PUE', 0.056, same ? 1.125 : 0.056, same ? 1.125 : 0.056),
-      summary('today-power', date, '总用电量', 0.056, same ? 250933.6 : 249300, same ? 1.125 : 0.056),
-      summary('prior-pue', prior, 'PUE', 0.073, 1.125, 1.125),
-      summary('prior-power', prior, '总用电量', 0.073, 250933.6, 1.125),
-      summary('earlier', '2026-11-17', 'PUE', 1.129, 1.129, 1.129),
+      summary('today-pue', date, 'PUE', 0.056, same ? priorPue : 0.056, same ? priorPue : 0.056),
+      summary('today-power', date, '总用电量', 0.056, same ? 250933.6 : 249300, same ? priorPue : 0.056),
+      summary('prior-pue', prior, 'PUE', priorPue === 0 ? 1.2 : 0.073, priorPue, priorPue),
+      summary('prior-power', prior, '总用电量', 0.073, 250933.6, priorPue),
       ...(caseName === 'duplicate' ? [summary('duplicate', date, 'PUE', 0.056, 0.056, 0.056)] : []),
       ...DAILY_ENERGY_CATEGORIES.slice(2).flatMap((category, index) => [
-        summary(`prior-extra-${index}`, prior, category, 0.073, 100, 1.125),
-        ...(caseName === 'missing-category' && index === 0 ? [] : [summary(`today-extra-${index}`, date, category, 0.056, 100, 1.125)]),
+        summary(`prior-extra-${index}`, prior, category, 0.073, 100, priorPue),
+        ...(caseName === 'missing-category' && index === 0 ? [] : [summary(`today-extra-${index}`, date, category, 0.056, 100, priorPue)]),
       ]),
     ];
-    const power = [record('power-current', { 日期: timestamp(date), 楼栋: 'A楼', 项目: '变压器总进线', 用电量: 248512 }),
-      record('power-prior', { 日期: timestamp(prior), 楼栋: 'A楼', 项目: '变压器总进线', 用电量: 250688 })];
-    const water = [record('water-current', { 执行日期: timestamp(date), 楼栋: 'A楼', 类型: '水耗', 频次: '日', 当日耗水总量: 310, '当日耗水总量（实际）': 310 }),
-      record('water-prior', { 执行日期: timestamp(prior), 楼栋: 'A楼', 类型: '水耗', 频次: '日', 当日耗水总量: 334, '当日耗水总量（实际）': 334, 东区耗水量: 100, 西区耗水量: 234, WUE: 1.25 })];
+    if (caseName === 'missing-prior') {
+      table[2].fields!['日期'] = timestamp('2026-11-17');
+    }
+    if (caseName === 'changed-raw') table[0].fields!.PUE = formulaNumber(1.4);
+    const power = [record('power-current', { 日期: timestamp(date), 楼栋: building, 项目: '变压器总进线', 用电量: 248512 }),
+      record('power-prior', { 日期: timestamp(prior), 楼栋: building, 项目: '变压器总进线', 用电量: 250688 })];
+    const water = [record('water-current', { 执行日期: timestamp(date), 楼栋: building, 类型: '水耗', 频次: '日', 当日耗水总量: 310, '当日耗水总量（实际）': 310 }),
+      record('water-prior', { 执行日期: timestamp(prior), 楼栋: building, 类型: '水耗', 频次: '日', 当日耗水总量: 334, '当日耗水总量（实际）': 334, 东区耗水量: 100, 西区耗水量: 234, WUE: 1.25 })];
     const outside = record('outside', { ...table[0].fields, 楼栋: 'B楼' });
     mockedFetch.mockImplementation(async (_http, { tableId }) => tableId === 'tblf1YG2l2BDqcjV' ? power : tableId === 'tblz4TkZqrUJB90y' ? water : [...table, outside]);
     const post = jest.fn(async (_url: string, { records }: { records: Array<{ record_id: string; fields: Record<string, unknown> }> }) => {
@@ -304,9 +314,9 @@ describe('TodayOperationsKpiService', () => {
       throw new Error('lost response');
     });
     const service = new TodayOperationsKpiService({ axiosRef: { post } } as unknown as HttpService);
-    const correct = () => service.correctPatrolFacility(date, 'A楼', 0.056);
+    const correct = () => service.correctPatrolFacility(date, building, 0.056);
     try {
-      if (caseName === 'duplicate' || caseName === 'missing-category') {
+      if (['duplicate', 'missing-category', 'invalid-prior', 'missing-prior', 'changed-raw'].includes(caseName)) {
         await expect(correct()).rejects.toThrow();
         expect(post).not.toHaveBeenCalled();
         expect((await readPatrolFacilityCorrections(date, date)).size).toBe(0);
@@ -316,30 +326,30 @@ describe('TodayOperationsKpiService', () => {
         await expect(correct()).rejects.toThrow('未全部核实');
         expect((await readPatrolFacilityCorrections(date, date)).size).toBe(0);
       }
-      await expect(correct()).resolves.toBe(1.125);
-      await expect(correct()).resolves.toBe(1.125);
+      await expect(correct()).resolves.toBe(priorPue);
+      await expect(correct()).resolves.toBe(priorPue);
       expect(post).toHaveBeenCalledTimes(same ? 0 : caseName === 'partial-retry' ? 2 : 1);
       if (!same) {
         const [url, data] = post.mock.calls[0];
         expect(url).toMatch(/\/records\/batch_update$/);
         expect(data.records.map((row) => row.record_id)).toEqual(['today-pue', 'today-power']);
-        expect(data.records[1].fields).toEqual({ [numberField]: 250933.6, [pueField]: 1.125, 总用电量数值: 250933.6 });
+        expect(data.records[1].fields).toEqual({ [numberField]: 250933.6, [pueField]: priorPue, 总用电量数值: 250933.6 });
       }
       const saved = await readPatrolFacilityCorrections(date, date);
-      expect(saved.get(`${date}:A楼`)).toMatchObject({ pue: 1.125, electricity: 250688, water: { 当日耗水总量: 334, 东区耗水量: 100, 西区耗水量: 234, WUE: 1.25 } });
-      expect(Object.keys(saved.get(`${date}:A楼`)!.energy)).toHaveLength(8);
+      expect(saved.get(`${date}:${building}`)).toMatchObject({ pue: priorPue, electricity: 250688, water: { 当日耗水总量: 334, 东区耗水量: 100, 西区耗水量: 234, WUE: 1.25 } });
+      expect(Object.keys(saved.get(`${date}:${building}`)!.energy)).toHaveLength(8);
       expect(applyPatrolFacilityCorrection(power, 'electricity', saved)[0].fields?.['用电量']).toBe(250688);
       const correctedWater = applyPatrolFacilityCorrection(water, 'water', saved);
       expect(correctedWater[0].fields?.['当日耗水总量（实际）']).toBe(334);
-      expect(mapMonthlyWater(correctedWater, date, date).find((row) => row.building === 'A楼'))
+      expect(mapMonthlyWater(correctedWater, date, date).find((row) => row.building === building))
         .toMatchObject({ water: 334, waterEast: 100, waterWest: 234, wue: 1.25 });
       const correctedEnergy = applyPatrolFacilityCorrection(table, 'energy', saved);
-      expect(mapMonthlyEnergy(correctedEnergy, date, date).find((row) => row.building === 'A楼'))
-        .toMatchObject({ pue: 1.125, total: 250933.6, it: 100, cooling: 100, terminal: 100, auxiliary: 100 });
+      expect(mapMonthlyEnergy(correctedEnergy, date, date).find((row) => row.building === building))
+        .toMatchObject({ pue: priorPue, total: 250933.6, it: 100, cooling: 100, terminal: 100, auxiliary: 100 });
       const laterRecord = record('later-record', { ...table[1].fields, '数值（3位小数点）': 42 });
       expect(applyPatrolFacilityCorrection([laterRecord], 'energy', saved)[0]).toBe(laterRecord);
       expect(table[0].fields?.['PUE']).toEqual(formulaNumber(0.056));
-      expect(outside.fields?.[pueField]).toBe(same ? 1.125 : 0.056);
+      expect(outside.fields?.[pueField]).toBe(same ? priorPue : 0.056);
       table[1].fields![numberField] = 7;
       await expect(correct()).rejects.toThrow('已修正的整栋日报发生变化');
       expect(post).toHaveBeenCalledTimes(same ? 0 : caseName === 'partial-retry' ? 2 : 1);
@@ -348,6 +358,39 @@ describe('TodayOperationsKpiService', () => {
       else process.env.DUTY_DAILY_REPORT_STATE_DIR = original;
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  it('blocks correction requests for normal readings before fetching or writing data', async () => {
+    const service = new TodayOperationsKpiService(httpService);
+    for (const [building, raw] of [['A楼', 1], ['D楼', 1.5], ['E楼', 1.1], ['E楼', 1.6], ['E楼', 1.7]] as const) {
+      await expect(service.correctPatrolFacility('2026-11-19', building, raw)).rejects.toThrow('PUE 修正条件无效');
+    }
+    expect(mockedFetch).not.toHaveBeenCalled();
+  });
+
+  it('retains partial PUE days and sub-mill precision without requiring A-C coverage in the scan', async () => {
+    mockedFetch.mockImplementation(async (_http, options) => {
+      if (options.tableId !== 'tblqSskJvBnx9UJj') return sourceRecords[options.tableId];
+      expect(options.viewId).toBeUndefined();
+      return [record('e-only', { 日期: Date.parse('2026-07-19T00:00:00+08:00'), 楼栋: 'E楼',
+        汇总分类: 'PUE', PUE: formulaNumber(1.70001), 'PUE（数值）': 1.2 })];
+    });
+    const scan = await new TodayOperationsKpiService(httpService).getKpisForAnomalyScan('2026-07-20');
+    expect(scan.details.buildingMetrics?.averagePue).toMatchObject({
+      includedBuildings: [...buildings], date: '2026-07-19',
+      history: [{ date: '2026-07-19', rows: [{ building: 'E楼', value: 1.70001, comparisonValue: 1.2 }] }],
+    });
+    expect(scan.details.buildingMetrics?.averagePue.rows[3].value).toBeNull();
+  });
+
+  it('returns no invented PUE readings when the table has none and keeps the rest of the scan', async () => {
+    mockedFetch.mockImplementation(async (_http, options) =>
+      options.tableId === 'tblqSskJvBnx9UJj' ? [] : sourceRecords[options.tableId]);
+    const scan = await new TodayOperationsKpiService(httpService).getKpisForAnomalyScan('2026-07-20');
+    expect(scan.details.buildingMetrics?.averagePue.history).toEqual([]);
+    expect(scan.details.buildingMetrics?.averagePue.rows.every((row) => row.value === null)).toBe(true);
+    expect(scan.details.buildingMetrics?.waterTons.history?.length).toBeGreaterThan(0);
+    expect(scan.details.buildingMetrics?.electricityKwh.history?.length).toBeGreaterThan(0);
   });
 
   it('keeps four complete periods for anomaly scans when today already has data', async () => {

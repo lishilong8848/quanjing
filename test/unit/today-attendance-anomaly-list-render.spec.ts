@@ -44,7 +44,7 @@ import { TodayAttendanceAnomalyList } from '../../client/src/components/attendan
 
 describe('TodayAttendanceAnomalyList rendering', () => {
   const runningSnapshot = (attemptCount = 1, maxAttempts = 1): TodayAttendanceSnapshot => ({ date: '2026-10-30', displayScope: 'today', fetchedAt: '2026-10-30 10:15', sourceStatus: 'running',
-    runStatus: { state: 'running', scheduledAt: '2026-10-30 09:30', attemptCount, maxAttempts }, checkedTasks: ['morning-off-duty-check'],
+    runStatus: { state: 'running', scheduledAt: '2026-10-30 09:35', attemptCount, maxAttempts }, checkedTasks: ['morning-off-duty-check'],
     summary: { expected: 62, normal: 58, anomaly: 4, excluded: 0 }, entries: [] });
   it.each(['submitting', 'accepted'] as const)('labels the current manual %s check without showing a misleading 1/1 retry', manualSyncState => {
     const html = renderToStaticMarkup(React.createElement(TodayAttendanceAnomalyList, { snapshot: runningSnapshot(), state: 'ready', retry: () => undefined, manualSyncState }));
@@ -98,7 +98,7 @@ describe('TodayAttendanceAnomalyList rendering', () => {
           snapshot: {
             date: '2026-09-30',
             displayScope: 'today',
-            fetchedAt: '2026-09-30 09:30',
+            fetchedAt: '2026-09-30 09:35',
             sourceStatus: 'fresh',
             checkedTasks: ['morning-off-duty-check'],
             summary: { expected: 1, normal: 0, anomaly: 1, excluded: 0 },
@@ -133,11 +133,11 @@ describe('TodayAttendanceAnomalyList rendering', () => {
     const snapshot: TodayAttendanceSnapshot = {
       date: '2026-09-17',
       displayScope: 'today',
-      fetchedAt: '2026-09-17 09:30',
+      fetchedAt: '2026-09-17 09:35',
       sourceStatus: 'failed',
       runStatus: {
         state: 'failed',
-        scheduledAt: '2026-09-17 09:30',
+        scheduledAt: '2026-09-17 09:35',
         failureReason: '钉钉补卡审批查询失败',
         finalFailure: true,
       },
@@ -175,11 +175,11 @@ describe('TodayAttendanceAnomalyList rendering', () => {
     const snapshot: TodayAttendanceSnapshot = {
       date: '2026-09-17',
       displayScope: 'today',
-      fetchedAt: '2026-09-17 09:30',
+      fetchedAt: '2026-09-17 09:35',
       sourceStatus: 'fresh',
       runStatus: {
         state: 'completed',
-        scheduledAt: '2026-09-17 09:30',
+        scheduledAt: '2026-09-17 09:35',
         correctionSyncFailureReason: '钉钉补卡审批查询失败',
       },
       checkedTasks: ['morning-off-duty-check'],
@@ -204,11 +204,11 @@ describe('TodayAttendanceAnomalyList rendering', () => {
     const snapshot: TodayAttendanceSnapshot = {
       date: '2026-09-20',
       displayScope: 'today',
-      fetchedAt: '2026-09-20 09:30',
+      fetchedAt: '2026-09-20 09:35',
       sourceStatus: 'fresh',
       runStatus: {
         state: 'completed',
-        scheduledAt: '2026-09-20 09:30',
+        scheduledAt: '2026-09-20 09:35',
         archiveSyncFailureReason: '飞书考勤多维表同步失败',
       },
       checkedTasks: ['morning-off-duty-check'],
@@ -245,11 +245,11 @@ describe('TodayAttendanceAnomalyList rendering', () => {
     const snapshot: TodayAttendanceSnapshot = {
       date: '2026-09-20',
       displayScope: 'today',
-      fetchedAt: '2026-09-20 09:30',
+      fetchedAt: '2026-09-20 09:35',
       sourceStatus: 'fresh',
       runStatus: {
         state: 'completed',
-        scheduledAt: '2026-09-20 09:30',
+        scheduledAt: '2026-09-20 09:35',
         ...({ archiveSyncState: 'syncing' } as object),
       },
       checkedTasks: ['morning-off-duty-check'],
@@ -274,11 +274,11 @@ describe('TodayAttendanceAnomalyList rendering', () => {
     const snapshot: TodayAttendanceSnapshot = {
       date: '2026-09-17',
       displayScope: 'today',
-      fetchedAt: '2026-09-17 09:30',
+      fetchedAt: '2026-09-17 09:35',
       sourceStatus: 'failed',
       runStatus: {
         state: 'failed',
-        scheduledAt: '2026-09-17 18:35',
+        scheduledAt: '2026-09-17 18:40',
         failureReason: '钉钉考勤数据拉取失败',
         finalFailure: true,
       },
@@ -305,7 +305,7 @@ describe('TodayAttendanceAnomalyList rendering', () => {
       }),
     );
 
-    expect(html).toContain('18:35 考勤终检失败');
+    expect(html).toContain('18:40 考勤终检失败');
     expect(html).not.toContain('早间异常员工');
   });
 

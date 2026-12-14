@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 
 import {
@@ -92,13 +93,14 @@ describe('Nantong portal production layout guard', () => {
     }
   });
 
-  it('places the hero in the same bounded container as the global navigation', () => {
-    expect(portalTourSource).toContain('className="photo-hero wrap"');
+  it('fills the page with the campus hero while keeping the navigation gutters', () => {
+    expect(portalTourSource).toContain('className="photo-hero"');
+    expect(portalIndexSource).toContain('className="wrap quick-grid"');
     expect(portalCssSource).toMatch(
       /--portal-gutter:\s*clamp\(0\.75rem,\s*2vw,\s*1\.5rem\)/,
     );
     expect(portalCssSource).toMatch(
-      /\.nantong-portal \.photo-hero\s*\{[^}]*border-radius:\s*var\(--portal-radius\)/s,
+      /\.nantong-portal \.wrap\s*\{[^}]*width:\s*calc\(100% - var\(--portal-gutter\) \* 2\)/s,
     );
   });
 
@@ -110,8 +112,37 @@ describe('Nantong portal production layout guard', () => {
       /@media \(max-width:\s*1120px\)[\s\S]*?\.nantong-portal \.photo-copy h1\s*\{[^}]*max-width:\s*18rem/s,
     );
     expect(portalCssSource).toMatch(
-      /@media \(max-width:\s*1120px\)[\s\S]*?\.nantong-portal \.photo-canvas\s*\{[^}]*right:\s*-8%/s,
+      /@media \(max-width:\s*1120px\)[\s\S]*?\.nantong-portal \.photo-hero\s*\{[^}]*grid-template-columns:\s*18rem minmax\(0, 1fr\)/,
     );
+    expect(portalCssSource).toMatch(
+      /@media \(max-width:\s*760px\)[\s\S]*?\.nantong-portal \.campus-viewer\s*\{[^}]*height:\s*clamp\(/,
+    );
+  });
+
+  it('ships the isolated 3D overview, with signed inline scripts and no embedded business pages', () => {
+    const asset = portalTourSource.match(/\/portal\/(campus-([a-f0-9]{12})\.htm)/);
+    expect(asset).not.toBeNull();
+    const html = readFileSync(join(process.cwd(), 'client/public/portal', asset![1]), 'utf8').replace(/\r\n/g, '\n');
+    expect(createHash('sha256').update(html).digest('hex').slice(0, 12)).toBe(asset![2]);
+    expect(Buffer.byteLength(html)).toBeLessThan(900_000);
+    expect(html).toContain("default-src 'none'");
+    const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g));
+    expect(scripts).toHaveLength(2);
+    for (const [, script] of scripts) {
+      const digest = createHash('sha256').update(script).digest('base64');
+      expect(html).toContain(`'sha256-${digest}'`);
+    }
+    expect(html).toContain('three.js authors');
+    expect(html).toContain('data:image/jpeg;base64,');
+    expect(html).not.toMatch(/payload-panorama|payload-lighthouse|fusion-index|<iframe|<script\s|<link\s/i);
+    for (const label of ['A 楼','B 楼','C 楼','D 楼','E 楼','H 楼','110 站','园区大门','蓄冷罐','蓄水罐']) {
+      expect(html).toContain(label);
+    }
+    expect(portalTourSource).toContain('sandbox="allow-scripts"');
+    expect(portalTourSource).toContain('event.source === frame.current?.contentWindow');
+    expect(portalTourSource).toContain('CLIENT_BASE_PATH');
+    expect(portalTourSource).toContain('重新加载三维模型');
+    expect(portalIndexSource).toContain('<CampusLocation');
   });
 
   it('keeps expanded equipment lists compact and thumbnails responsive', () => {

@@ -1,3 +1,5 @@
+import { buildAttendanceFollowUpEvents } from './today-operations-follow-up';
+import type { AttendanceSummarySection } from '../duty-schedule/attendance-automation.card';
 import { ForbiddenException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
@@ -50,6 +52,30 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
 
   bindMessage(batchId: string, messageId: string, summary: Record<string, unknown>): Promise<void> {
     return this.store.bindMessage(batchId, messageId, summary);
+  }
+
+  async correctAttendance(batchId:string,messageId:string,card:Record<string,unknown>,
+    before:AttendanceSummarySection[],after:AttendanceSummarySection[],note:string){
+    await this.enqueueMessage(messageId,async()=>{
+      const snapshot=await this.store.getSnapshot(batchId,messageId);
+      if(!snapshot.message)throw new Error('原简报消息不匹配');
+      const now=new Date().toISOString();
+      const remaining=buildAttendanceFollowUpEvents(after,now);
+      for(const previous of buildAttendanceFollowUpEvents(before,now)){
+        const next=remaining.find(row=>row.anomalyEventId===previous.anomalyEventId);
+        if(JSON.stringify(previous)===JSON.stringify(next))continue;
+        const matches=snapshot.records.filter(row=>row.record.issueKey===previous.anomalyEventId);
+        if(matches.length!==1)continue;
+        const row=matches[0];
+        if(row.pendingCommandId||snapshot.message.view.kind==='edit')throw new Error('异常跟进编辑中，稍后复核');
+        const current=await this.gateway.getFollowUp(row.record.recordId);
+        await this.gateway.reconcileAttendanceIssue(current,previous,next,note);
+        await this.store.refreshRecord(batchId,messageId,await this.gateway.getFollowUp(current.recordId));
+      }
+      await this.store.bindMessage(batchId,messageId,card);
+      const updated=await this.store.getSnapshot(batchId,messageId);
+      if(updated.message?.view.kind==='summary')await this.gateway.patchInteractiveCard(messageId,card);
+    });
   }
 
   async handle(payload: unknown): Promise<{

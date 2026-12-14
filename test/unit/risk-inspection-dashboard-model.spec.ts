@@ -432,6 +432,10 @@ describe('cross-inspection ledger filters', () => {
     ['building', { building: 'A楼' }, ['cross-1', 'cross-3']],
     ['month', { month: '2026-06' }, ['cross-2']],
     ['type', { type: '安全隐患' }, ['cross-1']],
+    ['tag search', { query: '消防' }, ['cross-1', 'cross-2', 'cross-3']],
+    ['building label ignoring case', { query: ' 南通b楼 ' }, ['cross-2']],
+    ['status mismatch', { status: 'closed' }, []],
+    ['pending only', { status: 'pending', month: '2026-06' }, ['cross-2']],
     ['description query', { query: '通道' }, ['cross-2', 'cross-3']],
     ['owner query', { query: '  李四  ' }, ['cross-2']],
   ])('filters ledger issues by %s only', (_label, filters, expectedIds) => {

@@ -1,9 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { ErrorBoundary, type FallbackProps } from 'react-error-boundary';
 import { Navigate, Outlet, Route, Routes, createRoutesFromElements, useLocation } from 'react-router-dom';
 import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 import { ALI_DRILL_REVIEW_PAGE } from '@shared/ali-drill-review.interface';
 
+import { createEntryReads, EntryReadsContext } from './navigation/entry-reads';
+import { getContractManagementDashboard, getConstructionManagement, getOperationsKbStats, getTodayOperationsKpis, getTodayOperationsOverview, getAliMonthlyQualityDataset } from './api';
+import { useAccess } from './access/AccessProvider';
+import { readAliDrillReview } from './api/ali-drill-review';
 import RouteAccessGuard from './access/RouteAccessGuard';
 import { GlobalAppShell } from './components/GlobalAppShell';
 import Layout from './components/Layout';
@@ -14,9 +18,8 @@ import { PURCHASE_APPLICATION_DIRECT_PATH } from './navigation/purchase-applicat
 import {
   loadFilePublication,
   loadImmersiveSandbox,
-  preloadInitialRouteCode,
 } from './navigation/route-page-loaders';
-import { lazyRoute, preloadRouteIntent, rememberRouteCode, RouteIntentPreloadContext } from './navigation/route-intent-preload';
+import { lazyRoute, preloadRouteIntent, RoutePendingContext, RouteIntentPreloadContext } from './navigation/route-intent-preload';
 import NotFound from './pages/NotFound/NotFound';
 
 const AliMonthlyReportPage = lazyRoute(
@@ -89,8 +92,7 @@ const ContractManagementPage = lazyRoute(
   () => import('./pages/ContractManagement'),
 );
 const loadFrameworkContractsPage = () => import('./pages/ContractManagement/FrameworkContractsPage');
-const FrameworkContractsPage = React.lazy(loadFrameworkContractsPage);
-rememberRouteCode(FrameworkContractsPage, loadFrameworkContractsPage);
+const FrameworkContractsPage = lazyRoute(loadFrameworkContractsPage);
 const TodayFocusChecklistPage = lazyRoute(
   () => import('./pages/TodayFocusChecklist'),
 );
@@ -252,15 +254,43 @@ function useLockedDocumentTitle() {
 
 function RouteContentBoundary() {
   const location = useLocation();
+  const access = useAccess();
+  const path = location.pathname.startsWith('/operations-kb/') ? '/operations-kb' : location.pathname;
+  // RouteAccessGuard remounts this subtree whenever identity or scope changes.
+  // Only overlap identical read-only requests on the selected page with its chunk.
+  const reads = useMemo(() => createEntryReads(), [path]);
+  useEffect(() => {
+    if (access.isLoading || access.sessionError || access.isConfirmingIdentity || access.isChangingIdentity) return;
+    switch (path) {
+      case '/contract-management':
+      case '/contract-management/frameworks': reads.start(getContractManagementDashboard); break;
+      case '/construction-management': reads.start(getConstructionManagement); break;
+      case ALI_DRILL_REVIEW_PAGE: reads.start(readAliDrillReview, readAliDrillReview); break;
+      case '/quality-assessment': reads.start(getAliMonthlyQualityDataset); break;
+      case '/operations-kb': reads.start(getOperationsKbStats); break;
+      case '/today-operations-panorama':
+        reads.start(getTodayOperationsKpis);
+        reads.start(getTodayOperationsOverview);
+        break;
+    }
+    return () => reads.clear();
+  }, [access.isLoading, access.isChangingIdentity, access.isConfirmingIdentity, access.sessionError, path, reads]);
+  const fallback = useMemo(() =>
+    <RouteLoadingIndicator showMessage pageName={findNavigationPage(location.pathname)?.label} />,
+    [location.pathname]);
 
   return (
     <ErrorBoundary
       FallbackComponent={RouteContentErrorFallback}
       resetKeys={[location.pathname, location.search, location.hash]}
     >
-      <React.Suspense fallback={<RouteLoadingIndicator showMessage pageName={findNavigationPage(location.pathname)?.label} />}>
-        <Outlet />
-      </React.Suspense>
+      <EntryReadsContext.Provider value={reads}>
+        <RoutePendingContext.Provider value={fallback}>
+          <React.Suspense fallback={fallback}>
+            <Outlet />
+          </React.Suspense>
+        </RoutePendingContext.Provider>
+      </EntryReadsContext.Provider>
     </ErrorBoundary>
   );
 }
@@ -268,13 +298,11 @@ function RouteContentBoundary() {
 const RoutesComponent = () => {
   useLockedDocumentTitle();
   const location = useLocation();
-  const initialLocation = useRef(location);
   useEffect(() => {
-    const { pathname, search } = initialLocation.current;
-    // Start only after the shell has mounted and AccessProvider has issued its session request.
-    const timer = window.setTimeout(() => preloadInitialRouteCode(pathname, search), 0);
-    return () => window.clearTimeout(timer);
-  }, []);
+    // Only fetch code here. Even a deep link can start loading its own chunk
+    // during the session check, without eagerly importing other pages.
+    warmNavigationDestination(location.pathname + location.search);
+  }, [location.pathname, location.search]);
 
   return (
     <RouteIntentPreloadContext.Provider value={warmNavigationDestination}>

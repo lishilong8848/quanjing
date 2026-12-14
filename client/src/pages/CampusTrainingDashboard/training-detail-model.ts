@@ -593,6 +593,38 @@ export function buildOverviewDetail(
   };
 }
 
+// A dashboard refresh replaces the cache. Only an opened dialog materializes its rows.
+export function createTrainingDetailCache(dashboard: CampusTrainingDashboardResponse | null) {
+  function byKey<K>(build: (key: K, data: CampusTrainingDashboardResponse) => TrainingDetail) {
+    const cache = new Map<K, TrainingDetail>();
+    return {
+      get(key: K) {
+        if (!dashboard) return null;
+        const cached = cache.get(key);
+        if (cached) return cached;
+        const detail = build(key, dashboard);
+        cache.set(key, detail);
+        return detail;
+      },
+    };
+  }
+
+  let progress: TrainingDetail | undefined;
+  let sharing: TrainingDetail | undefined;
+  let plans: TrainingDetail | undefined;
+  return {
+    metricDetails: byKey(buildMetricDetail),
+    participationDetails: byKey(buildParticipationDetail),
+    newHireDetails: byKey(buildNewHireDetail),
+    get overviewDetail() { return dashboard ? buildOverviewDetail(dashboard) : null; },
+    get progressDetail() { return dashboard ? (progress ??= buildProgressDetail(dashboard)) : null; },
+    get sharingDetail() { return dashboard ? (sharing ??= buildSharingDetail(dashboard)) : null; },
+    get newHirePlanListDetail() {
+      return dashboard ? (plans ??= buildNewHirePlanListDetail(dashboard.newHirePlans, dashboard)) : null;
+    },
+  };
+}
+
 export interface TrainingDetailPage {
   page: number;
   pageSize: number;

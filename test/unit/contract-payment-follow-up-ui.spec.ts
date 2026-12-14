@@ -86,7 +86,7 @@ describe('contract payment attention UI', () => {
     expect(panelSource).toContain(
       '<InlineEmpty label="暂无待补付款计划" success />',
     );
-    expect(panelSource).toContain('canManageContracts');
+    expect(panelSource).toContain('canOpenContractPayment(principal,item,findContractPermissionScope(dashboard,item.contractRecordId))');
     expect(panelSource).toContain('<span>合同名称</span>');
     expect(panelSource).toContain('lg:h-[72px]');
     expect(panelSource).not.toContain('item.contractCode');

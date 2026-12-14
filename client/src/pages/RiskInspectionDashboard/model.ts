@@ -8,7 +8,7 @@ import type {
   RiskDistributionItem,
 } from '@shared/risk-inspection.interface';
 import { summarizeCrossClosure } from '@shared/cross-inspection-closure';
-import { buildCrossBuildingRectification, compareCrossBuildings } from './dashboard-model';
+import { buildCrossBuildingRectification, compareCrossBuildings, matchesCrossIssue } from './dashboard-model';
 
 export interface RiskDashboardFilters {
   specialty: 'all' | string;
@@ -60,16 +60,21 @@ export function selectAliMetricIssues(
   });
 }
 
+const trendMonthFormat = new Intl.DateTimeFormat('en-CA', {
+  year: 'numeric', month: '2-digit', timeZone: 'Asia/Shanghai',
+});
+
+function trendMonthFor(dashboard: AliRiskInspectionDashboard) {
+  const syncedAt = new Date(dashboard.syncedAt);
+  return Number.isNaN(syncedAt.getTime()) ? dashboard.month : trendMonthFormat.format(syncedAt);
+}
+
 export function selectAliChartIssues(
   dashboard: AliRiskInspectionDashboard,
   scope: AliChartIssueScope,
 ): AliRiskIssue[] {
   if (scope.kind === 'trend') {
-    const syncedAt = new Date(dashboard.syncedAt);
-    const trendMonth = Number.isNaN(syncedAt.getTime()) ? dashboard.month : new Intl.DateTimeFormat('en-CA', {
-      year: 'numeric', month: '2-digit', timeZone: 'Asia/Shanghai',
-    }).format(syncedAt);
-    const period = resolveAliTrendPeriod(scope.periodStart, trendMonth);
+    const period = resolveAliTrendPeriod(scope.periodStart, trendMonthFor(dashboard));
     if (!period) return [];
 
     return dashboard.issues.filter(({ discoveredAt }) => {
@@ -149,21 +154,7 @@ export function filterCrossMetricIssues(
     return items.slice();
   }
 
-  return items.filter((issue) =>
-    [
-      issue.building,
-      issue.month,
-      issue.tag,
-      issue.type,
-      issue.description,
-      issue.owner,
-      issue.rectification,
-    ].some((value) =>
-      String(value || '')
-        .toLocaleLowerCase('zh-CN')
-        .includes(normalizedQuery),
-    ),
-  );
+  return items.filter(issue => matchesCrossIssue(issue, normalizedQuery));
 }
 
 export function getAliRectificationStats(items: readonly AliRiskIssue[]): {
@@ -208,18 +199,34 @@ export function patchAliRiskIssue(data: AliRiskInspectionDashboard, expectedId: 
     (a.dueAt || '9999-12-31').localeCompare(b.dueAt || '9999-12-31') || a.id.localeCompare(b.id));
   const overdueIssues = unresolvedIssues.filter(issue => issue.overdueDays > 0).sort((a, b) => b.overdueDays - a.overdueDays);
   const monthly = issues.filter(({ discoveredAt }) => discoveredAt?.startsWith(data.month));
-  const categoryDistribution = data.categoryDistribution.map(category => {
-    const matches = issues.filter(issue => issue.specialty === category.label);
-    const overdue = matches.filter(issue => issue.overdueDays > 0).length;
-    return { ...category, normal: matches.length - overdue, overdue };
-  });
+  const counts = new Map<string, { normal: number; overdue: number }>();
+  for (const issue of issues) {
+    const row = counts.get(issue.specialty) ?? { normal: 0, overdue: 0 };
+    if (issue.overdueDays > 0) row.overdue++;
+    else row.normal++;
+    counts.set(issue.specialty, row);
+  }
+  const categoryDistribution = data.categoryDistribution.map(category => ({
+    ...category, ...(counts.get(category.label) ?? { normal: 0, overdue: 0 }),
+  }));
+  const changedDates = [previous.discoveredAt?.slice(0, 10), saved.discoveredAt?.slice(0, 10)];
+  const trendChanged = (previous.status === 'completed') !== (saved.status === 'completed') || changedDates[0] !== changedDates[1];
+  const trendMonth = trendChanged ? trendMonthFor(data) : '';
   return { ...data, issues, unresolvedIssues, overdueIssues, categoryDistribution,
     summary: { ...data.summary, rectificationRate: getAliRectificationStats(issues).rate, monthlyClosed: issues.filter(({ closedAt }) => closedAt?.startsWith(data.month)).length },
     severityDistribution: issueDistribution(issues.map(issue => issue.level), levelLabels),
     statusDistribution: issueDistribution(monthly.map(issue => issue.status), statusLabels),
-    completionTrend: (previous.status === 'completed') === (saved.status === 'completed') ? data.completionTrend : data.completionTrend.map(period => {
-      const inPeriod = selectAliChartIssues({ ...data, issues }, { kind: 'trend', periodStart: period.label });
-      return { ...period, value: inPeriod.length ? oneDecimal(inPeriod.filter(issue => issue.status === 'completed').length / inPeriod.length * 100) : 0 };
+    completionTrend: !trendChanged ? data.completionTrend : data.completionTrend.map(period => {
+      const range = resolveAliTrendPeriod(period.label, trendMonth);
+      if (!range || !changedDates.some(day => day && day >= range.start && day <= range.end)) return period;
+      let total = 0, completed = 0;
+      for (const issue of issues) {
+        const day = issue.discoveredAt?.slice(0, 10);
+        if (!day || day < range.start || day > range.end) continue;
+        total++;
+        if (issue.status === 'completed') completed++;
+      }
+      return { ...period, value: total ? oneDecimal(completed / total * 100) : 0 };
     }),
     options: { ...data.options, levels: levelOptions.filter(level => issues.some(issue => issue.level === level)),
       statuses: (Object.keys(statusLabels) as AliRiskStatus[]).filter(status => unresolvedIssues.some(issue => issue.status === status)) },

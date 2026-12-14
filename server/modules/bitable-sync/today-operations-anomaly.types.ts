@@ -1,5 +1,6 @@
 export type TodayOperationsAnomalyCategory =
   | 'missing'
+  | 'out-of-range'
   | 'increase'
   | 'decrease';
 

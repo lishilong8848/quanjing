@@ -83,29 +83,56 @@
   width: 1.1rem;
 }
 .nantong-portal .photo-hero {
+  display: grid;
+  grid-template-columns: clamp(21rem, 28%, 28rem) minmax(0, 1fr);
+  overflow: hidden;
+  min-height: 34rem;
+  margin-block: 1rem 0;
+  color: var(--portal-light);
+  background: linear-gradient(90deg, var(--portal-navy), #14212b 26%);
+  border-block: 1px solid var(--portal-navy-soft);
+  box-shadow: 0 1px 3px #0a19331a;
+}
+.nantong-portal .campus-viewer {
   position: relative;
+  min-width: 0;
   isolation: isolate;
   overflow: hidden;
-  background: var(--portal-navy);
+  background: #161d1e;
+}
+.nantong-portal .campus-viewer iframe,
+.nantong-portal .campus-photo-fallback {
+  position: absolute;
+  inset: 0;
+  display: block;
+  border: 0;
+  width: 100%;
+  height: 100%;
+}
+.nantong-portal .campus-viewer > [role='status'] {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
   color: var(--portal-light);
-  min-height: 34rem;
-  display: flex;
-  align-items: center;
-  margin-block: 1rem 0;
-  border: 1px solid var(--portal-navy-soft);
+  font-size: 0.875rem;
+  white-space: nowrap;
+  background: var(--portal-navy-soft);
   border-radius: var(--portal-radius);
-  box-shadow: 0 1px 3px #0a19331a;
+  padding: 0.6rem 1rem;
+  pointer-events: none;
+}
+.nantong-portal .campus-photo-fallback > button {
+  position: absolute;
+  right: 1rem;
+  top: 1rem;
 }
 .nantong-portal .photo-canvas {
   position: absolute;
-  width: 85%;
+  width: 100%;
   aspect-ratio: 960 / 488;
-  right: -6%;
   top: 50%;
   transform: translateY(-50%);
-  z-index: -2;
-  -webkit-mask-image: linear-gradient(90deg, transparent, #000 17%);
-  mask-image: linear-gradient(90deg, transparent, #000 17%);
 }
 .nantong-portal .photo-canvas svg {
   width: 100%;
@@ -173,32 +200,9 @@
   stroke-width: 0.6;
   opacity: 0.45;
 }
-.nantong-portal .photo-shade {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background:
-    linear-gradient(
-      90deg,
-      var(--portal-navy) 0%,
-      #0a1933f2 16%,
-      #0a19339e 24%,
-      transparent 37%
-    ),
-    linear-gradient(0deg, var(--portal-navy), transparent 24%);
-}
 .nantong-portal .photo-copy {
-  position: relative;
-  z-index: 1;
-  padding-block: 3rem;
-  pointer-events: none;
-}
-.nantong-portal .photo-copy > * {
-  max-width: 32rem;
-}
-.nantong-portal .photo-copy button {
-  pointer-events: auto;
+  align-self: center;
+  padding: 2.5rem 0.75rem 2.5rem clamp(1.5rem, 3vw, 3.5rem);
 }
 .nantong-portal .photo-copy .location {
   font-size: 0.8rem;
@@ -264,19 +268,6 @@
   width: 1rem;
   height: 1rem;
   color: var(--portal-mint);
-}
-.nantong-portal .photo-signature {
-  position: absolute;
-  right: var(--portal-gutter);
-  top: 2rem;
-  font-size: 0.69rem;
-  letter-spacing: 0.16em;
-  line-height: 2;
-  color: #9ec4d5;
-  pointer-events: none;
-}
-.nantong-portal .photo-signature span {
-  font-size: 0.59rem;
 }
 .nantong-portal .photo-building {
   position: absolute;
@@ -1207,19 +1198,19 @@
   .nantong-portal .photo-hero {
     min-height: 38rem;
   }
-  .nantong-portal .photo-canvas {
-    width: 81%;
-    right: -3%;
-  }
 }
 @media (max-width: 1120px) {
-  .nantong-portal .photo-canvas {
-    width: 95%;
-    right: -8%;
+  .nantong-portal .photo-hero {
+    grid-template-columns: 18rem minmax(0, 1fr);
+    min-height: 30rem;
+  }
+  .nantong-portal .photo-copy {
+    padding-left: 1.25rem;
   }
   .nantong-portal .photo-copy > * {
     max-width: 20rem;
   }
+  .nantong-portal .photo-values span { white-space: nowrap; }
   .nantong-portal .photo-copy h1 {
     max-width: 18rem;
     font-size: 3.7rem;
@@ -1270,31 +1261,17 @@
 }
 @media (max-width: 760px) {
   .nantong-portal .photo-hero {
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
+    grid-template-columns: minmax(0, 1fr);
     min-height: 0;
-    padding-bottom: 1.25rem;
     margin-top: 0.75rem;
+    background: linear-gradient(155deg, var(--portal-navy), #161d1e 60%);
   }
   .nantong-portal .photo-copy {
-    order: 1;
-    position: relative;
-    z-index: 1;
-    padding: 2rem 0 0;
+    padding: 1.5rem;
   }
-  .nantong-portal .photo-canvas {
-    order: 2;
-    position: relative;
-    width: 100%;
-    right: auto;
-    top: auto;
-    transform: none;
-    margin-top: 1.5rem;
-    z-index: 0;
+  .nantong-portal .campus-viewer {
+    height: clamp(21rem, 77vw, 29rem);
   }
-  .nantong-portal .photo-shade,
-  .nantong-portal .photo-signature,
   .nantong-portal .photo-values {
     display: none;
   }
@@ -1303,10 +1280,13 @@
     font-size: 0.75rem;
   }
   .nantong-portal .photo-copy h1 {
-    font-size: 2.6rem;
+    max-width: none;
+    font-size: clamp(1.65rem, 7.9vw, 2.6rem);
     line-height: 1.2;
     margin-bottom: 0.9rem;
   }
+  .nantong-portal .photo-copy h1 br { display: none; }
+  .nantong-portal .photo-copy h1 span { margin-left: 0.3em; }
   .nantong-portal .photo-copy h2 {
     font-size: 0.9rem;
   }

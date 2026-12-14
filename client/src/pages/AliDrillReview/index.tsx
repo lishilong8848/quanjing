@@ -11,6 +11,7 @@ import {
 import { useAccess } from '@/access/AccessProvider';
 import { canAccessPage } from '@/access/access-policy';
 import { sessionAuthorizationScope } from '@/access/session-commit-coordinator';
+import { useEntryRead } from '../../navigation/entry-reads';
 import { readAliDrillReview } from '@/api/ali-drill-review';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -266,6 +267,7 @@ function DrillWorkspace({ canReadRoster }: { canReadRoster: boolean }) {
   const data = selectedData(load);
   const hasData = !!data;
 
+  const takeEntry = useEntryRead();
   const fetchData = useCallback(async (refresh = false) => {
     if (request.current) return;
     const controller = new AbortController();
@@ -276,7 +278,7 @@ function DrillWorkspace({ canReadRoster }: { canReadRoster: boolean }) {
       return cached ? { status: 'refreshing', data: cached } : { status: 'loading' };
     });
     try {
-      const next = await readAliDrillReview(controller.signal, refresh);
+      const next = await ((!refresh && takeEntry?.(readAliDrillReview, controller.signal)) || readAliDrillReview(controller.signal, refresh));
       if (!controller.signal.aborted) setLoad({ status: 'ready', data: next });
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -291,7 +293,7 @@ function DrillWorkspace({ canReadRoster }: { canReadRoster: boolean }) {
     } finally {
       if (request.current === controller) request.current = null;
     }
-  }, []);
+  }, [takeEntry]);
 
   useEffect(() => {
     void fetchData();

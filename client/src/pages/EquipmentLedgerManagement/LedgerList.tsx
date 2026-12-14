@@ -16,6 +16,7 @@ import type {
   LedgerQuery,
 } from '@shared/equipment-ledger.interface';
 import { getLedgerItems } from './api';
+import type { LedgerOpeningReads } from './opening-reads';
 import { classifyLedgerAsset } from '@shared/equipment-ledger-classification';
 import { useLedgerQuery, type LedgerCache } from './use-ledger-query';
 
@@ -30,6 +31,7 @@ export function WarrantyBadge({ value }: { value: string }) {
   );
 }
 export function LedgerList({
+  opening,
   cache,
   snapshotId,
   query,
@@ -37,6 +39,7 @@ export function LedgerList({
   onAsset,
   onSnapshotChange,
 }: {
+  opening?: LedgerOpeningReads | null;
   cache: LedgerCache;
   snapshotId: string;
   query: LedgerQuery;
@@ -46,7 +49,7 @@ export function LedgerList({
 }) {
   const key = `items:${snapshotId}:${JSON.stringify(query)}`;
   const result = useLedgerQuery<LedgerPage>(cache, key, (signal) =>
-    getLedgerItems(query, signal),
+    opening ? opening.page(query, snapshotId, signal) : getLedgerItems(query, signal),
   );
   const page = result.data;
   const mismatch = Boolean(page && page.snapshotId !== snapshotId);

@@ -5,7 +5,7 @@ import {
   Injectable,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import {
   fetchBitableRecords,
   getTenantAccessToken,
@@ -187,6 +187,20 @@ export class ThresholdAdjustmentGateway {
         throw new ConflictException('多维表存在重复阈值审批申请');
       recordId = records[0]?.record_id || records[0]?.id;
     }
+    const fields = this.fields(entry);
+    const data = await this.request(
+      recordId ? 'put' : 'post',
+      `${THRESHOLD_APPROVAL_TABLE}/records${recordId ? '/' + encodeURIComponent(recordId) : ''}`,
+      { fields },
+    );
+    recordId = recordId || (data.record as { record_id?: string })?.record_id;
+    if (!recordId) throw new BadGatewayException('审批写入缺少记录回执');
+    const read = await this.request('get', `${THRESHOLD_APPROVAL_TABLE}/records/${encodeURIComponent(recordId)}`);
+    this.verifyFields(fields, (read.record as { fields: Record<string, unknown> })?.fields);
+    return recordId;
+  }
+  private fields(entry: ThresholdAdjustmentEntry) {
+    const a = entry.adjustment;
     const names = {
       routing: '审批准备中',
       pending: '楼长及专业主管审批',
@@ -246,18 +260,9 @@ export class ThresholdAdjustmentGateway {
         a.stages.find((s) => s.decision?.action === 'reject')?.decision
           ?.reason || '';
     if (a.state === 'completed') fields['调整进度'] = '已调整';
-    const data = await this.request(
-      recordId ? 'put' : 'post',
-      `${THRESHOLD_APPROVAL_TABLE}/records${recordId ? '/' + encodeURIComponent(recordId) : ''}`,
-      { fields },
-    );
-    recordId = recordId || (data.record as { record_id?: string })?.record_id;
-    if (!recordId) throw new BadGatewayException('审批写入缺少记录回执');
-    const read = await this.request(
-      'get',
-      `${THRESHOLD_APPROVAL_TABLE}/records/${encodeURIComponent(recordId)}`,
-    );
-    const actual = (read.record as { fields: Record<string, unknown> })?.fields;
+    return fields;
+  }
+  private verifyFields(fields: Record<string, unknown>, actual: Record<string, unknown>) {
     for (const [key, expected] of Object.entries(fields)) {
       const equal = Array.isArray(expected)
         ? JSON.stringify(normalizeArray(actual?.[key])) ===
@@ -267,7 +272,62 @@ export class ThresholdAdjustmentGateway {
           : thresholdText(actual?.[key]) === expected;
       if (!equal) throw new BadGatewayException(`审批字段“${key}”回读未确认`);
     }
-    return recordId;
+  }
+  /** Recover by application key before creating, then verify every row by ID, never by response order. */
+  async syncBatch(entries: ThresholdAdjustmentEntry[]): Promise<string[]> {
+    if (!entries.length) return [];
+    if (new Set(entries.map(e => e.adjustment.id)).size !== entries.length)
+      throw new ConflictException('批量审批申请重复');
+    await this.ensureSchema();
+    const base = THRESHOLD_APPROVAL_TABLE + '/records/';
+    const bindings = new Map<string, string>();
+    const missing = entries.filter(e => !e.cloudRecordId).map(e => e.adjustment.id);
+    for (let offset = 0; offset < missing.length; offset += 20) {
+      const ids = missing.slice(offset, offset + 20);
+      const found = await fetchBitableRecords(this.http, {
+        appToken: THRESHOLD_APPROVAL_BASE, tableId: THRESHOLD_APPROVAL_TABLE, tableName: '阈值批次幂等查询',
+        fieldNames: ['程序申请编号', '阈值申请幂等键'], strict: true, allowStale: false, forceRefresh: true,
+        filter: { conjunction: 'or', conditions: ids.map(id => ({ field_name: '程序申请编号', operator: 'is', value: [id] })) },
+      });
+      for (const record of found) {
+        const id = thresholdText(record.fields?.['程序申请编号']), recordId = record.record_id || record.id;
+        if (!recordId || !ids.includes(id) || bindings.has(id) ||
+          thresholdText(record.fields?.['阈值申请幂等键']) !== entries.find(e => e.adjustment.id === id)?.adjustment.clientMutationId)
+          throw new ConflictException('阈值批次存在重复或不匹配的申请编号');
+        bindings.set(id, recordId);
+      }
+    }
+    const rows = entries.map(e => ({ id: e.adjustment.id, record_id: e.cloudRecordId || bindings.get(e.adjustment.id), fields: this.fields(e) }));
+    const creates = rows.filter(row => !row.record_id);
+    const updates = rows.filter(row => row.record_id);
+    if (new Set(updates.map(row => row.record_id)).size !== updates.length)
+      throw new ConflictException('批量审批对应的多维表记录重复');
+    const params = { user_id_type: 'open_id' };
+    if (creates.length) {
+      const h = createHash('sha256').update(JSON.stringify(creates.map(row => row.id))).digest('hex');
+      const client_token = [h.slice(0,8), h.slice(8,12), '4' + h.slice(13,16), '8' + h.slice(17,20), h.slice(20,32)].join('-');
+      const created = await this.request('post', base + 'batch_create',
+        { records: creates.map(({ fields }) => ({ fields })) }, { ...params, client_token });
+      const records = created?.records as {record_id?: string; fields?: Record<string, unknown>}[];
+      if (!Array.isArray(records) || records.length !== creates.length)
+        throw new BadGatewayException('阈值批次新增回执不完整');
+      for (const r of records) {
+        const id = thresholdText(r.fields?.['程序申请编号']);
+        const row = creates.find(c => c.id === id);
+        if (!row || row.record_id || !r.record_id) throw new BadGatewayException('阈值批次新增记录标识不匹配');
+        row.record_id = r.record_id;
+      }
+    }
+    const ids = rows.map(r => r.record_id!);
+    if (ids.some(id => !id) || new Set(ids).size !== rows.length) throw new ConflictException('批量审批回执重复或缺失');
+    if (updates.length) await this.request('post', base + 'batch_update',
+      { records: updates.map(({ record_id, fields }) => ({ record_id, fields })) }, params);
+    const actual = await this.request('post', base + 'batch_get', { record_ids: ids, automatic_fields: false }, params);
+    const returned = actual?.records as {record_id: string; fields: Record<string, unknown>}[];
+    if (!Array.isArray(returned) || returned.length !== rows.length) throw new BadGatewayException('阈值批次回读不完整');
+    const byId = new Map(returned.map(r => [r.record_id, r.fields]));
+    for (const row of rows) this.verifyFields(row.fields, byId.get(row.record_id!)!);
+    return ids;
   }
   private sign(entry: unknown) {
     const auth = getFeishuAuthPayload();

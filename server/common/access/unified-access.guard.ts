@@ -6,7 +6,7 @@ import {
   ForbiddenException,
   Injectable,
 } from '@nestjs/common';
-import { canReadPage, effectivePagePaths, pageApiBinding } from '../../../shared/page-access';
+import { canReadPage, CROSS_INSPECTION_PAGE, effectivePagePaths, pageApiBinding } from '../../../shared/page-access';
 import { isSiteMemberSessionAccountId, SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../../shared/site-member-backup';
 import { businessModuleDefinition, createBusinessPermissionEvaluator, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal, personalPermissionPagePaths, validEffectiveAuthorization } from '../../../shared/business-permissions';
 import { classifyBusinessRequest } from '../../../shared/business-request-permission';
@@ -289,6 +289,8 @@ export class UnifiedAccessGuard implements CanActivate {
         principal.personalRules?.some(rule => rule.module === permission.module && rule.actions.includes(permission.action)))
       : undefined;
     if (business) principal.permissionContext = legacySelector || business;
+    if (classification.route?.protection === 'cross-issue-member-building-scope' &&
+        principal.effectiveAuthorization?.overrides.denyPages.includes(CROSS_INSPECTION_PAGE)) return false;
     if (principal.role === 'site_member' && classification.route?.protection === 'cross-issue-member-building-scope') {
       if (!renewed || !hasPersonalCrossInspectionPage(principal) ||
         this.hasHandlerMetadata(AdminOnlyMetadataKey, context) || hasPageReadSideEffect(request)) return false;

@@ -1,7 +1,7 @@
 import { Reflector } from '@nestjs/core';
 import { ForbiddenException } from '@nestjs/common';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
-import { businessAuthorizationSnapshot, businessPermissionScopeKey, type PersonalPermissionRule } from '../../shared/business-permissions';
+import { businessAuthorizationIdentityKey, businessAuthorizationSnapshot, businessPermissionScopeKey, type PersonalPermissionRule } from '../../shared/business-permissions';
 import { UnifiedAccessGuard } from '../../server/common/access/unified-access.guard';
 import { ProfessionalScoped } from '../../server/common/access/unified-access.decorators';
 import { assertProfessionalBitableRecord, filterProfessionalRecords } from '../../server/common/access/professional-record-scope';
@@ -68,9 +68,12 @@ describe('工程师实际业务边界', () => {
   });
   it('任务范围键绑定规则、楼栋和版本，不受读写请求上下文差异影响', () => {
     const snapshot = businessAuthorizationSnapshot({ ...actor, permissionContext: { module: 'inventory', action: 'create' } });
-    expect(businessPermissionScopeKey(snapshot)).toBe(businessPermissionScopeKey({ ...actor, permissionContext: { module: 'inventory', action: 'read' } }));
-    expect(businessPermissionScopeKey(snapshot)).not.toBe(businessPermissionScopeKey({ ...actor, authorizationVersion: 4 }));
-    expect(businessPermissionScopeKey(snapshot)).not.toBe(businessPermissionScopeKey({ ...actor, personalRules: [] }));
+    const read = businessAuthorizationSnapshot({ ...actor, permissionContext: { module: 'inventory', action: 'read' } });
+    // Task ownership survives the POST → GET transition, but action caches must remain separate.
+    expect(businessAuthorizationIdentityKey(snapshot)).toBe(businessAuthorizationIdentityKey(read));
+    expect(businessPermissionScopeKey(snapshot)).not.toBe(businessPermissionScopeKey(read));
+    expect(businessAuthorizationIdentityKey(snapshot)).not.toBe(businessAuthorizationIdentityKey({ ...actor, authorizationVersion: 4 }));
+    expect(businessAuthorizationIdentityKey(snapshot)).not.toBe(businessAuthorizationIdentityKey({ ...actor, personalRules: [] }));
     expect(professionalPageCapabilities('/inventory-management', { ...actor, personalRules: [{ id: 'read-only', effect: 'deny', module: 'inventory', actions: ['create', 'update', 'confirm', 'delete', 'refresh'], buildings: null, specialties: null }] })).toMatchObject({ canEdit: false, canDelete: false, canForceRefresh: false });
   });
   it('真实批量台账重载后保留个人规则，并拒绝不同授权版本读取旧任务', () => {

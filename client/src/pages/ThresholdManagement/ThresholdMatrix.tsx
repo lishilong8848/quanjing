@@ -1,6 +1,9 @@
 import { memo, useMemo, useState } from 'react';
 import { ArrowLeftRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { SelectFiltered, type BatchSelection } from './ThresholdBatch';
+import { filteredBatchRecords, matchesQuery } from './batch-model';
 import {
   Tooltip,
   TooltipContent,
@@ -23,6 +26,7 @@ const PAGE_SIZE = 40;
 const CAMPUS_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'];
 
 function MatrixCell({
+  batch,
   record,
   column,
   row,
@@ -31,6 +35,7 @@ function MatrixCell({
   pending,
   onDetail,
 }: {
+  batch?: BatchSelection;
   record?: ThresholdRecord;
   column: MatrixColumn;
   row: MatrixRow;
@@ -55,16 +60,20 @@ function MatrixCell({
   const empty = record.value === '' || record.value === '/';
   const label = [column.building, column.location, alarmLevel && row.section, alarmLevel, row.parameter].filter(Boolean).join(' · ');
   const longValue = record.value.length > 14 || record.value.includes('\n');
+  const checked = batch?.selected.has(record.id);
+  const blocked = batch && !checked ? batch.blocked(record) : '';
   const valueButton = (
     <button
       className={`threshold-cell-value ${alarmLevel ? 'has-alarm-level' : ''} ${/^-?[\d.,]+\s*%?$/.test(record.value.trim()) ? 'is-numeric' : ''}`}
-      aria-label={`查看${label}`}
-      disabled={syncing}
-      title={longValue ? undefined : record.value || '空白'}
-      onClick={() => onDetail(record)}
+      aria-label={`${batch ? '选择' : '查看'}${label}${blocked ? '，' + blocked : ''}`}
+      role={batch ? 'checkbox' : undefined}
+      aria-checked={checked}
+      disabled={batch ? !!blocked : syncing}
+      title={blocked || (longValue ? undefined : record.value || '空白')}
+      onClick={() => batch ? batch.toggle([record]) : onDetail(record)}
     >
       {alarmLevel && <span className="threshold-alarm-level" data-level={alarmLevel}>{alarmLevel}</span>}
-      <span>{record.value}</span>
+      <span>{record.value || (batch ? '空白' : '')}</span>
       {record.value !== '' &&
         record.value !== '/' &&
         record.unit &&
@@ -99,6 +108,7 @@ function MatrixCell({
   );
 }
 export const ThresholdMatrix = memo(function ThresholdMatrix({
+  batch,
   records,
   query,
   onlyDifferences,
@@ -106,6 +116,7 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
   onDetail,
   building,
 }: {
+  batch?: BatchSelection;
   records: ThresholdRecord[];
   building?: string;
   query: string;
@@ -126,25 +137,7 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
       model.rows.filter(
         (row) =>
           (!onlyDifferences || row.different) &&
-          (!query ||
-            Object.values(row.cells).some((record) =>
-              [
-                record.device,
-                record.parameter,
-                record.section,
-                row.section,
-                record.location,
-                record.model,
-                record.brand,
-                record.building,
-                record.value,
-                record.range,
-                record.note,
-              ]
-                .join(' ')
-                .toLowerCase()
-                .includes(query),
-            )),
+          (!query || Object.values(row.cells).some(record => matchesQuery(record, row, query))),
       ),
     [model, onlyDifferences, query],
   );
@@ -172,6 +165,7 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
     groups.find((g) => g.building === selectedMobile)?.columns || [];
   const selectedColumn =
     mobileColumns.find((c) => c.key === mobileColumn) || mobileColumns[0];
+  const mobile = useIsMobile();
   const [page, setPage] = useState(1);
   const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
   const current = Math.min(page, pages);
@@ -204,6 +198,7 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
           </NativeSelect>
         )}
       </div>
+      {batch && <SelectFiltered batch={batch} records={filteredBatchRecords(rows, query, mobile ? selectedColumn?.key : undefined)} />}
       {visible.length ? (
         <div
           className="threshold-matrix-scroll"
@@ -272,6 +267,7 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
             <tbody>
               {visible.map((row, index) => (
                 <MatrixRowView
+                  batch={batch}
                   key={row.key}
                   row={row}
                   columns={model.columns}
@@ -334,6 +330,7 @@ function MatrixRowView({
   ...props
 }: {
   row: MatrixRow;
+  batch?: BatchSelection;
   columns: MatrixColumn[];
   showSection: boolean;
   showParameter: boolean;

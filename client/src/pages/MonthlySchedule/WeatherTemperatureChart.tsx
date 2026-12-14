@@ -21,6 +21,7 @@ function buildTemperatureTrendOption(hourlyData: readonly TemperaturePoint[]): E
     temperatures.length > 0 ? Math.ceil(Math.max(...temperatures) + 2) : 45;
 
   return {
+    animation: false,
     tooltip: {
       trigger: 'axis',
       formatter: '{b}: {c}℃',

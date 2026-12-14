@@ -10,6 +10,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { lockApprovalLedger, readApprovalLedger, writeApprovalLedger } from '../../common/approval-ledger-io';
 import { FairOperationQueue } from '../../common/fair-operation-queue';
+import { THRESHOLD_BATCH_LIMIT } from '../../../shared/threshold-adjustment.interface';
 import type {
   ThresholdAdjustment,
   ThresholdApprovalRole,
@@ -22,6 +23,7 @@ export interface ThresholdMessageReceipt {
   kind: 'approval' | 'approval_result' | 'confirmation' | 'result';
   patchedRevision: number;
   round?: number;
+  batchRole?: ThresholdApprovalRole | 'engineer' | 'viewer';
 }
 export interface ThresholdAdjustmentEntry {
   adjustment: ThresholdAdjustment;
@@ -33,6 +35,9 @@ export interface ThresholdAdjustmentEntry {
   lease?: { owner: string; until: number };
   attempts: number;
   nextAttemptAt?: number;
+  batchOrder?: number;
+  batchTotal?: number;
+  pendingBatchCard?: { kind: 'confirmation' | 'result'; openId: string; uuid: string };
 }
 interface Ledger {
   schema: 1;
@@ -44,6 +49,7 @@ export const adjustmentFingerprint = (value: unknown) =>
 export class ThresholdAdjustmentStore {
   readonly path: string;
   private persisted = false;
+  private verifiedRead?: { raw: string; ledger: Ledger };
   private readonly mutations = new FairOperationQueue();
   constructor(path: string) {
     this.path = resolve(path);
@@ -53,6 +59,38 @@ export class ThresholdAdjustmentStore {
   }
   get(id: string) {
     return clone(this.read().entries[id]);
+  }
+  existingBatch(batchId: string, actorId: string, fingerprint: string) {
+    return previousBatch(this.read(), batchId, actorId, fingerprint);
+  }
+  reserveBatch(entries: ThresholdAdjustmentEntry[]) {
+    return this.transaction(ledger => {
+      const first = entries[0];
+      const batch = first?.adjustment.batch;
+      if (!batch || !entries.length || entries.length > THRESHOLD_BATCH_LIMIT)
+        throw new BadRequestException('阈值批次无效');
+      const prior = previousBatch(ledger, batch.id, first.actorId, first.fingerprint);
+      if (prior) return prior;
+      const active = new Set(Object.values(ledger.entries)
+        .filter(e => !['completed', 'rejected', 'conflict'].includes(e.adjustment.state))
+        .map(e => e.adjustment.before.id));
+      const keys = new Set(Object.values(ledger.entries).map(e => e.adjustment.clientMutationId));
+      for (const entry of entries) {
+        const a = entry.adjustment;
+        if (keys.has(a.clientMutationId) || ledger.entries[a.id] || active.has(a.before.id))
+          throw new ConflictException(`${a.before.building} ${a.before.parameter} 已有未完成申请或重复提交，本批未写入`);
+        active.add(a.before.id);
+        keys.add(a.clientMutationId);
+        ledger.entries[a.id] = clone(entry);
+      }
+      return clone(entries);
+    }, true);
+  }
+  group(groupId: string) {
+    return clone(batchGroup(this.read(), groupId));
+  }
+  changeGroup<T>(groupId: string, change: (entries: ThresholdAdjustmentEntry[]) => T, interactive = false) {
+    return this.transaction(ledger => change(batchGroup(ledger, groupId)), interactive);
   }
   reserve(entry: ThresholdAdjustmentEntry) {
     return this.transaction((ledger) => {
@@ -89,7 +127,7 @@ export class ThresholdAdjustmentStore {
       }
       change(entry);
       return clone(entry);
-    });
+    }, cardAction);
   }
   async decide(input: {
     id: string;
@@ -105,6 +143,7 @@ export class ThresholdAdjustmentStore {
       const a = entry.adjustment;
       const stage = a.stages.find((s) => s.role === input.role);
       if (
+        a.batch ||
         !stage ||
         stage.approver.openId !== input.actorOpenId ||
         !entry.messages.some(
@@ -150,27 +189,23 @@ export class ThresholdAdjustmentStore {
     return { entry, claimed };
   }
   recover(entry: ThresholdAdjustmentEntry) {
-    assertEntry(entry.adjustment?.id, entry);
+    return this.recoverMany([entry]);
+  }
+  async recoverMany(entries: ThresholdAdjustmentEntry[]) {
+    if (!entries.length) return;
+    for (const entry of entries) assertEntry(entry.adjustment?.id, entry);
     return this.transaction((ledger) => {
-      const previous = ledger.entries[entry.adjustment.id];
-      if (!previous)
-        ledger.entries[entry.adjustment.id] = {
-          ...clone(entry),
-          lease: undefined,
-        };
-      else if (
-        previous.fingerprint !== entry.fingerprint ||
-        previous.actorId !== entry.actorId ||
-        (previous.adjustment.revision === entry.adjustment.revision &&
-          adjustmentFingerprint(previous.adjustment) !==
-            adjustmentFingerprint(entry.adjustment))
-      )
-        throw new ConflictException('阈值审批恢复证据冲突');
-      else if (entry.adjustment.revision > previous.adjustment.revision)
-        ledger.entries[entry.adjustment.id] = {
-          ...clone(entry),
-          lease: undefined,
-        };
+      for (const entry of entries) {
+        const previous = ledger.entries[entry.adjustment.id];
+        if (previous && (
+          previous.fingerprint !== entry.fingerprint ||
+          previous.actorId !== entry.actorId ||
+          (previous.adjustment.revision === entry.adjustment.revision &&
+            adjustmentFingerprint(previous.adjustment) !== adjustmentFingerprint(entry.adjustment))
+        )) throw new ConflictException('阈值审批恢复证据冲突');
+        if (!previous || entry.adjustment.revision > previous.adjustment.revision)
+          ledger.entries[entry.adjustment.id] = { ...clone(entry), lease: undefined };
+      }
     });
   }
   async confirm(input: {
@@ -190,7 +225,7 @@ export class ThresholdAdjustmentStore {
           m.kind === 'confirmation' &&
           m.openId === input.actorOpenId,
       );
-      if (a.engineer.openId !== input.actorOpenId || !receipt || !execution)
+      if (a.batch || a.engineer.openId !== input.actorOpenId || !receipt || !execution)
         throw new ForbiddenException('当前人员或消息无调整确认权限');
       if (
         execution.replies.some((r) => r.messageId === input.messageId) ||
@@ -255,45 +290,53 @@ export class ThresholdAdjustmentStore {
       throw new ServiceUnavailableException('阈值审批台账无效，原数据已保留');
     }
   }
-  private parse(raw: string): Ledger {
+  private parse(raw: string, forMutation = false): Ledger {
+    // Compare the full current file. Public reads clone their results; a writer
+    // takes ownership before it can mutate or throw, including on a failed save.
+    const cached = this.verifiedRead;
+    if (forMutation || cached?.raw !== raw) this.verifiedRead = undefined;
+    if (cached?.raw === raw) return cached.ledger;
     const value = JSON.parse(raw) as Ledger;
     if (value.schema !== 1 || !value.entries || Array.isArray(value.entries))
       throw new Error('schema');
     for (const [id, e] of Object.entries(value.entries)) assertEntry(id, e);
     value.entries = Object.assign(Object.create(null), value.entries);
+    if (!forMutation) this.verifiedRead = { raw, ledger: value };
     return value;
   }
-  private async readForMutation(): Promise<Ledger> {
+  private async readForMutation(interactive: boolean) {
     try {
-      const raw = await readApprovalLedger(this.path, 24 * 1024 * 1024, false);
-      if (raw === undefined && !this.persisted) return { schema: 1, entries: Object.create(null) };
+      const raw = await readApprovalLedger(this.path, 24 * 1024 * 1024, false, interactive);
+      if (raw === undefined && !this.persisted) return { raw, ledger: { schema: 1 as const, entries: Object.create(null) } as Ledger };
       if (raw === undefined) throw new Error('missing');
       this.persisted = true;
-      return this.parse(raw);
+      return { raw, ledger: this.parse(raw, true) };
     } catch {
       throw new ServiceUnavailableException('阈值审批台账无效，原数据已保留');
     }
   }
-  private transaction<T>(change: (ledger: Ledger) => T): Promise<T> {
+  private transaction<T>(change: (ledger: Ledger) => T, interactive = false): Promise<T> {
     return this.mutations.enqueue(async () => {
       this.assertPath(this.path);
-      await mkdir(dirname(this.path), { recursive: true });
-      const release = await lockApprovalLedger(this.path + '.lock', path => this.assertPath(path));
+      if (!existsSync(dirname(this.path))) await mkdir(dirname(this.path), { recursive: true });
+      const release = await lockApprovalLedger(this.path + '.lock', path => this.assertPath(path), interactive);
       if (!release) throw new ConflictException('审批台账正在处理，请重试');
       try {
-        const ledger = await this.readForMutation();
+        const { raw, ledger } = await this.readForMutation(interactive);
         const result = change(ledger);
+        const serialized = JSON.stringify(ledger);
+        if (serialized === raw) return result;
         for (const [id, entry] of Object.entries(ledger.entries)) assertEntry(id, entry);
-        const bytes = Buffer.from(JSON.stringify(ledger));
+        const bytes = Buffer.from(serialized);
         if (bytes.length > 24 * 1024 * 1024)
           throw new ServiceUnavailableException('审批台账容量已满');
-        await writeApprovalLedger(this.path, bytes);
+        await writeApprovalLedger(this.path, bytes, interactive);
         this.persisted = true;
         return result;
       } finally {
         await release();
       }
-    });
+    }, interactive);
   }
   private assertPath(path: string) {
     if (path.slice(2).includes(':'))
@@ -304,6 +347,31 @@ export class ThresholdAdjustmentStore {
       if (dirname(current) === current) break;
     }
   }
+}
+function previousBatch(ledger: Ledger, id: string, actorId: string, fingerprint: string) {
+  const entries = Object.values(ledger.entries).filter(e => e.adjustment.batch?.id === id)
+    .sort((a, b) => a.batchOrder! - b.batchOrder!);
+  if (!entries.length) return undefined;
+  if (entries.some((e, i) => e.actorId !== actorId || e.fingerprint !== fingerprint ||
+    e.batchTotal !== entries.length || e.batchOrder !== i))
+    throw new ConflictException('批次内容不一致或恢复不完整，请核对原批次');
+  return clone(entries);
+}
+
+function batchGroup(ledger: Ledger, id: string) {
+  const rows = Object.values(ledger.entries).filter(e => e.adjustment.batch?.groupId === id)
+    .sort((a, b) => a.adjustment.batch!.index - b.adjustment.batch!.index);
+  if (!rows.length) throw new ForbiddenException('审批批次与消息不匹配');
+  const first = rows[0].adjustment;
+  if (rows.some(({ adjustment: a }, i) =>
+    a.batch!.size !== rows.length || a.batch!.index !== i || a.batch!.id !== first.batch!.id ||
+    a.before.building !== first.before.building || a.before.profession !== first.before.profession ||
+    a.engineer.openId !== first.engineer.openId || a.applicant.openId !== first.applicant.openId ||
+    a.managers.length !== first.managers.length || a.managers.some(m => !first.managers.some(f => f.openId === m.openId)) ||
+    a.plannedAt !== first.plannedAt || a.reason !== first.reason ||
+    a.stages.some(s => !first.stages.some(f => f.role === s.role && f.approver.openId === s.approver.openId))))
+    throw new ConflictException('审批批次不完整，请核对原批次');
+  return rows;
 }
 function assertEntry(id: string, e: ThresholdAdjustmentEntry) {
   const a = e?.adjustment,
@@ -355,6 +423,16 @@ function assertEntry(id: string, e: ThresholdAdjustmentEntry) {
     e.attempts < 0
   )
     throw new ServiceUnavailableException('阈值审批恢复数据无效');
+  if (a.batch && (!/^tb-[a-f0-9]{64}$/.test(a.batch.id) || !/^tg-[a-f0-9-]{36}$/.test(a.batch.groupId) ||
+    !Number.isInteger(a.batch.index) || !Number.isInteger(a.batch.size) || a.batch.index < 0 ||
+    a.batch.size > THRESHOLD_BATCH_LIMIT || a.batch.index >= a.batch.size ||
+    !Number.isInteger(e.batchOrder) || !Number.isInteger(e.batchTotal) || e.batchTotal! > THRESHOLD_BATCH_LIMIT ||
+    e.batchOrder! < 0 || e.batchOrder! >= e.batchTotal! || e.batchTotal! < a.batch.size))
+    throw new ServiceUnavailableException('阈值审批批次信息无效');
+  if (e.pendingBatchCard && (!a.batch || !/^[a-f0-9-]{36}$/.test(e.pendingBatchCard.uuid) ||
+    (e.pendingBatchCard.kind === 'confirmation' ? e.pendingBatchCard.openId !== a.engineer.openId || !a.execution :
+      e.pendingBatchCard.kind !== 'result' || !a.managers.some(m => m.openId === e.pendingBatchCard!.openId))))
+    throw new ServiceUnavailableException('阈值批次待发消息无效');
   for (const s of a.stages)
     if (
       !person(s.approver) ||
@@ -400,6 +478,10 @@ function assertEntry(id: string, e: ThresholdAdjustmentEntry) {
       (m) =>
         !person({ openId: m.openId, name: '' }) ||
         !m.messageId ||
+        (a.batch && (m.kind === 'approval' ? !a.stages.some(s => s.role === m.batchRole && s.approver.openId === m.openId)
+          : m.kind === 'confirmation' ? m.batchRole !== 'engineer' || m.openId !== a.engineer.openId || !m.round
+          : m.batchRole !== 'viewer' || (m.kind === 'approval_result' ? m.openId !== a.applicant.openId :
+            !a.managers.some(manager => manager.openId === m.openId)))) ||
         !['approval', 'approval_result', 'confirmation', 'result'].includes(
           m.kind,
         ) ||

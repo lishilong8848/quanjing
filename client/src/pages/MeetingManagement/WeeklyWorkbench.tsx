@@ -1,3 +1,4 @@
+import { confirmationDelay } from '../../api/confirmation-delay';
 import { canUsePageAction } from '../business-action-access';
 import {
   lazy,
@@ -257,7 +258,7 @@ export function WeeklyWorkbench({
     const timer = setTimeout(() => {
       engineProbes.current += 1;
       void load(controller.signal);
-    }, 2000);
+    }, confirmationDelay(engineProbes.current, 2000, 12));
     return () => {
       controller.abort();
       clearTimeout(timer);
@@ -342,7 +343,7 @@ export function WeeklyWorkbench({
           ) &&
           polls < 120
         )
-          timer = setTimeout(() => void poll(), 2000);
+          timer = setTimeout(() => void poll(), confirmationDelay(polls, 2000, 120, 500));
         else if (polls >= 120) setWaiting(true);
       } catch (reason) {
         if (!controller.signal.aborted) {
@@ -351,7 +352,7 @@ export function WeeklyWorkbench({
         }
       }
     };
-    timer = setTimeout(() => void poll(), 500);
+    timer = setTimeout(() => void poll(), confirmationDelay(0, 2000, 120, 500));
     return () => {
       controller.abort();
       clearTimeout(timer);

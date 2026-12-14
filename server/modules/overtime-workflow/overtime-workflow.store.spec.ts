@@ -451,7 +451,7 @@ describe('OvertimeWorkflowStore', () => {
         actorOpenId: 'ou_approver_2',
         messageId: 'om_terminal_2',
       }),
-    ).resolves.toEqual({ claimed: false, entry: first.entry });
+    ).resolves.toMatchObject({ claimed: false, entry: first.entry, application: { snapshot: SNAPSHOT } });
   });
 
   it('rejects approval actions from the wrong phase or an unmatched delivered card', async () => {

@@ -29,12 +29,12 @@ import {
 
 import './styles.css';
 
-const CampusCertificateDashboard = lazy(
-  () => import('../CampusCertificateDashboard'),
-);
-const CampusTrainingDashboard = lazy(
-  () => import('../CampusTrainingDashboard'),
-);
+const loaders = {
+  certificate: () => import('../CampusCertificateDashboard'),
+  training: () => import('../CampusTrainingDashboard'),
+};
+const CampusCertificateDashboard = lazy(loaders.certificate);
+const CampusTrainingDashboard = lazy(loaders.training);
 
 export interface TrainingCertificationHeaderState {
   updatedAt: string;
@@ -189,6 +189,13 @@ export default function TrainingCertificationManagementPage() {
           {allowedModules.map((module) => {
             const selected = activeModule === module.key;
             const Icon = module.Icon;
+            const preload = () => {
+              if (visitedModules[module.key]) return;
+              const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+              if (!connection?.saveData && !/^(slow-)?2g$/.test(connection?.effectiveType ?? '')) {
+                void loaders[module.key]().catch(() => undefined);
+              }
+            };
             return (
               <button
                 key={module.key}
@@ -198,6 +205,8 @@ export default function TrainingCertificationManagementPage() {
                   selected && 'is-active',
                 )}
                 aria-pressed={activeModule === module.key}
+                onPointerEnter={preload}
+                onFocus={preload}
                 onClick={() => selectModule(module.key)}
               >
                 <span className="training-certification-module-icon">
@@ -220,7 +229,7 @@ export default function TrainingCertificationManagementPage() {
         </nav>
 
         <div className="training-certification-workspace">
-          {canReadCertificate && visitedModules.certificate ? (
+          {canReadCertificate && (visitedModules.certificate || activeModule === 'certificate') ? (
             <section
               className="training-certification-module-panel"
               hidden={activeModule !== 'certificate'}
@@ -245,7 +254,7 @@ export default function TrainingCertificationManagementPage() {
             </section>
           ) : null}
 
-          {canReadTraining && visitedModules.training ? (
+          {canReadTraining && (visitedModules.training || activeModule === 'training') ? (
             <section
               className="training-certification-module-panel"
               hidden={activeModule !== 'training'}

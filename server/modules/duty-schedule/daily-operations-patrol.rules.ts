@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isNormalPue, PUE_BUILDINGS, pueRange } from '../bitable-sync/pue-range';
 import type {
   ChangeInfo,
   MonthlySchedule,
@@ -18,11 +19,6 @@ import type {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const STAFF_SEPARATOR = /[\s、,，;；/]+/u;
-
-export function exceedsPueChangeThreshold(value: number, average: number, percent = 50): boolean {
-  const fraction = percent / 100;
-  return value < average * (1 - fraction) || value > average * (1 + fraction);
-}
 
 export interface FacilityMetricInput {
   businessDate: string;
@@ -46,6 +42,41 @@ export function detectFacilityMetricIssues(
   for (const metric of input.metrics) {
     const history = normalizedHistory(metric.history);
     const historyByDate = new Map(history.map((period) => [period.date, period]));
+    if (metric.key === 'averagePue' || metric.key === 'pue') {
+      const date = requiredDates[0];
+      const rows = historyByDate.get(date)?.rows ?? [];
+      if (!rows.length) {
+        issues.push(issue('facility', `${date} PUE日数据缺失或不完整`,
+          `${date} PUE未取得完整有效日数据`, date, 'unavailable', `${metric.key}:history:${date}`));
+        continue;
+      }
+      const prior = historyByDate.get(requiredDates[1])?.rows ?? [];
+      const buildings = new Set(metric.includedBuildings ?? history.flatMap((day) => day.rows.map((row) => row.building)));
+      for (const building of PUE_BUILDINGS) {
+        if (!buildings.has(building)) continue;
+        const row = rows.find((item) => item.building === building);
+        if (!row) {
+          issues.push(issue('facility', `${building} PUE日数据缺失`,
+            `${date} ${building}未取得有效PUE值`, date, 'unavailable', `${metric.key}:${building}:current`));
+          continue;
+        }
+        evaluated += 1;
+        if (isNormalPue(building, row.value)) continue;
+        const { min, max, label } = pueRange(building);
+        const direction = row.value < min ? `低于 ${min}` : `高于 ${max}`;
+        const finding = issue('facility', `${building} PUE ${direction}`,
+          `原始读数 ${row.value}，正常范围 ${label}`, date, 'warning', `${metric.key}:${building}:${date}`);
+        finding.facilityBuilding = building;
+        const previous = prior.find((item) => item.building === building);
+        if (previous && isNormalPue(building, previous.comparisonValue ?? previous.value)) {
+          finding.pueCorrection = { building, rawValue: row.value };
+        } else {
+          finding.detail += `。${requiredDates[1]} 同楼 PUE 缺失或超限，未自动修正`;
+        }
+        issues.push(finding);
+      }
+      continue;
+    }
     const missingDates = requiredDates.filter(
       (date) => !historyByDate.get(date)?.rows.length,
     );
@@ -86,11 +117,9 @@ export function detectFacilityMetricIssues(
       );
     }
     for (const row of current.rows) {
-      const isPue = metric.key === 'averagePue';
-      const baselineValues = baselines.map((period) => {
-        const candidate = period.rows.find((item) => item.building === row.building);
-        return isPue ? candidate?.comparisonValue ?? candidate?.value : candidate?.value;
-      });
+      const baselineValues = baselines.map((period) =>
+        period.rows.find((item) => item.building === row.building)?.value,
+      );
       if (
         baselineValues.some(
           (value) => value === undefined || !Number.isFinite(value) || value <= 0,
@@ -113,21 +142,17 @@ export function detectFacilityMetricIssues(
         (baselineValues as number[]).reduce((sum, value) => sum + value, 0) /
         compareDays;
       const changePercent = ((row.value - baseline) / baseline) * 100;
-      const isAnomalous = isPue
-        ? exceedsPueChangeThreshold(row.value, baseline, thresholdPercent)
-        : Math.abs(changePercent) >= thresholdPercent;
-      if (!isAnomalous) continue;
+      if (Math.abs(changePercent) < thresholdPercent) continue;
       const direction = changePercent >= 0 ? '上升' : '下降';
       const finding = issue(
         'facility',
         `${row.building} ${metric.label} ${direction} ${formatNumber(Math.abs(changePercent), 1)}%`,
-        `${isPue ? '原始读数' : `${current.date} 当前`} ${formatNumber(row.value, 3)}${metric.unit}，前${compareDays}日均值 ${formatNumber(baseline, 3)}${metric.unit}`,
+        `${current.date} 当前 ${formatNumber(row.value, 3)}${metric.unit}，前${compareDays}日均值 ${formatNumber(baseline, 3)}${metric.unit}`,
         current.date,
         'warning',
         `${metric.key}:${row.building}:${current.date}`,
       );
       finding.facilityBuilding = row.building;
-      if (isPue) finding.pueCorrection = { building: row.building, rawValue: row.value };
       issues.push(finding);
     }
   }
@@ -150,7 +175,7 @@ export function detectFacilityMetricIssues(
       '用电 / PUE / 水耗',
       issues,
       evaluated
-        ? `已检查 ${requiredDates[0]} 的 ${evaluated} 个楼栋指标（较前 ${compareDays} 日均值）`
+        ? `已检查 ${requiredDates[0]} 的 ${evaluated} 个楼栋指标（PUE 按楼栋范围，用电和水耗对比前 ${compareDays} 日均值）`
         : '未获得可判断指标',
     ),
     evaluatedDate: requiredDates[0],

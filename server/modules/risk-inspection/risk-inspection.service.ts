@@ -1,9 +1,9 @@
-import { businessAuthorizationIdentityKey, businessAuthorizationSnapshot, hasBusinessPermissionSomewhere, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
-import { canAccessBuilding, buildingScopeKey } from '../../../shared/building-access';
+import { businessAuthorizationIdentityKey, businessAuthorizationSnapshot, createBusinessPermissionEvaluator, hasPersonalCrossInspectionPage, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { buildingScopeKey, roleBuildingOptions } from '../../../shared/building-access';
 import { AccessConfigurationDirectory } from '../../common/access/access-configuration.directory';
 import { normalizeAccessDisplayName } from '../../common/access/access-display-name';
 import { matchesSelfServicePersonnelIdentity } from '../../common/access/self-service-applicant';
-import { assertProfessionalBitableRecord, assertProfessionalRecordScope, filterProfessionalRecords, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
+import { assertProfessionalRecordScope, filterProfessionalRecords, recordProfessionalSpecialty, scopeProfessionalBitableRecords } from '../../common/access/professional-record-scope';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -38,6 +38,7 @@ import {
   type FeishuBitableAuthConfig,
   fetchBitableRecords,
   extractDisplayText,
+  getRecordId,
   getTenantAccessToken,
   invalidateBitableRecordCache,
   readLatestPersistedBitableRecordSnapshot,
@@ -50,6 +51,7 @@ import {
 } from '../bitable-sync/active-personnel-directory';
 import {
   mapAliMonthlyQualityDataset,
+  qualityRecordBuildings,
   mapAliRiskInspectionDashboard,
   mapCrossInspectionGuides,
   mapCrossInspectionDashboard,
@@ -59,7 +61,7 @@ import { AliRiskIssueWriter, aliRiskRecordAuthority, canEditAliRiskIssue } from 
 import { QualityFollowUpTaskStore, type QualityFollowUpTask } from './quality-follow-up-task.store';
 import { qualitySupplementalText } from '../../../shared/quality-supplemental';
 import { canDraftCrossIssueRectification, canEditCrossIssue, canManageCrossIssues, canReadCrossIssueAsMember, crossIssuePermissionBuilding, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
-import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueKind, crossIssueLinks, crossIssuePeople } from './cross-issue-editor';
+import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueKind, crossIssueLinks, crossIssuePeople, ownsCrossIssueDetail } from './cross-issue-editor';
 
 const ALI_TABLE_NAME = '现场风险检查-Ali';
 const CROSS_TABLE_NAME = '交叉互查互纠';
@@ -136,7 +138,27 @@ type MonthlyQualitySourceResult = {
   warning: string;
 };
 
+// Quality ratings and issues both use 楼栋. Check every location before the
+// display mapper reduces the label to one building.
+function qualityScope(principal: AccessPrincipal | undefined, action: 'read' | 'update') {
+  if (!principal || principal.role === 'admin' ||
+      (!roleBuildingOptions(principal.role) && !isProfessionalBusinessPrincipal(principal))) return;
+  const decide = createBusinessPermissionEvaluator(principal);
+  const required = new Set([action, ...(principal.permissionRequirements || [])
+    .filter(item => item.module === 'quality').map(item => item.action)]);
+  if (principal.permissionContext?.module === 'quality') required.add(principal.permissionContext.action);
+  const actions = [...required];
+  return (record: BitableRecordItem) => {
+    const buildings = qualityRecordBuildings(record);
+    if (!buildings.length) return false;
+    const specialty = recordProfessionalSpecialty(record);
+    return buildings.every(building => actions.every(operation =>
+      decide({ module: 'quality', action: operation, building, specialty }).allowed));
+  };
+}
+
 export interface RiskInspectionCrossQuery {
+  includeDetails?: string;
   month?: string;
   refresh?: string;
 }
@@ -159,8 +181,11 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     null;
   private lastGoodAliMonthlyQualityRatingRecords: BitableRecordItem[] | null =
     null;
-  private lastGoodCrossRecords: BitableRecordItem[] | null = null;
-  private lastGoodCrossGuides: CrossInspectionGuide[] | null = null;
+  private lastGoodCross: { source: string; records: BitableRecordItem[]; syncedAt: string } | null = null;
+  private readonly crossReads = new Map<string, Promise<BitableRecordItem[]>>();
+  private readonly lastGoodCrossGuides = new Map<CrossInspectionGuideSource, {
+    records: BitableRecordItem[]; guides: CrossInspectionGuide[]; syncedAt: string;
+  }>();
   private lastGoodMonthlyAlarmRecords: BitableRecordItem[] | null = null;
   private lastGoodMonthlyAlarmReadAt: string | null = null;
 
@@ -186,15 +211,20 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     });
     this.crossIssueWriter = new CrossIssueWriter(httpService, resolveRiskInspectionAuth, async () => {
       const directory = await this.loadActivePersonnelDirectory();
-      const known = (this.lastGoodCrossRecords || []).flatMap(record => crossIssuePeople(record.fields?.['问题提交人']));
+      const known = (this.lastGoodCross?.records || []).flatMap(record => crossIssuePeople(record.fields?.['问题提交人']));
       const active = (directory?.personnel || []).filter(person => person.openId)
         .map(person => ({ value: person.openId, label: person.name }));
       return [...known, ...active];
     }, configuredCrossIssueSource, record => {
-      if (!this.lastGoodCrossRecords) return;
-      const index = this.lastGoodCrossRecords.findIndex(item => item.record_id === record.record_id);
-      if (index >= 0) this.lastGoodCrossRecords[index] = record;
-      else this.lastGoodCrossRecords.push(record);
+      // An old in-flight read must not replace the record the user just saved.
+      for (const key of this.crossReads.keys()) {
+        if (!CROSS_GUIDE_TABLES.some(table => key.endsWith(table.sourceUrl))) this.crossReads.delete(key);
+      }
+      if (!this.lastGoodCross || this.lastGoodCross.source !== this.crossSource()) return;
+      const records = this.lastGoodCross.records;
+      const index = records.findIndex(item => item.record_id === record.record_id);
+      if (index >= 0) records[index] = record;
+      else records.push(record);
     });
   }
 
@@ -229,9 +259,8 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       !/^[a-z0-9_-]{8,128}$/iu.test(clientMutationId)) {
       throw new BadRequestException('问题跟进内容或提交标识无效');
     }
-    if (isProfessionalBusinessPrincipal(principal)) {
-      const records = await this.fetchRecords(readEnv('FEISHU_RISK_INSPECTION_ALI_MONTHLY_QUALITY_SOURCE_URL') || ALI_MONTHLY_QUALITY_DEFAULT_SOURCE_URL, ALI_MONTHLY_QUALITY_TABLE_NAME, true);
-      assertProfessionalBitableRecord(principal, records.find(item => item.record_id === recordId));
+    if (principal.role === 'building_admin' || (principal.role !== 'admin' && isProfessionalBusinessPrincipal(principal))) {
+      await this.qualityRecordSource(recordId, principal, 'update');
     }
     const task = this.qualityTaskStore.create({
       recordId, supplemental, expectedSupplemental, clientMutationId,
@@ -524,7 +553,9 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
-    return mapAliMonthlyQualityDataset(scopeProfessionalBitableRecords(principal, issues.records), scopeProfessionalBitableRecords(principal, ratings.records), {
+    const allowed = qualityScope(principal, 'read');
+    return mapAliMonthlyQualityDataset(allowed ? issues.records.filter(allowed) : issues.records,
+      allowed ? ratings.records.filter(allowed) : ratings.records, {
       syncedAt,
       personnelDirectory,
       sources: {
@@ -542,8 +573,8 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async qualitySupplementalSource(recordId: string, principal?: AccessPrincipal) {
-    if (!principal || (!['admin', 'editor', 'building_admin', 'professional_admin', 'professional_engineer'].includes(principal.role) && !isProfessionalBusinessPrincipal(principal))) {
+  private async qualityRecordSource(recordId: string, principal: AccessPrincipal | undefined, action: 'read' | 'update') {
+    if (!principal || (action === 'update' && !['admin', 'editor', 'building_admin', 'professional_admin', 'professional_engineer'].includes(principal.role) && !isProfessionalBusinessPrincipal(principal))) {
       throw new ForbiddenException('无权跟进质量问题');
     }
     if (!/^[a-z0-9_-]{1,128}$/iu.test(recordId)) {
@@ -562,6 +593,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     });
     const token = await getTenantAccessToken(this.httpService, auth);
     const url = `https://open.feishu.cn/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(source.tableId)}/records/${encodeURIComponent(recordId)}`;
+    const allowed = qualityScope(principal, action);
     const readRecord = async (): Promise<BitableRecordItem> => {
       const response = await this.httpService.axiosRef.get(url, {
         headers: { Authorization: `Bearer ${token}` }, timeout: 20_000,
@@ -569,19 +601,17 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       if (response.data?.code !== 0 || !response.data?.data?.record) {
         throw new ServiceUnavailableException('质量问题记录读取失败');
       }
-      return response.data.data.record as BitableRecordItem;
+      const record = response.data.data.record as BitableRecordItem;
+      if (getRecordId(record) !== recordId || (allowed && !allowed(record)))
+        throw new ForbiddenException('无权访问该质量问题，请核对楼栋及专业归属');
+      return record;
     };
     const current = await readRecord();
-    assertProfessionalBitableRecord(principal, current);
-    const building = extractDisplayText(current.fields?.['楼栋']).trim();
-    if (principal.role === 'building_admin' && !canAccessBuilding(principal, building)) {
-      throw new ForbiddenException('只能跟进本楼栋质量问题');
-    }
     return { source, appToken, token, url, readRecord, current };
   }
 
   async getAliMonthlyQualitySupplemental(recordId: string, principal?: AccessPrincipal) {
-    const { current } = await this.qualitySupplementalSource(recordId, principal);
+    const { current } = await this.qualityRecordSource(recordId, principal, 'update');
     return { recordId, supplemental: qualitySupplementalText(current.fields?.['问题补充描述']) };
   }
 
@@ -615,7 +645,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
 
     const { source, appToken, token, url, readRecord, current } =
-      await this.qualitySupplementalSource(recordId, principal);
+      await this.qualityRecordSource(recordId, principal, 'update');
     try {
       const currentText = qualitySupplementalText(current.fields?.['问题补充描述']);
       let confirmedText = currentText;
@@ -684,10 +714,14 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         false,
       ));
     this.lastGoodAliMonthlyQualityIssueRecords = records;
-    const record = records.find(
-      (candidate) => candidate.record_id === normalizedRecordId,
+    const listed = records.find(
+      (candidate) => getRecordId(candidate) === normalizedRecordId,
     );
-    assertProfessionalBitableRecord(principal, record);
+    const allowed = qualityScope(principal, 'read');
+    if (allowed && (!listed || !allowed(listed))) throw new ForbiddenException('无权查看该质量问题证据');
+    // A cached list must not authorize an attachment after its row was reassigned.
+    const verified = allowed ? await this.qualityRecordSource(normalizedRecordId, principal, 'read') : undefined;
+    const record = verified?.current ?? listed;
     const fieldName = kind === 'image' ? '问题图片' : '附件';
     const evidenceItems = record?.fields?.[fieldName];
     const rawEvidence = Array.isArray(evidenceItems)
@@ -703,7 +737,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
 
     try {
-      const tenantAccessToken = await getTenantAccessToken(
+      const tenantAccessToken = verified?.token ?? await getTenantAccessToken(
         this.httpService,
         resolveRiskInspectionAuth(),
       );
@@ -733,78 +767,92 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private crossSource() {
+    return readEnv('FEISHU_RISK_INSPECTION_CROSS_SOURCE_URL') || CROSS_DEFAULT_SOURCE_URL;
+  }
+
+  // Only share the raw reads. Each request still checks the caller's current scope.
+  private readCrossTable(key: string, refresh: boolean, read: () => Promise<BitableRecordItem[]>) {
+    const slot = (refresh ? 'refresh:' : 'read:') + key;
+    const pending = this.crossReads.get('refresh:' + key) || this.crossReads.get(slot);
+    if (pending) return pending;
+    if (refresh) this.crossReads.delete('read:' + key);
+    const request: Promise<BitableRecordItem[]> = read().then(rows => {
+      if (this.crossReads.get(slot) === request) return rows;
+      const newer = this.crossReads.get('refresh:' + key) || this.crossReads.get(slot);
+      if (newer) return newer;
+      throw new ServiceUnavailableException('互查数据已更新，请刷新后重试。');
+    }).finally(() => {
+      if (this.crossReads.get(slot) === request) this.crossReads.delete(slot);
+    });
+    this.crossReads.set(slot, request);
+    return request;
+  }
+
   async getCrossDashboard(
     query: RiskInspectionCrossQuery,
     principal?: AccessPrincipal,
   ): Promise<CrossInspectionDashboard> {
     const month = normalizeCrossMonth(query.month);
-    const syncedAt = new Date().toISOString();
-
+    const source = this.crossSource();
     const enabled = configuredCrossIssueSource();
-    const memberOnly = principal?.role === 'site_member' && !hasBusinessPermissionSomewhere(principal, { module: 'risk', action: 'read' });
-    const issuePrincipal = enabled || memberOnly ? this.resolveCrossIssuePrincipal(principal).catch(() => undefined) : undefined;
-    const map = async (records: BitableRecordItem[], refresh: boolean) => {
-      const actor = await issuePrincipal;
-      const rows = records.map(record => ({
-        ...record, building: crossIssuePermissionBuilding(record.fields?.['楼栋']),
-      }));
-      const scoped = memberOnly ? rows.filter(record => canReadCrossIssueAsMember(actor, record.building, record))
-        : scopeProfessionalBitableRecords(principal, rows);
-      const rectification = enabled ? await this.readCrossRectification(scoped, refresh) : undefined;
-      const unavailableDetails = new Set<string>();
-      const visible = rectification ? scoped.map(record => {
-        const kind = crossIssueKind(extractDisplayText(record.fields?.['类型']));
-        if (!kind) return record;
-        const linkField = CROSS_ISSUE_SOURCES[kind].label;
-        const links = crossIssueLinks(record.fields?.[linkField]);
-        if (!links.length) return record;
-        const detail = links.length === 1 ? rectification.details.get(`${kind}:${links[0]}`) : undefined;
-        const summaryBuilding = crossIssuePermissionBuilding(record.fields?.['楼栋']);
-        const detailBuilding = crossIssuePermissionBuilding(detail?.fields?.['飞检楼栋']);
-        if (detail && summaryBuilding && detailBuilding === summaryBuilding &&
-          (!memberOnly || canReadCrossIssueAsMember(actor, detailBuilding, detail))) return record;
-        if (record.record_id) unavailableDetails.add(record.record_id);
-        // Mask this relationship per issue: another valid summary may reference the same detail.
-        // The aggregate formula can otherwise mirror text from a different building's detail.
-        const { 整改情况: _rectification, [linkField]: _link, ...fields } = record.fields || {};
-        return { ...record, fields };
-      }) : scoped;
-      const dashboard = mapCrossInspectionDashboard(visible, {
-        month, syncedAt, details: rectification?.details,
-        canEdit: record => enabled && !unavailableDetails.has(record.record_id || '') && canEditCrossIssue(actor, record),
-        canDraftRectification: (record, kind, detail) => canDraftCrossIssueRectification(actor, kind, record, detail),
-      });
-      const warnings = [...dashboard.warnings];
-      if (memberOnly && !actor?.crossIssueMemberBuildings?.length) warnings.push('暂无法核对当前账号的在职楼栋，请稍后重试或联系管理员。');
-      return {
-        ...dashboard,
-        canManageIssues: enabled && canManageCrossIssues(actor),
-        warnings,
-      };
-    };
+    const refresh = isForceRefresh(query.refresh);
+    const memberOnly = principal?.role === 'site_member';
+    const issuePrincipal = this.resolveCrossIssuePrincipal(principal).catch(() => undefined);
+    const warnings: string[] = [];
+    let snapshot;
     try {
-      const records = await this.fetchRecords(
-        readEnv('FEISHU_RISK_INSPECTION_CROSS_SOURCE_URL') ||
-          CROSS_DEFAULT_SOURCE_URL,
-        CROSS_TABLE_NAME,
-        isForceRefresh(query.refresh),
-        false,
-      );
-      this.lastGoodCrossRecords = records;
-      return await map(records, isForceRefresh(query.refresh));
-    } catch {
-      if (this.lastGoodCrossRecords) {
-        const dashboard = await map(this.lastGoodCrossRecords, false);
-        return {
-          ...dashboard,
-          sourceStatus: 'stale',
-          warnings: [STALE_WARNING, ...dashboard.warnings],
-        };
+      const records = await this.readCrossTable(source, refresh, () =>
+        this.fetchRecords(source, CROSS_TABLE_NAME, refresh, false));
+      // An overlapping page can repeat a row. Use its latest version before checking the caller's scope.
+      const byId = new Map<string, BitableRecordItem>();
+      for (const record of records) {
+        const id = getRecordId(record);
+        if (!id) throw new ServiceUnavailableException('互查记录缺少标识。');
+        const previous = byId.get(id);
+        if (!previous || (previous.last_modified_time || 0) <= (record.last_modified_time || 0)) byId.set(id, record);
       }
-      throw new ServiceUnavailableException(
-        '交叉互查互纠数据暂时不可用，请稍后重试。',
-      );
+      snapshot = { source, records: [...byId.values()], syncedAt: new Date().toISOString() };
+      this.lastGoodCross = snapshot;
+    } catch {
+      if (this.lastGoodCross?.source !== source) {
+        throw new ServiceUnavailableException('交叉互查互纠数据暂时不可用，请稍后重试。');
+      }
+      snapshot = this.lastGoodCross;
+      warnings.push(STALE_WARNING);
     }
+    const stale = warnings.length > 0;
+    const actor = await issuePrincipal;
+    const needsSpecialty = !memberOnly && principal?.role !== 'admin' && isProfessionalBusinessPrincipal(principal);
+    const decide = principal && !memberOnly && (roleBuildingOptions(principal.role) || needsSpecialty)
+      ? createBusinessPermissionEvaluator(principal) : undefined;
+    const canRead = (record: BitableRecordItem, building: string, summary?: BitableRecordItem) => {
+      if (memberOnly) return canReadCrossIssueAsMember(actor, building, record);
+      if (!decide) return true;
+      const specialty = recordProfessionalSpecialty(record) || recordProfessionalSpecialty(summary);
+      return decide({ module: 'risk', action: 'read', building, specialty }).allowed;
+    };
+    const scoped = snapshot.records.filter(record => canRead(record, crossIssuePermissionBuilding(record.fields?.['楼栋'])));
+    const rectification = enabled ? await this.readCrossRectification(scoped, refresh && !stale, needsSpecialty || query.includeDetails === '1') : undefined;
+    const dashboard = mapCrossInspectionDashboard(scoped, {
+      month, syncedAt: new Date().toISOString(), details: rectification?.details,
+      canReadDetail: (record, kind, detail) => {
+        const building = crossIssuePermissionBuilding(record.fields?.['楼栋']);
+        return !!building && building === crossIssuePermissionBuilding(detail.fields?.['飞检楼栋']) &&
+          ownsCrossIssueDetail(kind, record, detail, true) && canRead(detail, building, record);
+      },
+      canEdit: record => enabled && canEditCrossIssue(actor, record),
+      canDraftRectification: (record, kind, detail) => canDraftCrossIssueRectification(actor, kind, record, detail),
+    });
+    if (memberOnly && !actor?.crossIssueMemberBuildings?.length) warnings.push('暂无法核对当前账号的在职楼栋，请稍后重试或联系管理员。');
+    if (rectification?.failedKinds?.length) warnings.push(`${rectification.failedKinds.join('、')}整改明细读取失败，请刷新重试。`);
+    return {
+      ...dashboard,
+      syncedAt: snapshot.syncedAt,
+      sourceStatus: stale || rectification?.failedKinds?.length ? 'stale' : 'fresh',
+      canManageIssues: enabled && canManageCrossIssues(actor),
+      warnings: [...warnings, ...dashboard.warnings],
+    };
   }
 
   async getCrossIssueEditor(kind: string, recordId: string | undefined, principal?: AccessPrincipal, targetKind?: string, includePeople = true) {
@@ -837,23 +885,29 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     return { ...principal, crossIssueMemberBuildings: person.buildings, crossIssueMemberPage };
   }
 
-  private async readCrossRectification(records: BitableRecordItem[], forceRefresh: boolean) {
-    const used = new Set(records.flatMap(record => {
+  private async readCrossRectification(records: BitableRecordItem[], forceRefresh: boolean, needsSpecialty = false) {
+    const used = [...new Set(records.flatMap(record => {
       const kind = crossIssueKind(extractDisplayText(record.fields?.['类型']));
-      return kind && crossIssueLinks(record.fields?.[CROSS_ISSUE_SOURCES[kind].label]).length ? [kind] : [];
-    }));
-    const groups = await Promise.allSettled([...used].map(async kind => {
+      return kind && crossIssueLinks(record.fields?.[CROSS_ISSUE_SOURCES[kind].label]).length === 1 ? [kind] : [];
+    }))];
+    const groups = await Promise.allSettled(used.map(kind => {
       const source = CROSS_ISSUE_SOURCES[kind];
-      const rows = await fetchBitableRecords(this.httpService, {
+      // Specialty columns vary between the three tables. Don't ask Feishu for a non-existent column.
+      const fields = needsSpecialty ? undefined : ['飞检楼栋', '整改措施', '整改完成', '整改复核', '汇总表'];
+      return this.readCrossTable(source.tableId + (fields ? ':projected' : ':full'), forceRefresh, () => fetchBitableRecords(this.httpService, {
         appToken: CROSS_ISSUE_APP_TOKEN, tableId: source.tableId, tableName: source.label + '问题整改',
-        fieldNames: ['飞检楼栋', '整改措施', '整改完成', '整改复核', '汇总表'], cacheTtlMs: CACHE_TTL_MS, forceRefresh,
-        strict: true, auth: resolveRiskInspectionAuth(),
-      });
-      return rows.map(row => [kind + ':' + row.record_id, row] as const);
+        fieldNames: fields, cacheTtlMs: CACHE_TTL_MS, forceRefresh,
+        strict: true, allowStale: false, auth: resolveRiskInspectionAuth(),
+      }));
     }));
-    return {
-      details: new Map(groups.flatMap(result => result.status === 'fulfilled' ? result.value : [])),
-    };
+    const details = new Map<string, BitableRecordItem>();
+    const failedKinds: string[] = [];
+    groups.forEach((result, i) => {
+      const kind = used[i];
+      if (result.status === 'rejected') failedKinds.push(CROSS_ISSUE_SOURCES[kind].label);
+      else for (const row of result.value) details.set(kind + ':' + getRecordId(row), row);
+    });
+    return { details, failedKinds };
   }
 
   async getCrossGuides(
@@ -867,51 +921,34 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       'pageSize',
       50,
     );
-    const searchQuery = query.query?.trim() || '';
-    const syncedAt = new Date().toISOString();
-
-    try {
-      const [system, ali, environment] = await Promise.all(
-        CROSS_GUIDE_TABLES.map((table) =>
-          this.fetchRecords(
-            table.sourceUrl,
-            table.tableName,
-            isForceRefresh(query.refresh),
-            false,
-          ),
-        ),
-      );
-      const guides = mapCrossInspectionGuides({
-        system,
-        ali,
-        environment,
-      });
-      this.lastGoodCrossGuides = guides;
-      return buildCrossGuidePage(guides, {
-        source,
-        query: searchQuery,
-        page,
-        pageSize,
-        syncedAt,
-        sourceStatus: 'fresh',
-        warnings: [],
-      });
-    } catch {
-      if (this.lastGoodCrossGuides) {
-        return buildCrossGuidePage(this.lastGoodCrossGuides, {
-          source,
-          query: searchQuery,
-          page,
-          pageSize,
-          syncedAt,
-          sourceStatus: 'stale',
-          warnings: [STALE_WARNING],
-        });
+    const refresh = isForceRefresh(query.refresh);
+    const tables = CROSS_GUIDE_TABLES.filter(table => source === 'all' || table.source === source);
+    const reads = await Promise.allSettled(tables.map(table =>
+      this.readCrossTable(table.sourceUrl, refresh, () => this.fetchRecords(table.sourceUrl, table.tableName, refresh, false))));
+    const warnings: string[] = [];
+    const guides: CrossInspectionGuide[] = [];
+    let syncedAt = new Date().toISOString();
+    let available = false;
+    reads.forEach((read, index) => {
+      const table = tables[index];
+      let snapshot = this.lastGoodCrossGuides.get(table.source);
+      if (read.status === 'rejected') {
+        warnings.push(table.tableName + (snapshot ? '读取失败，显示上次同步数据。' : '暂不可用。'));
+      } else if (snapshot?.records !== read.value) {
+        const records = read.value;
+        const items = mapCrossInspectionGuides({ system: [], ali: [], environment: [], [table.source]: records });
+        snapshot = { records, guides: items, syncedAt: new Date().toISOString() };
+        this.lastGoodCrossGuides.set(table.source, snapshot);
       }
-      throw new ServiceUnavailableException(
-        '互查互纠标准与指引数据暂时不可用，请稍后重试。',
-      );
-    }
+      if (!snapshot) return;
+      available = true;
+      if (snapshot.syncedAt < syncedAt) syncedAt = snapshot.syncedAt;
+      guides.push(...snapshot.guides);
+    });
+    if (!available) throw new ServiceUnavailableException('互查互纠标准与指引数据暂时不可用，请稍后重试。');
+    return buildCrossGuidePage(guides, {
+      query: query.query?.trim() || '', page, pageSize, syncedAt, warnings, sourceStatus: warnings.length ? 'stale' : 'fresh',
+    });
   }
 
   private async fetchRecords(
@@ -933,6 +970,8 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       appToken,
       tableId: source.tableId,
       ...(applySourceView && source.viewId ? { viewId: source.viewId } : {}),
+      ...(tableName === CROSS_TABLE_NAME || CROSS_GUIDE_TABLES.some(table => table.tableName === tableName)
+        ? { allowStale: false } : {}),
       tableName,
       cacheTtlMs: CACHE_TTL_MS,
       forceRefresh,
@@ -1042,7 +1081,6 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
 }
 
 interface CrossGuidePageOptions {
-  source: 'all' | CrossInspectionGuideSource;
   query: string;
   page: number;
   pageSize: number;
@@ -1056,12 +1094,8 @@ function buildCrossGuidePage(
   options: CrossGuidePageOptions,
 ): CrossInspectionGuidePage {
   const query = options.query.toLocaleLowerCase('zh-CN');
-  const filtered = guides.filter((guide) => {
-    if (options.source !== 'all' && guide.source !== options.source) {
-      return false;
-    }
-    if (!query) return true;
-    return [
+  const filtered = !query ? guides : guides.filter((guide) =>
+    [
       guide.code,
       guide.category,
       guide.subcategory,
@@ -1070,11 +1104,11 @@ function buildCrossGuidePage(
       guide.method,
       guide.level,
       guide.cycle,
+      guide.applicability,
     ]
       .join(' ')
       .toLocaleLowerCase('zh-CN')
-      .includes(query);
-  });
+      .includes(query));
   const totalPages = Math.max(1, Math.ceil(filtered.length / options.pageSize));
   const page = Math.min(options.page, totalPages);
   const start = (page - 1) * options.pageSize;
@@ -1239,7 +1273,7 @@ function normalizeAliMonth(value: string | undefined): string {
 function normalizeCrossMonth(value: string | undefined): string | undefined {
   const month = value?.trim();
   if (!month) return undefined;
-  if (!/^(?:(?:[1-9]|1[0-2])月|\d{4}-(?:0[1-9]|1[0-2])|\d{4}年(?:[1-9]|1[0-2])月)$/u.test(month)) {
+  if (!/^(?!0000)(?:(?:[1-9]|1[0-2])月|\d{4}-(?:0[1-9]|1[0-2])|\d{4}年(?:[1-9]|1[0-2])月)$/u.test(month)) {
     throw new BadRequestException('month 必须使用 YYYY-MM 或 YYYY年M月 格式');
   }
   return month;

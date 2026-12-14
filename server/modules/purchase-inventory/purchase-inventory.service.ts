@@ -183,6 +183,18 @@ class PurchaseDashboardReader {
     }
   }
 
+  async todoRows() {
+    const dashboard = await this.getDisplayDashboard(false);
+    const section = this.sourceSnapshot?.sourceSections.executions;
+    const source = section?.executionRead;
+    if (!source || !section?.status.configured || section.status.message ||
+        dashboard.refreshState === 'stale' || dashboard.refreshPending ||
+        source.generation !== getBitableRecordCacheGeneration(source.appToken, source.tableId)) {
+      throw new ServiceUnavailableException('采购执行记录待核实');
+    }
+    return section.records;
+  }
+
   async getDashboard(
     refresh: boolean | 'active' = false,
   ): Promise<PurchaseInventoryResponse> {
@@ -668,6 +680,10 @@ export class PurchaseInventoryService extends PurchaseDashboardReader implements
 
   getOrdersDisplayDashboard(refresh: boolean | 'active'): Promise<PurchaseInventoryResponse> {
     return this.orders.getDisplayDashboard(refresh);
+  }
+
+  async personalTaskRows() {
+    return this.orders.todoRows();
   }
 
   async getFreshExecutionDeleteRows(executionIds: readonly string[]) {

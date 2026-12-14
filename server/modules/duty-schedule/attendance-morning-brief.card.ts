@@ -47,7 +47,7 @@ export function buildAttendanceMorningBrief(
     },
     {
       tag: 'markdown',
-      content: `<font color="grey">09:30 简报 · ${input.attendanceUnavailableReason ? `考勤：${plain(input.attendanceUnavailableReason)}` : `考勤截至 ${plain(input.fetchedAt)}`}</font>`,
+      content: `<font color="grey">09:35 简报 · ${input.attendanceUnavailableReason ? `考勤：${plain(input.attendanceUnavailableReason)}` : `考勤截至 ${plain(input.fetchedAt)}`}</font>`,
     },
   ];
   const elements: AttendanceAnomalyCard['body']['elements'] = [

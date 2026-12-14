@@ -2,6 +2,11 @@ import * as Lark from '@larksuiteoapi/node-sdk';
 
 type Credentials = { appId: string; appSecret: string };
 type CardHandler = (payload: unknown) => Promise<unknown>;
+// Only the live SDK invocation can authorize a card. A serialized copy carries no proof.
+const cardDeliveries = new WeakMap<object, (appId: string) => boolean>();
+export function isLiveFeishuCardDelivery(payload: object, appId: string): boolean {
+  return cardDeliveries.get(payload)?.(appId) === true;
+}
 type MessageHandler = (payload: Readonly<Record<string, unknown>>) => Promise<void>;
 type Client = { start(input: { eventDispatcher: unknown }): Promise<unknown>; close(input: { force: boolean }): void; getConnectionStatus(): { state?: string } };
 type SdkPort = {
@@ -68,7 +73,10 @@ export function createLifecycleReceiptWsIngress(options: {
       bound=config(); const app=bound, epoch=++generation;
       const dispatcher=sdk.createDispatcher(async payload => {
         if (!active() || bound!==app) throw new Error('飞书连接身份已变化，请稍后重试');
-        return options.onCard(payload);
+        if (!payload || typeof payload !== 'object') return options.onCard(payload);
+        cardDeliveries.set(payload, id => id === app.appId && bound === app && active());
+        try { return await options.onCard(payload); }
+        finally { cardDeliveries.delete(payload); }
       }, async raw => {
         if (!active() || bound!==app) return;
         const payload=copyFrozen(raw);

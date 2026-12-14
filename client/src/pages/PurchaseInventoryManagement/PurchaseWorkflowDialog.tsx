@@ -283,11 +283,21 @@ export function PurchaseWorkflowDialog({
       if (!isCurrent()) return;
       if ('pending' in result && result.pending) {
         toast.info(result.message);
-        const outcome = await monitorAcceptedPurchaseApproval({taskId:result.taskId,recordId:submissionRecordId,current:isCurrent,
-          read:getPurchaseOnlineApprovalTaskStatus,wait:() => new Promise(resolve => window.setTimeout(resolve,2000))});
+        const outcome = await monitorAcceptedPurchaseApproval({
+          taskId: result.taskId, recordId: submissionRecordId, current: isCurrent,
+          read: getPurchaseOnlineApprovalTaskStatus,
+          wait: delay => new Promise(resolve => window.setTimeout(resolve, delay)),
+        });
         if (!isCurrent() || outcome.state === 'cancelled') return;
-        if (outcome.state === 'completed') { await loadDetail(); onUpdated(); toast.success(outcome.message); }
-        else { setError(outcome.message); toast.warning(outcome.message); }
+        if (outcome.state === 'completed') {
+          const detailRefresh = loadDetail();
+          onUpdated();
+          toast.success(outcome.message);
+          await detailRefresh;
+        } else {
+          setError(outcome.message);
+          toast.warning(outcome.message);
+        }
         return;
       }
       if (!('detail' in result)) throw new Error('采购流程响应无效，请核对原操作结果');

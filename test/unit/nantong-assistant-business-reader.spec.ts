@@ -60,6 +60,8 @@ let purchase = {requests:[] as Record<string,unknown>[], summary:{totalRequests:
 let alarms: unknown;
 let schedule: unknown;
 let training: unknown;
+let cross: unknown;
+let siteRisk: unknown;
 let devices: unknown;
 let history: unknown;
 let profiles: unknown;
@@ -87,9 +89,32 @@ class Fixture {
     observed = req;
     return {buildings:[{building:'A楼',name:'库房总览测试'}],summary:{inventoryLines:11}};
   }
+  @Get('attendance/corrections') myCases(@Req() req: Guarded) {
+    observed = req;
+    return {enabled:true,records:[{applicantName:'示例甲',workDate:'2026-12-05',status:'pending',
+      reason:'非公开事由',evidence:['举证链接'],id:'recInternal'}],approverChoices:['禁列名单']};
+  }
+  @Get('immersive-sandbox/scenes') scenes(@Req() req:Guarded) {
+    observed=req;
+    return {scenes:[{title:'测试冷机',category:'暖通',html:'私有脚本',id:'recSandbox'}]};
+  }
+  @Get('risk-inspection/ali-drill-review') drill(@Req() req:Guarded) {
+    observed=req;
+    return {issues:[{code:'AL-125',building:'A楼',scene:'测试演练',specialty:'电气',grade:'合格',
+      recordId:'recSecret',people:['禁列名单'],reviewUrl:'https://example.invalid'}]};
+  }
+  @ProfessionalScoped()
+  @Get('risk-inspection/cross/guides') standards(@Req() req:Guarded) {
+    observed=req;
+    return {items:[{item:'巡查现场',standard:'检查标识',method:'目视',id:'recGuide'}],total:1,page:1,pageSize:12};
+  }
   @Get('purchase-inventory/dashboard') purchases(@Req() req: Guarded) { observed = req; return purchase; }
   @Get('bitable/today-operations-alarms') alarm(@Req() req: Guarded) { observed = req; return alarms; }
   @Get('bitable/campus-training-dashboard') training(@Req() req: Guarded) { observed = req; return training; }
+  @ProfessionalScoped()
+  @Get('risk-inspection/cross') crossIssues(@Req() req: Guarded) { observed = req; return cross; }
+  @ProfessionalScoped()
+  @Get('risk-inspection/ali') siteIssues(@Req() req: Guarded) { observed = req; return siteRisk; }
   @Get('personnel-time-insights') time(@Req() req: Guarded) {observed=req;return hours;}
   @Get('threshold-management/records') limits(@Req() req: Guarded) {observed=req;return thresholds;}
   @Get('monthly-schedules/:year/:month') schedules(@Req() req: Guarded) { observed = req; return schedule; }
@@ -298,6 +323,122 @@ describe('in-process assistant reads through the application guard', () => {
     const r=await read('training-progress',{building:'D楼',month:'2026-11'},outer(administrator));
     expect(r.text).toContain('培训完成率 100%');
     expect(r.text).toContain('考核通过率 70%');
+  });
+  it('weights training totals by eligible course assignments, not by buildings or participants', async () => {
+    const passed = {signedIn:true,status:'passed'};
+    const absent = {signedIn:false,status:'absent'};
+    training={month:'2026-11',details:{participants:[
+      {building:'D楼', assessments:[passed, {...absent,plannedOnly:true}]},
+      {building:'D楼', trainingExempt:true, assessments:[absent]},
+      {building:'A楼', assessments:[passed, {signedIn:true,status:'pending'}, absent]},
+    ]}};
+    const r = await read('training-progress',{month:'2026-11'},outer(administrator));
+    expect(r.text).toContain('应训 4 人次，已签到 3 人次，培训完成率 75%，已通过 2 人次，考核通过率 50%，待考核 1 人次');
+    const waiting = await read('training-assessment',{month:'2026-11',status:'待考核'},outer(administrator));
+    expect(waiting.text).toContain('待考核 1 人次');
+    expect(waiting.text).not.toContain('D楼');
+  });
+  it('shows outstanding people and their actual courses without counting exempt or unregistered assignments',async () => {
+    const pending={status:'pending',signedIn:true};
+    const participants=[
+      {building:'A楼',name:'学员甲',pendingCourses:10,assessments:[
+        {...pending,course:'UPS01'},{...pending,course:'演练复盘'},
+        {...pending,course:'计划内未登记',plannedOnly:true},
+        {status:'absent',signedIn:false,course:'消防演练'},
+      ]},
+      {building:'A楼',name:'学员乙',trainingExempt:true,assessments:[{...pending,course:'UPS01'}]},
+      {building:'B楼',name:'学员丙',assessments:[{...pending,course:'UPS01'}]},
+    ];
+    training={month:'2026-11',details:{participants}};
+    const result=await read('training-participants',{building:'A楼',status:'待考核',month:'2026-11'},outer(administrator));
+    expect(result.text).toContain('待考核 1 人，共 2 人次');
+    expect(result.text).toContain('待考核课程 UPS01、演练复盘');
+    expect(result.text).not.toMatch(/学员乙|学员丙|计划内未登记|消防演练|待考核课程数 10/);
+    const course=await read('training-participants',{building:'A楼',status:'待考核',month:'2026-11',keyword:'UPS01'},outer(administrator));
+    expect(course.text).toContain('待考核 1 人，共 1 人次');
+    expect(course.text).not.toContain('演练复盘');
+    const missing=await read('training-participants',{building:'A楼',status:'未签到',month:'2026-11'},outer(administrator));
+    expect(missing.text).toContain('未签到课程 消防演练');
+    training={month:'2026-11',details:{participants,participationRolesUnavailable:true}};
+    const unsafe=await read('training-participants',{status:'待考核',month:'2026-11'},outer(administrator));
+    expect(unsafe.source.status).toBe('partial');
+    expect(unsafe.text).not.toMatch(/学员/);
+  });
+  it('counts only unique, scoped cross-inspection issues for the requested period, including unknown statuses', async () => {
+    const common={building:'A楼',month:'2026年11月',tag:'消防设施',type:'演练'};
+    const rows = [
+      {...common,id:'recA',status:'closed',description:'关闭样例'},
+      {...common,id:'recB',status:'pending',description:'未完成样例'},
+      {...common,id:'recC',status:'verification',description:'验收样例'},
+      {...common,id:'recD',status:'unknown',description:'未知样例'},
+      {...common,id:'recE',month:'2025年11月',status:'unresolved',description:'去年样例'},
+      {...common,id:'recF',building:'B楼',status:'closed',description:'跨楼不可见'},
+    ];
+    cross = {selectedMonth:'2026年11月', issues:[...rows,rows[0]], legacyIssues:[rows[4]],summary:{total:555}};
+    const result=await read('cross-inspection',{month:'2026-11',building:'A楼'});
+    expect(result.text).toContain('互查问题 4 项，已销项 1 项，销项率 25%，待核对 1 项');
+    expect(result.text).toContain('状态 待验收');
+    expect(result.text).not.toMatch(/跨楼不可见|去年样例|555|rec[A-F]|verification/);
+    expect(observed?.query.month).toBe('2026-11');
+    expect(observed?.query.includeDetails).toBe('1');
+    const filtered=await read('cross-inspection',{status:'待验收',month:'2026-11',keyword:'消防设施'});
+    expect(filtered.text).toContain('匹配 1 条');
+    expect(filtered.text).toContain('验收样例');
+    expect(filtered.text).not.toMatch(/销项率|关闭样例/);
+    const legacy=await read('cross-inspection',{legacy:true,month:'2026-11',status:'未解决'});
+    expect(legacy.text).toContain('去年样例');
+    expect(legacy.text).not.toMatch(/销项率|未完成样例|关闭样例/);
+    expect((await read('cross-inspection',{})).text).toContain('互查问题 5 项，已销项 1 项，销项率 20%');
+    const quarter=await read('cross-inspection',{start:'2026-10-01',end:'2026-12-31'},outer(administrator));
+    expect(quarter.text).toContain('互查问题 5 项，已销项 2 项，销项率 40%');
+    expect(quarter.source.status).toBe('ok');
+    const day=await read('cross-inspection',{date:'2026-11-01'});
+    expect(day.text).toContain('不能精确筛选到天');
+  });
+  it('keeps only authorized cross-inspection detail fields for the requested kind',async () => {
+    const item = {id:'recItemA',month:'2026年11月',building:'A楼',type:'演练',status:'verification',specialty:'电气',
+      inspectionItem:'泵组切换',issueLevel:'一般',description:'问题说明',owner:'测试人员',rectification:'整改措施样例',
+      rectificationComplete:true,rectificationReviewed:false,attachment:'不能出现在回复中'};
+    cross = {issues:[item,{...item,id:'recItemB',building:'B楼',description:'跨楼不可见'},
+      {...item,id:'recItemC',type:'其他',description:'其他类不可见'}]};
+    const result=await read('cross-inspection',{month:'2026-11',inspectionType:'演练',question:'检查项和问题等级，整改完成和整改复核'});
+    expect(result.text).toContain('检查项 泵组切换');
+    expect(result.text).toContain('问题等级 一般');
+    expect(result.text).toContain('整改复核 否');
+    expect(result.text).toContain('整改完成 是');
+    expect(result.text).not.toMatch(/跨楼不可见|其他类不可见|不能出现在回复中|recItem/);
+  });
+
+  it('uses participant identity for corrections and projects only safe page fields', async () => {
+    const session = outer(custom);
+    expect(assistantSourceAuthorizer(session,accessSvc)(byId('attendance-corrections'))).toBe(true);
+    const result=await read('attendance-corrections',{month:'2026-12'},session);
+    expect(result.text).toContain('示例甲');
+    expect(result.text).toContain('待审批');
+    expect(result.text).not.toMatch(/非公开事由|举证链接|禁列名单|recInternal/);
+    expect((await read('attendance-corrections',{},outer(administrator))).source.status).toBe('denied');
+    const scenes=await read('immersive-sandbox',{},outer(professional));
+    expect(scenes.text).toContain('测试冷机');
+    expect(scenes.text).not.toMatch(/私有脚本|recSandbox/);
+    const drill=await read('ali-drill-review',{},outer(administrator));
+    expect(drill.text).toContain('测试演练');
+    expect(drill.text).not.toMatch(/禁列名单|recSecret|example.invalid/);
+    const guide=await read('cross-guides',{});
+    expect(guide.text).toContain('检查标识');
+    expect(guide.text).not.toContain('recGuide');
+  });
+
+  it('filters site risk by discovery or closure rather than the month displayed by the dashboard',async () => {
+    siteRisk={month:'2026-11',issues:[
+      {building:'A楼',description:'本月发现',status:'rectifying',discoveredAt:'2026-10-31T16:30:00Z'},
+      {building:'A楼',description:'本月闭环',status:'completed',discoveredAt:'2026-10-01',closedAt:'2026-11-12'},
+    ]};
+    const result=await read('site-risk',{month:'2026-11'},outer(administrator));
+    expect(result.text).toContain('本月发现');
+    expect(result.text).not.toContain('本月闭环');
+    const closed=await read('site-risk',{month:'2026-11',status:'已整改'},outer(administrator));
+    expect(closed.text).toContain('本月闭环');
+    expect(closed.text).not.toContain('本月发现');
   });
   it('matches the status on authorized purchase rows without displaying unfiltered summary totals',async () => {
     purchase={requests:[{title:'夹具甲',building:'A楼',statusLabel:'待下单'},{title:'夹具乙',building:'A楼',statusLabel:'已签收'},{title:'未核实状态',building:'A楼'}],

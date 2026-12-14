@@ -37,7 +37,7 @@ type CorrectionDecision = { kind: 'open' }
   | { kind: 'reminder_open'; hint: AttendanceCorrectionReminderHint }
   | (Binding & ({ kind: 'pick_date'; date: string }
     | { kind: 'pick_point'; point: string }
-    | { kind: 'submit'; actualAt: string; reason: string; dingTalkTodo?: boolean; approverAccountId?: string }
+    | { kind: 'submit'; actualAt: string; reason: string; dingTalkTodo?: boolean; dingTalkNative?: boolean; approverAccountId?: string }
     | { kind: 'approve' }
     | { kind: 'reject'; reason: string }));
 export type AttendanceCorrectionCardAction = CallbackIdentity & CorrectionDecision;
@@ -61,10 +61,12 @@ export type AttendanceCorrectionCardContext = Binding & CorrectionSummary & {
   approverChoices?: { defaults: readonly { accountId: string; name: string }[]; options: readonly { accountId: string; name: string }[] };
   detail?: string;
   dingTalkTodoEnabled?: boolean;
+  dingTalkNativeEnabled?: boolean;
   /** Only keys already approved for viewing by the intended recipient. */
   evidenceImageKeys?: readonly string[];
   evidenceUrl?: string;
   nativeOriginal?: boolean;
+  dingTalkNative?: boolean;
   originalUrl?: string;
 };
 export type AttendanceCorrectionReceiptCardContext = CorrectionSummary & {
@@ -134,7 +136,8 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
   items.push(text([
     count ? `已收到 ${count} 张举证照片，最多可添加 3 张。` : '需举证时，长按此卡片回复照片（最多 3 张）。',
     context.approverChoices && (defaultApprovers.length > 1 ? `${defaultLabel}（任一人审批）` : defaultLabel),
-    '提交后先走审批，审批通过后才同步钉钉考勤。',
+    context.dingTalkNativeEnabled ? '审批人可在钉钉、飞书或全景处理同一张单。审批通过后才同步钉钉考勤。'
+      : '提交后先走审批，审批通过后才同步钉钉考勤。',
   ].filter(Boolean).join('\n')));
   items.push(form('correction_submit_form', [
     input(FIELD.actualAt, '实际打卡时间（北京时间）', punchTime ? `只填时分时按 ${punchTime.slice(0, 10)}；也可填完整日期和时间` : '填写日期和时间，例如 2026-12-09 09:00', 16,
@@ -143,9 +146,6 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
     ...(approvers.length ? [{ ...selector(FIELD.approver, '审批人（可改选一人）', [
       { value: DEFAULT_APPROVAL, label: '使用默认审批人' }, ...approvers.slice(0, MAX_OPTIONS - 1),
     ]), initial_option: DEFAULT_APPROVAL, required: false }] : []),
-    ...(context.dingTalkTodoEnabled ? [{ ...selector(FIELD.todo, '是否同时发钉钉审批待办（可选）', [
-      { value: 'yes', label: '同时发钉钉待办' }, { value: 'no', label: '不发钉钉待办' },
-    ]), required: false }] : []),
     formButton(context, 'submit', LABEL.submit),
   ]));
   if (pointOptions.length > 1 || dateOptions.length > 1) items.push(text('改选日期或卡点后，请重新填写实际时间和原因。'));
@@ -161,7 +161,8 @@ export function buildAttendanceCorrectionDraftCard(context: AttendanceCorrection
 export function buildAttendanceCorrectionApprovalCard(context: AttendanceCorrectionCardContext): Card {
   const imageKeys = [...new Set((context.evidenceImageKeys ?? []).filter(key => /^img_[A-Za-z0-9_-]{1,300}$/u.test(key)))].slice(0, 5);
   const evidenceUrl = safeOriginalUrl(context.evidenceUrl);
-  const original = safeOriginalUrl(context.originalUrl);
+  const dingTalkApproval = context.nativeOriginal || context.dingTalkNative;
+  const original = dingTalkApproval && safeOriginalUrl(context.originalUrl);
   return card(context.nativeOriginal ? '钉钉补卡原单 · 待审批' : '考勤补卡 · 待审批', [
     ...summary(context, false),
     ...(context.reason ? [text(`补卡原因\n${clip(context.reason, REASON_LIMIT)}`)] : []),
@@ -169,7 +170,7 @@ export function buildAttendanceCorrectionApprovalCard(context: AttendanceCorrect
     ...(evidenceUrl ? [{ tag: 'button', type: 'default', text: plain('查看补卡举证'),
       behaviors: [{ type: 'open_url', default_url: evidenceUrl }] }] : []),
     { tag: 'hr' },
-    text(context.nativeOriginal ? '同意或驳回会提交给钉钉原审批流程。'
+    text(dingTalkApproval ? '在钉钉、飞书或全景任选一处审批即可。结果以钉钉原单为准，三端同步。'
       : '同意后进入钉钉考勤同步，核对成功后才显示补卡生效。'),
     actionButton(LABEL.approve, 'primary_filled', {
       module: MODULE, action: ACTION.approve, draftId: context.draftId, version: context.version,
@@ -178,7 +179,7 @@ export function buildAttendanceCorrectionApprovalCard(context: AttendanceCorrect
       input(FIELD.rejectionReason, '驳回原因', '仅驳回时填写', REASON_LIMIT),
       formButton(context, 'reject', LABEL.reject),
     ]),
-    ...(context.nativeOriginal && original ? [{ tag: 'button', type: 'default', text: plain('打开钉钉原单'),
+    ...(original ? [{ tag: 'button', type: 'default', text: plain('打开钉钉原单'),
       behaviors: [{ type: 'open_url', default_url: original }] }] : []),
   ]);
 }
@@ -268,13 +269,15 @@ function parseDecision(action: Card): CorrectionDecision | null {
   if (reason === null) return null;
   if (kind === 'reject') return { ...binding, kind, reason };
   const actualAt = typeof fields[FIELD.actualAt] === 'string' ? String(fields[FIELD.actualAt]).trim().replace(' ', 'T') : undefined;
+  // Old drafts can still include a channel. New submissions rely on server routing.
   const todo = fields[FIELD.todo];
-  if (todo !== undefined && todo !== '' && todo !== 'yes' && todo !== 'no') return null;
+  if (todo !== undefined && todo !== '' && todo !== 'yes' && todo !== 'no' && todo !== 'native') return null;
   const approver = fields[FIELD.approver];
   const approverAccountId = isAccountId(approver) ? approver : undefined;
   if (!approverAccountId && approver !== undefined && approver !== '' && approver !== DEFAULT_APPROVAL) return null;
   return typeof actualAt === 'string' && (isActualAt(actualAt) || isClock(actualAt))
     ? { ...binding, kind, actualAt, reason, ...(todo === 'yes' ? { dingTalkTodo: true } : {}),
+      ...(todo === 'native' ? { dingTalkNative: true } : {}),
       ...(approverAccountId ? { approverAccountId } : {}) } : null;
 }
 

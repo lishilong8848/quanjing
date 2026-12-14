@@ -1,3 +1,4 @@
+import type { FeatureGrantRequest, FeatureGrantConfirmation, FeatureGrantPreview } from '@shared/feature-access-request';
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import { saveConfigurationAccount } from '@/api/configuration-account-request';
 import type { AccessConfigurationResponse, AccountMutation, CardRoleMutation, ConfigurationPerson, ManagedAccount } from '@shared/access-configuration.interface';
@@ -45,3 +46,6 @@ export const previewAuthorizationRole = (data: AuthorizationRoleMutation) => req
 export const saveAuthorizationRole = (data: AuthorizationRoleMutation) => request<AccessConfigurationResponse>('/roles', data);
 export const loadAccountAuthorization = (accountId: string) => request<AuthorizationAccountPreview>(`/permissions/effective?accountId=${encodeURIComponent(accountId)}`);
 export const previewAccountAuthorization = (data: AuthorizationAccountChange) => request<AuthorizationAccountPreview>('/permissions/preview', data);
+
+export const previewFeatureGrants = (data: FeatureGrantRequest) => request<FeatureGrantPreview>('/permissions/features/preview',data,30_000);
+export const grantFeatures = (data: FeatureGrantConfirmation) => request<AccessConfigurationResponse>('/permissions/features',data,30_000);

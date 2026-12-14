@@ -63,7 +63,12 @@ describe('InventoryOutboundApprovalStore', () => {
     expect((await restarted.listEntries()).map((entry) => entry.approvalCards[0].messageId)).toEqual([
       'om_batch_shared', 'om_batch_shared',
     ]);
+    const original = readFileSync(ledgerPath);
+    expect(await restarted.pendingFor('ou_approver_a')).toHaveLength(2);
+    expect(await restarted.pendingFor('ou_other')).toEqual([]);
+    expect(readFileSync(ledgerPath)).toEqual(original);
     const claimed = await restarted.claimDecision(decision({ messageId: 'om_batch_shared' }));
+    expect((await restarted.pendingFor('ou_approver_a')).map(row=>row.id)).toEqual([second.recordId+':1']);
     expect(claimed.claimed).toBe(true);
     expect((await restarted.find(second.recordId, 1))?.decision).toBeUndefined();
   });

@@ -1,3 +1,4 @@
+import { useEntryRead } from '../../navigation/entry-reads';
 import {
   Fragment,
   useCallback,
@@ -47,13 +48,10 @@ import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 
 import { useAccess } from '@/access/AccessProvider';
-import type { AccessPrincipal } from '@shared/access-control.interface';
 import { businessPermissionScopeKey } from '@shared/business-permissions';
 import { canUseContractAction, canOpenContractPayment, findContractPermissionScope } from './contract-permissions';
 import {
-  getContractCreateOptions,
   getContractManagementDashboard,
-  getContractPaymentFollowUpOptions,
   markContractNoPaymentRequired,
 } from '@/api';
 import { Button } from '@/components/ui/button';
@@ -66,6 +64,7 @@ import type {
   ContractStatus,
 } from '@shared/contract-management.interface';
 
+import { useTableLayout } from '../PurchaseInventoryManagement/use-table-layout';
 import { ManagementHeader } from '../PurchaseInventoryManagement/ManagementHeader';
 import { ContractAttachmentViewer } from './ContractAttachmentViewer';
 import { ContractQuickSearchResults } from './ContractQuickSearchResults';
@@ -83,6 +82,7 @@ import {
   buildPaymentPlanMonthlyTrend,
   buildPaymentTrendChartItems,
   buildPaymentFollowUpTarget,
+  indexContractPayments,
   filterContracts,
   findContractQuickSearchResults,
   findContractsWithoutPaymentPlans,
@@ -114,55 +114,6 @@ const CHART_COLORS = [
   '#f43f5e',
   '#8b5cf6',
 ];
-const dialogOptionPrefetches = new Map<string, Promise<unknown>>();
-
-function prefetchContractDialogOptions(
-  dashboard: ContractManagementDashboard,
-  principal: AccessPrincipal,
-): void {
-  const principalKey=businessPermissionScopeKey(principal);
-  const dialogContractIds = [
-    ...new Set(
-      [
-        ...dashboard.contractRisks.map((item) => item.recordId),
-        ...(dashboard.paymentFollowUps || []).map(
-          (item) => item.contractRecordId,
-        ),
-      ]
-        .map((recordId) => recordId.trim())
-        .filter(recordId=>Boolean(recordId) && (['create','update','confirm'] as const).some(action=>canUseContractAction(principal,action,findContractPermissionScope(dashboard,recordId)))),
-    ),
-  ].slice(0, 12);
-  const requests = [
-    ...(canUseContractAction(principal,'create') ? [prefetchDialogOption(`${principalKey}:create:framework`, () =>
-      getContractCreateOptions('framework'),
-    ),
-    prefetchDialogOption(`${principalKey}:create:execution`, () =>
-      getContractCreateOptions('execution'),
-    )] : []),
-    ...dialogContractIds.map((recordId) =>
-      prefetchDialogOption(`${principalKey}:payment:${recordId}`, () =>
-        getContractPaymentFollowUpOptions(recordId),
-      ),
-    ),
-  ];
-  void Promise.allSettled(requests);
-}
-
-function prefetchDialogOption(
-  key: string,
-  load: () => Promise<unknown>,
-): Promise<unknown> {
-  const existing = dialogOptionPrefetches.get(key);
-  if (existing) return existing;
-  const request = load().catch((error) => {
-    dialogOptionPrefetches.delete(key);
-    throw error;
-  });
-  dialogOptionPrefetches.set(key, request);
-  return request;
-}
-
 const statusMeta: Record<ContractStatus, { label: string; className: string }> =
   {
     active: {
@@ -212,7 +163,7 @@ export function buildContractListDisplay(
 
 export default function ContractManagementPage() {
   const principal = useAccess();
-  const principalKey=businessPermissionScopeKey(principal);
+  const principalKey = JSON.stringify([principal.principalFingerprint, principal.pagePermissionsRevision, businessPermissionScopeKey(principal)]);
   const canCreateContracts=canUseContractAction(principal,'create');
   const canRefreshContracts=canUseContractAction(principal,'refresh');
   const [dashboard, setDashboard] =
@@ -234,6 +185,7 @@ export default function ContractManagementPage() {
   const dashboardRef = useRef<ContractManagementDashboard | null>(null);
   const hiddenNoPaymentRequiredRef = useRef(new Set<string>());
   const pendingNoPaymentRequiredRef = useRef(new Map<string, string>());
+  const takeEntry = useEntryRead();
   const [requestCoordinator] = useState(createLatestRequestCoordinator);
   useEffect(()=>{
     requestCoordinator.invalidate();dashboardRef.current=null;setDashboard(null);setCreationOpen(false);setQuickViewerRequest(null);
@@ -247,7 +199,8 @@ export default function ContractManagementPage() {
       else if (!dashboardRef.current) setLoading(true);
 
       await requestCoordinator.run(
-        getContractManagementDashboard(forceRefresh && canRefreshContracts),
+        (!forceRefresh && takeEntry?.(getContractManagementDashboard)) ||
+          getContractManagementDashboard(forceRefresh && canRefreshContracts),
         {
           onSuccess: (response) => {
             refreshed = true;
@@ -261,7 +214,6 @@ export default function ContractManagementPage() {
             dashboardRef.current = visibleResponse;
             setDashboard(visibleResponse);
             setLoadError(null);
-            prefetchContractDialogOptions(response,principal);
           },
           onError: () => {
             setLoadError('合同数据读取失败，请检查网络或飞书数据源后重试。');
@@ -274,7 +226,7 @@ export default function ContractManagementPage() {
       );
       return refreshed;
     },
-    [canRefreshContracts, principal, requestCoordinator],
+    [canRefreshContracts, requestCoordinator, takeEntry],
   );
 
   const refreshDashboardAfterMutation = useCallback(() => {
@@ -357,7 +309,7 @@ export default function ContractManagementPage() {
       window.clearInterval(timer);
       requestCoordinator.invalidate();
     };
-  }, [loadDashboard, requestCoordinator]);
+  }, [loadDashboard, principalKey, requestCoordinator]);
 
   const filteredContracts = useMemo(
     () =>
@@ -1252,7 +1204,7 @@ function PaymentAttentionPanel({
     'contracts',
     'payments',
   ]);
-  const groups = partitionPaymentAttentionItems(dashboard.paymentRisks);
+  const groups = useMemo(() => partitionPaymentAttentionItems(dashboard.paymentRisks), [dashboard.paymentRisks]);
   const [activeTab, setActiveTab] = useState<PaymentAttentionTab>('overdue');
   const [viewerTarget, setViewerTarget] =
     useState<ContractPaymentFollowUpItem | null>(null);
@@ -1263,11 +1215,12 @@ function PaymentAttentionPanel({
     for (const item of dashboard.paymentFollowUps || []) {
       targets.set(item.contractRecordId, item);
     }
+    const related = indexContractPayments(dashboard.payments);
     for (const contract of dashboard.contracts) {
       if (!targets.has(contract.recordId)) {
         targets.set(
           contract.recordId,
-          buildPaymentFollowUpTarget(contract, dashboard.payments),
+          buildPaymentFollowUpTarget(contract, related.get(contract.recordId) ?? []),
         );
       }
     }
@@ -1491,20 +1444,22 @@ function MissingPaymentPlanPanel({
     'contracts',
     'payments',
   ]);
-  const currentMissingItems = findContractsWithoutPaymentPlans(
-    dashboard.contracts,
-    dashboard.payments,
-  ).map((contract) => buildPaymentFollowUpTarget(contract, dashboard.payments));
-  const missingItemsByContract = new Map<string, ContractPaymentFollowUpItem>();
-  for (const item of dashboard.paymentFollowUps || []) {
-    if (item.reason === 'missing_plan') {
+  const items = useMemo(() => {
+    const currentMissingItems = findContractsWithoutPaymentPlans(
+      dashboard.contracts,
+      dashboard.payments,
+    ).map((contract) => buildPaymentFollowUpTarget(contract, []));
+    const missingItemsByContract = new Map<string, ContractPaymentFollowUpItem>();
+    for (const item of dashboard.paymentFollowUps || []) {
+      if (item.reason === 'missing_plan') {
+        missingItemsByContract.set(item.contractRecordId, item);
+      }
+    }
+    for (const item of currentMissingItems) {
       missingItemsByContract.set(item.contractRecordId, item);
     }
-  }
-  for (const item of currentMissingItems) {
-    missingItemsByContract.set(item.contractRecordId, item);
-  }
-  const items = [...missingItemsByContract.values()];
+    return [...missingItemsByContract.values()];
+  }, [dashboard.contracts, dashboard.payments, dashboard.paymentFollowUps]);
   const [page, setPage] = useState(1);
   const pagination = paginateItems(items, page, MISSING_PAYMENT_PLAN_PAGE_SIZE);
   useEffect(() => {
@@ -1724,6 +1679,7 @@ function ContractList({
   const [editTarget, setEditTarget] = useState<ContractManagementItem | null>(
     null,
   );
+  const tableLayout = useTableLayout('xl');
   const [unsignedExpanded, setUnsignedExpanded] = useState(false);
   const [highlightedRecordId, setHighlightedRecordId] = useState<string | null>(
     null,
@@ -1854,7 +1810,7 @@ function ContractList({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {visibleContracts.map((item, index) => (
+                  {tableLayout && visibleContracts.map((item, index) => (
                     <Fragment key={item.recordId}>
                       {unsignedExpanded && index === contracts.length && (
                         <tr>
@@ -1977,7 +1933,7 @@ function ContractList({
             </div>
 
             <div className="divide-y divide-slate-100 xl:hidden">
-              {visibleContracts.map((item, index) => (
+              {!tableLayout && visibleContracts.map((item, index) => (
                 <Fragment key={item.recordId}>
                   {unsignedExpanded && index === contracts.length && (
                     <div className="bg-slate-50 px-4 py-3">
@@ -2260,48 +2216,54 @@ function ContractDashboardSkeleton() {
   );
 }
 
+const currencyFormat = new Intl.NumberFormat('zh-CN', {
+  style: 'currency',
+  currency: 'CNY',
+  maximumFractionDigits: 0,
+});
+const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+const compactCurrencyFormat = new Intl.NumberFormat('zh-CN', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+const numberFormat = new Intl.NumberFormat('zh-CN');
+const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 function formatCurrency(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'CNY',
-    maximumFractionDigits: 0,
-  }).format(value || 0);
+  return currencyFormat.format(value || 0);
 }
 
 function formatCompactCurrency(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(value || 0);
+  return compactCurrencyFormat.format(value || 0);
 }
 
 function formatNumber(value: number): string {
-  return new Intl.NumberFormat('zh-CN').format(value || 0);
+  return numberFormat.format(value || 0);
 }
 
 function formatDate(value: string | null): string {
   if (!value) return '待补充';
   const date = new Date(`${value}T00:00:00`);
   if (Number.isNaN(date.getTime())) return '待补充';
-  return date.toLocaleDateString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  });
+  return dateFormat.format(date);
 }
 
 function formatUpdatedAt(value?: string): string {
   if (!value) return '等待同步';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '等待同步';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return updatedAtFormat.format(date);
 }
 
 function createPaymentDispositionRequestId(): string {

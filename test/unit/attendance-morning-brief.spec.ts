@@ -8,7 +8,7 @@ import { summarizeMonthlyDrills } from '../../server/modules/bitable-sync/month-
 
 const input = {
   reportDate: '2026-09-08',
-  fetchedAt: '2026-09-08 09:30',
+  fetchedAt: '2026-09-08 09:35',
   scheduleUrl: 'https://example.test/monthly-schedule',
   dashboardUrl: 'https://example.test/today-operations-panorama',
   followUpCardId: 'b'.repeat(32),
@@ -69,24 +69,24 @@ it('marks an otherwise normal card orange for alarm tags only', () => {
   const normal = {
     ...input,
     sections: [], archiveRecordCount: undefined,
-    patrol: { businessDate: input.reportDate, startDate: input.reportDate, endDate: '2026-09-15', generatedAt: '2026-09-08T01:30:00Z', evaluatedFacilityPoints: 3, checks: [], totalIssues: 0, hasAlerts: false },
+    patrol: { businessDate: input.reportDate, startDate: input.reportDate, endDate: '2026-09-15', generatedAt: '2026-09-08T01:35:00Z', evaluatedFacilityPoints: 3, checks: [], totalIssues: 0, hasAlerts: false },
     alarmTagAnomalies: { date: '2026-09-07', count: 1, detailsUrl: 'https://example.test/alarm-tag-anomalies?date=2026-09-07' },
   };
   expect(buildAttendanceMorningBrief(normal).header.template).toBe('orange');
   expect(buildAttendanceMorningBrief({ ...normal, alarmTagAnomalies: { ...normal.alarmTagAnomalies, count: 0 } }).header.template).toBe('green');
 });
 
-it('moves only the morning final boundary to 09:30', () => {
+it('moves only the morning final boundary to 09:35', () => {
   expect(
     getNextAttendanceAutomationRun(
-      new Date('2026-09-08T01:29:59Z'),
+      new Date('2026-09-08T01:34:59Z'),
     ).scheduledAt.toISOString(),
-  ).toBe('2026-09-08T01:30:00.000Z');
+  ).toBe('2026-09-08T01:35:00.000Z');
   expect(
     buildLiveAttendanceWindow('morning-off-duty-check', '2026-09-08').end,
-  ).toBe('2026-09-08 09:30:59');
+  ).toBe('2026-09-08 09:35:59');
   expect(
-    getTodayAttendanceFinalTasks(new Date('2026-09-08T01:30:00Z')),
+    getTodayAttendanceFinalTasks(new Date('2026-09-08T01:35:00Z')),
   ).toEqual(['morning-off-duty-check']);
 });
 
@@ -144,7 +144,7 @@ it('labels attendance unavailable without hiding available patrol checks', () =>
       businessDate: '2026-09-08',
       startDate: '2026-09-08',
       endDate: '2026-09-15',
-      generatedAt: '2026-09-08T01:30:00.000Z',
+      generatedAt: '2026-09-08T01:35:00.000Z',
       evaluatedFacilityPoints: 21,
       checks: [
         {

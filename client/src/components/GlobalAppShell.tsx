@@ -1,5 +1,6 @@
 import type { CSSProperties } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Outlet, useLocation, useMatch } from 'react-router-dom';
+import { IMMERSIVE_SANDBOX_PAGE } from '@shared/immersive-sandbox';
 
 import { isControlledScreenshotPageRequest } from '@/access/access-policy';
 import { GlobalNavigation } from '@/components/GlobalNavigation';
@@ -20,6 +21,8 @@ export function shouldSuppressGlobalChrome(
 
 export function GlobalAppShell() {
   const location = useLocation();
+  // Keep the same Outlet ancestry when promoting the catalog's preloaded frame.
+  const playingScene = !!useMatch(IMMERSIVE_SANDBOX_PAGE + '/:sceneId');
   const suppressChrome = shouldSuppressGlobalChrome(
     location.pathname,
     location.search,
@@ -34,17 +37,17 @@ export function GlobalAppShell() {
   }
 
   return (
-    <NantongAssistantHost>
+    <NantongAssistantHost visible={!playingScene}>
       <div
-        className="global-app-shell min-h-dvh bg-background"
+        className={playingScene ? 'global-app-shell' : 'global-app-shell min-h-dvh bg-background'}
         style={
           {
-            '--global-navigation-height': `${GLOBAL_NAVIGATION_HEIGHT_PX}px`,
+            '--global-navigation-height': playingScene ? '0px' : `${GLOBAL_NAVIGATION_HEIGHT_PX}px`,
           } as CSSProperties
         }
       >
-        <GlobalNavigation />
-        <div className="global-app-content min-h-[calc(100dvh-var(--global-navigation-height))] pt-16">
+        {!playingScene && <GlobalNavigation />}
+        <div className={playingScene ? 'global-app-content' : 'global-app-content min-h-[calc(100dvh-var(--global-navigation-height))] pt-16'}>
           <Outlet />
         </div>
       </div>

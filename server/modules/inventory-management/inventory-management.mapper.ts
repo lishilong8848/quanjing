@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
@@ -139,6 +140,14 @@ const noCatalogRecords: BitableRecordItem[] = [];
 // attached to those arrays, and apply each caller's current scope afterwards.
 const inventoryLocations = new WeakMap<BitableRecordItem[], { field: string; value: InventoryLocationIndex }>();
 const mappedInventory = new WeakMap<BitableRecordItem[], WeakMap<CatalogIndex, { field: string; value: InventoryManagementItem[] }>>();
+// Keep the linkage out of ordinary page data and exports. The key never grants access.
+const purchaseOrigins = new WeakMap<InventoryMovementItem, string>();
+export function purchaseOriginKey(executionId: string): string | undefined {
+  if (!/^rec[A-Za-z0-9_-]{1,125}$/.test(executionId)) return;
+  const digest = createHash('sha256').update('nantong:inventory:purchase:v1:' + executionId).digest('hex');
+  return 'po:' + digest.match(/.{8}/g)!.join(':');
+}
+
 const mappedMovements = new WeakMap<BitableRecordItem[], {
   type: InventoryMovementType; metadata: CatalogIndex; locations: InventoryLocationIndex;
   from: number; until: number; rows: InventoryMovementItem[];
@@ -394,12 +403,14 @@ export function queryInventoryMovements(
   movements: Partial<InventoryMovementCollection>,
   query: InventoryMovementsQuery,
   range: 'page' | 'all' = 'page',
+  sourceOrder: 'unsorted' | 'newest-first' = 'unsorted',
 ): InventoryMovementsResponse {
   const search = String(query.search || '')
     .trim()
     .toLowerCase();
   const building = query.building || 'all';
   const status = String(query.status || 'all').trim() || 'all';
+  const trace = query.type === 'inbound' && /^po:[a-f0-9]{8}(?::[a-f0-9]{8}){7}$/.test(search);
 
   const filtered = (movements[query.type] || []).filter((item) => {
     const involves = (candidate: string) => item.building === candidate ||
@@ -408,6 +419,7 @@ export function queryInventoryMovements(
     if (building !== 'all' && !involves(building)) return false;
     if (status !== 'all' && item.status !== status) return false;
     if (!search) return true;
+    if (trace) return purchaseOrigins.get(item) === search;
     return [
       item.sku,
       item.name,
@@ -431,9 +443,7 @@ export function queryInventoryMovements(
     statusCounts.set(itemStatus, (statusCounts.get(itemStatus) || 0) + 1);
   }
 
-  const sorted = [...filtered].sort(
-    (left, right) => dateScore(right.occurredAt) - dateScore(left.occurredAt),
-  );
+  const sorted = sourceOrder === 'newest-first' ? filtered : newestMovementsFirst(filtered);
   const total = sorted.length;
   const pageSize = range === 'all' ? Math.max(1, total) : clampInteger(query.pageSize, 20, 1, 100);
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -441,7 +451,9 @@ export function queryInventoryMovements(
   const start = (page - 1) * pageSize;
 
   return {
-    items: range === 'all' ? sorted : sorted.slice(start, start + pageSize),
+    items: range === 'all' ? sorted : trace
+      ? sorted.slice(start, start + pageSize).map(item => ({ ...item, purchaseTraceKey: search }))
+      : sorted.slice(start, start + pageSize),
     total,
     page,
     pageSize,
@@ -691,6 +703,12 @@ function buildInventoryLocationIndex(
   return result;
 }
 
+function newestMovementsFirst<T extends InventoryMovementItem>(rows: T[]): T[] {
+  return rows.map(row => ({ row, time: dateScore(row.occurredAt) }))
+    .sort((left, right) => right.time - left.time)
+    .map(({ row }) => row);
+}
+
 function buildMovements(
   records: BitableRecordItem[],
   type: 'outbound',
@@ -715,7 +733,7 @@ function buildMovements(
   locations: InventoryLocationIndex,
   nativeLedger: boolean,
 ): InventoryMovementItem[] {
-  return records
+  const rows = records
     .map((record, index) => {
       const fields = fieldsOf(record);
       const inbound = type === 'inbound';
@@ -761,8 +779,8 @@ function buildMovements(
       const specialty = (nativeLedger ? readInventoryLedgerSpecialty(record) || readInventoryLedgerSpecialty(catalogRecord) : recordProfessionalSpecialty(catalogRecord)) ||
         recordProfessionalSpecialty(record);
       const managementNote = readInventoryMovementEditText(fields[INVENTORY_MOVEMENT_NOTE_FIELD]);
-
-      return {
+      const origin = inbound ? text(fields, ['入库来源']) : '';
+      const item = {
         recordId: getRecordId(record) || `${type}:${index}`,
         ...(specialty ? { specialty } : {}),
         ...(clientMutationId ? { clientMutationId } : {}),
@@ -806,16 +824,19 @@ function buildMovements(
           Date.parse(expectedReturnAt || '') < now.getTime(),
         ...(inbound
           ? {
-              sourceKind: text(fields, ['入库来源']).startsWith('采购:')
+              sourceKind: origin.startsWith('采购:')
                 ? ('purchase' as const)
                 : ('manual' as const),
             }
           : {}),
       } satisfies InventoryMovementItem;
-    })
-    .sort(
-      (left, right) => dateScore(right.occurredAt) - dateScore(left.occurredAt),
-    );
+      if (item.sourceKind === 'purchase') {
+        const key = purchaseOriginKey(origin.slice('采购:'.length));
+        if (key) purchaseOrigins.set(item, key);
+      }
+      return item;
+    });
+  return newestMovementsFirst(rows);
 }
 
 export function inventoryInboundResponsibleDisplay(fields: RecordFields): string {

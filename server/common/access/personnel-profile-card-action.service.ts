@@ -318,7 +318,7 @@ export class PersonnelProfileCardActionService {
         nextAttemptAt: 0,
         createdAt: Date.now(),
       };
-    });
+    }, true);
     this.wake(true);
     return {
       toast: {

@@ -11,7 +11,7 @@ import type { AccessConfigurationDirectory } from '../../common/access/access-co
 import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { getTenantAccessToken, invalidateBitableRecordCache, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueLinks } from './cross-issue-editor';
-import { canDraftCrossIssueRectification, canEditCrossIssue, CrossIssueWriter } from './cross-issue-writer';
+import { canDraftCrossIssueRectification, canEditCrossIssue, canManageCrossIssues, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
 import { mapCrossInspectionDashboard } from './risk-inspection.mapper';
 import { RiskInspectionService } from './risk-inspection.service';
 
@@ -21,9 +21,9 @@ jest.mock('../../common/feishu/bitable-direct-read', () => ({
   invalidateBitableRecordCache: jest.fn(),
 }));
 
-const ADMIN = { role: 'admin' } as const;
+const ADMIN = { role: 'admin', purchaseBuilding: null } as const;
 const BUILDING_ADMIN = { role: 'building_admin', purchaseBuilding: 'A楼' } as const;
-const MEMBER = { role: 'site_member' } as const;
+const MEMBER = { role: 'site_member', purchaseBuilding: null } as const;
 const MUTATION = '00000000-0000-4000-8000-000000000001';
 const KIND_CASES = [
   ['drill', 'tblA9o8L4eiAdCMU', '演练', '问题和意见'],
@@ -75,7 +75,7 @@ function harness() {
       const source = Object.values(CROSS_ISSUE_SOURCES).find(item => item.tableId === table);
       const items = source
         ? [select(source.item, '记录检查'), select('问题等级', '一般')]
-        : [select('楼栋', '南通A楼', '南通B楼'), select('月份', '10月', '11月')];
+        : [select('楼栋', '南通A楼', '南通B楼'), select('月份', '10月', '11月', '2025年10月')];
       return success({ items, has_more: false });
     }
     const record = read(table, id);
@@ -132,6 +132,8 @@ test('only the same-building, exclusively owned linked detail permits drafting r
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, detail)).toBe(true);
   expect(canDraftCrossIssueRectification(BUILDING_ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 飞检楼栋: '南通B楼' } })).toBe(false);
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 汇总表: ['recSummary', 'recShared'] } })).toBe(false);
+  expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 汇总表: ['recSummary', 'invalid'] } })).toBe(false);
+  expect(canDraftCrossIssueRectification(ADMIN, 'drill', { ...record, fields: { ...record.fields, 演练: { link_record_ids: ['recDetail', 'bad'] } } }, detail)).toBe(false);
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', { ...record, fields: { ...record.fields, 其他: ['recUnrelated'] } }, detail)).toBe(false);
 });
 
@@ -215,11 +217,45 @@ describe('cross-inspection issue Bitable writes', () => {
     const result = await restart().save('drill', undefined, payload, ADMIN);
     await expect(restart().save('drill', undefined, payload, ADMIN)).resolves.toEqual(result);
     expect(rows.size).toBe(2);
-    expect(post).toHaveBeenCalledTimes(3);
-    expect(post.mock.calls[1]).toEqual(post.mock.calls[2]);
+    expect(post).toHaveBeenCalledTimes(committed ? 2 : 3);
+    if (!committed) expect(post.mock.calls[1]).toEqual(post.mock.calls[2]);
     expect(rows.get(`${CROSS_ISSUE_SUMMARY_TABLE}/${result.recordId}`)?.fields?.['演练']).toEqual(['recNew1']);
     await expect(restart().save('drill', undefined, { ...payload, values: { ...payload.values, description: '不同请求' } }, ADMIN)).rejects.toBeInstanceOf(ConflictException);
-    expect(post).toHaveBeenCalledTimes(3);
+    expect(post).toHaveBeenCalledTimes(committed ? 2 : 3);
+  });
+
+  it.each([['recSummary', 'recOther'], ['recSummary', 'invalid'], ['recSummary']])(
+    'never posts another summary on uncertain recovery with ambiguous or changed ownership %#', async (...owners) => {
+      const { writer, restart, post, rows, seed } = harness();
+      const send = post.getMockImplementation()!;
+      post.mockImplementationOnce(send).mockImplementationOnce(async () => {
+        throw new Error('synthetic timeout');
+      });
+      const payload = { clientMutationId: MUTATION, values: { building: '南通A楼', month: '11月', description: '测试' } };
+      await expect(writer.save('drill', undefined, payload, ADMIN)).rejects.toBeInstanceOf(ServiceUnavailableException);
+      const detail = rows.get(CROSS_ISSUE_SOURCES.drill.tableId + '/recNew1')!;
+      detail.fields!['汇总表'] = { link_record_ids: owners };
+      seed(CROSS_ISSUE_SUMMARY_TABLE, 'recSummary', { ...summary('drill', 'recNew1'), 月份: '11月', 问题: '另一张单' });
+      await expect(restart().save('drill', undefined, payload, ADMIN)).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(post).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rejects invalid explicit years without blocking rectification of legacy issues', async () => {
+    const { writer, post, put, seed, seedDetail } = harness();
+    const values = { building: '南通A楼', month: '10月', description: '问题' };
+    for (const year of ['0000', '', '20266', '去年']) {
+      await expect(writer.save('drill', undefined, { clientMutationId: MUTATION, values: { ...values, year } }, ADMIN))
+        .rejects.toThrow('四位年度');
+    }
+    await expect(writer.save('drill', undefined, { clientMutationId: MUTATION,
+      values: { ...values, year: '2026', month: '2025年10月' } }, ADMIN)).rejects.toThrow('年度与月份不一致');
+    expect(post).not.toHaveBeenCalled();
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recOld', { ...summary('drill', 'recOldDetail'), 年度: '2025-10' });
+    seedDetail(CROSS_ISSUE_SOURCES.drill.tableId, 'recOldDetail', 'recOld', { 飞检楼栋: '南通A楼' });
+    const { revision } = await writer.editor('drill', 'recOld', ADMIN);
+    await writer.save('drill', 'recOld', { clientMutationId: MUTATION, revision, values: { rectification: '已整改' } }, ADMIN);
+    expect(put).toHaveBeenCalledTimes(1);
   });
 
   it('resends the same token when Feishu commits a detail but the response is lost', async () => {
@@ -410,9 +446,46 @@ describe('cross-inspection issue Bitable writes', () => {
     expect(read(CROSS_ISSUE_SUMMARY_TABLE, saved.recordId)?.fields).toMatchObject({ 楼栋: '南通A楼', 问题: '测试授权编辑' });
 
     actor.effectiveAuthorization!.baseline.rules[0].specialties = ['电气'];
+    expect(canManageCrossIssues(actor)).toBe(false);
+    await expect(writer.editor('drill', undefined, actor)).rejects.toBeInstanceOf(ForbiddenException);
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recElectrical', { ...summary('drill'), 专业: '电气' });
+    await expect(writer.editor('drill', 'recElectrical', actor)).resolves.toMatchObject({ recordId: 'recElectrical' });
     expect(canEditCrossIssue(actor, { fields: { ...summary('drill'), 专业: '电气' } })).toBe(true);
     expect(canEditCrossIssue(actor, { fields: { ...summary('drill'), 专业: '暖通' } })).toBe(false);
     expect(canEditCrossIssue(actor, { fields: summary('drill') })).toBe(false);
+  });
+
+  it('checks a member’s actual issue specialty separately from the unclassified registration form', async () => {
+    const { writer, seed, put, post } = harness();
+    const member: CrossIssuePrincipal = { ...MEMBER, crossIssueMemberPage: true, crossIssueMemberBuildings: ['A楼'],
+      personalRules: [{ id: 'no-power', module: 'risk', actions: ['update'], effect: 'deny', buildings: ['A楼'], specialties: ['电气'] }],
+    };
+    expect(canManageCrossIssues(member)).toBe(false);
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recCooling', { ...summary('other'), 专业: '暖通' });
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recPower', { ...summary('other'), 专业: '电气' });
+    const editor = await writer.editor('other', 'recCooling', member);
+    const input = { clientMutationId: MUTATION, values: { description: '修改本楼暖通问题' }, revision: editor.revision };
+    await writer.save('other', 'recCooling', input, member);
+    await expect(writer.editor('other', 'recPower', member)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(writer.save('other', 'recPower', input, member)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not load the people directory to clear the owner or register without one', async () => {
+    const { http, seed, onChange, read, rows } = harness();
+    const people = jest.fn(async () => { throw new Error('directory unavailable'); });
+    const writer = new CrossIssueWriter(http, () => undefined, people, () => true, onChange);
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recOwner', { ...summary('other'), 问题提交人: [{ id: 'ou_previous', name: '原提出人' }] });
+    const editor = await writer.editor('other', 'recOwner', ADMIN, undefined, false);
+    await writer.save('other', 'recOwner', {
+      clientMutationId: MUTATION, revision: editor.revision, values: { owner: [] },
+    }, ADMIN);
+    expect(read(CROSS_ISSUE_SUMMARY_TABLE, 'recOwner')?.fields?.['问题提交人']).toEqual([]);
+    await writer.save('other', undefined, { clientMutationId: MUTATION,
+      values: { building: '南通A楼', month: '11月', description: '登记', owner: [] } }, ADMIN);
+    expect(people).not.toHaveBeenCalled();
+    expect(rows.size).toBe(3);
   });
 
   it('only patches independent summary fields of a shared detail, without creating or relinking anything', async () => {
@@ -429,9 +502,10 @@ describe('cross-inspection issue Bitable writes', () => {
     let editor = await writer.editor('drill', 'recFirst', ADMIN);
     expect(editor.warning).toMatch(/共用/);
     expect(editor.fields.some(field => field.key === 'rectification')).toBe(false);
-    await writer.save('drill', 'recFirst', {
+    const saved = await writer.save('drill', 'recFirst', {
       values: { tag: '仅修改汇总标签' }, revision: editor.revision, clientMutationId: MUTATION,
     }, ADMIN);
+    expect(saved.issue?.rectification).toBe('');
     expect(post).not.toHaveBeenCalled();
     expect(put).toHaveBeenCalledTimes(1);
 
@@ -444,6 +518,21 @@ describe('cross-inspection issue Bitable writes', () => {
     expect(crossIssueLinks(read(CROSS_ISSUE_SUMMARY_TABLE, 'recFirst')?.fields?.[label])).toEqual(['recShared']);
     expect(read(tableId, 'recShared')?.fields).toEqual(original);
     expect(read(CROSS_ISSUE_SUMMARY_TABLE, 'recSecond')?.fields).toEqual(summary('drill', 'recShared'));
+  });
+
+  it('confirms a blank field returned by an incomplete save receipt against the actual record', async () => {
+    const { writer, seed, seedDetail, post, put, get } = harness();
+    const table = CROSS_ISSUE_SOURCES.other.tableId;
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recClear', summary('other', 'recClearDetail'));
+    seedDetail(table, 'recClearDetail', 'recClear', { 飞检楼栋: '南通A楼', 问题等级: '一般' });
+    const { revision } = await writer.editor('other', 'recClear', ADMIN);
+    put.mockResolvedValueOnce({ data: { code: 0, data: { record: { record_id: 'recClearDetail', fields: {} } } } });
+    const input = { revision, clientMutationId: MUTATION, values: { issueLevel: null } };
+    await expect(writer.save('other', 'recClear', input, ADMIN)).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(get.mock.calls.at(-1)?.[0]).toBe(`${API}/${table}/records/recClearDetail`);
+    await writer.save('other', 'recClear', input, ADMIN);
+    expect(post).not.toHaveBeenCalled();
+    expect(put).toHaveBeenCalledTimes(2);
   });
 
   it('rejects a changed type before any request and never creates a new issue on a stale editor payload', async () => {
@@ -501,6 +590,38 @@ describe('cross-inspection issue Bitable writes', () => {
     expect(read(tableId, 'recDetail')?.fields?.['整改措施']).toBe('他人新措施');
     expect(post).not.toHaveBeenCalled();
     expect(put).not.toHaveBeenCalled();
+  });
+
+  it('preserves raw rich text and recognizes punctuation-only changes and concurrent edits', async () => {
+    const { writer, seed, seedDetail, read, put } = harness();
+    const source = CROSS_ISSUE_SOURCES.change;
+    const rich = [{ text: '检查，确认；' }, { text: '\n检查，确认；' }, { text: '已完成' }];
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recText', { ...summary('change', 'recTextDetail'), 问题: rich });
+    seedDetail(source.tableId, 'recTextDetail', 'recText', { 飞检楼栋: '南通A楼', [source.description]: rich, 整改措施: rich });
+    const editor = await writer.editor('change', 'recText', ADMIN);
+    expect(editor.values).toMatchObject({ description: '检查，确认；\n检查，确认；已完成', rectification: '检查，确认；\n检查，确认；已完成' });
+    const modified = '检查，确认；\n检查，确认，已完成';
+    const request = { revision: editor.revision, clientMutationId: MUTATION, values: { rectification: modified } };
+    await writer.save('change', 'recText', request, ADMIN);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(read(source.tableId, 'recTextDetail')?.fields?.['整改措施']).toBe(modified);
+    await expect(writer.save('change', 'recText', { ...request, values: { rectification: '冲突修改' } }, ADMIN))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(put).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not write the summary after the detail response has switched buildings', async () => {
+    const { writer, seed, seedDetail, put, read, onChange } = harness();
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recMoved', summary('drill', 'recMovedDetail'));
+    seedDetail(CROSS_ISSUE_SOURCES.drill.tableId, 'recMovedDetail', 'recMoved', { 飞检楼栋: '南通A楼' });
+    const editor = await writer.editor('drill', 'recMoved', BUILDING_ADMIN);
+    put.mockResolvedValueOnce({ data: { code: 0, data: { record: { record_id: 'recMovedDetail',
+      fields: { 飞检楼栋: '南通B楼', 问题和意见: '修改后', 整改措施: '异楼内容' } } } } });
+    await expect(writer.save('drill', 'recMoved', { revision: editor.revision, clientMutationId: MUTATION,
+      values: { description: '修改后' } }, BUILDING_ADMIN)).rejects.toBeInstanceOf(ConflictException);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(read(CROSS_ISSUE_SUMMARY_TABLE, 'recMoved')?.fields?.['问题']).toBe('测试原问题');
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it('returns the original edited row and uses only two exact reads and one confirmed PUT for a rectification edit', async () => {

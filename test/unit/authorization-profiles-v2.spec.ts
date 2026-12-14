@@ -14,6 +14,7 @@ import { feishuIdentityFingerprint } from '../../server/common/access/feishu-acc
 import type { AccountMutation } from '../../shared/access-configuration.interface';
 import type { AuthorizationRoleMutation, AuthorizationOverrides, AuthorizationPolicy } from '../../shared/authorization-profile';
 import { detachAuthorization } from '../../shared/authorization-profile';
+import { SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../shared/site-member-backup';
 import { permissionApplicantIdentity } from '../../server/common/access/personnel-permission-grant';
 
 describe('authorization profiles V2 durable configuration', () => {
@@ -50,6 +51,91 @@ describe('authorization profiles V2 durable configuration', () => {
   async function follow(templateId:string,id=accountId,personal=overrides()){
     return service.saveAccount(accountRequest(id,{authorizationBinding:{mode:'follow',templateId},authorizationOverrides:personal}),actor);
   }
+  it('applies explicit personal fields sent alongside a follow binding to the same signed session',async()=>{
+    const role=await createRole();
+    const binding = {mode:'follow' as const, templateId:role.id};
+    const denyPages=['/operations-tools-management'];
+    await follow(role.id,accountId,{...overrides(),denyPages});
+    const token=access.issueTrustedSession(service.feishuPrincipal(openId,appId)!);
+    const personalRules: AuthorizationOverrides['rules'] = [
+      {id:'personal-apply',module:'purchase',actions:['create'],effect:'allow',buildings:['A楼'],specialties:null},
+    ];
+    const pagePaths=['/operations-architecture'];
+    const edit=accountRequest(accountId,{authorizationBinding:binding,personalRules,pagePaths});
+    await service.saveAccount(edit,actor);
+    const stored=store.read().accounts[accountId];
+    expect(stored.authorizationBinding).toEqual({mode:'independent',policy:role.policy});
+    expect(stored.authorizationOverrides).toEqual({rules:personalRules,allowPages:pagePaths,denyPages});
+    expect(access.readSessionIdentity(token.token)?.principal.effectiveAuthorization?.overrides).toEqual(stored.authorizationOverrides);
+    await service.saveAccount(accountRequest(accountId,{authorizationBinding:binding,personalRules:[]}),actor);
+    expect(access.readSessionIdentity(token.token)?.principal.effectiveAuthorization?.overrides).toEqual({rules:[],allowPages:pagePaths,denyPages});
+    await service.saveAccount(accountRequest(accountId,{authorizationBinding:binding,pagePaths:[]}),actor);
+    expect(access.readSessionIdentity(token.token)?.principal.effectiveAuthorization?.overrides).toEqual({rules:[],allowPages:[],denyPages});
+  });
+  it('rejects legacy personal grants on the fixed backup login but permits disabling it', async () => {
+    const id = SITE_MEMBER_BACKUP_ACCOUNT_ID;
+    const native = jest.mocked(defaults.defaultAccessAccounts).mock.results[0].value as Record<string, stores.StoredAccount>;
+    native[id] = { id, kind: 'local', name: '合成备用', role: 'site_member', building: null, enabled: true,
+      deleted: false, version: 1, source: 'default', passwordHash: hashAccessPassword('synthetic-backup-password') };
+    await createRole();
+    const before = readFileSync(store.filePath);
+    await expect(service.saveAccount(accountRequest(id, { pagePaths: ['/operations-kb'] }), actor)).rejects.toThrow('固定备用入口');
+    await expect(service.saveAccount(accountRequest(id, { personalRules: policy().rules }), actor)).rejects.toThrow('固定备用入口');
+    expect(readFileSync(store.filePath)).toEqual(before);
+    await service.saveAccount(accountRequest(id, { enabled: false }), actor);
+    expect(store.read().accounts[id]).toMatchObject({ enabled: false, authorizationBinding: { mode: 'follow', templateId: 'builtin-site_member' } });
+  });
+  it('applies additional grants to a newly assigned account without creating a new role', async () => {
+    const role = await createRole();
+    const count = service.authorizationRoles().roles.length;
+    await service.saveAccount({ clientMutationId: randomUUID(), expectedRevision: store.read().revision,
+      kind: 'feishu', openId: 'ou_new_synthetic', role: 'guest', building: null, name: '合成新增员工', enabled: true,
+      authorizationBinding: { mode: 'follow', templateId: role.id },
+      authorizationOverrides: { ...overrides(), allowPages: ['/operations-architecture'] } }, actor);
+    const id = 'feishu-' + feishuIdentityFingerprint(appId, 'ou_new_synthetic');
+    expect(store.read().accounts[id]).toMatchObject({ authorizationBinding: { mode: 'independent', policy: role.policy },
+      authorizationOverrides: { allowPages: ['/operations-architecture'] }, permissionSource: 'manual' });
+    expect(service.authorizationRoles().roles).toHaveLength(count);
+  });
+  it('honors legacy rule-only edits and prevents later role changes from leaking into the snapshot', async () => {
+    const role = await createRole();
+    await follow(role.id);
+    const personalRules: AuthorizationOverrides['rules'] = [
+      { id: 'personal-update', module: 'knowledge', actions: ['update'], effect: 'allow', buildings: null, specialties: null },
+    ];
+    await service.saveAccount(accountRequest(accountId, { personalRules }), actor);
+    const captured = store.read().accounts[accountId];
+    expect(captured.authorizationBinding).toEqual({ mode: 'independent', policy: role.policy });
+    expect(captured.authorizationOverrides).toEqual({ ...overrides(), rules: personalRules });
+    await service.saveAuthorizationRole(roleRequest({ id: role.id, policy: { ...policy(), pages: [], rules: [] } }), actor);
+    expect(store.read().accounts[accountId]).toEqual(captured);
+  });
+  it('preserves the full native professional scope and rejects template changes between preview and save', async () => {
+    await createRole();
+    const binding = { mode: 'follow' as const, templateId: 'builtin-professional_engineer' };
+    const scope = { role: 'professional_engineer' as const, building: 'A楼' as const,
+      buildings: ['A楼', 'B楼'] as ['A楼', 'B楼'], specialties: ['电气', '暖通'] as ['电气', '暖通'] };
+    await service.saveAccount(accountRequest(accountId, { ...scope, authorizationBinding: binding, authorizationOverrides: overrides() }), actor);
+    const extra: AuthorizationOverrides = { ...overrides(), rules: [
+      { id: 'outside', module: 'inventory', actions: ['update'], effect: 'allow', buildings: ['C楼'], specialties: ['电气'] },
+    ] };
+    const draft = { ...scope, authorizationBinding: binding, authorizationOverrides: extra };
+    const request = accountRequest(accountId, draft);
+    const preview = service.previewAuthorization({ accountId, expectedRevision: request.expectedRevision, binding, overrides: extra });
+    expect(preview.after.mode).toBe('independent');
+    const template = store.read().authorizationTemplates![binding.templateId];
+    await service.saveAuthorizationRole(roleRequest({ id: template.id, name: template.name, policy: {
+      ...template.policy, pages: template.policy.pages.includes('/operations-kb')
+        ? template.policy.pages.filter(page => page !== '/operations-kb') : [...template.policy.pages, '/operations-kb'],
+    } }), actor);
+    const newer = readFileSync(store.filePath);
+    await expect(service.saveAccount(request, actor)).rejects.toThrow();
+    expect(readFileSync(store.filePath)).toEqual(newer);
+    await service.saveAccount(accountRequest(accountId, draft), actor);
+    const saved = store.read().accounts[accountId];
+    expect(saved).toMatchObject({ ...scope, authorizationBinding: { mode: 'independent',
+      policy: store.read().authorizationTemplates![binding.templateId].policy }, authorizationOverrides: extra });
+  });
   it('GET and previews never persist; first mutation backs up exact V1 and materializes defaults',async()=>{
     expect(service.snapshot().schemaVersion).toBe(1);service.authorizationRoles();service.effectiveAuthorization(accountId);service.previewAuthorizationRole(roleRequest());
     expect(existsSync(store.filePath)).toBe(false);
@@ -92,9 +178,11 @@ describe('authorization profiles V2 durable configuration', () => {
     expect(login.principal.role).toBe('guest');expect(access.renew(login.token)?.principal.role).toBe('guest');
     expect(login.principal.effectiveAuthorization?.baseline).toEqual({nativeRole:null,pages:[],rules:[]});
   });
-  it('following updates replace old authorization in the same session, keep personal overrides, and leave independent accounts alone',async()=>{
+  it('explicitly following a role with existing exceptions keeps later updates in the same session and leaves independent accounts alone',async()=>{
     const role=await createRole();const personal={...overrides(),rules:[{id:'personal-update',module:'knowledge' as const,actions:['update' as const],effect:'allow' as const,buildings:null,specialties:null}]};
+    await service.saveAccount(accountRequest(accountId,{authorizationBinding:{mode:'independent',policy:role.policy},authorizationOverrides:personal}),actor);
     await follow(role.id,accountId,personal);await follow(role.id,otherId);
+    expect(store.read().accounts[accountId].authorizationBinding).toEqual({mode:'follow',templateId:role.id});
     const independent=detachAuthorization(service.effectiveAuthorization(otherId).after);
     await service.saveAccount(accountRequest(otherId,independent),actor);
     const token=access.issueTrustedSession(service.feishuPrincipal(openId,appId)!);const before=store.read();
@@ -145,12 +233,12 @@ describe('authorization profiles V2 durable configuration', () => {
     await follow(role.id);
     const login = access.issueTrustedSession(service.feishuPrincipal(openId, appId)!);
     const applicant = store.read().accounts[accountId];
-    const rule = { kind: 'action', module: 'inventory' as const, action: 'create' as const, buildings: ['B楼' as const], specialties: ['电气' as const] } as const;
+    const rule = { kind: 'action' as const, module: 'inventory' as const, action: 'create' as const, buildings: ['B楼' as const], specialties: ['电气' as const] };
     await service.grantPersonnelPermissionRequest({ id: randomUUID(), version: 1, accountId, applicantIdentity: permissionApplicantIdentity(applicant, appId), permissions: [rule] },
       actor, { clientMutationId: randomUUID(), comment: '' });
     const updated = access.readSessionIdentity(login.token);
     expect(updated).toMatchObject({ expiresAt: login.expiresAt, principalFingerprint: login.principalFingerprint, principal: { accountId,
-      authorizationVersion: applicant.version + 1, effectiveAuthorization: { overrides: {
+      authorizationVersion: applicant.version + 1, effectiveAuthorization: { mode: 'independent', baseline: role.policy, overrides: {
         rules: [expect.objectContaining({ effect: 'allow', module: 'inventory', actions: ['create'], buildings: ['B楼'], specialties: ['电气'] })] } } } });
     expect(store.read().accounts[otherId].policySessionRefresh).toBeUndefined();
   });
@@ -297,7 +385,7 @@ describe('authorization profiles V2 durable configuration', () => {
     await service.synchronizePersonnel({appId,people:[],snapshotAt:Date.now(),personnelComplete:true,employees:[{openId,name:'合成人员甲',position:'设施主管',specialties:'电气',inactive:true}]});
     expect(()=>assertFeishuBusinessIdentity(service,openId)).toThrow('当前人员不可办理');
     const path=join(root,'leave-ledger.json'),leaveStore=new LeaveWorkflowStore(path,path);
-    await leaveStore.acceptApplication({clientMutationId:'synthetic-retirement-callback',recordId:'recRetirementCallback',snapshot:{applicantName:'合成申请人',applicantOpenId:'ou_synthetic_applicant',building:'C楼',position:'运维值班员',leaveType:'年假',startAt:'2026-10-28T09:00:00+08:00',endAt:'2026-10-28T18:00:00+08:00',leaveHours:8,approvalDayCount:1,reason:'合成验证'}});
+    await leaveStore.acceptApplication({clientMutationId:'synthetic-retirement-callback',recordId:'recRetirementCallback',snapshot:{applicantName:'合成申请人',applicantOpenId:'ou_synthetic_applicant',applicantPersonRecordId:'recSyntheticApplicant',applicantNotificationOpenIds:['ou_synthetic_applicant'],building:'C楼',position:'运维值班员',leaveType:'年假',startAt:'2026-10-28T09:00:00+08:00',endAt:'2026-10-28T18:00:00+08:00',leaveHours:8,approvalDayCount:1,reason:'合成验证'}});
     const before=readFileSync(path),gateway={updateLeaveRecord:jest.fn()};
     const workflow=new LeaveWorkflowService(leaveStore,gateway as never,{} as never,undefined,service);
     await expect(workflow.acceptApprovalAction({eventId:'synthetic-blocked-event',recordId:'recRetirementCallback',stageKey:'supervisor',stageVersion:1,actorOpenId:openId,actorName:'合成人员甲',messageId:'om_synthetic_retired',action:'reject',rejectionReason:'合成验证'})).rejects.toThrow('当前人员不可办理');

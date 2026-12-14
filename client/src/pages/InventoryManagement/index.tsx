@@ -259,8 +259,12 @@ export default function InventoryManagementPage() {
           ) throw new Error('Invalid inventory items response');
           return result;
         }, bypassCache, forceRefresh);
-        if (!isCurrent()) return;
-        setItemsResult({ key: itemsViewKey, revision, value: response });
+        if (!isCurrent() || revision !== inventoryItemReads.revision) return;
+        setItemsResult(previous =>
+          previous?.key === itemsViewKey && previous.revision === revision && previous.value === response
+            ? previous
+            : { key: itemsViewKey, revision, value: response },
+        );
         setItemsError(null);
       } catch (error) {
         if (!isCurrent()) return;
@@ -1354,42 +1358,45 @@ function InventorySkeleton() {
   );
 }
 
+const currencyFormat = new Intl.NumberFormat('zh-CN', {
+  style: 'currency',
+  currency: 'CNY',
+  maximumFractionDigits: 0,
+});
+const numberFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 });
+const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
 function formatNumber(value: number): string {
-  return new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 }).format(
-    value,
-  );
+  return numberFormat.format(value);
 }
 
 function formatCurrency(value: number): string {
-  return new Intl.NumberFormat('zh-CN', {
-    style: 'currency',
-    currency: 'CNY',
-    maximumFractionDigits: 0,
-  }).format(value);
+  return currencyFormat.format(value);
 }
 
 function formatDateTime(value: string | null): string {
   if (!value) return '时间待补充';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '时间待补充';
-  return date.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return dateTimeFormat.format(date);
 }
 
 function formatUpdatedAt(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '时间待同步';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
+  return updatedAtFormat.format(date);
 }

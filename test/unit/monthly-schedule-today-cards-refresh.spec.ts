@@ -8,13 +8,18 @@ describe('MonthlySchedule latest today cards', () => {
     'utf8',
   );
 
-  it('uses the shared ordinary leave reader and ordinary travel reads', () => {
+  it('derives movements from the visible schedule without another leave or travel request', () => {
     const start = pageSource.indexOf('function TodayPersonnelMovementCard');
-    const end = pageSource.indexOf('function TodayEngineersOnDuty', start);
+    const end = pageSource.indexOf('interface TodayEngineersOnDutyProps', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
     const componentSource = pageSource.slice(start, end);
 
-    expect(componentSource).toContain('readTodayLeaveStaff(todayStr)');
-    expect(componentSource).toContain('localSnapshotRefreshToken');
+    expect(componentSource).toContain('readSchedulePersonnelMovements(schedules, date)');
+    expect(componentSource).toContain('buildLeaveSubstitutionGroupsByBuilding(movementRows, date)');
+    expect(componentSource).not.toContain('readTodayLeaveStaff');
+    expect(componentSource).not.toContain('useEffect(');
+    expect(pageSource).toMatch(/<TodayPersonnelMovementCard\s+date=\{personnelMovementsDate\}\s+schedules=\{schedules\}/);
     expect(componentSource).not.toContain('forceRefresh');
   });
 
@@ -41,10 +46,12 @@ describe('MonthlySchedule latest today cards', () => {
   });
 
   it('keeps the screenshot gate closed until every visible async section reports ready', () => {
-    expect(pageSource).toContain('isDutyOverviewScreenshotReady(screenshotReadiness)');
+    expect(pageSource).toContain('isDutyOverviewScreenshotReady({ ...screenshotReadiness, personnelMovements: personnelMovementsLoadState })');
     expect(pageSource).toContain("setScreenshotSectionState('weatherWidget'");
     expect(pageSource).toContain("setScreenshotSectionState('weatherTrend'");
-    expect(pageSource).toContain("setScreenshotSectionState('personnelMovements'");
+    expect(pageSource).toContain('monthlyScheduleCache.has(getScheduleMonthKey(personnelMovementsDate))');
+    expect(pageSource).toContain("schedule.scheduleDate === personnelMovementsDate && schedule.personnelMovement === undefined) ? 'error' : 'ready'");
+    expect(pageSource).toContain('loadState={personnelMovementsLoadState}');
     expect(pageSource).not.toContain(
       "data-screenshot-ready={loading ? 'false' : 'true'}",
     );

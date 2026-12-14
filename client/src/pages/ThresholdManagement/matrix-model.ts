@@ -18,6 +18,7 @@ export interface MatrixRow {
   different: boolean;
   emphasizedIds: string[];
 }
+const compareLocation = new Intl.Collator('zh-CN', { numeric: true }).compare;
 const buildingOrder = [
   'A楼',
   'B楼',
@@ -226,7 +227,7 @@ export function buildThresholdMatrix(
       return (
         rank(a.building) - rank(b.building) ||
         a.building.localeCompare(b.building, 'zh-CN') ||
-        a.location.localeCompare(b.location, 'zh-CN', { numeric: true })
+        compareLocation(a.location, b.location)
       );
     }),
     rows: records[0]?.profession === WEAK_CURRENT_PROFESSION ? groupWeakCurrentRows(rows) : rows,

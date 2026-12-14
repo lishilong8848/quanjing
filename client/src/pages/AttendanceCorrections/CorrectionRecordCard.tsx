@@ -140,7 +140,9 @@ function OperationDialog({
           {operation === 'cancel' && <p className="text-sm text-slate-600">{record.status === 'completed'
             ? '此申请已回写。撤销后系统将尝试按原记录撤回本次补卡结果。'
             : '撤销后这笔申请不会继续审批。'}</p>}
-          {(error || stale) && <p role="alert" className="text-sm text-rose-700">{error || '记录状态已变化，请先刷新这条记录。'}</p>}
+          {(error || stale) && <p role="alert" className="text-sm text-rose-700">{error || (revision !== record.revision
+            ? `申请已更新，当前状态为「${correctionStatus(record).label}」，请返回核对。`
+            : '记录状态已变化，请先刷新这条记录。')}</p>}
           <div className="flex flex-wrap justify-end gap-2">
             <Button type="button" variant="outline" disabled={Boolean(pending)} onClick={onClose}>返回</Button>
             {stale ? (
@@ -167,7 +169,7 @@ export function CorrectionRecordCard({ record, onSaved }: { record: CorrectionRe
   const [evidenceIndex, setEvidenceIndex] = useState<number>();
   const [operation, setOperation] = useState<Operation>();
   const status = correctionStatus(record);
-  const isDingTalk = record.source === 'dingtalk';
+  const isDingTalk = record.source === 'dingtalk' || record.dingTalkNative;
   const originalUrl = isDingTalk ? safeDingTalkUrl(record.originalUrl) : undefined;
   const evidenceCount = Math.min(3, Math.max(0, record.evidenceCount || 0));
 
@@ -176,7 +178,7 @@ export function CorrectionRecordCard({ record, onSaved }: { record: CorrectionRe
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="break-words text-sm font-semibold text-slate-900">{record.applicantName} · {record.pointLabel || '补卡'}</h3>
-          <p className="mt-0.5 text-xs text-slate-500">归属日 {record.workDate || '—'} · {isDingTalk ? '钉钉原生补卡' : '全景补卡'}</p>
+          <p className="mt-0.5 text-xs text-slate-500">归属日 {record.workDate || '—'} · {record.source === 'dingtalk' ? '钉钉原生补卡' : record.dingTalkNative ? '全景补卡审批' : '全景补卡'}</p>
         </div>
         <span role="status" className={`rounded-full px-2.5 py-1 text-xs font-semibold ${status.tone}`}>{status.label}</span>
       </div>
@@ -195,12 +197,10 @@ export function CorrectionRecordCard({ record, onSaved }: { record: CorrectionRe
           ))}
         </div>
       )}
-      {isDingTalk && (
-        originalUrl ? (
-          <Button asChild size="sm" variant="outline">
-            <a href={originalUrl} target="_blank" rel="noopener noreferrer">打开钉钉原单<ExternalLink aria-hidden="true" /></a>
-          </Button>
-        ) : !record.canApprove && <p className="text-xs text-slate-500">此申请在钉钉内办理，请在钉钉查看原单。</p>
+      {originalUrl && (
+        <Button asChild size="sm" variant="outline">
+          <a href={originalUrl} target="_blank" rel="noopener noreferrer">打开钉钉原单<ExternalLink aria-hidden="true" /></a>
+        </Button>
       )}
       {(record.canApprove || record.canCancel) && (
         <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-3">

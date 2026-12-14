@@ -1,3 +1,4 @@
+import { CROSS_STATUS_LABELS } from './dashboard-model';
 import type {
   AliRiskIssue,
   CrossBuildingRectification,
@@ -73,7 +74,7 @@ export function createCrossIssueDetail(
       { label: '类型', value: valueOrDash(issue.type) },
       { label: '问题提出人', value: valueOrDash(issue.owner) },
       { label: '记录时间', value: valueOrDash(issue.createdAt) },
-      { label: '状态', value: statusLabel(issue.status) },
+      { label: '状态', value: CROSS_STATUS_LABELS[issue.status] },
     ],
   };
 }
@@ -181,15 +182,4 @@ export function createCrossBuildingDetail(
 
 function valueOrDash(value: string | null | undefined): string {
   return value?.trim() || '—';
-}
-
-function statusLabel(status: CrossInspectionIssue['status']): string {
-  const labels: Record<CrossInspectionIssue['status'], string> = {
-    closed: '已整改',
-    pending: '待整改',
-    unresolved: '未解决',
-    verification: '待验收',
-    unknown: '待核对',
-  };
-  return labels[status];
 }

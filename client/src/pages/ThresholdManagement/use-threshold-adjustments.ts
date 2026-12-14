@@ -4,14 +4,18 @@ import type {
   ThresholdAdjustment,
   ThresholdAdjustmentContext,
   ThresholdAdjustmentInput,
+  ThresholdBatchInput,
+  ThresholdBatchResult,
 } from '@shared/threshold-adjustment.interface';
 import type { ThresholdRecord } from '@shared/threshold-management.interface';
 import { thresholdError } from './api';
+import { validateBatchReceipt } from './batch-model';
+import { watchAdjustmentHistory } from './adjustment-history';
 import { isAlarmReadDenied } from '../alarm-read-access';
 
 export function useThresholdAdjustments(
   identity: string,
-  onApplied: (record: ThresholdRecord) => void,
+  onApplied: (records: ThresholdRecord[]) => void,
   enabled = true,
   canReadContext = true,
 ) {
@@ -26,6 +30,8 @@ export function useThresholdAdjustments(
   const historyRead = useRef(0);
   const lastHistoryRead = useRef(0);
   const mounted = useRef(true);
+  const active = useRef(false);
+  const contextRequest = useRef<AbortController | null>(null);
   const merge = useCallback(
     (values: ThresholdAdjustment[], fullList = false) => {
       setRecords((previous) => {
@@ -41,6 +47,7 @@ export function useThresholdAdjustments(
           b.submittedAt.localeCompare(a.submittedAt),
         );
       });
+      const updates: ThresholdRecord[] = [];
       for (const a of values)
         if (
           a.state === 'completed' &&
@@ -48,23 +55,30 @@ export function useThresholdAdjustments(
           (applied.current.get(a.id) || 0) < a.appliedRecord.version
         ) {
           applied.current.set(a.id, a.appliedRecord.version);
-          onApplied(a.appliedRecord);
+          updates.push(a.appliedRecord);
         }
+      if (updates.length) onApplied(updates);
     },
     [onApplied],
   );
   const refreshContext = useCallback(async () => {
+    if (contextRequest.current) return;
+    const controller = new AbortController();
+    contextRequest.current = controller;
     const started = epoch.current;
     try {
       const { data } = await axiosForBackend({
         url: '/api/threshold-management/adjustments/context',
         method: 'GET',
+        signal: controller.signal,
         timeout: 10000,
       });
       if (mounted.current && started === epoch.current) setContext(data);
     } catch (cause) {
       if (mounted.current && started === epoch.current)
         setContext({ engineers: [], roles: [], error: thresholdError(cause) });
+    } finally {
+      if (contextRequest.current === controller) contextRequest.current = null;
     }
   }, []);
   const refresh = useCallback(
@@ -102,42 +116,18 @@ export function useThresholdAdjustments(
     setError('');
     applied.current.clear();
     if (!enabled) return;
-    const controller = new AbortController();
-    void refresh(controller.signal);
-    if (canReadContext) void refreshContext();
-    const timer = setInterval(() => {
-      void refresh(controller.signal);
-      if (canReadContext) void refreshContext();
-    }, 30000);
+    const stop = watchAdjustmentHistory(refresh, () => active.current, canReadContext ? refreshContext : undefined);
     return () => {
       mounted.current = false;
-      controller.abort();
-      clearInterval(timer);
+      stop();
+      contextRequest.current?.abort();
+      contextRequest.current = null;
     };
   }, [identity, refresh, refreshContext, enabled, canReadContext]);
   useEffect(() => {
-    if (
-      !enabled || !records.some(
-        (a) =>
-          a.syncState !== 'success' ||
-          [
-            'routing',
-            'pending',
-            'approved',
-            'awaiting_completion',
-            'confirmed',
-            'applying',
-          ].includes(a.state),
-      )
-    )
-      return;
-    const controller = new AbortController(),
-      timer = setInterval(() => void refresh(controller.signal), 3000);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [enabled, records, refresh]);
+    active.current = records.some(a => a.syncState !== 'success' ||
+      ['routing', 'pending', 'approved', 'awaiting_completion', 'confirmed', 'applying'].includes(a.state));
+  }, [records]);
   const submit = useCallback(
     async (input: ThresholdAdjustmentInput) => {
       const started = ++epoch.current;
@@ -177,5 +167,18 @@ export function useThresholdAdjustments(
     },
     [merge],
   );
-  return { context, records, error, submit, retry, refreshContext };
+  const submitBatch = useCallback(async (input: ThresholdBatchInput) => {
+    const started = ++epoch.current;
+    const { data } = await axiosForBackend({
+      url: '/api/threshold-management/adjustments',
+      method: 'POST',
+      data: input,
+      timeout: 10000,
+    });
+    const result = data as ThresholdBatchResult;
+    validateBatchReceipt(result, input);
+    if (mounted.current && started === epoch.current) merge(result.items);
+    return result;
+  }, [merge]);
+  return { context, records, error, submit, submitBatch, retry, refreshContext };
 }

@@ -80,7 +80,7 @@ function hookHost(initialEnabled = true) {
     transpileModule(source, {
       compilerOptions: { module: ModuleKind.CommonJS },
     }).outputText,
-  )((name: string) => (name === 'react' ? react : api), exported, globalThis, { randomUUID: () => '00000000-0000-4000-8000-000000000001' });
+  )((name: string) => (name === 'react' ? react : name === './final-attendance-task' ? require('../../client/src/components/attendance/final-attendance-task') : api), exported, globalThis, { randomUUID: () => '00000000-0000-4000-8000-000000000001' });
   let value: any;
   return {
     reads,
@@ -201,7 +201,7 @@ describe('attendance authorized refresh and guest isolation policy', () => {
         date: '2026-10-08',
       });
       await host.flush();
-      jest.advanceTimersByTime((8 * 60 + 33) * 60_000);
+      jest.advanceTimersByTime((8 * 60 + 38) * 60_000);
       await host.flush();
       expect(host.reads[2].force).toBe(false);
     } finally {
@@ -213,7 +213,7 @@ describe('attendance authorized refresh and guest isolation policy', () => {
     const host = hookHost();
     try {
       await host.flush();
-      jest.setSystemTime(new Date('2026-10-08T18:35:00+08:00'));
+      jest.setSystemTime(new Date('2026-10-08T18:40:00+08:00'));
       host.reads[0].resolve({
         sourceStatus: 'fresh',
         entries: [],
@@ -232,7 +232,7 @@ describe('attendance authorized refresh and guest isolation policy', () => {
     const host = hookHost();
     try {
       await host.flush();
-      jest.setSystemTime(new Date('2026-10-08T18:35:00+08:00'));
+      jest.setSystemTime(new Date('2026-10-08T18:40:00+08:00'));
       host.reads[0].reject(new Error('read failed'));
       await host.flush();
       expect(host.value.snapshot).toBeNull();
@@ -245,10 +245,10 @@ describe('attendance authorized refresh and guest isolation policy', () => {
 
   const executionId = '11111111-1111-4111-8111-111111111111';
   const oldExecutionId = '22222222-2222-4222-8222-222222222222';
-  const completeSnapshot = (completedAt = '2026-10-08T01:30:00.000Z', actualExecutionId = oldExecutionId) => ({
+  const completeSnapshot = (completedAt = '2026-10-08T01:35:00.000Z', actualExecutionId = oldExecutionId) => ({
     date: '2026-10-08', displayScope: 'today', sourceStatus: 'fresh', entries: [{ name: '合成人员', status: 'anomaly' }],
     summary: { expected: 62, normal: 58, anomaly: 4, excluded: 0 }, checkedTasks: ['morning-off-duty-check'],
-    runStatus: { state: 'completed', task: 'morning-off-duty-check', executionId: actualExecutionId, scheduledAt: '2026-10-08 09:30', lastAttemptAt: completedAt, completedAt },
+    runStatus: { state: 'completed', task: 'morning-off-duty-check', executionId: actualExecutionId, scheduledAt: '2026-10-08 09:35', lastAttemptAt: completedAt, completedAt },
   });
   const accepted = { date: '2026-10-08', task: 'morning-off-duty-check', state: 'running', executionId };
 

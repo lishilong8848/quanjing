@@ -64,6 +64,8 @@ import { legacyApprovalVersion, legacyApprovalReceiptVersion, legacyApprovalAcce
 import { normalizeWebReceiptCommand, webReceiptRecoveryVersion, type PurchaseWebReceiptCommand } from './purchase-web-receipt-command';
 import type { PersonnelRecoveryActor, PersonnelRecoveryRequest } from '../../../shared/personnel-task-recovery.interface';
 import { assertRecoveryRequest } from '../../common/access/personnel-task-recovery.validation';
+import { existsSync } from 'node:fs';
+import { readApprovalLedgerBytes, writeApprovalLedger } from '../../common/approval-ledger-io';
 import { FairOperationQueue } from '../../common/fair-operation-queue';
 import { newPurchaseReplica, purchaseReplicaUuid, planPurchaseReplica, beginPurchaseReplicaSend, beginPurchaseReplicaUpdate, confirmPurchaseReplicaSend, confirmPurchaseReplicaUpdate, continueExpiredPurchaseReplica, type PurchaseReplica, type PurchaseReplicaIdentity, type VerifiedPurchaseReplicaReceipt } from './purchase-lifecycle-replica';
 
@@ -124,6 +126,7 @@ interface SharedLedgerState {
   operation: FairOperationQueue;
   readCache?: { source: Buffer; ledger: PurchaseWorkflowLedger };
   readOnlyOperation?: boolean;
+  interactiveOperation?: boolean;
   refCount: number;
   lockPromise: Promise<void> | null;
   lockOwned: boolean;
@@ -3416,6 +3419,30 @@ export class PurchaseWorkflowStore {
         throw new ConflictException('采购审批批次标识不唯一');
       }
       return matches[0] || null;
+    });
+  }
+
+  async todoAssignments(openId: string) {
+    return this.enqueueRead(async () => {
+      const ledger = await this.read();
+      // One ledger read for all rows. Accepted commands can precede the dashboard refresh.
+      const handled = new Set(ledger.commands.map(row => row.recordId + ':' + row.action));
+      for (const row of [...ledger.cardActions, ...ledger.managerApprovalActions]) {
+        if (row.status !== 'failed') handled.add(row.recordId + ':approve');
+      }
+      const single = new Set(ledger.managerApprovalCards.filter(card =>
+        card.recipientOpenId === openId && card.messageId && ['initial','reject_editing'].includes(card.state)
+      ).map(card=>card.executionRecordId));
+      const direct = new Set(ledger.notifications.filter(row => row.kind === 'approval_requested' &&
+        row.recipientOpenId === openId && row.status === 'completed' && row.messageId).map(row=>row.recordId));
+      const batches = ledger.managerApprovalBatches.flatMap(batch =>
+        batch.items.map(item => ({
+          id:item.executionRecordId, batch:batch.approvalBatchId, appId:batch.lifecycleAppId, state:batch.state,
+          recipient:batch.recipientOpenId, managers:batch.managerDeliveries?.map(row => row.recipientOpenId),
+          requester:batch.requesterOpenId, buyer:item.purchaserOpenId, choice:item.choice, status:item.status,
+          target:item.authorityTarget ? {...item.authorityTarget} : undefined,
+        })));
+      return { batches, handled, single, direct };
     });
   }
 
@@ -7876,10 +7903,12 @@ export class PurchaseWorkflowStore {
     const run = async () => {
       await this.ensureLock();
       this.sharedState.readOnlyOperation = readOnly;
+      this.sharedState.interactiveOperation = interactive;
       try {
         return await operation();
       } finally {
         this.sharedState.readOnlyOperation = false;
+        this.sharedState.interactiveOperation = false;
       }
     };
     return this.sharedState.operation.enqueue(run, interactive);
@@ -7912,7 +7941,7 @@ export class PurchaseWorkflowStore {
   private async read(): Promise<PurchaseWorkflowLedger> {
     try {
       // Always read bytes: mtime/size alone can miss an external same-size edit.
-      const source = await readFile(this.ledgerPath);
+      const source = await readApprovalLedgerBytes(this.ledgerPath, !!this.sharedState.interactiveOperation);
       const cached = this.sharedState.readCache;
       if (cached?.source.equals(source)) {
         const ledger = structuredClone(cached.ledger);
@@ -8120,6 +8149,12 @@ export class PurchaseWorkflowStore {
 
   private async write(ledger: PurchaseWorkflowLedger): Promise<void> {
     retainPurchaseLedgerCapability(ledger);
+    if (this.sharedState.interactiveOperation) {
+      if (!existsSync(dirname(this.ledgerPath))) await mkdir(dirname(this.ledgerPath), { recursive: true });
+      await writeApprovalLedger(this.ledgerPath, Buffer.from(JSON.stringify(ledger) + '\n'), true);
+      this.sharedState.readCache = undefined;
+      return;
+    }
     await mkdir(dirname(this.ledgerPath), { recursive: true });
     const temporaryPath = `${this.ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
     try {

@@ -59,7 +59,7 @@ describe('DingTalk attendance daily API budget', () => {
     jest.restoreAllMocks();
   });
 
-  it('only schedules 00:30, 08:55, 09:30, 17:55 and 18:35 in Shanghai', () => {
+  it('only schedules 00:30, 08:55, 09:35, 17:55 and 18:40 in Shanghai', () => {
     const cases = [
       [
         '2026-09-02T16:29:59.000Z',
@@ -74,20 +74,20 @@ describe('DingTalk attendance daily API budget', () => {
       [
         '2026-09-03T00:55:00.000Z',
         'morning-off-duty-check',
-        '2026-09-03T01:30:00.000Z',
+        '2026-09-03T01:35:00.000Z',
       ],
       [
-        '2026-09-03T01:30:00.000Z',
+        '2026-09-03T01:35:00.000Z',
         'evening-on-duty-reminder',
         '2026-09-03T09:55:00.000Z',
       ],
       [
         '2026-09-03T09:55:00.000Z',
         'evening-off-duty-check',
-        '2026-09-03T10:35:00.000Z',
+        '2026-09-03T10:40:00.000Z',
       ],
       [
-        '2026-09-03T10:35:00.000Z',
+        '2026-09-03T10:40:00.000Z',
         'archive-yesterday',
         '2026-09-03T16:30:00.000Z',
       ],
@@ -136,7 +136,7 @@ describe('DingTalk attendance daily API budget', () => {
     ).toBe(false);
   });
 
-  it('keeps a complete 94-person day at twelve attendance calls plus five correction discoveries', async () => {
+  it('keeps a complete 94-person day at ten attendance calls plus five correction discoveries', async () => {
     const users = Array.from({ length: 94 }, (_, index) => ({
       userid: `u${index + 1}`,
       name: `值班人员${index + 1}`,
@@ -273,9 +273,9 @@ describe('DingTalk attendance daily API budget', () => {
     });
     for (const [task, scheduledAt] of [
       ['morning-on-duty-reminder', '2026-09-03T00:55:00.000Z'],
-      ['morning-off-duty-check', '2026-09-03T01:30:00.000Z'],
+      ['morning-off-duty-check', '2026-09-03T01:35:00.000Z'],
       ['evening-on-duty-reminder', '2026-09-03T09:55:00.000Z'],
-      ['evening-off-duty-check', '2026-09-03T10:35:00.000Z'],
+      ['evening-off-duty-check', '2026-09-03T10:40:00.000Z'],
     ] as const) {
       await service.run({
         task,
@@ -286,7 +286,7 @@ describe('DingTalk attendance daily API budget', () => {
 
     expect(
       post.mock.calls.filter(([url]) => url.includes('/attendance/listRecord')),
-    ).toHaveLength(10);
+    ).toHaveLength(8);
     expect(
       post.mock.calls.filter(([url]) => url.endsWith('/attendance/list')),
     ).toHaveLength(2);
@@ -296,7 +296,7 @@ describe('DingTalk attendance daily API budget', () => {
           url.includes('/attendance/listRecord') ||
           url.endsWith('/attendance/list'),
       ),
-    ).toHaveLength(12);
+    ).toHaveLength(10);
     expect(
       post.mock.calls.filter(([url]) => url.includes('/department/listsub')),
     ).toHaveLength(1);
@@ -317,7 +317,7 @@ describe('DingTalk attendance daily API budget', () => {
     expect(patrol.sendMorningBriefCard).toHaveBeenCalledTimes(1);
   });
 
-  it('uses one 09:30 DingTalk snapshot for the personal card without an organization card', async () => {
+  it('uses one 09:35 DingTalk snapshot for the personal card without an organization card', async () => {
     const users = Array.from({ length: 94 }, (_, index) => ({
       userId: `u${index + 1}`,
       name: `值班人员${index + 1}`,
@@ -371,15 +371,15 @@ describe('DingTalk attendance daily API budget', () => {
     await service.run({
       task: 'morning-off-duty-check',
       date: '2026-09-03',
-      scheduledAt: new Date('2026-09-03T01:30:00.000Z'),
+      scheduledAt: new Date('2026-09-03T01:35:00.000Z'),
     });
 
     expect(dingTalkClient.listAllUsers).toHaveBeenCalledTimes(1);
     expect(dingTalkClient.listAttendanceDetails).toHaveBeenCalledTimes(1);
     expect(dingTalkClient.listAttendanceDetails).toHaveBeenCalledWith({
       start: '2026-09-03 00:00:00',
-      end: '2026-09-03 09:30:59',
-      userIds: users.map((user) => user.userId),
+      end: '2026-09-03 09:35:59',
+      userIds: ['u1'],
     });
     expect(dingTalkClient.listAttendanceResults).not.toHaveBeenCalled();
     expect(dingTalkClient.listCorrectionApprovals).toHaveBeenCalledTimes(1);
@@ -389,7 +389,7 @@ describe('DingTalk attendance daily API budget', () => {
 
   it('automatically adds the exact card-point action for the verified recipient without more DingTalk reads or duplicate personal delivery', async () => {
     jest.useFakeTimers({ doNotFake: ['setTimeout', 'clearTimeout', 'setImmediate', 'clearImmediate'] });
-    jest.setSystemTime(new Date('2026-09-03T01:30:50.000Z'));
+    jest.setSystemTime(new Date('2026-09-03T01:35:50.000Z'));
     const recipients = [{ openId: 'ou_fixture_lin', name: '样例林' }, { openId: 'ou_fixture_other', name: '样例赵' }];
     const users = [{ userId: 'ding-fixture-lin', name: '样例林' }, { userId: 'ding-fixture-zhao', name: '样例赵' }];
     const ding = {
@@ -422,7 +422,7 @@ describe('DingTalk attendance daily API budget', () => {
       ding as any, schedules as any, feishu as any, { mergeLiveCheck: jest.fn() } as any,
       buildUnifiedPatrol() as any, undefined, undefined, undefined, undefined, correction as any,
     );
-    const run = { task: 'morning-off-duty-check' as const, date: '2026-09-03', scheduledAt: new Date('2026-09-03T01:30:00.000Z') };
+    const run = { task: 'morning-off-duty-check' as const, date: '2026-09-03', scheduledAt: new Date('2026-09-03T01:35:00.000Z') };
     try {
       await service.run(run);
       await service.run(run);
@@ -503,7 +503,7 @@ describe('DingTalk attendance daily API budget', () => {
     const run = {
       task: 'morning-off-duty-check' as const,
       date: '2026-09-03',
-      scheduledAt: new Date('2026-09-03T01:30:00.000Z'),
+      scheduledAt: new Date('2026-09-03T01:35:00.000Z'),
     };
 
     await expect(service.run(run)).rejects.toThrow('temporary Feishu failure');
@@ -557,7 +557,7 @@ describe('DingTalk attendance daily API budget', () => {
     const run = {
       task: 'evening-off-duty-check' as const,
       date: '2026-09-03',
-      scheduledAt: new Date('2026-09-03T10:35:00.000Z'),
+      scheduledAt: new Date('2026-09-03T10:40:00.000Z'),
     };
 
     await expect(service.run(run)).rejects.toThrow(

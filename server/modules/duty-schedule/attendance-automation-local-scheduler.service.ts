@@ -24,6 +24,7 @@ export class AttendanceAutomationLocalSchedulerService
   private startupTimer: NodeJS.Timeout | null = null;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private externalSyncTimer: NodeJS.Timeout | null = null;
+  private prepareTimer?:ReturnType<typeof setTimeout>;
   private started = false;
   private startupAt: Date | null = null;
 
@@ -36,14 +37,16 @@ export class AttendanceAutomationLocalSchedulerService
     this.started = true;
     this.startupAt = new Date();
     this.logger.log(
-      '已启动限额考勤自动化：00:30 昨日归档及前两日异常复查；08:55/17:55 仅同步多维表；09:30/18:35 最终核验失败均按持久化次数与时间窗有界重试（Asia/Shanghai）',
+      '已启动限额考勤自动化：00:30 昨日归档及前两日异常复查；08:55/17:55 仅同步多维表；09:35/18:40 最终核验失败均按持久化次数与时间窗有界重试（Asia/Shanghai）',
     );
     this.scheduleNextRun();
     this.scheduleStartupRecovery();
+    this.coordinator.startAttendanceFeed?.();
   }
 
-  onModuleDestroy(): void {
+  onModuleDestroy() {
     this.started = false;
+    clearTimeout(this.prepareTimer);
     if (this.nextRunTimer) clearTimeout(this.nextRunTimer);
     if (this.startupTimer) clearTimeout(this.startupTimer);
     if (this.recoveryTimer) clearTimeout(this.recoveryTimer);
@@ -53,6 +56,7 @@ export class AttendanceAutomationLocalSchedulerService
     this.recoveryTimer = null;
     this.externalSyncTimer = null;
     this.startupAt = null;
+    return this.coordinator.stopAttendanceFeed?.();
   }
 
   private scheduleNextRun(afterScheduledAt?: Date): AttendanceAutomationRun {
@@ -73,6 +77,14 @@ export class AttendanceAutomationLocalSchedulerService
           )[0]
       : undefined;
     const run = overdueFinalRun || getNextAttendanceAutomationRun(now);
+    clearTimeout(this.prepareTimer);
+    if(isFinalAttendanceCheck(run)&&run.scheduledAt.getTime()>Date.now()){
+      this.prepareTimer=setTimeout(()=>{
+        if(!this.started)return;
+        try{this.coordinator.prepareFinal?.(run);}catch{this.logger.warn('考勤预核验不可用，保留正式终检');}
+      },Math.max(0,run.scheduledAt.getTime()-Date.now()-300000));
+      this.prepareTimer.unref?.();
+    }
     const timer = setTimeout(
       () => {
         this.nextRunTimer = null;

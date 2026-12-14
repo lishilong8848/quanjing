@@ -1,3 +1,4 @@
+import { pueRange } from '../bitable-sync/pue-range';
 import type {
   DailyOperationsPatrolCheckResult,
   DailyOperationsPatrolIssue,
@@ -65,7 +66,7 @@ export function buildDailyOperationsPatrolCard(
     { tag: 'hr' },
     {
       tag: 'markdown',
-      content: `<font color="grey">用电 / PUE / 水耗核对巡视日前一日及其前 2 日。PUE 较前 2 日均值变化超过 50% 时，该楼栋当天的能耗日报沿用前一天数据。生成时间 ${formatShanghaiDateTime(report.generatedAt)}</font>`,
+      content: `<font color="grey">用电、水耗对比前 2 日均值。PUE 正常范围为 A–D 楼 ${pueRange('A楼').label}，E 楼 ${pueRange('E楼').label}。超限时仅在同楼前一日 PUE 正常且数据完整时沿用前一日能耗。生成时间 ${formatShanghaiDateTime(report.generatedAt)}</font>`,
     },
     ...actionElements,
   );

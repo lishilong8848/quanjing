@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   BookOpenCheck,
   ChevronLeft,
   ChevronRight,
   Search,
+  SquarePen,
+  RotateCcw,
   UserRound,
 } from 'lucide-react';
 import {
@@ -19,6 +21,7 @@ import {
 import type {
   CrossBuildingRectification,
   CrossInspectionDashboard,
+  CrossInspectionIssue,
   CrossRectificationStatus,
 } from '@shared/risk-inspection.interface';
 
@@ -42,31 +45,27 @@ import {
   TableRow,
 } from '@/components/ui/table';
 
-import { createCrossIssueDetail, type RiskDetailPayload } from './detail-model';
+import { createCrossIssueDetail, type RiskIssueEditTarget } from './detail-model';
 import { CrossInspectionGuideDialog } from './CrossInspectionGuideDialog';
 import type { CrossIssueListSelection } from './CrossIssueListDialog';
 import {
   buildCrossBuildingRectification,
+  CROSS_STATUS_LABELS,
   filterCrossLedgerIssues,
   getDefaultCrossOverviewMonth,
   getPaginationWindow,
 } from './dashboard-model';
 
+import { filterCrossMetricIssues } from './model';
+
 interface CrossInspectionViewProps {
+  onEdit: (target: RiskIssueEditTarget) => void;
   data: CrossInspectionDashboard;
-  onOpenDetail: (detail: RiskDetailPayload) => void;
+  onOpenDetail: (id: string) => void;
   onOpenIssueList: (selection: CrossIssueListSelection) => void;
 }
 
 type BadgeTone = 'blue' | 'cyan' | 'danger' | 'indigo' | 'success' | 'warning';
-
-const STATUS_LABELS: Record<CrossRectificationStatus, string> = {
-  closed: '已整改',
-  pending: '待整改',
-  unresolved: '未解决',
-  verification: '待验收',
-  unknown: '待核对',
-};
 
 function toneForTag(tag: string): BadgeTone {
   if (/(消防|火灾|疏散)/u.test(tag)) return 'danger';
@@ -136,6 +135,7 @@ function CrossSearch({
     <div className="risk-cross-search" role="search">
       <Search aria-hidden="true" />
       <Input
+        type="search"
         value={value}
         aria-label={placeholder}
         placeholder={placeholder}
@@ -167,15 +167,7 @@ function CrossRectificationChart({
   }, [data.options.months, data.selectedMonth]);
 
   const openBuildingIssueList = (item: CrossBuildingRectification) => {
-    const issues = data.issues.filter(
-      (issue) =>
-        issue.month === overviewMonth && issue.building === item.building,
-    );
-    onOpenIssueList({
-      title: `${item.building} · 问题清单`,
-      description: `${overviewMonth}楼栋问题与销项情况`,
-      issues,
-    });
+    onOpenIssueList({ month: overviewMonth, building: item.building });
   };
   return (
     <>
@@ -186,7 +178,7 @@ function CrossRectificationChart({
             description={`按${overviewMonth}楼栋统计`}
             action={
               <div className="risk-cross-overview-actions">
-                <Select value={overviewMonth} onValueChange={setOverviewMonth}>
+                <Select value={overviewMonth} onValueChange={setOverviewMonth} disabled={!data.options.months.length}>
                   <SelectTrigger aria-label="互查问题月份">
                     <SelectValue />
                   </SelectTrigger>
@@ -224,14 +216,18 @@ function CrossRectificationChart({
           />
           <div
             className="risk-cross-chart"
-            role="img"
+            role="group"
             aria-label="各楼栋问题数量与销项率组合图"
           >
             {chartData.length > 0 ? (
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart
                   data={chartData}
-                  margin={{ top: 28, right: 28, bottom: 0, left: 28 }}
+                  onClick={state => {
+                    const item = chartData.find(row => row.building === state.activeLabel);
+                    if (item) openBuildingIssueList(item);
+                  }}
+                  margin={{ top: 23, right: 8, bottom: 0, left: 8 }}
                 >
                   <defs>
                     <linearGradient
@@ -267,10 +263,12 @@ function CrossRectificationChart({
                     dataKey="building"
                     axisLine={{ stroke: '#d7e2ef' }}
                     tickLine={false}
+                    interval={0}
                     tick={{ fill: '#274467', fontSize: 12, fontWeight: 650 }}
                   />
-                  <YAxis yAxisId="count" domain={[0, 20]} hide />
-                  <YAxis yAxisId="rate" domain={[-50, 112]} hide />
+                  {/* Keep counts in the lower band so 0% and bar labels never overlap. */}
+                  <YAxis yAxisId="count" domain={[0, (max: number) => Math.max(1, max * 2.6)]} hide />
+                  <YAxis yAxisId="rate" domain={[-145, 100]} hide />
                   <Tooltip
                     formatter={(value, name, item) => {
                       const row = item.payload as CrossBuildingRectification | undefined;
@@ -289,21 +287,14 @@ function CrossRectificationChart({
                     type="monotone"
                     dataKey="rate"
                     name="销项率"
-                    baseValue={54}
+                    baseValue={0}
+                    isAnimationActive={false}
                     stroke="#f97316"
                     strokeWidth={2.5}
                     fill="url(#risk-cross-rate-area-fill)"
                     fillOpacity={1}
                     dot={{ r: 4, fill: '#ffffff', strokeWidth: 2.5 }}
                     activeDot={{ r: 5 }}
-                    onClick={(entry) => {
-                      const item = (
-                        entry as { payload?: CrossBuildingRectification }
-                      ).payload;
-                      if (item) {
-                        openBuildingIssueList(item);
-                      }
-                    }}
                   >
                     <LabelList
                       dataKey="rate"
@@ -321,14 +312,7 @@ function CrossRectificationChart({
                     fill="url(#risk-cross-bar-fill)"
                     radius={[5, 5, 0, 0]}
                     maxBarSize={42}
-                    onClick={(entry) => {
-                      const item = (
-                        entry as { payload?: CrossBuildingRectification }
-                      ).payload;
-                      if (item) {
-                        openBuildingIssueList(item);
-                      }
-                    }}
+                    isAnimationActive={false}
                   >
                     <LabelList
                       dataKey="issueCount"
@@ -345,6 +329,12 @@ function CrossRectificationChart({
                 {overviewMonth}暂无楼栋互查问题
               </div>
             )}
+            {chartData.map(item => (
+              <button key={item.building} type="button" className="risk-chart-keyboard"
+                onClick={() => openBuildingIssueList(item)}>
+                {item.building} · {item.issueCount} 项 · {item.rate === null ? '待核对' : '销项率 ' + item.rate + '%'}
+              </button>
+            ))}
           </div>
         </CardContent>
       </Card>
@@ -356,7 +346,7 @@ function CrossRectificationChart({
   );
 }
 
-function CrossIssueColumns({ ledger = false }: { ledger?: boolean }) {
+function CrossIssueColumns({ ledger = false, showAction }: { ledger?: boolean; showAction?: boolean }) {
   return (
     <colgroup>
       <col className="risk-cross-col-building" />
@@ -366,19 +356,68 @@ function CrossIssueColumns({ ledger = false }: { ledger?: boolean }) {
       <col />
       {ledger && <col className="risk-cross-col-owner" />}
       <col className="risk-cross-col-status" />
+      {showAction && <col className="risk-cross-col-action" />}
     </colgroup>
   );
 }
 
-function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
-  const [query, setQuery] = useState('');
-  const issues = useMemo(
-    () =>
-      data.legacyIssues
-        .filter((issue) => issue.description.includes(query.trim()))
-        .slice(0, 4),
-    [data.legacyIssues, query],
+function CrossRow({ issue, ledger, onOpenDetail, onEdit, showAction }: Pick<CrossInspectionViewProps, 'onOpenDetail' | 'onEdit'> & {
+  issue: CrossInspectionIssue;
+  ledger?: boolean;
+  showAction?: boolean;
+}) {
+  const open = () => onOpenDetail(issue.id);
+  const building = issue.building ? '南通' + issue.building : '未分配';
+  return (
+    <TableRow className="risk-clickable risk-data-row" onClick={open}>
+      <TableCell title={building}>{building}</TableCell>
+      <TableCell title={issue.month}>{issue.month || '—'}</TableCell>
+      <TableCell>
+        <CrossBadge tone={toneForTag(issue.tag)} className="risk-cross-tag-badge" title={issue.tag}>
+          {issue.tag || '其他'}
+        </CrossBadge>
+      </TableCell>
+      <TableCell><CrossBadge tone="blue" title={issue.type}>{issue.type || '其他'}</CrossBadge></TableCell>
+      <TableCell className="risk-cross-description" title={issue.description}>
+        <button type="button" aria-label={'查看交叉互查问题：' + issue.description}
+          onClick={event => { event.stopPropagation(); open(); }}>
+          {issue.description || '查看问题'}
+        </button>
+      </TableCell>
+      {ledger && <TableCell>
+        <span className="risk-cross-owner" title={issue.owner}>
+          <UserRound aria-hidden="true" />
+          <span className="risk-cross-cell-text">{issue.owner || '—'}</span>
+        </span>
+      </TableCell>}
+      <TableCell className="risk-cross-status">
+        <CrossBadge tone={issue.status} title={issue.rectification}>{CROSS_STATUS_LABELS[issue.status]}</CrossBadge>
+      </TableCell>
+      {showAction && <TableCell className="risk-cross-action">
+        {issue.canEdit && issue.sourceKind && issue.id ? (
+          <button type="button" aria-label={'编辑与整改：' + issue.description}
+            onClick={event => {
+              event.stopPropagation();
+              const target = createCrossIssueDetail(issue).issueToEdit;
+              if (target) onEdit(target);
+            }}>
+            <SquarePen aria-hidden="true" />编辑
+          </button>
+        ) : '—'}
+      </TableCell>}
+    </TableRow>
   );
+}
+
+function LegacyIssuePanel({ data, onOpenDetail, onEdit }: CrossInspectionViewProps) {
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const filtered = useMemo(() => filterCrossMetricIssues(data.legacyIssues, query), [data.legacyIssues, query]);
+  const pageSize = 4;
+  const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const current = Math.min(page, pages);
+  const issues = filtered.slice((current - 1) * pageSize, current * pageSize);
+  useEffect(() => setPage(p => Math.min(p, pages)), [pages]);
 
   return (
     <Card className="risk-panel risk-cross-legacy-panel">
@@ -388,12 +427,11 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
           action={
             <CrossSearch
               value={query}
-              placeholder="搜索问题描述"
-              onChange={setQuery}
+              placeholder="搜索历史遗留问题"
+              onChange={value => { setQuery(value); setPage(1); }}
             />
           }
         />
-        <p className="risk-cross-table-scroll-hint">横向滑动查看问题与整改情况</p>
         <div className="risk-cross-table-wrap" role="region" aria-label="历史遗留问题表" tabIndex={0}>
           <Table className="risk-cross-table risk-cross-legacy-table">
             <CrossIssueColumns />
@@ -409,44 +447,7 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
             </TableHeader>
             <TableBody>
               {issues.length > 0 ? (
-                issues.map((issue) => (
-                  <TableRow
-                    className="risk-clickable risk-data-row"
-                    key={issue.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`查看交叉互查问题：${issue.description}`}
-                    onClick={() => onOpenDetail(createCrossIssueDetail(issue))}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Enter' && event.key !== ' ') return;
-                      event.preventDefault();
-                      onOpenDetail(createCrossIssueDetail(issue));
-                    }}
-                  >
-                    <TableCell title={`南通${issue.building}`}>{`南通${issue.building}`}</TableCell>
-                    <TableCell title={issue.month}>{issue.month}</TableCell>
-                    <TableCell>
-                      <CrossBadge
-                        tone={toneForTag(issue.tag)}
-                        className="risk-cross-tag-badge"
-                        title={issue.tag}
-                      >
-                        {issue.tag}
-                      </CrossBadge>
-                    </TableCell>
-                    <TableCell>
-                      <CrossBadge tone="blue" title={issue.type}>{issue.type}</CrossBadge>
-                    </TableCell>
-                    <TableCell className="risk-cross-description" title={issue.description}>
-                      {issue.description}
-                    </TableCell>
-                    <TableCell>
-                      <CrossBadge tone={issue.status}>
-                        {STATUS_LABELS[issue.status]}
-                      </CrossBadge>
-                    </TableCell>
-                  </TableRow>
-                ))
+                issues.map(issue => <CrossRow key={issue.id} issue={issue} onOpenDetail={onOpenDetail} onEdit={onEdit} />)
               ) : (
                 <TableRow>
                   <TableCell colSpan={6} className="risk-cross-empty">
@@ -464,15 +465,27 @@ function LegacyIssuePanel({ data, onOpenDetail }: CrossInspectionViewProps) {
             </TableBody>
           </Table>
         </div>
+        <div className="risk-cross-legacy-pagination">
+          <span aria-live="polite">{query.trim() ? '匹配 ' : '共 '}{filtered.length} 条</span>
+          <div>
+            <Button variant="outline" size="icon-xs" aria-label="历史遗留上一页" disabled={current <= 1}
+              onClick={() => setPage(current - 1)}><ChevronLeft /></Button>
+            <span>{current} / {pages}</span>
+            <Button variant="outline" size="icon-xs" aria-label="历史遗留下一页" disabled={current >= pages}
+              onClick={() => setPage(current + 1)}><ChevronRight /></Button>
+          </div>
+        </div>
       </CardContent>
     </Card>
   );
 }
 
-function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
+function RiskLedgerPanel({ data, onOpenDetail, onEdit }: CrossInspectionViewProps) {
   const [building, setBuilding] = useState('all');
   const [month, setMonth] = useState('all');
   const [type, setType] = useState('all');
+  const [status, setStatus] = useState('all');
+  const showAction = useMemo(() => data.issues.some(row => row.canEdit && row.sourceKind && row.id), [data.issues]);
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
   const pageSize = 8;
@@ -482,9 +495,10 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
         building,
         month,
         type,
+        status,
         query,
       }),
-    [building, data.issues, month, query, type],
+    [building, data.issues, month, query, type, status],
   );
   const totalPages = Math.max(1, Math.ceil(issues.length / pageSize));
   const currentPage = Math.min(page, totalPages);
@@ -496,7 +510,14 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
 
   useEffect(() => {
     setPage(1);
-  }, [building, month, query, type]);
+  }, [building, month, query, type, status]);
+
+  useEffect(() => {
+    const keep = (options: string[]) => (value: string) => options.includes(value) ? value : 'all';
+    setBuilding(keep(data.options.buildings));
+    setMonth(keep(data.options.months));
+    setType(keep(data.options.types));
+  }, [data.options]);
 
   useEffect(() => {
     setPage((current) => Math.min(current, totalPages));
@@ -552,18 +573,27 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                   ))}
                 </SelectContent>
               </Select>
-              <CrossSearch
-                value={query}
-                placeholder="搜索问题或提出人"
-                onChange={setQuery}
-              />
+              <Select value={status} onValueChange={setStatus}>
+                <SelectTrigger aria-label="整改状态筛选"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">全部状态</SelectItem>
+                  {Object.entries(CROSS_STATUS_LABELS).map(([value, label]) => (
+                    <SelectItem key={value} value={value}>{label}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <CrossSearch value={query} placeholder="搜索问题、标签、提出人或整改" onChange={setQuery} />
+              <Button variant="ghost" size="sm" className="risk-cross-reset" aria-label="重置台账筛选"
+                disabled={!query && [building, month, type, status].every(value => value === 'all')}
+                onClick={() => { setQuery(''); setBuilding('all'); setMonth('all'); setType('all'); setStatus('all'); }}>
+                <RotateCcw aria-hidden="true" />重置
+              </Button>
             </div>
           }
         />
-        <p className="risk-cross-table-scroll-hint">横向滑动查看问题与整改情况</p>
         <div className="risk-cross-table-wrap" role="region" aria-label="风险台账表" tabIndex={0}>
           <Table className="risk-cross-table risk-cross-ledger-table">
-            <CrossIssueColumns ledger />
+            <CrossIssueColumns ledger showAction={showAction} />
             <TableHeader>
               <TableRow>
                 <TableHead>楼栋</TableHead>
@@ -573,57 +603,15 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
                 <TableHead>问题</TableHead>
                 <TableHead>问题提出人</TableHead>
                 <TableHead>整改情况</TableHead>
+                {showAction && <TableHead>操作</TableHead>}
               </TableRow>
             </TableHeader>
             <TableBody>
               {visibleIssues.length > 0 ? (
-                visibleIssues.map((issue) => (
-                  <TableRow
-                    className="risk-clickable risk-data-row"
-                    key={issue.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`查看交叉互查问题：${issue.description}`}
-                    onClick={() => onOpenDetail(createCrossIssueDetail(issue))}
-                    onKeyDown={(event) => {
-                      if (event.key !== 'Enter' && event.key !== ' ') return;
-                      event.preventDefault();
-                      onOpenDetail(createCrossIssueDetail(issue));
-                    }}
-                  >
-                    <TableCell title={`南通${issue.building}`}>{`南通${issue.building}`}</TableCell>
-                    <TableCell title={issue.month}>{issue.month}</TableCell>
-                    <TableCell>
-                      <CrossBadge
-                        tone={toneForTag(issue.tag)}
-                        className="risk-cross-tag-badge"
-                        title={issue.tag}
-                      >
-                        {issue.tag}
-                      </CrossBadge>
-                    </TableCell>
-                    <TableCell>
-                      <CrossBadge tone="blue" title={issue.type}>{issue.type}</CrossBadge>
-                    </TableCell>
-                    <TableCell className="risk-cross-description" title={issue.description}>
-                      {issue.description}
-                    </TableCell>
-                    <TableCell>
-                      <span className="risk-cross-owner" title={issue.owner}>
-                        <UserRound aria-hidden="true" />
-                        <span className="risk-cross-cell-text">{issue.owner}</span>
-                      </span>
-                    </TableCell>
-                    <TableCell>
-                      <CrossBadge tone={issue.status}>
-                        {STATUS_LABELS[issue.status]}
-                      </CrossBadge>
-                    </TableCell>
-                  </TableRow>
-                ))
+                visibleIssues.map(issue => <CrossRow key={issue.id} issue={issue} ledger showAction={showAction} onOpenDetail={onOpenDetail} onEdit={onEdit} />)
               ) : (
                 <TableRow>
-                  <TableCell colSpan={7} className="risk-cross-empty">
+                  <TableCell colSpan={showAction ? 8 : 7} className="risk-cross-empty">
                     当前筛选条件下暂无风险台账记录
                   </TableCell>
                 </TableRow>
@@ -632,7 +620,7 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
           </Table>
         </div>
         <div className="risk-cross-ledger-pagination">
-          <span>共 {issues.length} 条</span>
+          <span aria-live="polite">共 {issues.length} 条 · 第 {currentPage} / {totalPages} 页</span>
           <div>
             <Button
               type="button"
@@ -677,7 +665,7 @@ function RiskLedgerPanel({ data, onOpenDetail }: CrossInspectionViewProps) {
   );
 }
 
-export function CrossInspectionView(props: CrossInspectionViewProps) {
+export const CrossInspectionView = memo(function CrossInspectionView(props: CrossInspectionViewProps) {
   return (
     <section
       className="risk-cross-dashboard-body"
@@ -691,4 +679,4 @@ export function CrossInspectionView(props: CrossInspectionViewProps) {
       <RiskLedgerPanel {...props} />
     </section>
   );
-}
+});

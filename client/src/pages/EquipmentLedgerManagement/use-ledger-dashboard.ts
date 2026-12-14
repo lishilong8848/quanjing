@@ -4,6 +4,7 @@ import type {
   LedgerDashboardState,
 } from '@shared/equipment-ledger.interface';
 import { getLedgerDashboardState } from './api';
+import { ledgerPollDelay } from './opening-reads';
 import { useLedgerQuery, type LedgerCache } from './use-ledger-query';
 
 const POLL_MS = 2000;
@@ -18,7 +19,7 @@ export function useLedgerDashboard(
   timing: LedgerReadTiming = {},
   enabled = true,
 ) {
-  const pollMs = timing.pollMs ?? POLL_MS;
+  const pollMs = timing.pollMs;
   const maxWaitMs = timing.maxWaitMs ?? MAX_WAIT_MS;
   const force = useRef(false);
   const startedAt = useRef<number | null>(null);
@@ -51,10 +52,14 @@ export function useLedgerDashboard(
       setWaitError('设备台账更新超时，请重试');
       return;
     }
-    const timer = setTimeout(query.retry, pollMs);
+    const timer = setTimeout(
+      query.retry,
+      pollMs ?? ledgerPollDelay(Date.now() - startedAt.current, Boolean(data), POLL_MS),
+    );
     return () => clearTimeout(timer);
   }, [
     state,
+    data,
     query.loading,
     query.error,
     query.retry,

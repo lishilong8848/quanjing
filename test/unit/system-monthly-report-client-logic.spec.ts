@@ -10,6 +10,7 @@ import {
   getSystemMonthlyReportAuthorizedAction,
   getSystemMonthlyReportTaskPresentation,
   shouldCommitSystemMonthlyReportResponse,
+  watchReportProgress,
   buildSystemMonthlyReportVersionedFileName,
   validateSystemMonthlyReportUploadFile,
 } from '../../client/src/pages/SystemMonthlyReport/system-monthly-report.logic';
@@ -21,6 +22,28 @@ import {
 } from '../../client/src/pages/SystemMonthlyReport/overview.logic';
 
 describe('system monthly report client state rules', () => {
+  it.each([true, false])('keeps at most one progress read in flight and aborts it on exit (immediate %s)', async immediate => {
+    jest.useFakeTimers();
+    try {
+      let release!: () => void;
+      const read = jest.fn((_signal: AbortSignal) => new Promise<void>(resolve => { release = resolve; }));
+      const stop = watchReportProgress(read, immediate);
+      expect(read).toHaveBeenCalledTimes(immediate ? 1 : 0);
+      await jest.advanceTimersByTimeAsync(5_400);
+      expect(read).toHaveBeenCalledTimes(1);
+      release();
+      await jest.advanceTimersByTimeAsync(1_800);
+      expect(read).toHaveBeenCalledTimes(2);
+      stop();
+      expect(read.mock.calls[1][0].aborted).toBe(true);
+      release();
+      await jest.advanceTimersByTimeAsync(5_400);
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it.each([
     [
       'initial_pending',

@@ -1,13 +1,30 @@
 import type {
   CrossBuildingRectification,
   CrossInspectionIssue,
+  CrossRectificationStatus,
 } from '@shared/risk-inspection.interface';
 import { summarizeCrossClosure } from '@shared/cross-inspection-closure';
+
+export const CROSS_STATUS_LABELS: Record<CrossRectificationStatus, string> = {
+  pending: '待整改',
+  unresolved: '未解决',
+  verification: '待验收',
+  closed: '已整改',
+  unknown: '待核对',
+};
+
+export function matchesCrossIssue(issue: CrossInspectionIssue, query: string) {
+  if (!query) return true;
+  return [issue.description, issue.owner, issue.month, issue.tag, issue.type, issue.rectification,
+    issue.building && `南通${issue.building}`, CROSS_STATUS_LABELS[issue.status]]
+    .some(value => value?.toLowerCase().includes(query));
+}
 
 export interface CrossLedgerFilters {
   building: 'all' | string;
   month: 'all' | string;
   type: 'all' | string;
+  status?: string;
   query: string;
 }
 
@@ -15,14 +32,15 @@ export function filterCrossLedgerIssues(
   issues: readonly CrossInspectionIssue[],
   filters: CrossLedgerFilters,
 ): CrossInspectionIssue[] {
-  const query = filters.query.trim();
+  const query = filters.query.trim().toLowerCase();
 
   return issues.filter(
     (issue) =>
       (filters.building === 'all' || issue.building === filters.building) &&
       (filters.month === 'all' || issue.month === filters.month) &&
       (filters.type === 'all' || issue.type === filters.type) &&
-      `${issue.description}${issue.owner}`.includes(query),
+      (!filters.status || filters.status === 'all' || issue.status === filters.status) &&
+      matchesCrossIssue(issue, query),
   );
 }
 

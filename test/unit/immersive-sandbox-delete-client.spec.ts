@@ -2,6 +2,7 @@ import { getImmersiveSandboxCatalog, getImmersiveSandboxDocument, getImmersiveSa
 import { dispatchAccessInvalidated } from '../../client/src/access/access-events';
 import { IMMERSIVE_SANDBOX_API, IMMERSIVE_SCENE_CSP, IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_UPS_PLAYBACK_TYPE, UPS_BYPASS_PACKED_SCENE, UPS_BYPASS_SCENE, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
 import { gunzipSync } from 'node:zlib';
+import { createSandboxPlaybackCache } from '../../client/src/pages/ImmersiveSandbox/playback-cache';
 import { runInNewContext } from 'node:vm';
 
 jest.mock('../../client/src/access/access-events', () => ({ dispatchAccessInvalidated: jest.fn() }));
@@ -23,6 +24,37 @@ describe('实境沙盘场景删除请求', () => {
     fetchMock.mockRestore();
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
     else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  it.each([
+    ['https://site.invalid', '', 'https://site.invalid/e-training/access', true],
+    ['https://site.invalid', '/app/', 'https://site.invalid/app/e-training/access', true],
+    ['http://127.0.0.1:18861', '', 'http://127.0.0.1:18861/e-training/access', true],
+    ['https://site.invalid', '', 'http://127.0.0.1:18761/access', false],
+    ['https://site.invalid', '', 'https://elsewhere.invalid/e-training/access', false],
+    ['https://site.invalid', '', 'https://site.invalid/e-training/access?next=external', false],
+    ['https://site.invalid', 'app', 'https://site.invalid/e-training/access', false],
+    ['https://site.invalid', '', 'invalid', false],
+  ] as const)('受管训练仅接受本站入口 %s %s %s', async (site, prefix, value, accepted) => {
+    const saved = process.env.CLIENT_BASE_PATH;
+    try {
+      process.env.CLIENT_BASE_PATH = prefix;
+      Object.defineProperty(window, 'location', { configurable: true, value: new URL(site) });
+      fetchMock.mockResolvedValueOnce(new Response('<p>fixture</p>', { headers: {
+        'content-type': 'text/html', 'content-disposition': 'attachment',
+        'x-training-version': 'a'.repeat(64), 'x-training-access': value,
+      }}));
+      await jest.isolateModulesAsync(async () => {
+        const { getTrainingDocument } = require('../../client/src/api/immersive-sandbox');
+        const { blob } = await getTrainingDocument(signal());
+        expect(await blob.text()).toContain('window.TRAINING_ACCESS_URL=' + JSON.stringify(accepted ? value : '') + ';');
+        const mount = prefix.replace(/^\/+|\/+$/g, '');
+        expect(fetchMock.mock.calls[0][0]).toBe((mount ? '/' + mount : '') + IMMERSIVE_SANDBOX_API + '/e-building-training/document');
+      });
+    } finally {
+      if (saved === undefined) delete process.env.CLIENT_BASE_PATH;
+      else process.env.CLIENT_BASE_PATH = saved;
+    }
   });
 
   it.each([sceneId, UPS_BYPASS_SCENE_ID])('对 %s 仅发送同源带令牌的删除请求', async id => {
@@ -97,11 +129,50 @@ describe('实境沙盘场景删除请求', () => {
     const body = await document.blob.text();
     expect(body.startsWith(IMMERSIVE_SCENE_DOCUMENT_PREFIX)).toBe(true);
     expect(body.endsWith(original)).toBe(true);
+    expect(body).toContain('height:100dvh');
+    expect(body).toMatch(/\.workbench>\.stage\{[^}]*flex:1[^}]*height:auto/);
     expect(body).toContain("viewport.dataset.ready!=='1'");
     expect(fetchMock).toHaveBeenLastCalledWith('/' + UPS_BYPASS_SCENE, expect.objectContaining({cache:'default',redirect:'error',priority:'high'}));
     fetchMock.mockResolvedValueOnce(Response.json({scenes:[],canUpload:true}));
     await getImmersiveSandboxCatalog(signal(), true);
     expect(fetchMock).toHaveBeenLastCalledWith(IMMERSIVE_SANDBOX_API + '?builtInOnly=1', expect.objectContaining({cache:'no-store'}));
+  });
+
+  it.each([304, 200, 403, 404])('预取响应未读完即打开时以本次权限与版本 %d 为准', async status => {
+    const cache = createSandboxPlaybackCache();
+    const headers = { 'content-type': 'text/html', 'content-disposition': 'attachment', etag: '"old"' };
+    const response = new Response(null, { headers });
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    jest.spyOn(response, 'blob').mockImplementation(async () => {
+      await pending;
+      return new Blob([IMMERSIVE_SCENE_DOCUMENT_PREFIX + 'original']);
+    });
+    let revalidated!: () => void;
+    const reading = new Promise<void>(resolve => { revalidated = resolve; });
+    fetchMock.mockResolvedValueOnce(response).mockImplementationOnce(async () => {
+      revalidated();
+      return new Response(status === 200 ? IMMERSIVE_SCENE_DOCUMENT_PREFIX + 'latest' : null, {
+        status, headers: status === 200 ? { ...headers, etag: '"new"' } : headers,
+      });
+    });
+    cache.prepare(sceneId, 1024, false, (s, prefetch) =>
+      getImmersiveSandboxDocument(sceneId, s, undefined, undefined, { prefetch }));
+    const c = new AbortController();
+    const opening = cache.take(sceneId, c.signal);
+    const entered = getImmersiveSandboxDocument(sceneId, c.signal, undefined, undefined, { opening });
+    await reading;
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][1].priority).toBe('low');
+    expect(fetchMock.mock.calls[1][1].priority).toBe('high');
+    expect(fetchMock.mock.calls[1][1].headers['If-None-Match']).toBe(headers.etag);
+    if (status === 304) release();
+    if (status >= 400) await expect(entered).rejects.toMatchObject({status});
+    else expect(await (await entered).blob.text()).toBe(IMMERSIVE_SCENE_DOCUMENT_PREFIX + (status === 304 ? 'original' : 'latest'));
+    c.abort();
+    release();
+    await opening?.document;
+    expect(cache.peek(sceneId)).toBeUndefined();
   });
 
   it('分开读取已授权的 UPS 布局和模型，拒绝错误长度与缺少隔离头的包', async () => {

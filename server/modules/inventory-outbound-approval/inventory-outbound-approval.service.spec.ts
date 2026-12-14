@@ -62,7 +62,9 @@ describe('InventoryOutboundApprovalService', () => {
     const card = await batchCard.render('outbound', batchId, 'ou_approver_a');
     expect(JSON.stringify(card)).toContain('rec_outbound_1');
     expect(JSON.stringify(card)).toContain('rec_outbound_2');
+    const reads = jest.spyOn(store as unknown as { readLatestAndRecover(key?: string): unknown }, 'readLatestAndRecover');
     const action = await service.handleCardAction(directActionPayload('approve', 'ou_approver_a', messageId!));
+    expect(reads).toHaveBeenCalledTimes(1);
     expect(action.claimed).toBe(true);
     expect(JSON.stringify(action.card)).toContain('同步中');
     expect((await store.find('rec_outbound_2', 1))?.decision).toBeUndefined();
@@ -765,13 +767,18 @@ describe('InventoryOutboundApprovalService', () => {
   it('atomically accepts approval locally and defers every external side effect', async () => {
     await registerAndDeliver(service);
     jest.clearAllMocks();
+    const reads = jest.spyOn(store as unknown as { readLatestAndRecover(key?: string): unknown }, 'readLatestAndRecover');
 
     const result = await service.handleCardAction(
       directActionPayload('approve', 'ou_approver_a', 'om_approver_a'),
     );
 
     expect(result.claimed).toBe(true);
+    expect(reads).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(result.card)).toContain('审批通过 · 同步中');
+    await expect(service.handleCardAction(
+      directActionPayload('approve', 'ou_approver_b', 'om_approver_a'),
+    )).rejects.toThrow('审批消息不属于');
     expect((await store.find('rec_outbound_1', 1))?.decision).toMatchObject({
       action: 'approve',
       actorOpenId: 'ou_approver_a',

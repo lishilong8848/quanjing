@@ -2,6 +2,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AuthorizationAccountChange, AuthorizationAccountPreview, AuthorizationRoleMutation, AuthorizationRolePreview, AuthorizationTemplate, EffectiveAuthorization } from '../../../shared/authorization-profile';
 import { SITE_MEMBER_BACKUP_ACCOUNT_ID } from '../../../shared/site-member-backup';
+import { shouldDetachAuthorization } from '../../../shared/authorization-auto-detach';
 import { personalPermissionPagePaths } from '../../../shared/business-permissions';
 import type { ConfigurationState, StoredAccount } from './access-configuration.store';
 import { validAccount } from './access-configuration.validation';
@@ -74,6 +75,23 @@ function unassignedAuthorization(account: StoredAccount, state: ConfigurationSta
     authorizationOverrides: emptyAuthorizationOverrides() }, state.authorizationTemplates!);
 }
 
+/** Only for an explicit account edit. Replaying configuration, migration and
+ * template refreshes deliberately keep the original follow binding. */
+export function projectAccountAuthorizationEdit(account: StoredAccount, state: ConfigurationState, previous?: StoredAccount): StoredAccount {
+  const next = projectAuthorization(account, state.authorizationTemplates!, state.rolePageRules);
+  if (next.id === SITE_MEMBER_BACKUP_ACCOUNT_ID) {
+    const { mode, templateId, overrides } = next.effectiveAuthorization!;
+    if (mode !== 'follow' || templateId !== authorizationTemplateId('site_member') ||
+        overrides.rules.length || overrides.allowPages.length || overrides.denyPages.length) {
+      throw new BadRequestException('固定备用入口不能更换角色或添加个人权限');
+    }
+    return next;
+  }
+  const prior = previous && !previous.deleted ? previous.authorizationOverrides ?? previous.effectiveAuthorization?.overrides : undefined;
+  if (!shouldDetachAuthorization(next.effectiveAuthorization!, prior, next)) return next;
+  return captureIndependentAuthorization({ ...next, permissionSource: 'manual' }, state, next.effectiveAuthorization);
+}
+
 export function accountAuthorizationChange(state: ConfigurationState, change: AuthorizationAccountChange): { account: StoredAccount; preview: AuthorizationAccountPreview } {
   if (change.expectedRevision !== state.revision) throw new ConflictException('配置已更新，请刷新后重新预览，草稿已保留');
   const previous = state.accounts[change.accountId];
@@ -82,14 +100,14 @@ export function accountAuthorizationChange(state: ConfigurationState, change: Au
   if ((change.buildings !== undefined && !Array.isArray(change.buildings)) || (change.specialties !== undefined && !Array.isArray(change.specialties))) throw new BadRequestException('楼栋或专业范围无效');
   if (change.binding.mode === 'follow') {
     const target = state.authorizationTemplates?.[change.binding.templateId];
-    if (!target) throw new BadRequestException('所选角色不存在');
+    if (!target || target.id !== change.binding.templateId) throw new BadRequestException('所选角色不存在');
     if (!target.enabled && !(previous.authorizationBinding?.mode === 'follow' && previous.authorizationBinding.templateId === target.id)) throw new BadRequestException('该角色已停止新增分配');
   }
   const before = resolveAuthorization(previous, state.authorizationTemplates, state.rolePageRules);
   let next: StoredAccount = { ...previous, authorizationBinding: structuredClone(change.binding), authorizationOverrides: structuredClone(change.overrides), permissionSource: 'manual',
     ...(change.building !== undefined ? { building: change.building } : {}), ...(change.buildings !== undefined ? { buildings: [...change.buildings] } : {}),
     ...(change.specialties !== undefined ? { specialties: [...change.specialties] } : {}) };
-  next = projectAuthorization(next, state.authorizationTemplates!);
+  next = projectAccountAuthorizationEdit(next, state, previous);
   if ((before.baseline.nativeRole === 'admin') !== (next.role === 'admin')) throw new BadRequestException('管理员身份须使用固定管理员入口维护，不能通过普通模板变更');
   if (!validAccount(next)) throw new BadRequestException('该角色需要有效楼栋或专业范围，请补齐后保存');
   const after = next.effectiveAuthorization!;

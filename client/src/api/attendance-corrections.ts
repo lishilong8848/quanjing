@@ -36,6 +36,7 @@ export interface CorrectionRecord {
   isMine: boolean;
   canApprove: boolean;
   originalUrl?: string;
+  dingTalkNative?: boolean;
   detail?: string;
   evidenceCount: number;
   canCancel?: boolean;
@@ -59,7 +60,7 @@ export interface NativeCorrectionSyncStatus {
 
 interface CorrectionList extends NativeCorrectionSyncStatus {
   enabled: boolean;
-  dingTalkTodoEnabled?: boolean;
+  recentPunches?: number[];
   evidenceRequired?: boolean;
   approverChoices?: CorrectionApproverChoices | null;
   records: CorrectionRecord[];
@@ -71,7 +72,6 @@ interface CreateCorrection {
   pointId: string;
   actualAt: string;
   reason: string;
-  dingTalkTodo?: boolean;
   evidenceIds?: string[];
   approverAccountId?: string;
 }
@@ -103,8 +103,14 @@ async function post<T>(url: string, data: object, signal?: AbortSignal) {
   return response.data;
 }
 
-export function listAttendanceCorrections(requestId: string | undefined, signal: AbortSignal) {
-  return get<CorrectionList>(PATH, signal, requestId ? { id: requestId } : undefined);
+export async function listAttendanceCorrections(requestId: string | undefined, signal: AbortSignal) {
+  const list = await get<CorrectionList>(PATH, signal, requestId ? { id: requestId } : undefined);
+  // Only the signed-in user's list can supply punches. Never derive them from review records.
+  if (!list.recentPunches) return list;
+  const raw = !requestId && list.enabled && Array.isArray(list.recentPunches) ? list.recentPunches : [];
+  const recentPunches = [...new Set(raw.filter(at => Number.isSafeInteger(at) && at >= 1e12 && at < 1e13))]
+    .sort((a, b) => b - a).slice(0, 6);
+  return { ...list, recentPunches };
 }
 
 export function requestNativeCorrectionSync(signal: AbortSignal) {
@@ -122,7 +128,7 @@ export async function getCorrectionPoints(workDate: string, signal: AbortSignal)
 }
 
 export async function createAttendanceCorrection(data: CreateCorrection, signal?: AbortSignal) {
-  return (await post<{ record: CorrectionRecord }>(PATH, data, signal)).record;
+  return (await post<{ record: CorrectionRecord }>(PATH, { ...data, dingTalkNative: true }, signal)).record;
 }
 
 export async function recordCorrectionOperation(id: string, data: CorrectionOperation, signal?: AbortSignal) {

@@ -30,7 +30,8 @@ describe('contract information iteration UI', () => {
     expect(pageSource).toContain(
       "import { useAccess } from '@/access/AccessProvider';",
     );
-    expect(pageSource).toContain('canManageContracts');
+    expect(pageSource).toContain("canEditContract={item=>canUseContractAction(principal,'update',item)}");
+    expect(pageSource).toContain("!canUseContractAction(principal,'update',findContractPermissionScope(current,recordId))");
     expect(pageSource).toContain('迭代合同信息');
   });
 });

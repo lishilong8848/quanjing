@@ -8,6 +8,11 @@ const OAPI = 'https://oapi.dingtalk.com';
 const TOKEN_URL = API + '/v1.0/oauth2/accessToken';
 const WORKFLOW = '/v1.0/workflow';
 const INSTANCES = WORKFLOW + '/processInstances';
+// These validation failures rule out creation only on the native OA start endpoint.
+const OA_CREATE_REJECTIONS = new Set([
+  'processSetupNoPermission', 'processCodeError', 'processInstanceInvalidParameter',
+  'formConverterError', 'illegalComponent', 'targetSelectApproverScopeError', 'targetSelectApproverMissing',
+]);
 const CENTRE = WORKFLOW + '/processCentres';
 const REQUEST_TIMEOUT = 3_000;
 const PAGE_SIZE = 20;
@@ -23,8 +28,8 @@ type Json = Record<string, unknown>;
 type Credentials = { appKey: string; appSecret: string };
 type Audience = 'workflow' | 'attendance';
 type Decision = 'agree' | 'refuse';
-type Budget = 'supplementInteractive' | 'supplementBackground';
-type DingTalkReadOptions = { background?: boolean };
+type Budget = 'supplementInteractive' | 'supplementBackground' | 'supplementDiscovery';
+type DingTalkReadOptions = { background?: boolean; discovery?: boolean };
 
 export type DingTalkNativeApprovalProof = {
   instanceId: string;
@@ -199,7 +204,7 @@ export class DingTalkCorrectionGateway {
     startTimeMs: number,
     endTimeMs: number,
     originatorUserId?: string,
-    options: DingTalkReadOptions = { background: true },
+    options: DingTalkReadOptions = { background: true, discovery: true },
   ): Promise<string[]> {
     required(processCode, '补卡审批模板');
     const credentialKey = credentialFingerprint(credentials('workflow'));
@@ -272,6 +277,40 @@ export class DingTalkCorrectionGateway {
       return member?.processCode !== processCode || member.expires < Date.now();
     })) return undefined;
     return key;
+  }
+
+  async openCorrectionStream() {
+    const cred = credentials('workflow');
+    const fingerprint = credentialFingerprint(cred);
+    const reply = await this.request({
+      method: 'POST', url: API + '/v1.0/gateway/connections/open',
+      headers: { Accept: 'application/json' },
+      data: { clientId: cred.appKey, clientSecret: cred.appSecret, ua: 'nantong-correction/1.0',
+        subscriptions: [{ type: 'EVENT', topic: '*' }] },
+    }, false, undefined, 'supplementBackground');
+    const endpoint = new URL(required(str(reply.endpoint), '钉钉事件地址'));
+    if (endpoint.protocol !== 'wss:' || !endpoint.hostname.endsWith('.dingtalk.com') ||
+        endpoint.username || endpoint.password || endpoint.port || endpoint.hash) throw notWritten('钉钉事件地址无效');
+    endpoint.searchParams.set('ticket', required(str(reply.ticket), '钉钉事件凭证'));
+    return { url: endpoint.href, fingerprint };
+  }
+
+  /** A dedicated ordinary OA form, never the attendance-owned repair template. */
+  async startCorrectionApproval(input: {
+    processCode: string; originator: string; approvers: string[]; fields: Record<string,string>;
+    fingerprint: string; canDispatch: () => boolean;
+  }): Promise<string> {
+    const approvers = [...new Set(input.approvers)];
+    if (!approvers.length || approvers.some(id => !id)) throw notWritten('未配置钉钉审批人');
+    const response = await this.workflow('POST', INSTANCES, {
+      processCode: required(input.processCode, '独立补卡审批模板'),
+      originatorUserId: required(input.originator, '申请人'),
+      approvers: [{actionType: approvers.length > 1 ? 'OR' : 'NONE', userIds: approvers}],
+      formComponentValues: Object.entries(input.fields).map(([name,value]) => ({name,value})),
+    }, true, undefined, 'supplementInteractive', input.fingerprint, input.canDispatch);
+    const id = str(response.instanceId || obj(response.result).instanceId);
+    if (!/^[a-zA-Z0-9._:-]{1,180}$/.test(id)) throw unknown('钉钉补卡审批发起结果待核对');
+    return id;
   }
 
   async getNativeApproval(
@@ -379,6 +418,7 @@ export class DingTalkCorrectionGateway {
     remark?: string;
     proof?: DingTalkNativeApprovalProof;
     canDispatch?: () => boolean;
+    matchesForm?: (current: DingTalkNativeApproval) => boolean;
   }): Promise<DingTalkNativeApproval> {
     const taskId = numericId(input.taskId);
     required(input.processCode, '钉钉补卡模板');
@@ -406,6 +446,9 @@ export class DingTalkCorrectionGateway {
       expectedProcessCode: input.processCode,
     });
     const selected = sameTask(before);
+    if (input.matchesForm && !input.matchesForm(before)) {
+      throw notWritten('钉钉原单内容已变化，请刷新后重新核对');
+    }
     if (selected?.status === 'COMPLETED' && selected.result === input.decision)
       return before;
     if (before.status !== 'RUNNING' || selected?.status !== 'RUNNING' ||
@@ -554,6 +597,7 @@ export class DingTalkCorrectionGateway {
 
   async writeApprovedCorrection(
     input: DingTalkApprovedCorrection & { url: string },
+    canDispatch?: () => boolean,
   ): Promise<void> {
     const punchId = numericId(input.punchId);
     if (!punchId) throw notWritten('钉钉补卡卡点无效');
@@ -570,7 +614,7 @@ export class DingTalkCorrectionGateway {
     };
     this.invalidatePunchPoints(input.userId, input.workDate);
     try {
-      await this.attendance('/topapi/attendance/approve/check', data, true);
+      await this.attendance('/topapi/attendance/approve/check', data, true, 'supplementInteractive', canDispatch);
     } finally {
       this.invalidatePunchPoints(input.userId, input.workDate);
     }
@@ -737,6 +781,7 @@ export class DingTalkCorrectionGateway {
     data: Json,
     mutating: boolean,
     budget: Budget = 'supplementInteractive',
+    canDispatch?: () => boolean,
   ): Promise<Json> {
     const token = await this.getToken('attendance');
     const result = await this.request(
@@ -749,6 +794,7 @@ export class DingTalkCorrectionGateway {
       mutating,
       token,
       budget,
+      canDispatch,
     );
     if (['40014', '42001'].includes(str(result.errcode))) {
       this.invalidateToken(token);
@@ -822,7 +868,8 @@ export class DingTalkCorrectionGateway {
     canDispatch?: () => boolean,
   ): Promise<Json> {
     assertDispatchAllowed(canDispatch);
-    if (config.url !== TOKEN_URL) await reserveDingTalkApiCalls(budget);
+    // Tokens are shared between audiences. Charge only actual refreshes to the common cap.
+    await reserveDingTalkApiCalls(config.url === TOKEN_URL ? 'legacyOther' : budget);
     assertDispatchAllowed(canDispatch);
     try {
       const response = await this.httpService.axiosRef.request({
@@ -837,7 +884,8 @@ export class DingTalkCorrectionGateway {
       if (response.status === 401 && token) this.invalidateToken(token);
       if (
         ['401', '403', '404'].includes(str(response.status)) ||
-        (response.status === 400 && isDefiniteWriteError(code))
+        (response.status === 400 && (isDefiniteWriteError(code) ||
+          (config.method === 'POST' && config.url === API + INSTANCES && OA_CREATE_REJECTIONS.has(str(code)))))
       ) {
         throw notWritten('钉钉拒绝该请求，请核对账号、模板或应用权限');
       }
@@ -855,6 +903,7 @@ function copyPoints(
 }
 
 function budgetFor(options: DingTalkReadOptions): Budget {
+  if (options.discovery) return 'supplementDiscovery';
   return options.background ? 'supplementBackground' : 'supplementInteractive';
 }
 

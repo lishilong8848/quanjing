@@ -63,25 +63,41 @@ const RECORD_LINKS_PATH = path.join(ROOT, 'data', 'operations-kb', 'record-links
 
 @Injectable()
 export class OperationsKbService {
-  private cache: { docs: OperationsKbDocument[]; loadedAt: number } | null = null;
-  private loading: Promise<OperationsKbDocument[]> | null = null;
+  private cache: OperationsKbDocument[] | undefined;
+  private loading: Promise<OperationsKbDocument[]> | undefined;
+  private summary?: { total: number; modules: number; attachments: number; latestUpdatedAt: string | null };
+  private readonly searchFields = new WeakMap<OperationsKbDocument, ReturnType<OperationsKbService['indexFields']>>();
+  private warmTimer?: NodeJS.Timeout;
+
+  // Parse the local Markdown corpus once, outside of the first user's request.
+  // This does not query Feishu or delay the server readiness check.
+  onApplicationBootstrap() {
+    if (process.env.NODE_ENV !== 'production' || this.warmTimer) return;
+    this.warmTimer = setTimeout(() => {
+      this.warmTimer = undefined;
+      void this.stats().catch(() => undefined);
+    }, 5_000);
+    this.warmTimer.unref();
+  }
+
+  onModuleDestroy() {
+    if (this.warmTimer) clearTimeout(this.warmTimer);
+  }
 
   async stats() {
     const docs = await this.loadDocuments();
-    const modules = new Set(docs.map((doc) => doc.module).filter(Boolean));
-    const attachments = docs.reduce((total, doc) => total + doc.attachments.length, 0);
-    const latestUpdatedAt = docs
-      .map((doc) => doc.updatedAt)
-      .filter(Boolean)
-      .sort()
-      .at(-1) || null;
-
-    return {
-      total: docs.length,
-      modules: modules.size,
-      attachments,
-      latestUpdatedAt,
-    };
+    if (!this.summary) {
+      const modules = new Set<string>();
+      let attachments = 0;
+      let latestUpdatedAt: string | null = null;
+      for (const doc of docs) {
+        if (doc.module) modules.add(doc.module);
+        attachments += doc.attachments.length;
+        if (doc.updatedAt && (!latestUpdatedAt || doc.updatedAt > latestUpdatedAt)) latestUpdatedAt = doc.updatedAt;
+      }
+      this.summary = { total: docs.length, modules: modules.size, attachments, latestUpdatedAt };
+    }
+    return { ...this.summary };
   }
 
   async search(params: {
@@ -135,23 +151,26 @@ export class OperationsKbService {
   }
 
   private async loadDocuments() {
-    if (this.cache) return this.cache.docs;
-    if (this.loading) return this.loading;
-
-    this.loading = this.readDocuments().then((docs) => {
-      this.cache = { docs, loadedAt: Date.now() };
-      this.loading = null;
-      return docs;
-    });
-
+    if (this.cache) return this.cache;
+    if (!this.loading) {
+      this.loading = this.readDocuments()
+        .then(docs => this.cache = docs)
+        .finally(() => { this.loading = undefined; });
+    }
     return this.loading;
   }
 
   private async readDocuments() {
-    const files = await this.walkMarkdownFiles(KB_ROOT);
-    const recordLinks = await this.readRecordLinks();
-    const docs = await Promise.all(files.map((file) => this.readDocument(file, recordLinks)));
-    return docs.filter((doc): doc is OperationsKbDocument => Boolean(doc));
+    const [files, recordLinks] = await Promise.all([this.walkMarkdownFiles(KB_ROOT), this.readRecordLinks()]);
+    const docs: OperationsKbDocument[] = [];
+    // Bounded file handles and an event-loop yield between batches keep other
+    // requests responsive, including when thousands of records are present.
+    for (let i = 0; i < files.length; i += 32) {
+      const batch = await Promise.all(files.slice(i, i + 32).map(file => this.readDocument(file, recordLinks)));
+      for (const doc of batch) if (doc) docs.push(doc);
+      if (i + 32 < files.length) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return docs;
   }
 
   private async readRecordLinks(): Promise<Record<string, string>> {
@@ -497,14 +516,11 @@ export class OperationsKbService {
     if (terms.length === 0) return 1;
     if (doc.module === '查询检索') return 0;
 
-    const searchable = {
-      title: doc.title.toLowerCase(),
-      module: doc.module.toLowerCase(),
-      tags: doc.tags.join(' ').toLowerCase(),
-      summary: doc.summary.toLowerCase(),
-      focusedFields: this.focusedSearchText(doc.rawFields).toLowerCase(),
-      attachments: doc.attachments.map((item) => item.name).join(' ').toLowerCase(),
-    };
+    let searchable = this.searchFields.get(doc);
+    if (!searchable) {
+      searchable = this.indexFields(doc);
+      this.searchFields.set(doc, searchable);
+    }
 
     return terms.reduce((score, term) => {
       let nextScore = score;
@@ -516,6 +532,17 @@ export class OperationsKbService {
       if (searchable.attachments.includes(term)) nextScore += 16;
       return nextScore;
     }, 0);
+  }
+
+  private indexFields(doc: OperationsKbDocument) {
+    return {
+      title: doc.title.toLowerCase(),
+      module: doc.module.toLowerCase(),
+      tags: doc.tags.join(' ').toLowerCase(),
+      summary: doc.summary.toLowerCase(),
+      focusedFields: this.focusedSearchText(doc.rawFields).toLowerCase(),
+      attachments: doc.attachments.map((item) => item.name).join(' ').toLowerCase(),
+    };
   }
 
   private focusedSearchText(fields: Record<string, string>) {

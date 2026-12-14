@@ -12,6 +12,7 @@ import { AccessConfigurationService } from '../../common/access/access-configura
 import { assertFeishuBusinessIdentity } from '../../common/access/feishu-business-identity';
 import { canUseOwnAttendanceCorrection } from '../../../shared/staff-self-service-access';
 import { DingTalkApiBudgetError } from '../duty-schedule/dingtalk-api-budget';
+import { CorrectionStream, type CorrectionEvent, type AttendancePunch } from './attendance-correction.stream';
 
 const DAY = 86_400_000;
 const MINUTE = 60_000;
@@ -34,6 +35,8 @@ const flag = (name: string) => /^(1|true|yes|on)$/iu.test(readEnv(name));
 const prefix = 'ATTENDANCE_CORRECTION_';
 const templateCode = () => readEnv(prefix + 'NATIVE_PROCESS_CODE');
 const todoCode = () => readEnv(prefix + 'DINGTALK_TODO_PROCESS_CODE');
+const oaCode = () => readEnv(prefix + 'OA_PROCESS_CODE');
+const corp = () => readEnv(prefix + 'DINGTALK_CORP_ID');
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 export type CorrectionDecision = 'approve' | 'reject';
 export class CorrectionMemberUnboundError extends ForbiddenException {
@@ -43,7 +46,7 @@ export class CorrectionMemberUnboundError extends ForbiddenException {
 }
 export interface CorrectionSubmitBody {
   clientMutationId?: unknown; workDate?: unknown; pointId?: unknown; actualAt?: unknown;
-  reason?: unknown; evidenceIds?: unknown; dingTalkTodo?: unknown; approverAccountId?: unknown;
+  reason?: unknown; evidenceIds?: unknown; dingTalkTodo?: unknown; dingTalkNative?: unknown; approverAccountId?: unknown;
 }
 interface DecisionInput { clientMutationId?: unknown; revision?: unknown; decision?: unknown; reason?: unknown }
 type Job = NonNullable<ReturnType<AttendanceCorrectionStore['claimNext']>>;
@@ -54,6 +57,8 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
   private timer?: ReturnType<typeof setInterval>;
   private running?: Promise<void>;
   private discovery?: Promise<void>;
+  private stream?: CorrectionStream;
+  private rerun = false;
   private wakeScheduled = false;
   private nativeDeadline = 0;
   private stopping = false;
@@ -72,33 +77,55 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
   isTodoEnabled() { return this.isEnabled() && flag(prefix + 'DINGTALK_TODO') && Boolean(todoCode() && this.portalBase()); }
   isNativeReadEnabled() { return this.isEnabled() && flag(prefix + 'NATIVE_READ') && Boolean(templateCode() && this.nativeSince()); }
   isNativeWriteEnabled() { return this.isNativeReadEnabled() && flag(prefix + 'NATIVE_APPROVAL'); }
+  private streamEnabled() {
+    return this.isEnabled() && flag(prefix + 'NATIVE_STREAM') && /^ding[\w-]{3,120}$/.test(corp());
+  }
+  isOaEnabled() {
+    if (!this.streamEnabled() || !flag(prefix + 'OA_START') || !flag(prefix + 'WRITE_ATTENDANCE') ||
+        !this.portalBase() || !/^PROC-[\w-]{4,150}$/.test(oaCode()) ||
+        oaCode() === templateCode() || oaCode() === todoCode()) return false;
+    try { return Boolean(this.ding.nativeApprovalListFingerprint(oaCode())); }
+    catch { return false; }
+  }
   onModuleInit() {
     if (!this.isEnabled()) return;
     void runHotfixInitialization(this, () => {
       if (this.stopping) return;
       this.timer = setInterval(() => this.wake(), 2_500);
       this.timer.unref?.();
+      if (this.streamEnabled() && (this.isNativeReadEnabled() || this.isOaEnabled())) {
+        this.stream = new CorrectionStream(this.ding, event => this.acceptEvent(event),
+          (org,fp,entries) => this.acceptPunches(org,fp,entries),
+          online => { this.ledger.journal.connected(online); if(online) this.onAttendanceEvent?.(); });
+        this.stream.start();
+      }
       this.wake();
     }).catch(() => this.logger.warn('补卡后台未启动'));
   }
   async onModuleDestroy() {
     this.stopping = true;
+    this.stream?.stop();
     clearInterval(this.timer);
     await cancelHotfixInitialization(this);
     await Promise.all([this.running, this.discovery]);
   }
   wake() {
-    if (!this.isEnabled() || !this.timer || this.stopping || this.running || this.wakeScheduled) return;
+    if (!this.isEnabled() || !this.timer || this.stopping || this.wakeScheduled) return;
+    if (this.running) { this.rerun = true; return; }
     this.wakeScheduled = true;
     setImmediate(() => {
       this.wakeScheduled = false;
       if (this.stopping || this.running || !currentHotfixActivation().isAcceptingNewWork()) return;
       this.running = this.drain().catch(() => this.logger.warn('补卡后台未能读取任务，将按原记录恢复'))
-        .finally(() => { this.running = undefined; });
+        .finally(() => {
+          this.running = undefined;
+          if (this.rerun) { this.rerun = false; this.wake(); }
+        });
     });
   }
   async drain() {
-    for (let i = 0; i < 8 && !this.stopping; i++) {
+    let i = 0;
+    for (; i < 8 && !this.stopping; i++) {
       const job = this.ledger.claimNext();
       if (!job) break;
       try {
@@ -111,6 +138,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         this.logger.warn(`补卡后台步骤待复核 ${job.kind} ${job.recordId}`);
       }
     }
+    if (i === 8) this.wake();
     if (this.isNativeReadEnabled() && Date.now() >= this.nativeDeadline) this.launchNativeDiscovery(false);
   }
   async waitForNativeDiscovery() { await this.discovery; }
@@ -208,11 +236,20 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     return Boolean(this.ledger.claimed(this.claimKey(member, point.workDate, point.id))) ||
       this.hasNativeConflict(member, point.workDate, point.id);
   }
+  personalApprovals(principal: AccessPrincipal, expectedOpenId: string) {
+    if (!this.isEnabled()) return [];
+    const member = this.principal(principal);
+    if (member.openId !== expectedOpenId) throw new ForbiddenException('补卡身份不一致');
+    return this.ledger.list(member.accountId)
+      .filter(record => this.canRead(record, member) && this.canDecide(record, member))
+      .map(({ id, workDate, owner }) => ({ id, workDate, ownerOpenId: owner.openId }));
+  }
   list(principal: AccessPrincipal | undefined, id?: string) {
     if (!this.isEnabled()) return { enabled: false, dingTalkTodoEnabled: false, records: [] };
     const member = this.principal(principal);
     const records = id ? [this.visible(id, member)] : this.ledger.list(member.accountId).filter(record => this.canRead(record, member));
-    return { enabled: true, dingTalkTodoEnabled: this.isTodoEnabled(), evidenceRequired: Boolean(member.requiresEvidence),
+    return { enabled: true, dingTalkTodoEnabled: this.isTodoEnabled(), dingTalkNativeEnabled: this.isOaEnabled(), evidenceRequired: Boolean(member.requiresEvidence),
+      ...(!id && this.streamEnabled() ? { recentPunches:this.ledger.recentPunches(this.punchKey(member),this.punchSince()) } : {}),
       ...this.nativeSyncInfo(member), approverChoices: this.approverChoices(member), records: records.map(record => this.view(record, member)) };
   }
   requestNativeSync(member: CorrectionMember) {
@@ -258,11 +295,14 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     }
   }
   private canDecide(record: CorrectionRecord, member: CorrectionMember) {
-    return record.status === 'pending' && this.actorAllowed(record.owner.dingId, member) &&
-      record.approvers.some(row => this.sameMember(row, member)) &&
-      (record.source === 'panorama' || (this.isNativeWriteEnabled() &&
-        record.nativeTasks?.some(task => task.userId === member.dingId) &&
-        (!isUnboundNativeOwner(record) || this.verifiedNativeApprover(member))));
+    if (record.status !== 'pending' || !this.actorAllowed(record.owner.dingId, member) ||
+        !record.approvers.some(row => this.sameMember(row, member))) return false;
+    if (record.source === 'panorama' && !record.dingTalkNative) return true;
+    if (!this.isNativeWriteEnabled() || !record.actualAt ||
+        record.nativeTasks?.filter(task => task.userId === member.dingId).length !== 1) return false;
+    if (record.dingTalkNative) return this.isOaEnabled() && record.oaScope === this.oaScope() &&
+      !!record.nativeId && !!this.oaActor(record, member.dingId);
+    return !isUnboundNativeOwner(record) || this.verifiedNativeApprover(member);
   }
   view(record: CorrectionRecord, member: CorrectionMember) {
     const isMine = !isUnboundNativeOwner(record) && this.sameMember(record.owner, member);
@@ -270,9 +310,10 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       id: record.id, source: record.source, applicantName: record.owner.name, workDate: record.workDate,
       pointLabel: record.pointLabel, expectedAt: record.expectedAt, actualAt: record.actualAt, reason: record.reason,
       status: record.status, detail: record.detail, revision: record.revision, isMine, canApprove: Boolean(this.canDecide(record, member)),
-      canCancel: isMine && record.source === 'panorama' && (record.status === 'pending' ||
+      ...(record.dingTalkNative ? {dingTalkNative: true} : {}),
+      canCancel: isMine && record.source === 'panorama' && !record.dingTalkNative && (record.status === 'pending' ||
         (record.status === 'completed' && record.effect === 'applied' && flag(prefix + 'WRITE_ATTENDANCE'))),
-      originalUrl: record.source === 'dingtalk' ? safeDingUrl(record.originalUrl) : undefined,
+      originalUrl: record.source === 'dingtalk' || record.dingTalkNative ? safeDingUrl(record.originalUrl) : undefined,
       evidenceCount: record.evidenceIds.length,
     };
   }
@@ -298,7 +339,13 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       throw new BadRequestException('实际补卡时间须为已发生的本工作日或跨夜次日时间');
     }
     const reason = businessText(input.reason, '请填写补卡原因');
-    const dingTalkTodo = input.dingTalkTodo === true;
+    // An old form may still post a channel. The server binds all new requests
+    // to one OA instance, including retries from clients upgraded mid-draft.
+    const sharedOa = flag(prefix + 'OA_START') || !!oaCode();
+    const dingTalkTodo = !sharedOa && input.dingTalkTodo === true;
+    if (input.dingTalkNative !== undefined && typeof input.dingTalkNative !== 'boolean')
+      throw new BadRequestException('无效的补卡审批渠道');
+    const native = sharedOa || input.dingTalkNative === true;
     const evidence = input.evidenceIds ?? [];
     if (!Array.isArray(evidence) || evidence.length > 3 || evidence.some(id => typeof id !== 'string' || !KEY.test(id))) {
       throw new BadRequestException('举证图片格式无效，最多三张');
@@ -307,12 +354,14 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     const selected = input.approverAccountId;
     if (selected !== undefined && (typeof selected !== 'string' || !KEY.test(selected))) throw new BadRequestException('请选择有效的补卡审批人');
     const fingerprint = hash(JSON.stringify([workDate, pointId, actualAt, reason, evidenceIds, dingTalkTodo, draftId,
-      ...(selected === undefined ? [] : [selected])]));
+      ...(selected === undefined ? [] : [selected]), ...(native ? [{ native }] : [])]));
     const record = this.ledger.transaction(() => {
       const previous = this.ledger.lookupMutation(member.accountId, key, fingerprint);
       if (previous) return previous;
       checkWorkDate(workDate);
       if (dingTalkTodo && !this.isTodoEnabled()) throw new ServiceUnavailableException('钉钉补卡待办未开放');
+      if (native && (dingTalkTodo || !this.isOaEnabled() || !this.isNativeWriteEnabled()))
+        throw new ServiceUnavailableException('钉钉补卡审批暂不可用，未发起申请，请稍后重试');
       if (member.requiresEvidence && !evidenceIds.length) throw new BadRequestException('请先补充举证图片');
       const pool = this.approverPool(member);
       const approvers = selected === undefined ? pool.defaults : pool.options.filter(person => person.accountId === selected);
@@ -332,6 +381,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         id: randomUUID(), source: 'panorama', owner: member, approvers, revision: 1, status: 'validating',
         workDate, pointId, pointLabel: '正在核对卡点', expectedAt: '', actualAt, reason, evidenceIds,
         claimKey, dingTalkTodo, cards: {}, flowTasks: {}, createdAt: stamp, updatedAt: stamp,
+        ...(native ? { dingTalkNative: true, oaScope: this.oaScope() } : {}),
       };
       if (submittedDraft?.messageId && !approvers.some(person => this.sameMember(member, person))) {
         next.cards[member.openId] = { messageId: submittedDraft.messageId, revision: 1 };
@@ -363,21 +413,23 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       if (row.status !== 'pending') return row;
       if (input.revision !== row.revision) throw new ConflictException('待办已经变化，请刷新后再操作');
       if (!this.canDecide(row, member)) throw new ForbiddenException('当前没有可处理的原单待办');
-      const mappedOwner = isUnboundNativeOwner(row) ? this.directory().find(person => person.dingId === row.owner.dingId) : row.owner;
-      if (row.source === 'dingtalk' && mappedOwner && this.ledger.list(mappedOwner.accountId).some(other => other.source === 'panorama' &&
-        this.sameMember(other.owner, mappedOwner) && Boolean(other.claimKey) && sameWorkWindow(row, other.workDate, other.pointId))) {
+      if (row.source === 'dingtalk' && this.ledger.ownerConflicts(row.owner.dingId,'panorama').some(other =>
+        Boolean(other.claimKey) && sameWorkWindow(row, other.workDate, other.pointId))) {
         throw new ConflictException('同一班次已有全景补卡，请先核对两边的原申请');
       }
       const taskId = row.nativeTasks?.find(task => task.userId === member.dingId)?.taskId;
       row.decision = { value, actor: member, at: new Date().toISOString(), reason, taskId };
-      if (row.source === 'dingtalk') row.status = 'processing';
+      if (row.source === 'dingtalk' || row.dingTalkNative) {
+        row.status = 'processing';
+        row.detail = '正在向钉钉确认审批结果，请勿重复提交';
+      }
       else if (value === 'approve') row.status = 'approved_sync';
       else { row.status = 'rejected'; row.claimKey = undefined; row.detail = reason; }
       row.revision++;
       this.ledger.save(row);
       this.ledger.remember(member.accountId, key, fingerprint, id);
       this.queueStatus(row);
-      if (row.source === 'dingtalk') this.ledger.enqueue(id, 'native', row.revision);
+      if (row.source === 'dingtalk' || row.dingTalkNative) this.ledger.enqueue(id, 'native', row.revision);
       else {
         if (value === 'approve') this.ledger.enqueue(id, 'write', row.revision);
         if (row.dingTalkTodo) this.ledger.enqueue(id, 'flow', row.revision);
@@ -420,11 +472,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     return hash(JSON.stringify([member.dingId, date, point]));
   }
   private hasNativeConflict(member: CorrectionMember, date: string, point: string) {
-    const conflicts = (row: CorrectionRecord) => row.source === 'dingtalk' &&
-      sameWorkWindow(row, date, point) && !['rejected', 'cancelled', 'invalid'].includes(row.status);
-    return this.ledger.list(member.accountId).some(row => this.sameMember(row.owner, member) && conflicts(row)) ||
-      this.ledger.list(unboundNativeAccountId(member.dingId)).some(row =>
-        isUnboundNativeOwner(row) && row.owner.dingId === member.dingId && conflicts(row));
+    return this.ledger.ownerConflicts(member.dingId,'dingtalk').some(row => sameWorkWindow(row,date,point));
   }
   private change(id: string, fn: (record: CorrectionRecord) => void) {
     return this.ledger.transaction(() => {
@@ -437,9 +485,12 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
   }
   private queueStatus(record: CorrectionRecord) {
     if (!this.isFeishuEnabled()) return;
-    for (const recipient of [record.owner, ...record.approvers]) {
+    const now = Date.now();
+    for (const recipient of [...record.approvers, record.owner]) {
       if (!recipient.openId) continue;
-      this.ledger.enqueue(record.id, 'card', `${record.revision}:${recipient.openId}`);
+      // A slow applicant receipt must not hold up the actionable card.
+      const first = record.status === 'pending' && recipient !== record.owner;
+      this.ledger.enqueue(record.id, 'card', `${record.revision}:${recipient.openId}`, first ? now - 1 : now);
     }
   }
   private status(row: CorrectionRecord, status: CorrectionStatus, detail?: string) {
@@ -451,6 +502,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     if (row.dingTalkTodo && states.has(status)) this.ledger.enqueue(row.id, 'flow', row.revision);
   }
   private async process(job: Job): Promise<number | undefined> {
+    if (job.kind === 'event') return this.receiveEvent(job);
     const row = this.ledger.get(job.recordId);
     if (!row) return;
     if (job.kind === 'validate' && row.status === 'validating') {
@@ -468,15 +520,45 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         }
         else {
           Object.assign(next, { pointLabel: matching[0].label, expectedAt: matching[0].expectedAt });
+          if (next.dingTalkNative) {
+            // Create the native task before sending notifications. The first
+            // card must already point at the assigned DingTalk instance.
+            next.status = 'processing';
+            next.detail = '正在发起钉钉原生审批';
+            next.revision++;
+            this.ledger.enqueue(next.id, 'oa-create');
+            return;
+          }
           this.status(next, 'pending');
           if (next.dingTalkTodo) this.ledger.enqueue(next.id, 'flow');
         }
       });
     }
+    if (job.kind === 'oa-create' && row.dingTalkNative && row.status === 'processing' && !row.nativeId) {
+      await this.startOa(row);
+      return;
+    }
+    if (job.kind === 'oa-check' && this.awaitingOa(row)) {
+      // Read the task once on creation. Allow for delayed task materialization,
+      // then use Stream for changes and only a sparse safety check.
+      const first = !row.nativeTasks?.length && job.attempts <= 3;
+      const next = job.attempts < 4 ? NATIVE_PENDING_RECHECK : DAY;
+      if (job.attempts === 1 && row.nativeTasks?.length) return next;
+      try {
+        const result = await this.checkOa(row, first ? 'start' : 'fallback');
+        if (!result) return;
+        return first && result === 'waiting' ? 2000 * job.attempts : next;
+      }
+      catch (error) {
+        if (error instanceof DingTalkApiBudgetError) throw error;
+        return first ? 3000 * job.attempts : next;
+      }
+    }
     if (job.kind === 'card' && this.isFeishuEnabled()) return this.syncCard(row, job.key.split(':').at(-1)!, job.attempts);
     if (job.kind === 'write' && row.status === 'approved_sync') return this.write(row);
     if (job.kind === 'cancel' && row.status === 'processing' && row.decision?.value === 'cancel') return this.withdraw(row);
-    if (job.kind === 'native' && row.source === 'dingtalk' && row.status === 'processing') return this.executeNative(row);
+    if (job.kind === 'native' && (row.source === 'dingtalk' || row.dingTalkNative) && row.status === 'processing')
+      return this.executeNative(row);
     if (job.kind === 'flow' && row.source === 'panorama' && row.dingTalkTodo && this.isTodoEnabled()) return this.syncFlow(row);
     return;
   }
@@ -505,8 +587,21 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         this.change(row.id, next => this.status(next, 'review', '钉钉卡点已变化或已有结果，未写入补卡'));
         return;
       }
-      this.change(row.id, next => { next.effect = 'sending'; next.attendanceVerification = undefined; });
-      try { await this.ding.writeApprovedCorrection(input); } catch (error) {
+      const canDispatch = () => flag(prefix+'WRITE_ATTENDANCE') && this.portalBase() && row.decision?.value === 'approve' &&
+        (!row.dingTalkNative || (this.isOaEnabled() && row.oaScope === this.oaScope() && !!row.nativeId)) &&
+        !this.hasNativeConflict(row.owner,row.workDate,row.pointId);
+      let reserved = false;
+      this.change(row.id, next => {
+        if (next.status !== 'approved_sync' || next.revision !== row.revision || next.effect) return;
+        if (!canDispatch()) {
+          this.status(next,'review','补卡来源或卡点已变化，未写入钉钉考勤');
+          return;
+        }
+        next.effect = 'sending'; next.attendanceVerification = undefined;
+        reserved = true;
+      });
+      if (!reserved) return;
+      try { await this.ding.writeApprovedCorrection(input, () => !!canDispatch()); } catch (error) {
         if (error instanceof DingTalkCorrectionGatewayError && error.outcome === 'not-written') {
           this.change(row.id, next => {
             next.effect = undefined;
@@ -653,15 +748,237 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     if (!forceLocked && view.canApprove) return buildAttendanceCorrectionApprovalCard({
       ...summary, draftId: row.id, version: row.revision,
       evidenceUrl: row.evidenceIds.length && this.portalBase() ? this.webUrl(row.id) : undefined,
-      nativeOriginal: row.source === 'dingtalk', originalUrl: view.originalUrl,
+      nativeOriginal: row.source === 'dingtalk', dingTalkNative: row.dingTalkNative, originalUrl: view.originalUrl,
     });
-    if (!forceLocked && row.source === 'dingtalk' && (row.status === 'pending' || row.status === 'review') && view.originalUrl) {
+    if (!forceLocked && (row.source === 'dingtalk' || row.dingTalkNative) && (row.status === 'pending' || row.status === 'review') && view.originalUrl) {
       return buildAttendanceCorrectionStatusCard({ ...summary, status: titles[row.status], detail, originalUrl: view.originalUrl });
     }
     return buildAttendanceCorrectionReceiptCard({ ...summary, status: titles[row.status], detail,
       lockedAction: forceLocked ?? (this.sameMember(row.owner, person) ? 'submit' : 'approval') });
   }
 
+  private oaScope() {
+    const attendance = readEnv('DINGTALK_ATTENDANCE_CLIENT_ID', ['DINGTALK_ATTENDANCE_APP_KEY']);
+    return hash(JSON.stringify([corp(), oaCode(), readEnv('DINGTALK_CORRECTION_WORKFLOW_CLIENT_ID') || attendance, attendance]));
+  }
+  private oaFields(row: CorrectionRecord) {
+    return { '全景补卡单号': row.id, '工作日': row.workDate, '打卡点': row.pointLabel,
+      '实际补卡时间': row.actualAt, '补卡原因': row.reason, '全景核对链接': this.webUrl(row.id) };
+  }
+  private async startOa(row: CorrectionRecord) {
+    if (row.oaStarted || !this.isOaEnabled() || row.oaScope !== this.oaScope()) {
+      this.change(row.id, next => this.status(next, 'review', '钉钉审批发起状态待核对，未重复发起'));
+      return;
+    }
+    const permitted = () => {
+      const owner = this.directory().find(m => this.sameMember(row.owner,m));
+      if (!owner || !this.isOaEnabled() || this.oaScope() !== row.oaScope) return false;
+      const { options } = this.approverPool(owner);
+      return row.approvers.length > 0 && row.approvers.every(p =>
+        options.some(option => this.sameMember(p,option)) && this.actorAllowed(row.owner.dingId,p));
+    };
+    if (!permitted()) {
+      this.change(row.id, next => this.status(next,'review','审批人权限已变化，未发起钉钉审批'));
+      return;
+    }
+    const fingerprint = this.ding.nativeApprovalListFingerprint(oaCode())!;
+    const code = oaCode();
+    this.change(row.id,next => { next.oaStarted = true; });
+    let id: string;
+    try {
+      id = await this.ding.startCorrectionApproval({ processCode:code, originator:row.owner.dingId,
+        approvers:row.approvers.map(p => p.dingId), fields:this.oaFields(row), fingerprint, canDispatch:permitted });
+    } catch (error) {
+      if (error instanceof DingTalkApiBudgetError) {
+        this.change(row.id,next => { next.oaStarted = undefined; });
+        throw error;
+      }
+      const rejected = error instanceof DingTalkCorrectionGatewayError && error.outcome === 'not-written';
+      this.change(row.id, next => {
+        if (rejected) next.claimKey = undefined;
+        this.status(next,'review',rejected ? '钉钉未受理，请核对模板和权限' : '钉钉发起回执待核对，请勿重复申请');
+      });
+      return;
+    }
+    this.change(row.id, next => {
+      next.nativeId = id;
+      next.nativeProof = {instanceId:id,processCode:code,credentialFingerprint:fingerprint};
+      next.nativeScope = row.oaScope;
+      next.originalUrl = dingOriginalUrl(id);
+      next.status = 'pending';
+      next.detail = '正在核对钉钉审批任务';
+      next.revision++;
+      this.ledger.enqueue(row.id, 'oa-check');
+    });
+  }
+  private awaitingOa(row: CorrectionRecord) {
+    return !!row.dingTalkNative && !!row.nativeId && !row.oaResolved &&
+      (row.status === 'pending' || row.status === 'processing' ||
+       (row.status === 'review' && !!row.nativeTasks?.length && !!row.decision &&
+         (row.effect === 'unknown' || row.effect === 'sending')));
+  }
+  private oaActor(row: CorrectionRecord, userId: string) {
+    const owner = this.directory().find(m => this.sameMember(m, row.owner));
+    return owner && this.approverPool(owner).options.find(p => p.dingId === userId &&
+      row.approvers.some(expected => this.sameMember(p, expected)) && this.actorAllowed(row.owner.dingId, p));
+  }
+  private matchesOa(row: CorrectionRecord, status: DingTalkNativeApproval) {
+    return this.oaScope() === row.oaScope && status.instanceId === row.nativeId &&
+      status.processCode === oaCode() && status.originatorUserId === row.owner.dingId &&
+      Object.entries(this.oaFields(row)).every(([name, value]) => {
+        const matches = status.formValues.filter(f => f.name === name);
+        return matches.length === 1 && matches[0].value === value;
+      });
+  }
+  private async checkOa(row: CorrectionRecord, origin: 'start' | 'event' | 'fallback') {
+    if (!this.isOaEnabled()) return 'waiting';
+    if (!row.nativeId || row.oaScope !== this.oaScope()) {
+      this.change(row.id, next => this.status(next, 'review', '钉钉企业、应用或模板已变化，请核对原审批'));
+      return;
+    }
+    const status = await this.ding.getNativeApproval(row.nativeId, {
+      background: origin !== 'start', discovery: origin === 'fallback', expectedProcessCode: oaCode(), proof: row.nativeProof,
+    });
+    return this.mergeOa(row, status);
+  }
+  // Both Stream and a local approval converge here. A click is never sufficient
+  // proof of completion, including when a different OR signer acted first.
+  private mergeOa(row: CorrectionRecord, status: DingTalkNativeApproval): 'pending' | 'waiting' | undefined {
+    if (!this.awaitingOa(row)) return;
+    const result = nativeStatus(status);
+    const matches = this.matchesOa(row, status);
+    const running = status.tasks.filter(t => t.status === 'RUNNING' && (!t.result || t.result === 'none'));
+    const completed = status.tasks.filter(t => t.status === 'COMPLETED' && ['agree','refuse'].includes(t.result));
+    const task = completed[0];
+    const retry = result === 'review' || (result === 'pending' ? !running.length || !!completed.length : result !== 'cancelled' && !task);
+    if (matches && retry) return 'waiting';
+    if (matches && result === 'pending') {
+      if (row.status !== 'pending') return 'waiting';
+      const tasks = running.filter(t => t.taskId && this.oaActor(row, t.userId) &&
+        status.tasks.filter(other => other.taskId === t.taskId).length === 1 &&
+        running.filter(other => other.userId === t.userId).length === 1)
+        .map(({ taskId, userId }) => ({ taskId, userId })).sort((a,b) => a.taskId.localeCompare(b.taskId));
+      if (JSON.stringify(row.nativeTasks) !== JSON.stringify(tasks)) {
+        this.change(row.id, next => {
+          if (next.revision !== row.revision || next.status !== 'pending') return;
+          next.nativeTasks = tasks;
+          this.status(next, 'pending', tasks.length ? '待审批，钉钉、飞书或全景任选一处办理' : '审批任务已变化，请在钉钉原单核对');
+        });
+      }
+      return 'pending';
+    }
+    this.change(row.id, next => {
+      if (next.revision !== row.revision || !this.awaitingOa(next)) return;
+      next.nativeTasks = [];
+      if (matches && result === 'cancelled') {
+        next.oaResolved = true;
+        next.decision = undefined;
+        next.effect = undefined;
+        return this.status(next, 'cancelled', '钉钉审批已撤销');
+      }
+      const actor = task && this.oaActor(next, task.userId);
+      if (!matches || !actor || completed.length !== 1 || !task.taskId ||
+          (row.nativeTasks?.length && !row.nativeTasks.some(t => t.taskId === task.taskId && t.userId === task.userId)) ||
+          status.tasks.filter(t => t.taskId === task.taskId).length !== 1 ||
+          !(result === 'completed' && task.result === 'agree' || result === 'rejected' && task.result === 'refuse')) {
+        this.status(next, 'review', '钉钉原单与申请内容或审批权限不一致，未写入考勤');
+        return;
+      }
+      const value = result === 'completed' ? 'approve' : 'reject';
+      const prior = next.decision;
+      if (!prior || prior.taskId !== task.taskId || prior.value !== value || !this.sameMember(prior.actor, actor)) {
+        next.decision = { actor, taskId: task.taskId, at: new Date().toISOString(), value };
+      }
+      next.oaResolved = true;
+      // A submitted task and the attendance write are distinct side effects.
+      next.effect = undefined;
+      next.nativeVerificationAttempts = undefined;
+      if (result === 'rejected') return this.status(next, 'rejected', next.decision?.reason || '钉钉审批已驳回');
+      this.status(next, 'approved_sync', '钉钉审批通过，正在核对考勤');
+      this.ledger.enqueue(next.id, 'write', next.revision);
+    });
+  }
+
+  private punchKey(member: CorrectionMember) {
+    return hash(JSON.stringify([corp(),member.accountId,member.dingId,member.openId]));
+  }
+  private punchSince() { return Math.max(this.nativeSince(),Date.now()-3*DAY); }
+  // Event timestamps are personal reference data, never an attendance verdict.
+  // Keep only the verified member digest and punch time, never location/device data.
+  onAttendanceEvent?: () => void;
+  attendanceFeed() {
+    if (!this.streamEnabled()) return;
+    return {org:corp(), journal:this.ledger.journal};
+  }
+  acceptPunches(org: string, fingerprint: string, entries: AttendancePunch[]) {
+    if (this.stopping) throw Error('Correction service stopping');
+    if (!this.streamEnabled() || org !== corp() ||
+        fingerprint !== this.ding.nativeApprovalListFingerprint(templateCode())) return;
+    const members = new Map(this.directory().map(m => [m.dingId,m]));
+    const since = this.punchSince(), latest = Date.now()+MINUTE;
+    const items = entries.filter(row=>!row.replay).flatMap(({userId,at})=>{
+      const person=members.get(userId);
+      return person && Number.isSafeInteger(at) && at>=since && at<=latest ? [{member:this.punchKey(person), at}] : [];
+    });
+    if (this.ledger.savePunches(items,since,{org,rows:entries})) this.onAttendanceEvent?.();
+  }
+  /** Only invoked by our authenticated Stream connection. ACK after the SQLite commit. */
+  acceptEvent(hint: CorrectionEvent) {
+    if (this.stopping || !this.streamEnabled() || hint.corpId !== corp() ||
+        !Number.isFinite(hint.born) || hint.born > Date.now()+MINUTE || hint.born < Date.now()-2*DAY) return;
+    const outgoing = hint.processCode === oaCode() && this.isOaEnabled();
+    if (!outgoing && (!this.isNativeReadEnabled() || hint.processCode !== templateCode() || hint.born < this.nativeSince())) return;
+    if (hint.fingerprint !== this.ding.nativeApprovalListFingerprint(hint.processCode)) return;
+    const scope = outgoing ? this.oaScope() : this.nativeScope();
+    this.ledger.queueEvent(scope,hash(JSON.stringify([scope,hint.instance,hint.id])),hint);
+    this.wake();
+  }
+  private async receiveEvent(job: Job): Promise<number | undefined> {
+    const batch = this.ledger.eventBatch(job.recordId);
+    if (!batch.length) return;
+    const {hint,scope} = batch[0];
+    const finish = (): undefined => { this.ledger.acknowledgeEvents(batch.map(e=>e.key)); return undefined; };
+    const known = this.ledger.native(hint.instance);
+    if (known && states.has(known.status)) return finish();
+    if (!this.streamEnabled() || hint.corpId !== corp() ||
+        hint.fingerprint !== this.ding.nativeApprovalListFingerprint(hint.processCode)) return finish();
+    const terminal = batch.some(e => ['finish','terminate','cancel'].includes(e.hint.change));
+    try {
+      if (hint.processCode === oaCode() && this.isOaEnabled() && scope === this.oaScope()) {
+        if (!known && job.attempts < 4) return 1500;
+        if (!known || !this.awaitingOa(known)) return finish();
+        if (!terminal && known.nativeTasks?.length && batch.every(e => e.hint.change === 'start' &&
+            (!e.hint.taskId || known.nativeTasks?.some(t => t.taskId === e.hint.taskId)))) return finish();
+        const result = await this.checkOa(known, 'event');
+        if (result && (terminal || result === 'waiting') && job.attempts < 4) return 2000 * job.attempts;
+        return finish();
+      }
+      if (!this.isNativeReadEnabled() || hint.processCode !== templateCode() || scope !== this.nativeScope() ||
+          hint.born < this.nativeSince() || (known && (known.source !== 'dingtalk' || (known.status === 'processing' && !terminal)))) return finish();
+      if (!terminal && known?.status === 'pending' && batch.every(e => e.hint.change === 'start' &&
+          (!e.hint.taskId || known.nativeTasks?.some(t=>t.taskId === e.hint.taskId)))) return finish();
+      const proof = { instanceId:hint.instance, processCode:hint.processCode, credentialFingerprint:hint.fingerprint };
+      const approval = await this.ding.getNativeApproval(hint.instance, { background:true, expectedProcessCode:hint.processCode, proof });
+      if (scope !== this.nativeScope() || this.ding.nativeApprovalListFingerprint(hint.processCode) !== hint.fingerprint ||
+          approval.instanceId !== hint.instance || approval.processCode !== hint.processCode) return finish();
+      if (nativeStatus(approval)==='pending' && !approval.tasks.some(t=>t.status==='RUNNING') && job.attempts < 4)
+        return 1000 * job.attempts;
+      const result = this.ingestNative(approval, this.nativeSince(), undefined, scope);
+      if (result === 'mirrored') {
+        this.ledger.recordNativeProbe(scope,hint.instance,Date.now()+NATIVE_PENDING_RECHECK);
+        this.ledger.removeNativeDeferred(scope,hint.instance);
+      }
+      if (terminal && nativeStatus(approval)==='pending' && job.attempts < 3 &&
+          batch.some(e => !e.hint.taskId || approval.tasks.some(t=>t.taskId===e.hint.taskId && t.status==='RUNNING')))
+        return 2000 * job.attempts;
+      finish();
+    } catch(error) {
+      if (error instanceof DingTalkApiBudgetError) throw error;
+      if (job.attempts < 4) return job.attempts*3000;
+      this.logger.warn('钉钉补卡事件详情未确认，保留低频核对');
+      finish();
+    }
+  }
   private nativeScope() {
     return hash(JSON.stringify([templateCode(), this.nativeSince(), readEnv(prefix + 'DINGTALK_CORP_ID'),
       readEnv('DINGTALK_CORRECTION_WORKFLOW_CLIENT_ID') || readEnv('DINGTALK_ATTENDANCE_CLIENT_ID', ['DINGTALK_ATTENDANCE_APP_KEY'])]));
@@ -670,9 +987,9 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     if (!this.isNativeReadEnabled() || this.stopping || this.discovery) return false;
     const scope = this.nativeScope();
     const now = Date.now();
-    // Default 12 list reads/day, versus 720/day previously.
+    // With Stream, the default fallback is four discovery runs per day.
     const config = Number(readEnv(prefix + 'NATIVE_SYNC_MINUTES'));
-    const autoInterval = (Number.isSafeInteger(config) && config >= 60 && config <= 1440 ? config : 120) * MINUTE;
+    const autoInterval = (Number.isSafeInteger(config) && config >= 60 && config <= 1440 ? config : this.streamEnabled() ? 360 : 120) * MINUTE;
     const interval = manual ? MANUAL_NATIVE_SYNC_INTERVAL : autoInterval;
     const previous = this.ledger.nativeScan(scope).started;
     this.nativeDeadline = Math.max(now + MINUTE, previous + autoInterval);
@@ -743,7 +1060,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       let anchored: DeferredNativeProbe | undefined;
       try {
         const listProof = listFingerprint && awaiting.has(id) ? { instanceId: id, processCode, credentialFingerprint: listFingerprint } : undefined;
-        const observed = await this.ding.getNativeApproval(id, { background: true, expectedProcessCode: processCode, proof: known?.nativeProof ?? probe?.proof ?? listProof });
+        const observed = await this.ding.getNativeApproval(id, { background: true, discovery: true, expectedProcessCode: processCode, proof: known?.nativeProof ?? probe?.proof ?? listProof });
         if (scope !== this.nativeScope() || credentialFingerprint !== this.ding.nativeApprovalListFingerprint?.(processCode)) return;
         if (observed.instanceId !== id) throw new Error('钉钉原单编号未匹配');
         if (known && (observed.processCode !== processCode || observed.originatorUserId !== known.owner.dingId))
@@ -822,8 +1139,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       const approvers = directory.filter(person => tasks.some(task => task.userId === person.dingId) &&
         this.actorAllowed(approval.originatorUserId, person) && (!unboundOwner || this.verifiedNativeApprover(person, true)));
       if (!existing && unboundOwner && !approvers.length) return 'deferred';
-      const { pointId, workDate, actualAt } = readNativeCardPoint(approval);
-      const reason = approval.formValues.find(field => ['补卡理由', '补卡原因', '申请事由'].includes(field.name))?.value || '';
+      const form = nativeCardForm(approval);
       const pendingTasks = tasks.map(task => ({ taskId: task.taskId, userId: task.userId }));
       const currentApprovers = approvers.map(person => hash(JSON.stringify([person.accountId, person.openId, person.dingId]))).sort();
       const cardCapability = mappedOwner || approvers.length
@@ -831,7 +1147,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         : existing?.nativeCardCapability;
       if (existing && result === 'pending' && JSON.stringify(existing.nativeTasks) === JSON.stringify(pendingTasks) &&
         existing.status === 'pending' && JSON.stringify(existing.nativeCurrentApprovers) === JSON.stringify(currentApprovers) &&
-        existing.nativeCardCapability === cardCapability) {
+        existing.nativeCardCapability === cardCapability && sameNativeForm(existing, form)) {
         if ((approval.proof && JSON.stringify(approval.proof) !== JSON.stringify(existing.nativeProof)) || (scope && !existing.nativeScope)) {
           existing.nativeProof = approval.proof ?? existing.nativeProof;
           existing.nativeScope ??= scope;
@@ -857,10 +1173,10 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       const row: CorrectionRecord = existing ?? {
         id: randomUUID(), owner: mappedOwner ?? createUnboundNativeOwner(approval.originatorUserId),
         source: 'dingtalk', nativeId: approval.instanceId, approvers: [], status: 'pending', revision: 0,
-        workDate, pointId, expectedAt: '', pointLabel: '钉钉原生补卡', actualAt,
-        reason: typeof reason === 'string' ? reason.slice(0, 500) : '', evidenceIds: [], dingTalkTodo: false,
+        ...form, expectedAt: '', pointLabel: '钉钉原生补卡', evidenceIds: [], dingTalkTodo: false,
         flowTasks: {}, cards: {}, createdAt: stamp, updatedAt: stamp,
       };
+      if (result === 'pending') Object.assign(row, form);
       const oldApprovers = row.approvers;
       row.approvers = [...oldApprovers, ...approvers.filter(person => !oldApprovers.some(old => this.sameMember(old, person)))];
       row.nativeTasks = pendingTasks;
@@ -871,6 +1187,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
       row.originalUrl = safeDingUrl(approval.detailUrl) ?? row.originalUrl ?? dingOriginalUrl(approval.instanceId);
       if (unresolved && !terminalWithoutProof) { row.effect = undefined; row.nativeVerificationAttempts = undefined; }
       this.status(row, result, terminalWithoutProof ? '钉钉原单已结束，未确认是否由本次全景操作完成，请打开原单核对' :
+        result === 'pending' && !row.actualAt ? '未识别到唯一补卡时间，请在钉钉原单核对并办理' :
         result === 'pending' && !this.isNativeWriteEnabled() ? '当前只同步钉钉原单，请在原单审批' :
         result === 'completed' ? '钉钉原单审批通过，补卡生效由钉钉考勤处理' : undefined);
       this.ledger.save(row);
@@ -882,15 +1199,18 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     if (!this.isNativeReadEnabled() || (!readbackOnly && !this.isNativeWriteEnabled())) return 30_000;
     const decision = row.decision;
     const nativeId = row.nativeId;
-    const processCode = templateCode();
-    const scope = this.nativeScope();
+    const oa = row.dingTalkNative === true;
+    const processCode = oa ? oaCode() : templateCode();
+    const currentScope = () => oa ? this.oaScope() : this.nativeScope();
+    const scope = currentScope();
     const actioner = decision?.actor?.dingId;
     if (!nativeId || !row.owner?.dingId || !decision?.taskId || !actioner ||
       (decision.value !== 'approve' && decision.value !== 'reject')) {
       this.nativeReview(row, '无法核对钉钉原单及当前审批任务，请打开原单核对');
       return;
     }
-    if ((row.nativeScope && row.nativeScope !== scope) || (!readbackOnly && !row.nativeScope && !row.nativeProof)) {
+    if ((oa && (!this.isOaEnabled() || row.oaScope !== scope || !row.nativeProof)) ||
+        (row.nativeScope && row.nativeScope !== scope) || (!readbackOnly && !row.nativeScope && !row.nativeProof)) {
       this.nativeReview(row, '钉钉应用或原单来源待核对，请打开原单处理');
       return;
     }
@@ -906,7 +1226,13 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         : await this.ding.executeNativeTask({
           instanceId: nativeId, taskId: decision.taskId, actionerUserId: actioner,
           originatorUserId: row.owner.dingId, decision: taskResult, remark: decision.reason, processCode,
-          canDispatch: () => this.isNativeWriteEnabled() && this.nativeScope() === scope && this.actorAllowed(row.owner.dingId, decision.actor),
+          matchesForm: current => oa ? this.matchesOa(row, current) : sameNativeForm(row, nativeCardForm(current)),
+          canDispatch: () => {
+            const active = this.ledger.get(row.id);
+            return this.isNativeWriteEnabled() && currentScope() === scope && this.actorAllowed(row.owner.dingId, decision.actor) &&
+              active?.revision === row.revision && active.status === 'processing' && active.effect === 'sending' &&
+              (!oa || (this.isOaEnabled() && !!this.oaActor(row, actioner) && !this.hasNativeConflict(row.owner, row.workDate, row.pointId)));
+          },
           ...(row.nativeProof ? { proof: row.nativeProof } : {}),
         });
     } catch (error) {
@@ -921,20 +1247,43 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         throw error.verificationBudget;
       }
       if (!readbackOnly && error instanceof DingTalkCorrectionGatewayError && error.outcome === 'not-written') {
-        this.nativeReview(row, '钉钉未受理当前审批，请打开原单核对');
-        return;
+        // DingTalk may have accepted another signer's decision before this click.
+        try {
+          observed = await this.ding.getNativeApproval(nativeId, { proof: row.nativeProof, expectedProcessCode: processCode });
+        } catch (readError) {
+          if (readError instanceof DingTalkApiBudgetError) throw readError;
+          return this.retryNativeVerification(row);
+        }
+        if (nativeStatus(observed) === 'pending') {
+          this.nativeReview(row, '钉钉未受理当前审批，请打开原单核对');
+          return;
+        }
+      } else {
+        return this.retryNativeVerification(row);
       }
-      return this.retryNativeVerification(row);
     }
-    if (scope !== this.nativeScope()) {
+    if (scope !== currentScope()) {
       this.nativeReview(row, '钉钉应用或原单来源已变更，请打开原单核对审批结果');
       return;
     }
     if (observed?.instanceId !== nativeId || observed.originatorUserId !== row.owner.dingId ||
       observed.processCode !== processCode || !Array.isArray(observed.tasks)) return this.retryNativeVerification(row);
+    if (oa) {
+      if (this.mergeOa(row, observed)) return this.retryNativeVerification(row);
+      return;
+    }
     const tasks = observed.tasks.filter(item => item.taskId === decision.taskId);
     if (tasks.length !== 1 || tasks[0].userId !== actioner || tasks[0].status !== 'COMPLETED' ||
-      tasks[0].result !== taskResult) return this.retryNativeVerification(row);
+      tasks[0].result !== taskResult) {
+      const terminal = nativeStatus(observed);
+      const signed = observed.tasks.filter(t => t.status === 'COMPLETED' && t.result === observed.result);
+      const winner = signed[0];
+      const verifiedSigner = (terminal === 'completed' || terminal === 'rejected') && signed.length === 1 &&
+        observed.tasks.filter(t => t.taskId === winner.taskId).length === 1 &&
+        row.nativeTasks?.some(t => t.taskId === winner.taskId && t.userId === winner.userId);
+      if ((terminal === 'cancelled' || verifiedSigner) && this.ingestNative(observed, undefined, undefined, scope) === 'mirrored') return;
+      return this.retryNativeVerification(row);
+    }
     const result = nativeStatus(observed);
     if (result === 'review' || (result === 'pending' && !observed.tasks.some(item =>
       item.taskId !== decision.taskId && (item.userId !== row.owner.dingId || this.actorAllowed(row.owner.dingId, row.owner)) &&
@@ -1077,8 +1426,13 @@ function matchesPunchDate(record: CorrectionRecord, point: CorrectionPoint) {
     [record.workDate, shanghaiDate(time)].includes(record.actualAt.slice(0, 10));
 }
 function sameWorkWindow(native: CorrectionRecord, date: string, pointId: string) {
-  if (native.pointId) return native.pointId === pointId && native.workDate === date;
-  if (!native.workDate) return true;
+  if (native.pointId) return native.pointId === pointId && (!native.workDate || native.workDate === date);
+  // A correction can cover a past punch, never a shift after the original
+  // was first observed. Keep a conservative conflict for undated older shifts.
+  if (!native.workDate) {
+    const seen = Date.parse(native.createdAt);
+    return !Number.isFinite(seen) || date <= shanghaiDate(seen);
+  }
   return native.workDate === date || native.workDate === shanghaiDate(punchEpoch(`${date}T12:00:00+08:00`) + DAY);
 }
 function mutationKey(value: unknown) {
@@ -1117,6 +1471,14 @@ function nativeStatus(approval: DingTalkNativeApproval): CorrectionStatus {
   }
   return /^(RUNNING|PENDING|NEW)$/iu.test(approval.status) ? 'pending' : 'review';
 }
+function nativeCardForm(approval: DingTalkNativeApproval) {
+  const reason = approval.formValues.find(field => ['补卡理由', '补卡原因', '申请事由'].includes(field.name))?.value;
+  return { ...readNativeCardPoint(approval), reason: typeof reason === 'string' ? reason.slice(0, 500) : '' };
+}
+function sameNativeForm(row: CorrectionRecord, form: ReturnType<typeof nativeCardForm>) {
+  return row.workDate === form.workDate && row.pointId === form.pointId &&
+    row.actualAt === form.actualAt && row.reason === form.reason;
+}
 function readNativeCardPoint(approval: DingTalkNativeApproval) {
   function clock(raw: unknown) {
     try {
@@ -1137,6 +1499,7 @@ function readNativeCardPoint(approval: DingTalkNativeApproval) {
     } catch { return []; }
   });
   if (set.length === 1) return set[0];
-  const actualAt = clock(approval.formValues.find(field => ['补卡时间', 'repairCheckTime', 'userCheckTime'].includes(field.name))?.value);
+  const times = approval.formValues.filter(field => ['补卡时间', 'repairCheckTime', 'userCheckTime'].includes(field.name));
+  const actualAt = set.length === 0 && times.length === 1 ? clock(times[0].value) : '';
   return { pointId: '', workDate: actualAt.slice(0, 10), actualAt };
 }

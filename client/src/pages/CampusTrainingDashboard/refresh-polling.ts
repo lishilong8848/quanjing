@@ -13,6 +13,7 @@ export function startTrainingRefreshPolling(
   onStop: (reason: 'timeout' | 'error') => void,
 ): () => void {
   let stopped = false;
+  let checks = 0;
   let next: ReturnType<typeof setTimeout> | undefined;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   const stop = () => {
@@ -27,6 +28,7 @@ export function startTrainingRefreshPolling(
   };
   const poll = async () => {
     if (stopped) return;
+    checks += 1;
     let result: PollResult;
     try {
       result = await read();
@@ -36,7 +38,10 @@ export function startTrainingRefreshPolling(
     }
     if (stopped) return;
     if (result === 'refreshing') {
-      next = setTimeout(poll, TRAINING_REFRESH_POLL_DELAY_MS);
+      // Preserve the original five-minute deadline and number of reads.
+      if ((checks + 1) * TRAINING_REFRESH_POLL_DELAY_MS < TRAINING_REFRESH_WAIT_LIMIT_MS) {
+        next = setTimeout(poll, TRAINING_REFRESH_POLL_DELAY_MS);
+      }
     } else if (result === 'error') {
       finish('error');
     } else {
@@ -47,6 +52,6 @@ export function startTrainingRefreshPolling(
     () => finish('timeout'),
     TRAINING_REFRESH_WAIT_LIMIT_MS,
   );
-  next = setTimeout(poll, TRAINING_REFRESH_POLL_DELAY_MS);
+  next = setTimeout(poll, typeof document !== 'undefined' && document.hidden ? TRAINING_REFRESH_POLL_DELAY_MS : 350);
   return stop;
 }

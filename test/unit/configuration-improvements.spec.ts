@@ -103,7 +103,13 @@ describe('configuration improvements real callbacks and pure boundaries', () => 
     show(); await settle(); let tree = show(); button(tree, '刷新申请').props.onClick(); tree = show();
     const list = nodes(tree).find(node => node.type === PermissionRequestList)!; expect(list.props.externallyFiltered).toBe(true);
     const actions = list.props.actions(request); button(actions, '配置权限').props.onClick(); expect(props.onEditAccount).toHaveBeenCalledWith(request.accountId, request);
-    (reviewPermissionRequest as jest.Mock).mockResolvedValue({ ...request, version: 2, status: 'approved' }); button(actions, '确认授权').props.onClick(); await settle(); show();
+    expect(button(actions, '同意并授权').props.disabled).toBe(true);
+    nodes(actions).find(node => node.type === 'input' && node.props.type === 'checkbox')!.props.onChange({ target: { checked: true } });
+    const refreshed = nodes(show()).find(node => node.type === PermissionRequestList)!;
+    const confirm = button(refreshed.props.actions(request), '同意并授权');
+    expect(confirm.props.disabled).toBe(false);
+    expect(button(refreshed.props.actions({ ...request, version: request.version + 1 }), '同意并授权').props.disabled).toBe(true);
+    (reviewPermissionRequest as jest.Mock).mockResolvedValue({ ...request, version: 2, status: 'approved' }); confirm.props.onClick(); await settle(); show();
     old.resolve([request]); await settle(); tree = show(); expect(nodes(tree).find(node => node.type === PermissionRequestList)!.props.requests).toEqual([]);
     expect(props.onPendingCount).toHaveBeenLastCalledWith(0);
   });
@@ -134,7 +140,12 @@ describe('configuration improvements real callbacks and pure boundaries', () => 
     expect(auditExportRows([{ ...request, at: 'now', actorName: '合成', action: '修改', target: '本人', before: 'never-export', after: 'never-export' } as any])[0]).toEqual({ time: 'now', operator: '合成', action: '修改', target: '本人' });
   });
   it('organizes every existing tab and correction review into four groups with one mobile selector', () => {
-    expect(CONFIGURATION_GROUPS).toHaveLength(4); const names = CONFIGURATION_GROUPS.flatMap(group => group.tabs.map(tab => tab[0])); expect(new Set(names).size).toBe(13);
+    expect(CONFIGURATION_GROUPS).toHaveLength(4);
+    const names = CONFIGURATION_GROUPS.flatMap(group => group.tabs.map(tab => tab[0]));
+    expect(names).toContain('profile-changes');
+    expect(names).toContain('features');
+    expect(new Set(names).size).toBe(15);
+    expect(names.length).toBe(new Set(names).size);
     const tree = ConfigurationNavigation({ tab: 'permission-requests', onChange: jest.fn(), permissionPending: 3, correctionPending: 2 });
     const selects = nodes(tree).filter(node => node.type === 'select'); expect(selects).toHaveLength(1); expect(selects[0].props.value).toBe('permission-requests'); expect(words(tree)).toContain('待处理 3');
   });

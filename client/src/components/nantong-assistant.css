@@ -35,6 +35,8 @@
 .nantong-assistant-reveal:focus-visible,
 .nantong-assistant-icon-button:focus-visible,
 .nantong-assistant-suggestions button:focus-visible,
+.nantong-assistant-error button:focus-visible,
+.nantong-assistant-thinking button:focus-visible,
 .nantong-assistant-composer button:focus-visible {
   outline: 2px solid hsl(217 91% 60%);
   outline-offset: 2px;
@@ -210,6 +212,7 @@
 .nantong-assistant-thinking,
 .nantong-assistant-error {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   color: hsl(220 9% 46%);
@@ -221,7 +224,8 @@
 .nantong-assistant-thinking-dots i:nth-child(2) { animation-delay: 0.15s; }
 .nantong-assistant-thinking-dots i:nth-child(3) { animation-delay: 0.3s; }
 .nantong-assistant-error { color: hsl(354 70% 44%); }
-.nantong-assistant-error button { color: hsl(217 73% 42%); text-decoration: underline; }
+.nantong-assistant-error button,
+.nantong-assistant-thinking button { padding: 0.25rem; color: hsl(217 73% 42%); text-decoration: underline; cursor: pointer; }
 
 .nantong-assistant-composer {
   display: flex;

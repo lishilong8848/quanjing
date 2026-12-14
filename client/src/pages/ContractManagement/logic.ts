@@ -436,6 +436,16 @@ export function findContractsWithoutPaymentPlans(
   );
 }
 
+export function indexContractPayments(payments: ContractPaymentItem[]) {
+  const byContract = new Map<string, ContractPaymentItem[]>();
+  for (const payment of payments) {
+    const rows = byContract.get(payment.contractRecordId);
+    if (rows) rows.push(payment);
+    else byContract.set(payment.contractRecordId, [payment]);
+  }
+  return byContract;
+}
+
 export function buildPaymentFollowUpTarget(
   contract: ContractManagementItem,
   payments: ContractPaymentItem[],

@@ -76,7 +76,6 @@ interface SubmissionDialogProps {
   reportMonth: number;
   onOpenChange: (open: boolean) => void;
   onTaskChange: (task: SystemMonthlyReportTask) => void;
-  onSynced: () => void;
 }
 
 export function SubmissionDialog({
@@ -89,7 +88,6 @@ export function SubmissionDialog({
   reportMonth,
   onOpenChange,
   onTaskChange,
-  onSynced,
 }: SubmissionDialogProps) {
   const access = useAccess();
   const canCreate = canUsePageAction(access, 'system_reports', 'create', true);
@@ -211,10 +209,6 @@ export function SubmissionDialog({
         : '草稿已保存。',
     );
   };
-
-  useEffect(() => {
-    if (task?.status === 'success') onSynced();
-  }, [onSynced, task?.status]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

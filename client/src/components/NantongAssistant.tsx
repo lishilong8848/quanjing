@@ -1,14 +1,12 @@
 import { EyeOff, GripHorizontal, Minus, RotateCcw, Send } from 'lucide-react';
 import { PanoramaAssistantLogo } from './PanoramaAssistantLogo';
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { flushSync } from 'react-dom';
 import { askNantongAssistant } from '@/api';
 import { NantongAssistantSources } from './NantongAssistantSources';
-import type {
-  NantongAssistantContext,
-  NantongAssistantMessage,
-  NantongAssistantSourceResult,
-} from '@shared/nantong-assistant.interface';
+import type { NantongAssistantContext } from '@shared/nantong-assistant.interface';
+import type { AccessSessionResponse } from '@shared/access-control.interface';
+import { assistantRequestHistory, assistantSuggestions, canAskNextPage, type AssistantMessage } from './nantong-assistant-suggestions';
 import './nantong-assistant.css';
 
 const MAX_QUESTION_LENGTH = 2000;
@@ -16,7 +14,6 @@ const VIEWPORT_GAP = 8;
 const DRAG_THRESHOLD = 5;
 
 type AssistantPosition = { right: number; bottom: number };
-type DisplayMessage = NantongAssistantMessage & { sources?: NantongAssistantSourceResult[] };
 type DragSession = AssistantPosition & {
   pointerId: number;
   startX: number;
@@ -28,21 +25,6 @@ type DragSession = AssistantPosition & {
 
 function clamp(value: number, maximum: number): number {
   return Math.min(Math.max(value, VIEWPORT_GAP), Math.max(VIEWPORT_GAP, maximum));
-}
-
-function requestHistory(messages: NantongAssistantMessage[]): NantongAssistantMessage[] {
-  const history: NantongAssistantMessage[] = [];
-  let remaining = 8000;
-  for (let index = messages.length - 1; index >= 0 && history.length < 12; index -= 1) {
-    const message = messages[index];
-    if (message.role !== 'user') continue;
-    const limit = index === messages.length - 1 ? MAX_QUESTION_LENGTH : 1800;
-    const content = message.content.slice(0, Math.min(limit, remaining));
-    if (!content) break;
-    history.unshift({ role: message.role, content });
-    remaining -= content.length;
-  }
-  return history;
 }
 
 function readError(error: unknown): string {
@@ -66,18 +48,24 @@ export function NantongAssistant({
   conversationKey,
   pagePath,
   canOpenSource,
+  viewer,
 }: {
   context?: NantongAssistantContext;
   contextLabel: string;
   conversationKey: string;
   pagePath: string;
   canOpenSource: (path: string) => boolean;
+  viewer: AccessSessionResponse;
 }) {
   const [open, setOpen] = useState(false);
   const [hidden, setHidden] = useState(false);
   const [position, setPosition] = useState<AssistantPosition | null>(null);
   const [draft, setDraft] = useState('');
-  const [messages, setMessages] = useState<DisplayMessage[]>([]);
+  const [messages, setMessages] = useState<AssistantMessage[]>([]);
+  const suggestions = useMemo(() =>
+    open && !messages.length && viewer.principalFingerprint && viewer.expiresAt && viewer.expiresAt > Date.now()
+      ? assistantSuggestions(viewer, pagePath, context?.scope) : [],
+    [open, messages.length, viewer, pagePath, context?.scope]);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const launcherRef = useRef<HTMLButtonElement>(null);
@@ -133,46 +121,51 @@ export function NantongAssistant({
     if (open) feedRef.current?.scrollTo({ top: feedRef.current.scrollHeight });
   }, [messages, pending, open]);
 
-  useEffect(() => () => controllerRef.current?.abort(), []);
-
-  useEffect(() => {
+  const cancelRequest = useCallback(() => {
     requestId.current += 1;
     controllerRef.current?.abort();
     controllerRef.current = null;
     pendingRef.current = false;
+  }, []);
+
+  useLayoutEffect(() => {
     setPending(false);
     setMessages([]);
     setError('');
     setDraft('');
-  }, [conversationKey]);
+    return cancelRequest;
+  }, [conversationKey, cancelRequest]);
 
   const send = async (question: string, retry = false) => {
     if (pendingRef.current) return;
     const content = question.trim();
     if (!content || content.length > MAX_QUESTION_LENGTH) return;
-    const next: DisplayMessage[] = retry
-      ? messages
-      : [...messages, { role: 'user', content }];
-    if (!retry) {
-      setMessages(next);
-      setDraft('');
-    }
+    // Replace an unanswered turn instead of passing it to the next query as context.
+    const unanswered = messages.at(-1)?.role === 'user';
+    const completed = unanswered ? messages.slice(0, -1) : messages;
+    const history = assistantRequestHistory(unanswered && !retry ? undefined : completed.at(-1), content);
+    const next: AssistantMessage[] = [...completed, { role: 'user', content }];
+    if (!retry && content === draft.trim()) setDraft('');
     setError('');
+    if (!history) {
+      setMessages([...next, { role: 'assistant' as const, content: '请重新写明业务、筛选条件和页码，以便核对查询范围。' }].slice(-40));
+      return;
+    }
+    setMessages(next);
     setPending(true);
     pendingRef.current = true;
     const currentId = ++requestId.current;
     const controller = new AbortController();
     controllerRef.current = controller;
     try {
-      const previous = [...next].reverse().find(message => message.role === 'assistant');
       const response = await askNantongAssistant({
-        messages: requestHistory(next),
+        ...history,
         ...(context && { periodHint: { scope: context.scope, start: context.start, end: context.end } }),
         pagePath,
-        previousSourceIds: previous?.sources?.map(source => source.id),
       }, controller.signal);
-      if (requestId.current === currentId) {
-        setMessages([...next, { role: 'assistant' as const, content: response.answer, sources: response.sources }].slice(-40));
+      if (requestId.current === currentId && !controller.signal.aborted) {
+        if (!response?.answer?.trim()) throw new Error('问答结果为空');
+        setMessages([...next, { role: 'assistant' as const, content: response.answer, sources: response.sources, questions: history.messages }].slice(-40));
       }
     } catch (cause) {
       if (requestId.current === currentId && !controller.signal.aborted) setError(readError(cause));
@@ -186,10 +179,7 @@ export function NantongAssistant({
   };
 
   const clear = () => {
-    requestId.current += 1;
-    controllerRef.current?.abort();
-    controllerRef.current = null;
-    pendingRef.current = false;
+    cancelRequest();
     setPending(false);
     setMessages([]);
     setError('');
@@ -197,8 +187,23 @@ export function NantongAssistant({
     inputRef.current?.focus();
   };
 
+  const resumeEditing = () => {
+    const last = messages.at(-1);
+    if (last?.role !== 'user') return;
+    cancelRequest();
+    setPending(false);
+    if (draft.trim() && draft.trim() !== last.content) {
+      setError('已停止，输入框中的草稿已保留。');
+    } else {
+      setDraft(last.content);
+      setMessages(messages.slice(0, -1));
+      setError('');
+    }
+    inputRef.current?.focus();
+  };
+
   const onInputKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
       event.preventDefault();
       void send(draft);
     }
@@ -339,14 +344,16 @@ export function NantongAssistant({
         {messages.length === 0 ? <div className="nantong-assistant-welcome">
           <span className="nantong-assistant-welcome-icon"><PanoramaAssistantLogo /></span>
           <strong>想查哪项业务？</strong>
-          <span>可以指定月份、楼栋或单号，查询当前账号可查看的数据。</span>
+          <span>{suggestions.length ? '可以指定楼栋、时间或单号，也可以接着上一条回答追问。' : '登录后可查询授权业务，也可以直接询问通用概念。'}</span>
           <div className="nantong-assistant-suggestions">
-            {['可以查什么？', context ? '本页还有多少告警待处理？' : '本月 D 楼的培训完成率是多少？'].map((question) =>
+            {suggestions.map((question) =>
               <button key={question} type="button" onClick={() => void send(question)} disabled={pending}>
                 {question}
               </button>,
             )}
-            <button type="button" onClick={() => { setDraft('查询采购单进度，单号是 '); inputRef.current?.focus(); }}>按采购单号查进度</button>
+            {suggestions.some(text => text.includes('采购单')) && !draft.trim() && (
+              <button type="button" onClick={() => { setDraft('查询采购单进度，单号是 '); inputRef.current?.focus(); }}>按采购单号查进度</button>
+            )}
           </div>
         </div> : messages.map((message, index) => <div
           key={`${index}-${message.role}`}
@@ -356,13 +363,18 @@ export function NantongAssistant({
           <div>{message.content}</div>
           {message.sources?.length ? <NantongAssistantSources sources={message.sources} canOpenSource={canOpenSource} /> : null}
         </div>)}
+        {!pending && !error && canAskNextPage(messages.at(-1)) && <div className="nantong-assistant-suggestions">
+          <button type="button" onClick={() => void send('下一页')}>下一页</button>
+        </div>}
         {pending && <div className="nantong-assistant-thinking" role="status">
           <span className="nantong-assistant-thinking-dots" aria-hidden="true"><i /><i /><i /></span>
-          正在思考…
+          正在查询…
+          <button type="button" onClick={resumeEditing}>停止</button>
         </div>}
         {error && <div className="nantong-assistant-error" role="alert">
           <span>{error}</span>
           {messages.at(-1)?.role === 'user' && <button type="button" onClick={() => void send(messages.at(-1)!.content, true)}>重试</button>}
+          {!draft.trim() && <button type="button" onClick={resumeEditing}>修改问题</button>}
         </div>}
       </div>
 

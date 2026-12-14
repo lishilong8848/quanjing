@@ -919,6 +919,24 @@ describe('UnifiedAccessGuard', () => {
     }
   });
 
+  it('does not reinstate a denied cross inspection child through a granted risk dashboard', () => {
+    class ScopedRiskPage { @ProfessionalScoped() read() {} }
+    const principal:AccessPrincipal = {
+      accountId:'local-risk-person',role:'building_admin',purchaseBuilding:'A楼',authorizationVersion:1,
+      effectiveAuthorization:{mode:'independent',baseline:{nativeRole:'building_admin',pages:['/risk-inspection-dashboard'],rules:[]},
+        overrides:{allowPages:[],denyPages:['/risk-inspection-dashboard/cross'],rules:[]}},
+    };
+    renew.mockReturnValue({principal,expiresAt:NOW + ACCESS_SESSION_TTL_MS});
+    const check = (path:string) => guard.canActivate(makeContext('/api/risk-inspection/'+path,{
+      controller:ScopedRiskPage,handler:ScopedRiskPage.prototype.read,cookie:COOKIE_NAME+'=risk-member',
+    }).context);
+    expect(check('cross')).toBe(false);
+    expect(check('cross/guides')).toBe(false);
+    expect(check('ali')).toBe(true);
+    principal.effectiveAuthorization!.overrides.denyPages=[];
+    expect(check('cross')).toBe(true);
+  });
+
   it('passes a supervisor with configured purchase delete to the record policy only on the scoped handler', () => {
     class ScopedController {
       @ProfessionalScoped()

@@ -16,8 +16,9 @@ import {
   lookupPublicationSubmission, parsePublication, publicationError, publicationResultUncertain, publicationSchemaChanged,
   publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
   type PublicationBatch, type PublicationDelivery, type PublicationFile, type PublicationGroup, type PublicationPreview,
-  type PublicationOptions, type PublicationRecipientPerson, type PublicationSubmissionMode,
+  type PublicationOptions, type PublicationHistoryPage, type PublicationRecipientPerson, type PublicationSubmissionMode,
 } from './api';
+import { canStartPublicationHistory, projectReview } from './history-load';
 import PresetManager from './PresetManager';
 import PublicationSourcePicker from './PublicationSourcePicker';
 import RecipientPeoplePicker from './RecipientPeoplePicker';
@@ -116,12 +117,15 @@ function batchIsActive(batch?: PublicationBatch) {
 
 export default function FilePublicationPage() {
   const access = useAccess();
-  const scope = JSON.stringify([access.accountId, access.principalFingerprint, access.authorizationVersion]);
+  const scope = JSON.stringify([access.accountId, access.principalFingerprint, access.authorizationVersion,
+    access.pagePermissionsRevision, access.impersonation?.actorAccountId]);
   const draftAccount = !access.impersonation ? access.accountId ?? null : null;
-  return <PublicationView key={scope} scope={scope} draftAccount={draftAccount} />;
+  return <PublicationView key={scope} scope={scope} draftAccount={draftAccount} readAllowed={canStartPublicationHistory(access)} />;
 }
 
-function PublicationView({ scope, draftAccount }: { scope: string; draftAccount: string | null }) {
+function PublicationView({ scope, draftAccount, readAllowed }: {
+  scope: string; draftAccount: string | null; readAllowed: boolean;
+}) {
   const queryClient = useQueryClient();
   const [searchParams] = useSearchParams();
   const requestedBatchId = searchParams.get('batch');
@@ -189,12 +193,20 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     to: dates.to || undefined,
     focus: historyPage == null && !hasHistoryFilters ? focusBatchId || undefined : undefined,
   };
+  const historyAuthorized = options.isSuccess && canReadPublication;
+  const historyWriteAt = useRef(0);
   const history = useQuery({
     queryKey: [...historyKey, historyParams],
     queryFn: ({ signal }) => loadPublicationHistory(historyParams, signal),
-    enabled: options.isSuccess && canReadPublication && visibleTab === 'publication' && !rangeInvalid && !searchPending,
+    // Keep the server's read guard. Create-only and record-only accounts wait for options.
+    enabled: (historyAuthorized || (options.isPending && readAllowed)) &&
+      visibleTab === 'publication' && !rangeInvalid && !searchPending,
     retry: false,
-    refetchInterval: query => query.state.data?.batches.some(batchIsActive) ? 4_000 : false,
+    refetchInterval: query => {
+      if (!query.state.data?.batches.some(batchIsActive)) return false;
+      const elapsed = Date.now() - historyWriteAt.current;
+      return historyWriteAt.current && elapsed >= 0 && elapsed < 600 ? 350 : 4_000;
+    },
   });
 
   const canArchive = options.data?.canArchive === true;
@@ -241,7 +253,7 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
   const missingTitle = preview?.fields.some(field => field.required && !metadata[field.key]?.trim()) ?? false;
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
     parsing || schemaStale || sourceUnavailable || !preview || !files.length || missingTitle;
-  const visible = !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
+  const visible = historyAuthorized && !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
   const total = history.data?.total ?? 0;
   const page = history.data?.page ?? 1;
   const pages = Math.max(1, Math.ceil(total / (history.data?.pageSize ?? PAGE_SIZE)));
@@ -338,13 +350,17 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
     }
     clearDraftState();
     setSearch('');
+    setSearchQuery('');
     setStatusFilter('');
     setDates({ from: '', to: '' });
     setHistoryPage(1);
     const accepted = reconciled ? '已核对原批次，服务器已受理。'
       : mode === 'archive' ? '台账存入已受理。' : '批次已提交，服务器已受理。';
     setFeedback(canReadPublication ? accepted + '可在发布历史查看进度。' : accepted);
-    if (canReadPublication) await queryClient.invalidateQueries({ queryKey: ['file-publication', 'batches', scope] });
+    if (canReadPublication) {
+      historyWriteAt.current = Date.now();
+      void queryClient.invalidateQueries({ queryKey: ['file-publication', 'batches', scope] });
+    }
   }, [canReadPublication, clearDraftState, draftAccount, queryClient, scope]);
 
   useEffect(() => {
@@ -851,11 +867,11 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
           </div>
           {rangeInvalid && <p role="alert" className="file-publication__alert">提交结束日期应当晚于或等于开始日期。</p>}
           {historyLoading && <p role="status" className="file-publication__state">正在读取发布记录…</p>}
-          {!rangeInvalid && !searchPending && history.isError && <p role="alert" className="file-publication__state">
+          {historyAuthorized && !rangeInvalid && !searchPending && history.isError && <p role="alert" className="file-publication__state">
             {publicationError(history.error, '发布记录读取失败。')}
             <Button type="button" variant="link" onClick={() => void history.refetch()}>重新加载</Button>
           </p>}
-          {!rangeInvalid && !historyLoading && history.isSuccess && !visible.length && (
+          {historyAuthorized && !rangeInvalid && !historyLoading && history.isSuccess && !visible.length && (
             <div className="file-publication__empty">
               {hasHistoryFilters ? '未找到匹配的发布记录' : '暂无发布记录'}
               {hasHistoryFilters && <Button variant="link" type="button" onClick={() => {
@@ -921,9 +937,16 @@ function PublicationView({ scope, draftAccount }: { scope: string; draftAccount:
           )}
         </section>}
       </div>
-      {canReadPublication && detail && (
+      {historyAuthorized && detail && (
         <BatchDialog key={`${detail.batch.id}:${detail.mode}`} initialBatch={detail.batch} mode={detail.mode} scope={scope}
-          close={() => setDetail(null)} reload={() => queryClient.invalidateQueries({ queryKey: historyKey })} />
+          close={() => setDetail(null)} reload={reviewed => {
+            if (reviewed) historyWriteAt.current = Date.now();
+            if (reviewed && !statusFilter) {
+              queryClient.setQueryData<PublicationHistoryPage>([...historyKey, historyParams],
+                current => projectReview(current, reviewed));
+            }
+            return queryClient.invalidateQueries({ queryKey: historyKey });
+          }} />
       )}
       </TabsContent>}
       {canManageRecords && <TabsContent value="records" forceMount className="file-publication__tab-content">
@@ -940,7 +963,7 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
   mode: BatchMode;
   scope: string;
   close: () => void;
-  reload: () => Promise<void>;
+  reload: (reviewed?: PublicationBatch) => Promise<void>;
 }) {
   const detail = useQuery({
     queryKey: ['file-publication', 'batch-detail', scope, initialBatch.id],
@@ -1019,8 +1042,12 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
     setDecisionPending(true);
     setError('');
     try {
-      await reviewPublication(batch.id, decision, decision === 'reject' ? reason.trim() : undefined);
-      await reload();
+      const reviewed = await reviewPublication(batch.id, decision, decision === 'reject' ? reason.trim() : undefined);
+      if (reviewed?.id !== batch.id || !Array.isArray(reviewed.files) || !Array.isArray(reviewed.groups) ||
+          !(decision === 'reject' ? reviewed.status === 'rejected' : ['published', 'publishing'].includes(reviewed.status))) {
+        throw new Error('审核结果待核对，请刷新记录。');
+      }
+      void reload(reviewed);
       close();
     } catch (requestError) {
       setError(publicationError(requestError, '审核结果暂未确认，请刷新记录后重试。'));

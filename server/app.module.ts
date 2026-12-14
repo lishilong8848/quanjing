@@ -19,6 +19,7 @@ import { AliDrillReviewModule } from './modules/ali-drill-review/ali-drill-revie
 import { EquipmentLifecycleModule } from './modules/equipment-lifecycle/equipment-lifecycle.module';
 import { WeatherWarningModule } from './modules/weather-warning/weather-warning.module';
 import { SystemMonthlyReportModule } from './modules/system-monthly-report/system-monthly-report.module';
+import { LighthouseTodosModule } from './modules/lighthouse-todos/lighthouse-todos.module';
 import { ViewModule } from './modules/view/view.module';
 import { UnifiedAccessModule } from './common/access/unified-access.module';
 import { FeishuCardCopyModule } from './common/feishu-card-copy/card-copy.module';
@@ -53,6 +54,7 @@ import { MeetingManagementModule } from './modules/meeting-management/meeting.mo
     EquipmentLifecycleModule,
     WeatherWarningModule,
     SystemMonthlyReportModule,
+    LighthouseTodosModule,
     PersonnelTimeInsightsModule,
     ThresholdModule,
     MeetingManagementModule,

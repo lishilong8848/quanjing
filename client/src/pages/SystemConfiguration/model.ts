@@ -18,7 +18,7 @@ export function accountAuthorizationKey(account: ManagedAccount): string {
 }
 export function accountAuthorizationLabel(account: ManagedAccount, templates: readonly AuthorizationTemplate[] = []): string {
   const binding = account.authorizationBinding;
-  if (binding?.mode === 'independent') return '独立配置';
+  if (binding?.mode === 'independent') return '自定义';
   if (binding?.mode === 'follow') {
     const template = templates.find(item => item.id === binding.templateId);
     if (!template) return '角色名称未加载 · 跟随';
@@ -39,15 +39,28 @@ export function useConfiguration() {
   const sequence = useRef(0);
   const peopleSequence = useRef(0);
   const peoplePending = useRef<{ sequence: number; promise: Promise<void> } | undefined>(undefined);
-  const metadata = useRef<AccessConfigurationResponse['accounts']>([]);
-  const enrich = useCallback((value: AccessConfigurationResponse) => ({ ...value, accounts: value.accounts.map(account => {
-    const person = metadata.current.find(item => item.id === account.id);
-    return person && account.version === person.version ? { ...account, name: person.name, openId: person.openId } : account;
-  }) }), []);
+  const metadata = useRef<{ appId: string; byId: Map<string, ManagedAccount> } | undefined>(undefined);
+  const enrich = useCallback((value: AccessConfigurationResponse) => {
+    const directory = metadata.current;
+    if (!directory || directory.appId !== value.appId) return value;
+    return { ...value, accounts: value.accounts.map(account => {
+      if (account.kind !== 'feishu' || account.external || account.appId !== value.appId) return account;
+      const person = directory.byId.get(account.id);
+      if (!person?.openId || person.kind !== 'feishu' || person.external || person.appId !== account.appId ||
+          account.identityHash !== person.identityHash || account.openId && account.openId !== person.openId) return account;
+      if (account.version === person.version) return { ...account, name: person.name, openId: person.openId };
+      // A policy edit increments the version without changing the verified Feishu identity.
+      return account.identityHash && !account.openId ? { ...account, openId: person.openId } : account;
+    }) };
+  }, []);
   const refresh = useCallback(async () => {
     const request = ++sequence.current;
     setLoading(true); setError('');
-    try { const result = await loadConfiguration(); if (request === sequence.current) setData(enrich(result)); }
+    try {
+      const result = await loadConfiguration();
+      if (request === sequence.current) setData(current =>
+        current && current.appId === result.appId && current.revision > result.revision ? current : enrich(result));
+    }
     catch (failure) { if (request === sequence.current) setError((failure as Error).message); }
     finally { if (request === sequence.current) setLoading(false); }
   }, [enrich]);
@@ -59,14 +72,11 @@ export function useConfiguration() {
     try {
       const result = await loadConfigurationPeople();
       if (request !== peopleSequence.current) return;
-      metadata.current = result.accounts;
+      metadata.current = { appId: result.appId, byId: new Map(result.accounts.map(account => [account.id, account])) };
       setPeople(result.people);
       setPeopleCache(result.displayCache);
       setPersonnelOverview(result.personnelOverview);
-      setData(current => current && current.appId === result.appId ? { ...current, accounts: current.accounts.map(account => {
-        const enriched = result.accounts.find(person => person.id === account.id);
-        return enriched && account.version === enriched.version ? { ...account, name: enriched.name, openId: enriched.openId } : account;
-      }) } : current);
+      setData(current => current && enrich(current));
     } catch (failure) { if (request === peopleSequence.current) { setPeopleError((failure as Error).message); setPeopleCache(current => current && ({ ...current, refreshing: false })); } }
     finally {
       if (request === peopleSequence.current) setPeopleLoading(false);
@@ -75,7 +85,7 @@ export function useConfiguration() {
     })();
     peoplePending.current = { sequence: request, promise };
     return promise;
-  }, []);
+  }, [enrich]);
   useEffect(() => { void refresh(); void refreshPeople(); return () => { sequence.current += 1; peopleSequence.current += 1; }; }, [refresh, refreshPeople]);
   const commit = useCallback((value: AccessConfigurationResponse) => {
     sequence.current += 1;
@@ -88,5 +98,7 @@ export function useConfiguration() {
     const timer = setInterval(() => { if (++tries > 12) { clearInterval(timer); setPeopleCache(current => current && ({ ...current, refreshing: false })); return; } void refreshPeople(); }, 5_000);
     return () => clearInterval(timer);
   }, [peopleCache?.refreshing, refreshPeople]);
-  return { data, people, personnelOverview, peopleCache, error, peopleError, loading, peopleLoading, refresh, refreshPeople, commit };
+  const sameApp = !data || metadata.current?.appId === data.appId;
+  return { data, people: sameApp ? people : [], personnelOverview: sameApp ? personnelOverview : undefined,
+    peopleCache: sameApp ? peopleCache : undefined, error, peopleError, loading, peopleLoading, refresh, refreshPeople, commit };
 }

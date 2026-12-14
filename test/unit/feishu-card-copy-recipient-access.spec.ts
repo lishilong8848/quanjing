@@ -26,7 +26,32 @@ describe('readonly recipient validation against real configuration and session r
   it('matches the previous full response plus current principal with one fresh store read', () => {
     const read = jest.spyOn((configuration as any).store, 'read');
     expect(configuration.isCurrentReadonlyCardRecipient(target)).toBe(true); expect(read).toHaveBeenCalledTimes(1);
-    expect(legacy()).toBe(true); expect(read).toHaveBeenCalledTimes(4);
+    expect(legacy()).toBe(true); expect(read).toHaveBeenCalledTimes(3);
+  });
+  it('shares only frozen validated snapshots and checks bytes even for a same-length, same-time rewrite', () => {
+    const store = (configuration as any).store;
+    const first=store.read('snapshot');
+    expect(Object.isFrozen(first.accounts[id])).toBe(true);
+    expect(store.read('snapshot')).toBe(first);
+    const editable=store.read();
+    editable.accounts[id].enabled=false;
+    expect(configuration.canUseFeishuBusinessIdentity(id,appId)).toBe(true);
+    const read=jest.spyOn(store,'read');
+    expect(configuration.currentPrincipal(id,1)?.accountId).toBe(id);
+    expect(read).toHaveBeenCalledTimes(1);
+    read.mockClear();
+    configuration.pagePermissions('editor',id,1);
+    expect(read).toHaveBeenCalledTimes(1);
+    const stat=statSync(file);
+    state.accounts[id].version=2;
+    save();
+    utimesSync(file,stat.atime,stat.mtime);
+    expect(statSync(file).size).toBe(stat.size);
+    expect(configuration.currentPrincipal(id,1)).toBeUndefined();
+    expect(configuration.currentPrincipal(id,2)?.accountId).toBe(id);
+    expect(first.accounts[id].version).toBe(1);
+    writeFileSync(file,'{');
+    expect(()=>configuration.canUseFeishuBusinessIdentity(id,appId)).toThrow();
   });
   it.each(['enabled', 'deleted', 'permissionsRevoked', 'reactivationRequired', 'personnelSuspended', 'name', 'appId', 'identityHash', 'siteMember', 'inactive', 'linkedInactive', 'loginBlocked', 'linkedLoginBlocked', 'personnelActive'])('keeps the existing rejection for %s', field => {
     const account = state.accounts[id];

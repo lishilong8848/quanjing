@@ -280,6 +280,11 @@ export function canReadPage(role: AccessRole, path: string, paths?: readonly str
   if (role === 'guest' && normalized.startsWith('/monthly-schedule/')) return false;
   if (normalized === '/system-configuration' || normalized.startsWith('/system-configuration/')) return false;
   if (paths === undefined) return defaultCanAccessPage(role, normalized);
+  // Site members receive an independent cross-inspection grant. The parent
+  // risk page must not restore a removed grant through its URL prefix.
+  if (role === 'site_member' && (normalized === CROSS_INSPECTION_PAGE || normalized.startsWith(CROSS_INSPECTION_PAGE + '/'))) {
+    return paths.includes(CROSS_INSPECTION_PAGE);
+  }
   const alias = normalized === '/schedule-calendar' ? '/today-focus-checklist' : normalized;
   return paths.some(page => knownPages.has(page) && (alias === normalizePagePath(page) || alias.startsWith(`${normalizePagePath(page)}/`)));
 }
@@ -299,7 +304,7 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/meeting-management(?:\/|$)/, ['/meeting-management'], false],
   [/^\/api\/operations-kb\/(?:stats|search|documents\/[^/]+)$/, ['/operations-kb'], true],
   [/^\/api\/operations-kb(?:\/|$)/, ['/operations-kb'], false],
-  [/^\/api\/file-publication\/(?:options|batches(?:\/[^/]+(?:\/files\/[^/]+)?)?)$/, ['/file-publication'], true],
+  [/^\/api\/file-publication\/(?:options|records\/assistant|batches(?:\/[^/]+(?:\/files\/[^/]+)?)?)$/, ['/file-publication'], true],
   [/^\/api\/file-publication(?:\/|$)/, ['/file-publication'], false],
   [/^\/api\/system-monthly-report\/(?:dashboard|archives\/[^/]+\/(?:download-url|preview))$/, ['/system-monthly-report'], true],
   [/^\/api\/system-monthly-report(?:\/|$)/, ['/system-monthly-report'], false],

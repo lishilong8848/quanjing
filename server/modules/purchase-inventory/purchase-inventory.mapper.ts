@@ -519,6 +519,38 @@ function indexPurchaseRecords(
 const PROGRAM_RECORD_RECONCILIATION_WINDOW_MS = 2 * 60 * 1000;
 const HISTORICAL_RECORD_RECONCILIATION_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 
+type PurchaseCandidate = { code: string; record: BitableRecordItem };
+
+// Both cross-code rules require the same normalized title and building. Preserve
+// source order and every candidate in each group for the two-way ambiguity check.
+function purchaseCandidateGroups(submissions: PurchaseCandidate[], executions: PurchaseCandidate[]) {
+  type Group = { submissions: PurchaseCandidate[]; executions: PurchaseCandidate[] };
+  const matches: Array<{ execution: PurchaseCandidate; group: Group }> = [];
+  if (!executions.length || !submissions.length) return matches;
+  const groups = new Map<string, Group>();
+  for (const side of ['submission', 'execution'] as const) {
+    for (const candidate of side === 'submission' ? submissions : executions) {
+      const fields = fieldsOf(candidate.record);
+      const title = side === 'submission' ? itemName({}, fields) : itemName(fields, {});
+      const building = requestBuilding(fields);
+      if (!title || !building) continue;
+      const key = JSON.stringify([normalizeItemName(title), normalizeComparableText(building)]);
+      let group = groups.get(key);
+      if (side === 'submission') {
+        if (!group) {
+          group = { submissions: [], executions: [] };
+          groups.set(key, group);
+        }
+        group.submissions.push(candidate);
+      } else if (group) {
+        group.executions.push(candidate);
+        matches.push({ execution: candidate, group });
+      }
+    }
+  }
+  return matches;
+}
+
 function reconcileProgramCreatedPurchaseRecords(
   submissionByCode: Map<string, BitableRecordItem[]>,
   executionByCode: ReadonlyMap<string, BitableRecordItem[]>,
@@ -530,18 +562,16 @@ function reconcileProgramCreatedPurchaseRecords(
     .filter(([code]) => !submissionByCode.has(code))
     .flatMap(([code, records]) => records.map((record) => ({ code, record })));
 
-  for (const {
-    code: executionCode,
-    record: execution,
-  } of unmatchedExecutions) {
-    const submissionCandidates = unmatchedSubmissions.filter(({ record }) =>
+  for (const { execution: { code: executionCode, record: execution }, group } of
+    purchaseCandidateGroups(unmatchedSubmissions, unmatchedExecutions)) {
+    const submissionCandidates = group.submissions.filter(({ record }) =>
       isProgramCreatedPurchasePair(record, execution),
     );
     if (submissionCandidates.length !== 1) continue;
 
     const { code: submissionCode, record: submission } =
       submissionCandidates[0];
-    const executionCandidates = unmatchedExecutions.filter(({ record }) =>
+    const executionCandidates = group.executions.filter(({ record }) =>
       isProgramCreatedPurchasePair(submission, record),
     );
     if (executionCandidates.length !== 1) continue;
@@ -569,12 +599,10 @@ function reconcileHistoricalPurchaseRecords(
   const usedSubmissions = new Set<BitableRecordItem>();
   const usedExecutions = new Set<BitableRecordItem>();
 
-  for (const {
-    code: executionCode,
-    record: execution,
-  } of unmatchedExecutions) {
+  for (const { execution: { code: executionCode, record: execution }, group } of
+    purchaseCandidateGroups(unmatchedSubmissions, unmatchedExecutions)) {
     if (usedExecutions.has(execution)) continue;
-    const submissionCandidates = unmatchedSubmissions.filter(
+    const submissionCandidates = group.submissions.filter(
       ({ record }) =>
         !usedSubmissions.has(record) &&
         isHistoricalPurchasePair(record, execution),
@@ -589,7 +617,7 @@ function reconcileHistoricalPurchaseRecords(
       submissionCandidates.map(({ record }) => record),
       execution,
     );
-    const executionCandidates = unmatchedExecutions.filter(
+    const executionCandidates = group.executions.filter(
       ({ record }) =>
         !usedExecutions.has(record) &&
         isHistoricalPurchasePair(submission, record),

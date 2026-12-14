@@ -6,6 +6,7 @@ import {
   Suspense,
   useCallback,
   useDeferredValue,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -43,6 +44,7 @@ import { LedgerCharts } from './LedgerCharts';
 import { LedgerList } from './LedgerList';
 import { AssetDetail, LedgerDrilldown } from './LedgerDialogs';
 import { RepairDevicesCard } from './RepairDevicesCard';
+import { startLedgerReads, type LedgerOpeningReads } from './opening-reads';
 import { RepairAssetBindingDialog } from './RepairAssetBindingDialog';
 import { invalidateCachedHistory } from './history-cache';
 import './styles.css';
@@ -165,6 +167,18 @@ export function LedgerPage({
     }),
     [filters, building, deferredSearch],
   );
+  const initialReads = useRef<LedgerOpeningReads | null>(null);
+  const latestQuery = useRef(query);
+  latestQuery.current = query;
+  useEffect(() => {
+    if (lifecycleActive || cache.has('dashboard-state')) return;
+    const controller = new AbortController();
+    initialReads.current = startLedgerReads(latestQuery.current, controller.signal);
+    return () => {
+      controller.abort();
+      initialReads.current = null;
+    };
+  }, [cache, lifecycleActive]);
   const selectBuilding = (value: string) => {
     if (scopedBuilding && value !== scopedBuilding) return;
     setParams((current) => {
@@ -375,6 +389,7 @@ export function LedgerPage({
                   <>
                     <LedgerMetrics summary={summary} onSelect={openSelection} />
                     <RepairDevicesCard
+                      opening={repairRevision ? null : initialReads.current}
                       cache={cache}
                       building={building}
                       onAsset={openAsset}
@@ -461,6 +476,7 @@ export function LedgerPage({
                       </Button>
                     </div>
                     <LedgerList
+                      opening={initialReads.current}
                       cache={cache}
                       snapshotId={data.snapshotId}
                       query={query}

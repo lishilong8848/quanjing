@@ -5,11 +5,10 @@ import type {
   MonthlySchedule,
   SealingInfo,
 } from '../../../shared/api.interface';
-import type { TodayOperationsKpiResponse } from '../../../shared/today-operations-kpi.interface';
 import { readPublicApplicationUrl } from '../../common/config/public-application-url';
 import { normalizeBuildingForFrontend } from '../../common/feishu/bitable-direct-read';
 import { BitableSyncService } from '../bitable-sync/bitable-sync.service';
-import { TodayOperationsKpiService } from '../bitable-sync/today-operations-kpi.service';
+import { type TodayOperationsKpiScan, TodayOperationsKpiService } from '../bitable-sync/today-operations-kpi.service';
 import { TodayOperationsOverviewService } from '../bitable-sync/today-operations-overview.service';
 import { TodayOperationsAnomalyService } from '../bitable-sync/today-operations-anomaly.service';
 import { TodayOperationsFollowUpCardService } from '../bitable-sync/today-operations-follow-up-card.service';
@@ -126,6 +125,14 @@ export class DailyOperationsPatrolService {
       );
       throw error;
     }
+  }
+
+  async correctAttendanceBrief(date:string,identity:string,messageId:string,batch:string|undefined,card:object,
+    before:AttendanceSummarySection[],after:AttendanceSummarySection[],note:string){
+    const sent=await this.store.getDelivery(date,identity);
+    if(sent?.status!=='sent'||sent.messageId!==messageId)throw new Error('未匹配原简报，禁止新增投递');
+    if(batch)await this.requireFollowUpCards().correctAttendance(batch,messageId,card as Record<string,unknown>,before,after,note);
+    else await this.gateway.updateCard(messageId,card);
   }
 
   async prepareMorningFollowUps(input: {
@@ -276,7 +283,7 @@ export class DailyOperationsPatrolService {
   }
 
   private buildFacilityCheck(
-    response: TodayOperationsKpiResponse,
+    response: TodayOperationsKpiScan,
     businessDate: string,
   ): DailyOperationsPatrolCheckResult {
     const metrics = response.details?.buildingMetrics;
@@ -298,6 +305,7 @@ export class DailyOperationsPatrolService {
         key: 'averagePue',
         label: 'PUE',
         unit: '',
+        includedBuildings: metrics.averagePue.includedBuildings,
         history: metrics.averagePue.history,
       },
       {
@@ -390,7 +398,7 @@ export class DailyOperationsPatrolService {
   }
 }
 
-function countFacilityPoints(response: TodayOperationsKpiResponse): number {
+function countFacilityPoints(response: TodayOperationsKpiScan): number {
   const metrics = response.details?.buildingMetrics;
   if (!metrics) return 0;
   return [metrics.electricityKwh, metrics.averagePue, metrics.waterTons].reduce(

@@ -17,6 +17,7 @@ import {
   acceptThresholdCloud,
 } from './api';
 import { useThresholdSync } from './use-threshold-sync';
+import { applyCompletedAdjustments } from './adjustment-history';
 import { isAlarmReadDenied } from '../alarm-read-access';
 
 export function useThresholds(identity: string) {
@@ -34,6 +35,9 @@ export function useThresholds(identity: string) {
   const epoch = useRef(0);
   const query = useRef<AbortController | null>(null);
   const mounted = useRef(true);
+  // Authorized history and thresholds load together; reconcile early completions
+  // against the rows and versions actually returned for this user.
+  const initialAdjustments = useRef<ThresholdRecord[]>([]);
   const refresh = useCallback(
     async (force = false) => {
       if (busy.current.size) return;
@@ -51,12 +55,17 @@ export function useThresholds(identity: string) {
           !mounted.current
         )
           return;
-        cache.set(identity, next);
-        setSnapshot(next);
+        const visible = initialAdjustments.current.length
+          ? applyCompletedAdjustments(next, initialAdjustments.current)
+          : next;
+        initialAdjustments.current = [];
+        cache.set(identity, visible);
+        setSnapshot(visible);
         setStatus('ready');
         setSourceError(next.sourceSync?.error || '');
       } catch (cause) {
         if (!controller.signal.aborted && mounted.current) {
+          initialAdjustments.current = [];
           if (isAlarmReadDenied(cause)) {
             cache.delete(identity);
             setSnapshot(null);
@@ -212,20 +221,15 @@ export function useThresholds(identity: string) {
     [identity, sync.remove],
   );
   const acceptAdjustment = useCallback(
-    (record: ThresholdRecord) => {
+    (records: ThresholdRecord[]) => {
       const previous = cache.get(identity);
-      if (!previous) return;
-      const current = previous.records.find((r) => r.id === record.id);
-      if (current && current.version > record.version) return;
+      if (!previous) {
+        initialAdjustments.current.push(...records);
+        return;
+      }
+      const next = applyCompletedAdjustments(previous, records);
+      if (next === previous) return;
       epoch.current += 1;
-      const next = {
-        ...previous,
-        records: previous.records.map((r) => (r.id === record.id ? record : r)),
-        updatedAt:
-          record.updatedAt > previous.updatedAt
-            ? record.updatedAt
-            : previous.updatedAt,
-      };
       cache.set(identity, next);
       if (mounted.current) setSnapshot(next);
     },

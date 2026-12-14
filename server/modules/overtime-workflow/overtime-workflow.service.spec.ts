@@ -577,6 +577,18 @@ describe('OvertimeWorkflowService', () => {
     );
   });
 
+  it('renders the committed receipt without rereading the full ledger for a fresh or repeated approval', async () => {
+    await seedApprovalPending(store);
+    const reread = jest.spyOn(store, 'getApplication');
+    const input = { eventId: 'evt_approve', recordId: SNAPSHOT.recordId, action: 'approve' as const,
+      actorOpenId: 'ou_supervisor', messageId: 'om_approval_1' };
+    const first = await service.acceptApprovalAction(input);
+    expect(first.claimed).toBe(true);
+    await expect(service.acceptApprovalAction(input)).resolves.toEqual({ claimed: false, card: first.card });
+    expect(reread).toHaveBeenCalledTimes(0);
+    expect((await store.listTasks()).filter(task => task.kind === 'apply_approval')).toHaveLength(1);
+  });
+
   it('persists the first approval quickly and applies Base/manager notice in background', async () => {
     await seedApprovalPending(store);
     const accepted = await service.acceptApprovalAction({

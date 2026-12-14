@@ -457,7 +457,8 @@ export class InventoryManagementService
     ], true);
 
     const rows = projectInventoryMovementRows(movementRecords, query.type, inventory, [], principal);
-    return queryInventoryMovements({ [query.type]: rows }, query, range);
+    // Projection already orders the full snapshot. Permission and search filters preserve it.
+    return queryInventoryMovements({ [query.type]: rows }, query, range, 'newest-first');
   }
 
   private async readDisplaySources(

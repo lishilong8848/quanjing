@@ -5,7 +5,9 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { readApprovalLedgerBytes, writeApprovalLedger } from '../../common/approval-ledger-io';
+import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { readEnv } from '../../common/config/external-services.config';
 import type {
@@ -264,7 +266,7 @@ export class TodayOperationsAnomalyStore {
     anomalyEventId: string,
   ): Promise<TodayOperationsAnomalyEntry | null> {
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read(true);
       const entry = findEntry(ledger, anomalyEventId);
       return entry ? clone(entry) : null;
     });
@@ -332,7 +334,7 @@ export class TodayOperationsAnomalyStore {
     now: Date = new Date(),
   ): Promise<{ claimed: boolean; entry: TodayOperationsAnomalyEntry }> {
     return this.enqueue(async () => {
-      const ledger = await this.read();
+      const ledger = await this.read(true);
       const entry = requireEntry(ledger, input.anomalyEventId);
       if (
         (input.recordId !== undefined && entry.recordId !== input.recordId) ||
@@ -361,7 +363,7 @@ export class TodayOperationsAnomalyStore {
       entry.nextAttemptAt = timestamp;
       entry.updatedAt = timestamp;
       entry.lastError = '';
-      await this.write(ledger);
+      await this.write(ledger, true);
       return { claimed: true, entry: clone(entry) };
     });
   }
@@ -446,9 +448,9 @@ export class TodayOperationsAnomalyStore {
     return result;
   }
 
-  private async read(): Promise<Ledger> {
+  private async read(interactive = false): Promise<Ledger> {
     try {
-      const parsed = JSON.parse(await readFile(this.ledgerPath, 'utf8')) as {
+      const parsed = JSON.parse((await readApprovalLedgerBytes(this.ledgerPath, interactive)).toString('utf8')) as {
         version?: unknown;
         entries?: unknown;
         completedScanDates?: unknown;
@@ -484,7 +486,9 @@ export class TodayOperationsAnomalyStore {
     }
   }
 
-  private async write(ledger: Ledger): Promise<void> {
+  private async write(ledger: Ledger, interactive = false): Promise<void> {
+    if (interactive && existsSync(dirname(this.ledgerPath)))
+      return writeApprovalLedger(this.ledgerPath, Buffer.from(JSON.stringify(ledger, null, 2) + '\n'), true);
     await mkdir(dirname(this.ledgerPath), { recursive: true });
     const tempPath = `${this.ledgerPath}.${process.pid}.${randomUUID()}.tmp`;
     await writeFile(tempPath, `${JSON.stringify(ledger, null, 2)}\n`, {

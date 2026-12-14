@@ -113,6 +113,18 @@ describe('configuration editor render isolation', () => {
     expect(sameProps(before.props, after.props)).toBe(false);
     expect(after.props.accounts[0].enabled).toBe(false);
   });
+  it('uses the role name and follower count from the same account revision immediately after a save', () => {
+    const template = { id: 'fixture-role', name: '原名', description: '', builtin: false, enabled: true, version: 1,
+      followerCount: 1, policy: { nativeRole: null, pages: [], rules: [] } };
+    mockConfiguration.data = { ...mockData, authorizationTemplates: [template] };
+    expect(find(renderPage(), AccountPanel)!.props.templates).toEqual([template]);
+    const updated = { ...template, version: 2, name: '已更名', followerCount: 2 };
+    mockConfiguration.data = { ...mockData, revision: 2, authorizationTemplates: [updated] };
+    const panel = find(renderPage(), AccountPanel)!;
+    expect(panel.props.templates).toEqual([updated]);
+    panel.props.onEdit(mockAccount);
+    expect(find(renderPage(), AccountEditor)!.props.roles).toEqual({ revision: 2, roles: [updated] });
+  });
   it.each([['other-account', 0], ['synthetic-account', 1]])('preserves save and session refresh for %s', (accountId, refreshCount) => {
     mockAccountId = accountId;
     find(renderPage(), AccountPanel)!.props.onEdit(mockAccount);

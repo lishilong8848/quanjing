@@ -19,7 +19,9 @@ export function contractPaymentPermissions(principal: AccessPrincipal, available
   };
 }
 export function findContractPermissionScope(dashboard: ContractManagementDashboard, recordId: string): ContractManagementItem | null {
-  return [...dashboard.contracts,...(dashboard.unsignedContracts || [])].find(item=>item.recordId===recordId) || null;
+  return dashboard.contracts.find(item => item.recordId === recordId)
+    ?? dashboard.unsignedContracts?.find(item => item.recordId === recordId)
+    ?? null;
 }
 export function canOpenContractPayment(principal:AccessPrincipal,item:ContractPaymentFollowUpItem,scope:ContractPermissionScope|null):boolean {
   return canUseContractAction(principal,'create',scope) || canUseContractAction(principal,'update',scope) ||

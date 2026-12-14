@@ -42,6 +42,7 @@ export interface DailyOperationsPatrolFacilityMetric {
   key: string;
   label: string;
   unit: string;
+  includedBuildings?: readonly TodayOperationsKpiBuilding[];
   history?: TodayOperationsKpiBuildingMetricHistoryPeriod[];
 }
 

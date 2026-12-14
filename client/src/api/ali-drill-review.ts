@@ -2,7 +2,7 @@ import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBac
 import type { MonthlyScheduleResponse } from '@shared/api.interface';
 import { ALI_DRILL_REVIEW_API, type AliDrillReviewResponse } from '@shared/ali-drill-review.interface';
 
-export async function readAliDrillReview(signal: AbortSignal, refresh: boolean) {
+export async function readAliDrillReview(signal?: AbortSignal, refresh = false) {
   const { data } = await axiosForBackend<AliDrillReviewResponse>({
     url: ALI_DRILL_REVIEW_API, method: 'GET', signal, timeout: 30_000,
     ...(refresh && { params: { refresh: '1' } }),

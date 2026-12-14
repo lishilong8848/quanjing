@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, Logger, NotFoundException, PayloadTooLargeException } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream, type Stats } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, fstatSync, lstatSync, openSync, type Stats } from 'node:fs';
 import { lstat, mkdir, mkdtemp, open, readFile, readdir, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Readable, Transform } from 'node:stream';
@@ -162,17 +162,24 @@ async function preparePlayback(original: Buffer, documentPath: string, destinati
   } });
   await pipeline(input, compression, limit, createWriteStream(destination, { flags: 'wx' }));
   const [sourceStat, preparedStat] = await Promise.all([lstat(documentPath), lstat(destination)]);
-  return { prefix: DOCUMENT_PREFIX_HASH, source: fileFingerprint(sourceStat), encoded: fileFingerprint(preparedStat) };
+  return { prefix: DOCUMENT_PREFIX_HASH, source: fileFingerprint(sourceStat), encoded: fileFingerprint(preparedStat),
+    bytes: preparedStat.size };
 }
 
 @Injectable()
 export class ImmersiveSandboxService {
   private checkedPreparedSource?: { key: string; matched: boolean };
+  private readonly validators = new Map<string, { meta: string; etag: string; scene: ImmersiveSandboxScene }>();
   private pending = Promise.resolve();
   private readonly logger = new Logger(ImmersiveSandboxService.name);
 
   async list(): Promise<ImmersiveSandboxScene[]> {
     return (await this.records()).map(({ scene }) => scene);
+  }
+
+  trainingRoot(): string {
+    // Managed HTML imports are separate from the user upload store and its quota.
+    return resolve(this.root(), '..', 'immersive-e-training');
   }
 
   builtInRemoved(): Promise<boolean> {
@@ -217,6 +224,8 @@ export class ImmersiveSandboxService {
           }
         }
         const prepared = await preparePlayback(bytes, destination, playback, remaining - size);
+        scene.bytes = size;
+        scene.transferBytes = prepared.bytes;
         await writeFile(join(stage, 'scene.json'), JSON.stringify({ ...scene, prepared }), { flag: 'wx' });
         await rename(stage, join(root, scene.id));
       } catch (error) {
@@ -246,6 +255,7 @@ export class ImmersiveSandboxService {
           if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !await this.isRemoved(root, id)) throw error;
         }
       }
+      this.validators.delete(id);
       if (id !== UPS_BYPASS_SCENE_ID) await this.reclaim(root, id);
     });
   }
@@ -253,6 +263,32 @@ export class ImmersiveSandboxService {
   async document(id: string, ifNoneMatch?: string, acceptPrepared = false, acceptCompressed = false):
     Promise<{ etag: string; scene: ImmersiveSandboxScene; stream?: Readable; packed?: Buffer; encodedBytes?: number }> {
     const root = this.root();
+    // A re-open still passes the HTTP access guard. Revalidate the exact source,
+    // metadata and deletion marker without queuing another full read behind uploads.
+    const cached = this.validators.get(id);
+    if (cached && matchesDocumentValidator(ifNoneMatch, cached.etag)) {
+      const dir = join(root, id);
+      const meta = lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() &&
+        lstatSync(join(dir,'scene.json'), { throwIfNoEntry: false });
+      if (meta && meta.isFile() && fileFingerprint(meta) === cached.meta) {
+        const path = join(dir,'document.htm');
+        if (lstatSync(path, {throwIfNoEntry:false})?.isFile()) {
+          let fd: number;
+          try { fd = openSync(path, 'r'); }
+          catch (error) {
+            if (missingFile(error)) throw new NotFoundException('未找到该仿真场景');
+            throw error;
+          }
+          try {
+            const stat = fstatSync(fd);
+            if (stat.isFile() && this.validator(id,stat) === cached.etag &&
+                !lstatSync(join(root,REMOVED_PREFIX+id),{throwIfNoEntry:false}))
+              return { etag: cached.etag, scene: { ...cached.scene } };
+          } finally { closeSync(fd); }
+        }
+      }
+      this.validators.delete(id);
+    }
     const record = SCENE_ID.test(id) && !await this.isRemoved(root, id) ? await this.record(root, id) : undefined;
     if (!record) throw new NotFoundException('未找到该仿真场景');
 
@@ -266,7 +302,7 @@ export class ImmersiveSandboxService {
       const stat = await file.stat();
       if (await this.isRemoved(root, id)) throw new NotFoundException('未找到该仿真场景');
       if (!stat.isFile() || stat.size !== record.bytes) throw new NotFoundException('仿真场景文件不完整');
-      etag = `W/"${id}-${fileFingerprint(stat)}-${DOCUMENT_PREFIX_HASH}"`;
+      etag = this.validator(id,stat);
       if (matchesDocumentValidator(ifNoneMatch, etag)) {
         await file.close();
         return { etag, scene: record.scene };
@@ -316,6 +352,9 @@ export class ImmersiveSandboxService {
 
   private root() {
     return resolve('.runtime', 'immersive-sandbox');
+  }
+  private validator(id: string, stat: Stats) {
+    return `W/"${id}-${fileFingerprint(stat)}-${DOCUMENT_PREFIX_HASH}"`;
   }
 
   private async openPlayback(root: string, id: string, expected: string) {
@@ -412,11 +451,18 @@ export class ImmersiveSandboxService {
       const prepared = value.prepared;
       const valid = prepared && typeof prepared.prefix === 'string' && typeof prepared.source === 'string' && typeof prepared.encoded === 'string'
         ? { prefix: prepared.prefix, source: prepared.source, encoded: prepared.encoded } : undefined;
-      const playback = forQuota ? await lstat(join(dir, PLAYBACK_FILE)).catch((error: unknown) => {
+      const playback = forQuota || valid ? await lstat(join(dir, PLAYBACK_FILE)).catch((error: unknown) => {
         if (!missingFile(error)) throw error;
         return undefined;
       }) : undefined;
-      return { scene: { id, title, category, description }, documentPath, bytes: file.size,
+      const transferBytes = playback?.isFile() && valid?.prefix === DOCUMENT_PREFIX_HASH &&
+        valid.source === fileFingerprint(file) && valid.encoded === fileFingerprint(playback)
+        ? playback.size : undefined;
+      const scene = { id, title, category, description, bytes: file.size, ...(transferBytes && { transferBytes }) };
+      if (!forQuota && (this.validators.size < SCENE_COUNT_LIMIT || this.validators.has(id))) {
+        this.validators.set(id,{meta:fileFingerprint(meta), etag:this.validator(id,file), scene:{...scene}});
+      }
+      return { scene, documentPath, bytes: file.size,
         storageBytes: file.size + (playback?.isFile() ? playback.size : 0), prepared: valid };
     } catch (error) {
       if (missingFile(error) || error instanceof SyntaxError) return;

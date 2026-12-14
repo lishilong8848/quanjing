@@ -17,6 +17,7 @@ export type DrillDateFilter =
 const shanghaiDay = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 });
+const compareLabel = new Intl.Collator('zh-CN', { numeric: true }).compare;
 const riskOrder = ['高', '中', '低'];
 const riskPriority = (risk: string) => riskOrder.includes(risk) ? riskOrder.indexOf(risk) : riskOrder.length;
 
@@ -51,7 +52,7 @@ export function sortDrillIssues(issues: readonly AliDrillIssue[], sort: DrillSor
     if (withoutDate) return withoutDate;
     const byDate = (a.date ?? '').localeCompare(b.date ?? '');
     return (sort === 'oldest' ? byDate : -byDate) ||
-      a.code.localeCompare(b.code, 'zh-CN', { numeric: true }) || a.recordId.localeCompare(b.recordId);
+      compareLabel(a.code, b.code) || a.recordId.localeCompare(b.recordId);
   });
 }
 
@@ -118,6 +119,7 @@ export function filterDrillIssues(
   filters: { start: string; end: string; search: string },
 ) {
   const query = filters.search.trim().toLocaleLowerCase('zh-CN');
+  if (!query && !filters.start && !filters.end) return issues;
   return issues.filter(issue => {
     if ((filters.start || filters.end) && !issue.date) return false;
     if (filters.start && issue.date! < filters.start) return false;
@@ -151,7 +153,7 @@ export function drillFacetOptions(issues: AliDrillIssue[], facet: DrillFacet) {
   return [...counts.values()]
     .sort((a, b) => Number(!a.value) - Number(!b.value) ||
       (facet === 'risk' ? riskPriority(a.value) - riskPriority(b.value) : 0) ||
-      b.count - a.count || (a.label ?? a.value).localeCompare(b.label ?? b.value, 'zh-CN', { numeric: true }));
+      b.count - a.count || compareLabel(a.label ?? a.value, b.label ?? b.value));
 }
 
 export function drillMetrics(issues: AliDrillIssue[]) {

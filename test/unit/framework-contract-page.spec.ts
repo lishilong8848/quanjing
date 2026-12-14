@@ -17,7 +17,7 @@ describe('framework contract relationship page source contract', () => {
   );
 
   it('registers a lazy exact route and derives its title from navigation', () => {
-    expect(appSource).toContain('const FrameworkContractsPage = React.lazy(');
+    expect(appSource).toContain('const FrameworkContractsPage = lazyRoute(loadFrameworkContractsPage)');
     expect(appSource).toContain(
       "() => import('./pages/ContractManagement/FrameworkContractsPage')",
     );
@@ -46,7 +46,7 @@ describe('framework contract relationship page source contract', () => {
 
     expect(pageSource).toContain('getContractManagementDashboard');
     expect(pageSource).toContain(
-      'getContractManagementDashboard(forceRefresh)',
+      'getContractManagementDashboard(forceRefresh && canRefresh)',
     );
     expect(pageSource).toContain('ManagementHeader');
     expect(pageSource).not.toContain(
@@ -91,8 +91,9 @@ describe('framework contract relationship page source contract', () => {
       'const [requestCoordinator] = useState(createLatestRequestCoordinator);',
     );
     expect(pageSource).toContain('await requestCoordinator.run(');
+    expect(pageSource).toContain('!forceRefresh && takeEntry?.(getContractManagementDashboard)');
     expect(pageSource).toContain(
-      'getContractManagementDashboard(forceRefresh),',
+      'getContractManagementDashboard(forceRefresh && canRefresh),',
     );
     expect(pageSource).toContain('onSuccess: (response) => {');
     expect(pageSource).toContain('onError: () => {');

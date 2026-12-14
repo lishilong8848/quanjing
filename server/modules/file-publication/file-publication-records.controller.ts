@@ -1,4 +1,4 @@
-import { Body, Controller, Header, HttpCode, Param, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Param, Patch, Post, Query, Req } from '@nestjs/common';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { FilePublicationRecordsService } from './file-publication-records.service';
@@ -8,6 +8,12 @@ type AccessRequest = Request & { accessPrincipal?: AccessPrincipal };
 @Controller('api/file-publication/records')
 export class FilePublicationRecordsController {
   constructor(private readonly service: FilePublicationRecordsService) {}
+
+  @Get('assistant')
+  @Header('Cache-Control', 'private, no-store')
+  assistant(@Req() request: AccessRequest, @Query() query: Record<string, unknown>) {
+    return this.service.assistant(request.accessPrincipal, query);
+  }
 
   @Post('query')
   @HttpCode(200)

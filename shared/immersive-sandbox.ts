@@ -3,6 +3,7 @@ export const UPS_BYPASS_SCENE = 'immersive-scenarios/ups-maintenance-bypass.133f
 // Browser playback derivative. The standalone download above remains unchanged.
 export const UPS_BYPASS_PACKED_SCENE = 'immersive-scenarios/ups-maintenance-bypass.1a06fc91.htm';
 export const UPS_BYPASS_SCENE_ID = 'ups-maintenance-bypass';
+export const E_TRAINING_SCENE_ID = 'e-building-training';
 export const IMMERSIVE_SANDBOX_PAGE = '/immersive-sandbox';
 export const IMMERSIVE_SANDBOX_API = '/api/immersive-sandbox/scenes';
 export const IMMERSIVE_UPS_PLAYBACK_TYPE = 'application/vnd.vnet.immersive-ups';
@@ -14,12 +15,16 @@ export interface ImmersiveSandboxScene {
   title: string;
   category: string;
   description: string;
+  /** File sizes for deciding whether to preload an authenticated scene. */
+  bytes?: number;
+  transferBytes?: number;
 }
 
 export interface ImmersiveSandboxCatalog {
   scenes: ImmersiveSandboxScene[];
   canUpload: boolean;
   builtInRemoved?: boolean;
+  trainingAvailable?: boolean;
 }
 
 // The model uses inline JS and local blob textures, never platform APIs or remote resources.

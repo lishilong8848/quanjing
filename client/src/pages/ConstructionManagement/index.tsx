@@ -1,3 +1,5 @@
+import { confirmationDelay, syncTaskDelay } from '../../api/confirmation-delay';
+import { useEntryRead } from '../../navigation/entry-reads';
 ﻿import React, {
   useCallback,
   useDeferredValue,
@@ -911,6 +913,7 @@ function DialogOpeningFeedback({
 }
 
 export default function ConstructionManagementPage() {
+  const takeEntry = useEntryRead();
   const access = useAccess();
   const { role, capabilities } = access;
   const canCreateConstruction = canUsePageAction(access, 'construction', 'create', capabilities.canEdit);
@@ -1276,7 +1279,7 @@ export default function ConstructionManagementPage() {
 
       let loadedData: ConstructionManagementResponse | null = null;
       await latestConstructionRequestCoordinatorRef.current.run(
-        getConstructionManagement(forceRefresh),
+        (!forceRefresh && !background && takeEntry?.(getConstructionManagement)) || getConstructionManagement(forceRefresh),
         {
           onSuccess(result) {
             if (!mountedRef.current) {
@@ -1328,7 +1331,7 @@ export default function ConstructionManagementPage() {
       );
       return loadedData;
     },
-    [canForceRefreshConstruction, clearOptimisticConfirmationTimer, updateConstructionData],
+    [canForceRefreshConstruction, clearOptimisticConfirmationTimer, updateConstructionData, takeEntry],
   );
 
   const monitorAcceptedFollowupMutation = useCallback(
@@ -1361,11 +1364,12 @@ export default function ConstructionManagementPage() {
           }),
         isPending: () =>
           constructionMutationCoordinatorRef.current.has(options.overlayKey),
-        wait: () =>
+        wait: (attempt, readError) =>
           new Promise((resolve) =>
             window.setTimeout(
               resolve,
-              OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS,
+              readError ? OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS :
+                (options.taskId ? syncTaskDelay : confirmationDelay)(attempt, OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS, OPTIMISTIC_CONFIRMATION_MAX_POLLS - 1),
             ),
           ),
         shouldStop: () => !mountedRef.current,
@@ -4160,11 +4164,12 @@ export default function ConstructionManagementPage() {
         },
         refresh: () => loadData({ background: true, forceRefresh: false }),
         isPending: () => false,
-        wait: () =>
+        wait: (attempt, readError) =>
           new Promise((resolve) =>
             window.setTimeout(
               resolve,
-              OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS,
+              readError ? OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS :
+                (result.taskId || result.retryTaskId ? syncTaskDelay : confirmationDelay)(attempt, OPTIMISTIC_CONFIRMATION_POLL_INTERVAL_MS, OPTIMISTIC_CONFIRMATION_MAX_POLLS - 1),
             ),
           ),
         shouldStop: () => !mountedRef.current,
@@ -4475,7 +4480,7 @@ export default function ConstructionManagementPage() {
         }
 
         await new Promise((resolve) =>
-          window.setTimeout(resolve, CREW_ROSTER_TASK_POLL_INTERVAL_MS),
+          window.setTimeout(resolve, syncTaskDelay(attempt, CREW_ROSTER_TASK_POLL_INTERVAL_MS, CREW_ROSTER_TASK_MAX_POLLS)),
         );
       }
       callbacks.onUnknown(lastStatusMessage);
@@ -5286,7 +5291,7 @@ export default function ConstructionManagementPage() {
         }
 
         await new Promise((resolve) =>
-          window.setTimeout(resolve, CREW_ROSTER_TASK_POLL_INTERVAL_MS),
+          window.setTimeout(resolve, syncTaskDelay(attempt, CREW_ROSTER_TASK_POLL_INTERVAL_MS, CREW_ROSTER_TASK_MAX_POLLS)),
         );
       }
       callbacks.onUnknown(lastStatusMessage);

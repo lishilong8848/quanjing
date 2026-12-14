@@ -475,7 +475,7 @@ describe('attendance correction Feishu callback integration (isolated SQLite)', 
     expect(ledger.get(pending.id)).toMatchObject({ status: 'completed', effect: 'applied' });
     expect(ding.writeApprovedCorrection).toHaveBeenCalledTimes(1);
     expect(ding.writeApprovedCorrection).toHaveBeenCalledWith({ userId: owner.dingId, approveId: pending.id,
-      punchId: '2222', workDate, punchCheckTime: expectedAt, userCheckTime: `${actualAt}:00+08:00`, url: `${portal}/attendance-corrections?requestId=${pending.id}` });
+      punchId: '2222', workDate, punchCheckTime: expectedAt, userCheckTime: `${actualAt}:00+08:00`, url: `${portal}/attendance-corrections?requestId=${pending.id}` }, expect.any(Function));
     expect(ding.verifyApprovedCorrection).toHaveBeenCalledTimes(1);
     const again = await router.handle(cardAction('evt_full_approve_repeat', approve, manager, managerCard));
     expect(JSON.stringify(again.card)).toContain('补卡已生效');
@@ -587,7 +587,7 @@ describe('attendance correction Feishu callback integration (isolated SQLite)', 
     for (const [index, actor, taskId] of [[1, reviewer, 'ding-task-reviewer'], [2, manager, 'ding-task-manager']] as const) {
       expect(ding.executeNativeTask).toHaveBeenNthCalledWith(index, { instanceId: initial.instanceId, taskId,
         actionerUserId: actor.dingId, originatorUserId: initial.originatorUserId, decision: 'agree', remark: undefined,
-        processCode: nativeProcess, canDispatch: expect.any(Function) });
+        processCode: nativeProcess, canDispatch: expect.any(Function), matchesForm: expect.any(Function) });
     }
     expect(ding.writeApprovedCorrection).not.toHaveBeenCalled();
     expect(ding.createFlowInstance).not.toHaveBeenCalled();

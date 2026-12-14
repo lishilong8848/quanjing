@@ -258,7 +258,6 @@ import { ChangeRequestDialog } from './ChangeRequestDialog';
 import { ChangeAdjustmentDialog } from './ChangeAdjustmentDialog';
 import { ChangeDrillReportDialog } from './ChangeDrillReportDialog';
 import { ChangeSummaryReportDialog } from './ChangeSummaryReportDialog';
-import { PersonnelTimeInsightsDialog } from '@/components/personnel-time-insights/PersonnelTimeInsightsDialog';
 import { LeaveRequestHoursSummary } from './LeaveRequestHoursSummary';
 import { LeaveRequestPersonProfileStatus, LeaveRequestScheduleTimeFields } from './LeaveRequestScheduleTimeFields';
 import { LeaveRequestScreenshotField } from './LeaveRequestScreenshotField';
@@ -331,6 +330,16 @@ import {
 } from './change-summary-report-task';
 import { LeaveRequestPersonPicker } from './LeaveRequestPersonPicker';
 import { cn } from '@/lib/utils';
+
+const loadPersonnelTimeInsights = () => import('@/components/personnel-time-insights/PersonnelTimeInsightsDialog')
+  .then(({ PersonnelTimeInsightsDialog }) => ({ default: PersonnelTimeInsightsDialog }));
+const PersonnelTimeInsightsDialog = React.lazy(loadPersonnelTimeInsights);
+function preloadPersonnelTimeInsights() {
+  const connection = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (!connection?.saveData && !/^(slow-)?2g$/.test(connection?.effectiveType ?? '')) {
+    void loadPersonnelTimeInsights().catch(() => undefined);
+  }
+}
 
 const LazyEmbeddedAttendanceCorrections = React.lazy(() =>
   import('../AttendanceCorrections').then(({ EmbeddedAttendanceCorrections }) => ({ default: EmbeddedAttendanceCorrections })),
@@ -775,7 +784,8 @@ function createChangeRequestDraftForDate(dateKey: string): ChangeRequestDraft {
   };
 }
 
-const CHANGE_REQUEST_SYNC_POLL_INTERVAL_MS = 1000;
+// Preserve the six-minute observation window and the original request limit despite two early checks.
+const CHANGE_REQUEST_SYNC_POLL_INTERVAL_MS = 1_010;
 const CHANGE_REQUEST_SYNC_POLL_MAX_ATTEMPTS = 360;
 
 async function monitorChangeRequestSyncTask(
@@ -810,7 +820,9 @@ async function monitorChangeRequestSyncTask(
       if (missingCount >= 3) throw error;
     }
     await new Promise<void>((resolve) => {
-      window.setTimeout(resolve, CHANGE_REQUEST_SYNC_POLL_INTERVAL_MS);
+      // Only the in-memory task endpoint is polled. Do not accelerate missing tasks or retries.
+      const delay = !missingCount && attempt < 2 ? (attempt === 0 ? 250 : 450) : CHANGE_REQUEST_SYNC_POLL_INTERVAL_MS;
+      window.setTimeout(resolve, delay);
     });
   }
   throw new Error('变更附件后台同步超时，请使用原申请重试附件');
@@ -1609,6 +1621,69 @@ function formatNameWithSpacing(nameStr?: string | null): React.ReactNode {
   );
 }
 
+const ScheduleShiftCell = React.memo(function ScheduleShiftCell({
+  isToday, hasDay, hasNight, dayPerson, nightPerson,
+}: {
+  isToday: boolean;
+  hasDay: boolean;
+  hasNight: boolean;
+  dayPerson?: string;
+  nightPerson?: string;
+}) {
+  return (
+    <div
+      className={`mr-1 flex min-w-[104px] flex-1 flex-shrink-0 flex-col overflow-hidden rounded-lg border bg-white last:mr-0 ${
+        isToday
+          ? 'border-blue-200 shadow-sm ring-1 ring-blue-100'
+          : 'border-slate-200 hover:border-slate-300'
+      }`}
+    >
+      <div
+        className={`min-h-[44px] flex-1 border-b border-slate-100 p-1.5 ${
+          isToday ? 'bg-amber-50/70' : 'bg-amber-50/35'
+        }`}
+      >
+        {hasDay ? (
+          <div className="flex flex-col h-full justify-center">
+            <div className="mb-1 flex items-center justify-center gap-0.5 text-center text-[9px] font-medium leading-tight text-amber-700">
+              <Sun className="h-2.5 w-2.5" />
+              <span>白</span>
+            </div>
+            <div className="px-1 text-center text-[10px] font-medium leading-[1.35] text-slate-800">
+              {formatNameWithSpacing(dayPerson)}
+            </div>
+          </div>
+        ) : (
+          <div className="text-center text-[10px] leading-tight text-slate-300">
+            -
+          </div>
+        )}
+      </div>
+      <div
+        className={`min-h-[44px] flex-1 p-1.5 ${
+          isToday ? 'bg-sky-50/70' : 'bg-slate-50/80'
+        }`}
+      >
+        {hasNight ? (
+          <div className="flex flex-col h-full justify-center">
+            <div className="mb-1 flex items-center justify-center gap-0.5 text-center text-[9px] font-medium leading-tight text-sky-700">
+              <Moon className="h-2.5 w-2.5" />
+              <span>夜</span>
+            </div>
+            <div className="px-1 text-center text-[10px] font-medium leading-[1.35] text-slate-800">
+              {formatNameWithSpacing(nightPerson)}
+            </div>
+          </div>
+        ) : (
+          <div className="text-center text-[10px] leading-tight text-slate-300">
+            -
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
 type StaffProfileMap = Map<string, NantongOrganization>;
 
 interface VacancySubstituteCandidate {
@@ -1722,14 +1797,11 @@ interface StaffProfilePopoverProps {
   className?: string;
 }
 
-const StaffProfilePopover = React.memo(function StaffProfilePopover({
-  name,
-  profile,
-  className,
-}: StaffProfilePopoverProps) {
+// Radix mounts this body only when a name is opened. A full schedule can contain
+// hundreds of triggers, each of which would otherwise evaluate the same access profile.
+function StaffProfileDetails({ name, profile }: StaffProfilePopoverProps) {
   const access = useAccess();
   const canViewPrivateProfile = canViewPersonProfileDetails(access);
-  const [open, setOpen] = useState(false);
   const [photoFailed, setPhotoFailed] = useState(false);
   const photoUrl =
     canViewPrivateProfile && !photoFailed ? profile?.photoUrl : null;
@@ -1741,6 +1813,78 @@ const StaffProfilePopover = React.memo(function StaffProfilePopover({
     setPhotoFailed(false);
   }, [profile?.photoUrl]);
 
+  return (
+    <div className="flex gap-3">
+      <div className="flex h-14 w-14 flex-shrink-0 items-center justify-center overflow-hidden rounded-lg border border-blue-100 bg-blue-50 text-lg font-semibold text-blue-600">
+        {photoUrl ? (
+          <img
+            src={photoUrl}
+            alt={name}
+            loading="lazy"
+            className="h-full w-full object-cover"
+            onError={() => setPhotoFailed(true)}
+          />
+        ) : (
+          <span>{Array.from(name).slice(-2).join('')}</span>
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        {canViewPrivateProfile && profile?.feishuChatUrl ? (
+          <a
+            href={profile.feishuChatUrl}
+            className="block truncate text-sm font-semibold text-blue-700 underline-offset-2 hover:underline"
+            aria-label={`打开与${name}的飞书会话`}
+            onClick={(event) => event.stopPropagation()}
+          >
+            {name}
+          </a>
+        ) : (
+          <div className="truncate text-sm font-semibold text-slate-800">
+            {name}
+          </div>
+        )}
+        <div className="mt-1 rounded bg-blue-50 px-2 py-1 text-xs font-medium text-blue-700">
+          {profile?.position || '岗位未维护'}
+        </div>
+        <div className="mt-2 space-y-1 text-xs text-slate-600">
+          {canViewPrivateProfile ? (
+            <div className="flex justify-between gap-3">
+              <span className="text-slate-400">手机号码</span>
+              {phoneHref ? (
+                <a
+                  href={phoneHref}
+                  className="font-medium text-blue-700 underline-offset-2 hover:underline"
+                  onClick={(event) => event.stopPropagation()}
+                >
+                  {profile?.phone}
+                </a>
+              ) : (
+                <span className="font-medium text-slate-700">
+                  {profile?.phone || '未维护'}
+                </span>
+              )}
+            </div>
+          ) : null}
+          {profile?.shift && (
+            <div className="flex justify-between gap-3">
+              <span className="text-slate-400">班组</span>
+              <span className="font-medium text-slate-700">
+                {profile.shift}
+              </span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const StaffProfilePopover = React.memo(function StaffProfilePopover({
+  name,
+  profile,
+  className,
+}: StaffProfilePopoverProps) {
+  const [open, setOpen] = useState(false);
   return (
     <HoverCard
       open={open}
@@ -1768,68 +1912,7 @@ const StaffProfilePopover = React.memo(function StaffProfilePopover({
         align="center"
         onClick={(event) => event.stopPropagation()}
       >
-        <div className="flex gap-3">
-          <div className="flex h-14 w-14 flex-shrink-0 items-center justify-center overflow-hidden rounded-lg border border-blue-100 bg-blue-50 text-lg font-semibold text-blue-600">
-            {photoUrl ? (
-              <img
-                src={photoUrl}
-                alt={name}
-                loading="lazy"
-                className="h-full w-full object-cover"
-                onError={() => setPhotoFailed(true)}
-              />
-            ) : (
-              <span>{Array.from(name).slice(-2).join('')}</span>
-            )}
-          </div>
-          <div className="min-w-0 flex-1">
-            {canViewPrivateProfile && profile?.feishuChatUrl ? (
-              <a
-                href={profile.feishuChatUrl}
-                className="block truncate text-sm font-semibold text-blue-700 underline-offset-2 hover:underline"
-                aria-label={`打开与${name}的飞书会话`}
-                onClick={(event) => event.stopPropagation()}
-              >
-                {name}
-              </a>
-            ) : (
-              <div className="truncate text-sm font-semibold text-slate-800">
-                {name}
-              </div>
-            )}
-            <div className="mt-1 rounded bg-blue-50 px-2 py-1 text-xs font-medium text-blue-700">
-              {profile?.position || '岗位未维护'}
-            </div>
-            <div className="mt-2 space-y-1 text-xs text-slate-600">
-              {canViewPrivateProfile ? (
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-400">手机号码</span>
-                  {phoneHref ? (
-                    <a
-                      href={phoneHref}
-                      className="font-medium text-blue-700 underline-offset-2 hover:underline"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      {profile?.phone}
-                    </a>
-                  ) : (
-                    <span className="font-medium text-slate-700">
-                      {profile?.phone || '未维护'}
-                    </span>
-                  )}
-                </div>
-              ) : null}
-              {profile?.shift && (
-                <div className="flex justify-between gap-3">
-                  <span className="text-slate-400">班组</span>
-                  <span className="font-medium text-slate-700">
-                    {profile.shift}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
+        <StaffProfileDetails name={name} profile={profile} />
       </HoverCardContent>
     </HoverCard>
   );
@@ -3906,7 +3989,9 @@ function MonthlySchedulePageContent() {
   }, [selfServiceOnly, access.isLoading, scheduleReadScope, selfServiceMonth, selfServiceRetry]);
   const schedulesRef = useRef(schedules);
   schedulesRef.current = schedules;
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(
+    () => canReadMonthlySchedule && !monthlyScheduleCache.has(getScheduleMonthKey(selectedDateKey)),
+  );
   const [emergencyDutyIndex, setEmergencyDutyIndex] =
     useState<EmergencyDutyIndex>(() => buildEmergencyDutyIndex([]));
   const emergencyDutyIndexRef = useRef(emergencyDutyIndex);
@@ -4033,8 +4118,9 @@ function MonthlySchedulePageContent() {
   );
   const [personnelMovementSubmitting, setPersonnelMovementSubmitting] =
     useState(false);
+  // Keep the previous result after the first visit, without pulling Recharts into the schedule entry.
   const [personnelTimeInsightsDialogOpen, setPersonnelTimeInsightsDialogOpen] =
-    useState(false);
+    useState<boolean>();
   const [changeRequestSubmitting, setChangeRequestSubmitting] = useState(false);
   const [changeRequestDraft, setChangeRequestDraft] =
     useState<ChangeRequestDraft>(() =>
@@ -5977,11 +6063,7 @@ function MonthlySchedulePageContent() {
         return;
       }
 
-      const staffNames = orderStaffNames(
-        getDutyConflictStaffNames(schedule),
-        personProfileMap,
-        true,
-      );
+      const staffNames = getDutyConflictStaffNames(schedule);
 
       staffNames.forEach((staffName) => {
         pushEntry({
@@ -6034,7 +6116,7 @@ function MonthlySchedulePageContent() {
     });
 
     return conflictsByDate;
-  }, [personProfileMap, schedules]);
+  }, [schedules]);
 
   const getStaffConsecutiveConflictsByDate = useCallback(
     (dateStr: string) => staffConsecutiveConflictIndex.get(dateStr) || [],
@@ -6231,13 +6313,34 @@ function MonthlySchedulePageContent() {
     return () => document.body.classList.remove('duty-screenshot-capture');
   }, [isScreenshotMode]);
 
+  const visibleScheduleDates = useMemo(() => {
+    const center = new Date(
+      selectedDate.getFullYear(),
+      selectedDate.getMonth(),
+      selectedDate.getDate(),
+    );
+
+    return Array.from(
+      { length: 11 },
+      (_, index) =>
+        new Date(
+          center.getFullYear(),
+          center.getMonth(),
+          center.getDate() + index - 5,
+        ),
+    );
+  }, [selectedDate]);
+
   const scheduleIndex = useMemo(() => {
+    // The leave picker needs the complete window. Only the eleven visible dates need sorted cells.
+    const visibleDays = new Set(visibleScheduleDates.map(date => formatDateKey(date)));
     const rawByDateBuilding = new Map<
       string,
       { shiftMap: Map<string, string[]> }
     >();
 
     schedules.forEach((s) => {
+      if (!s.scheduleDate || !visibleDays.has(s.scheduleDate)) return;
       const key = `${s.scheduleDate}|${s.building}`;
       if (!rawByDateBuilding.has(key)) {
         rawByDateBuilding.set(key, {
@@ -6282,7 +6385,7 @@ function MonthlySchedulePageContent() {
       });
     });
     return { byDateBuilding };
-  }, [schedules, personProfileMap]);
+  }, [schedules, personProfileMap, visibleScheduleDates]);
 
   const getEmergencyDutyByDate = useCallback(
     (date: string): EmergencyDutyDayView => ({
@@ -9094,21 +9197,24 @@ function MonthlySchedulePageContent() {
         content,
         date: additionalMatterDate || getTodayDateKey(),
       });
-      try {
-        await getTodayFocusChecklist(result.date, true);
-      } catch (refreshError) {
-        logger.warn(
-          'Additional matter saved, but today focus checklist pre-refresh failed',
-          refreshError,
-        );
+      if (!result?.success || !result.recordId || result.type !== additionalMatterMode) {
+        setAdditionalMatterContent(previousContent);
+        setAdditionalMatterDialogOpen(true);
+        toast.error('尚未确认写入，请先核对事项清单，避免重复登记', { id: toastId });
+        return;
       }
-      notifyTodayFocusChecklistRefresh({
-        date: result.date,
-        type: result.type,
-        recordId: result.recordId,
-        updatedAt: Date.now(),
-      });
       toast.success(result.message || '其他事宜已登记', { id: toastId });
+      // The write is confirmed. Keep the dependent cache refresh and notification ordered.
+      void Promise.resolve()
+        .then(() => getTodayFocusChecklist(result.date, true))
+        .catch((error) => logger.warn('Additional matter saved, but checklist pre-refresh failed', error))
+        .then(() => notifyTodayFocusChecklistRefresh({
+          date: result.date,
+          type: result.type,
+          recordId: result.recordId,
+          updatedAt: Date.now(),
+        }))
+        .catch((error) => logger.warn('Additional matter saved, but checklist notification failed', error));
     } catch (error) {
       setAdditionalMatterContent(previousContent);
       setAdditionalMatterDialogOpen(true);
@@ -9916,24 +10022,6 @@ function MonthlySchedulePageContent() {
       openEditExceptionFollowUpDialog,
     ],
   );
-
-  const visibleScheduleDates = useMemo(() => {
-    const center = new Date(
-      selectedDate.getFullYear(),
-      selectedDate.getMonth(),
-      selectedDate.getDate(),
-    );
-
-    return Array.from(
-      { length: 11 },
-      (_, index) =>
-        new Date(
-          center.getFullYear(),
-          center.getMonth(),
-          center.getDate() + index - 5,
-        ),
-    );
-  }, [selectedDate]);
 
   const StatusCalendarDayButton = useCallback(
     (props: React.ComponentProps<typeof CalendarDayButton>) => {
@@ -10783,6 +10871,8 @@ function MonthlySchedulePageContent() {
                     {(canManageMonthlySchedule || canCreateMonthlySchedule || canReadTimeInsights) && (
                       <>
                         {canReadTimeInsights && (<DropdownMenuItem
+                          onPointerEnter={preloadPersonnelTimeInsights}
+                          onFocus={preloadPersonnelTimeInsights}
                           onSelect={() => setPersonnelTimeInsightsDialogOpen(true)}
                           className="flex cursor-pointer items-center gap-2 rounded-md px-3 py-2 text-sm text-blue-700 focus:bg-blue-50 focus:text-blue-700"
                         >
@@ -11449,57 +11539,14 @@ function MonthlySchedulePageContent() {
                         const nightShift = getNightShiftInfo(shiftInfo);
 
                         return (
-                          <div
+                          <ScheduleShiftCell
                             key={building}
-                            className={`mr-1 flex min-w-[104px] flex-1 flex-shrink-0 flex-col overflow-hidden rounded-lg border bg-white last:mr-0 ${
-                              isToday
-                                ? 'border-blue-200 shadow-sm ring-1 ring-blue-100'
-                                : 'border-slate-200 hover:border-slate-300'
-                            }`}
-                          >
-                            <div
-                              className={`min-h-[44px] flex-1 border-b border-slate-100 p-1.5 ${
-                                isToday ? 'bg-amber-50/70' : 'bg-amber-50/35'
-                              }`}
-                            >
-                              {whiteShift ? (
-                                <div className="flex flex-col h-full justify-center">
-                                  <div className="mb-1 flex items-center justify-center gap-0.5 text-center text-[9px] font-medium leading-tight text-amber-700">
-                                    <Sun className="h-2.5 w-2.5" />
-                                    <span>白</span>
-                                  </div>
-                                  <div className="px-1 text-center text-[10px] font-medium leading-[1.35] text-slate-800">
-                                    {formatNameWithSpacing(whiteShift.person)}
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="text-center text-[10px] leading-tight text-slate-300">
-                                  -
-                                </div>
-                              )}
-                            </div>
-                            <div
-                              className={`min-h-[44px] flex-1 p-1.5 ${
-                                isToday ? 'bg-sky-50/70' : 'bg-slate-50/80'
-                              }`}
-                            >
-                              {nightShift ? (
-                                <div className="flex flex-col h-full justify-center">
-                                  <div className="mb-1 flex items-center justify-center gap-0.5 text-center text-[9px] font-medium leading-tight text-sky-700">
-                                    <Moon className="h-2.5 w-2.5" />
-                                    <span>夜</span>
-                                  </div>
-                                  <div className="px-1 text-center text-[10px] font-medium leading-[1.35] text-slate-800">
-                                    {formatNameWithSpacing(nightShift.person)}
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="text-center text-[10px] leading-tight text-slate-300">
-                                  -
-                                </div>
-                              )}
-                            </div>
-                          </div>
+                            isToday={isToday}
+                            hasDay={!!whiteShift}
+                            hasNight={!!nightShift}
+                            dayPerson={whiteShift?.person}
+                            nightPerson={nightShift?.person}
+                          />
                         );
                       })}
                     </div>
@@ -13815,11 +13862,17 @@ function MonthlySchedulePageContent() {
           onAbandonFailed={handleAbandonFailedChangeSummaryReport}
         />
       ) : null}
-      <PersonnelTimeInsightsDialog
-        open={canReadTimeInsights && personnelTimeInsightsDialogOpen}
-        onOpenChange={setPersonnelTimeInsightsDialogOpen}
-        profiles={personProfileDetails}
-      />
+      {canReadTimeInsights && personnelTimeInsightsDialogOpen !== undefined && (
+        <ErrorBoundary fallback={<p role="alert">人员工时与休假分析加载失败，请刷新后重试。</p>}>
+          <React.Suspense fallback={<p role="status">正在打开人员工时与休假分析…</p>}>
+            <PersonnelTimeInsightsDialog
+              open={personnelTimeInsightsDialogOpen}
+              onOpenChange={setPersonnelTimeInsightsDialogOpen}
+              profiles={personProfileDetails}
+            />
+          </React.Suspense>
+        </ErrorBoundary>
+      )}
       <Dialog
         open={leaveRequestDialogOpen}
         onOpenChange={(open) => {

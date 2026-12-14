@@ -1,6 +1,7 @@
 
-import { BadRequestException, ConflictException } from '@nestjs/common';
+import { BadRequestException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { qualitySupplementalText } from '../../../shared/quality-supplemental';
 import type { CrossIssueEditField, CrossIssueFieldValue, CrossIssueKind } from '../../../shared/risk-inspection.interface';
 import type { BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { extractDisplayText } from '../../common/feishu/bitable-direct-read';
@@ -24,20 +25,42 @@ export function crossIssueKind(value: unknown): CrossIssueKind | undefined {
 }
 
 export function crossIssueLinks(value: unknown): string[] {
+  // Don't collapse a partially malformed relation to a single, apparently writable ID.
   const ids = (Array.isArray(value) ? value : [value]).flatMap(item => {
-    if (typeof item === 'string') return [item];
-    if (!item || typeof item !== 'object') return [];
+    if (!item || typeof item !== 'object') return [item];
     const relation = item as { link_record_ids?: unknown; record_ids?: unknown };
     // Bitable search returns DuplexLink as an object; older snapshots and writes can use arrays.
-    return [relation.link_record_ids, relation.record_ids].flatMap(list => Array.isArray(list) ? list : []);
+    const lists = [relation.link_record_ids, relation.record_ids].filter(list => list !== undefined);
+    return lists.length && lists.every(Array.isArray) ? lists.flat() : [undefined];
   });
-  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && /^rec[a-z0-9_-]{1,125}$/iu.test(id)))];
+  return ids.every((id): id is string => typeof id === 'string' && /^rec[a-z0-9_-]{1,125}$/iu.test(id))
+    ? [...new Set(ids)] : [];
 }
 
-export function crossIssueDetailId(summary: BitableRecordItem, kind: CrossIssueKind): string | undefined {
-  const links = crossIssueLinks(summary.fields?.[CROSS_ISSUE_SOURCES[kind].label]);
-  if (links.length > 1) throw new ConflictException('这条问题关联了多条整改明细，请先核对飞书关联');
-  return links[0];
+// An unreadable relation is not evidence of an empty link or exclusive ownership.
+export function emptyCrossIssueLink(value: unknown): boolean {
+  if (value == null || value === '') return true;
+  if (Array.isArray(value)) return value.every(emptyCrossIssueLink);
+  if (typeof value !== 'object') return false;
+  const links = value as { link_record_ids?: unknown; record_ids?: unknown };
+  const lists = [links.link_record_ids, links.record_ids].filter(list => list !== undefined);
+  return !!lists.length && lists.every(list => Array.isArray(list) && !list.length);
+}
+
+export function ownsCrossIssueDetail(
+  kind: CrossIssueKind, summary: BitableRecordItem, detail: BitableRecordItem, allowMissingOwner = false,
+): boolean {
+  if (!summary.record_id || !detail.record_id) return false;
+  const reverse = detail.fields?.['汇总表'];
+  const owners = crossIssueLinks(reverse);
+  if (!(allowMissingOwner && emptyCrossIssueLink(reverse)) &&
+    (owners.length !== 1 || owners[0] !== summary.record_id)) return false;
+  return Object.entries(CROSS_ISSUE_SOURCES).every(([other, source]) => {
+    const value = summary.fields?.[source.label];
+    if (other !== kind) return emptyCrossIssueLink(value);
+    const ids = crossIssueLinks(value);
+    return ids.length === 1 && ids[0] === detail.record_id;
+  });
 }
 
 export function crossIssuePeople(value: unknown): Options {
@@ -46,6 +69,11 @@ export function crossIssuePeople(value: unknown): Options {
     const id = typeof person?.id === 'string' ? person.id : '';
     return id ? [{ value: id, label: String(person.name || person.en_name || id) }] : [];
   });
+}
+
+// Free text must survive rich-text runs, newlines, punctuation and repeated instructions.
+export function crossIssueText(value: unknown): string {
+  return qualitySupplementalText(value) || extractDisplayText(value);
 }
 
 export function crossIssueFieldBindings(
@@ -75,7 +103,7 @@ export function crossIssueEditorValues(bindings: FieldBinding[], summary?: Field
     const raw = field.summary ? summary?.[field.summary] : field.detail ? detail?.[field.detail] : undefined;
     const value = field.type === 'checkbox' ? raw === true
       : field.type === 'person' ? crossIssuePeople(raw).map(person => person.value)
-      : extractDisplayText(raw);
+      : crossIssueText(raw);
     return [field.key, value];
   }));
 }
@@ -110,6 +138,9 @@ export function crossIssueMutation(
         throw new BadRequestException(field.label + '内容无效');
       }
       value = field.type === 'select' ? raw : raw.trim();
+      if (key === 'year' && value !== current?.year && !/^(?!0000)\d{4}年?$/u.test(value)) {
+        throw new BadRequestException('请填写四位年度，例如 2026');
+      }
       if (field.type === 'select' && value && !field.options?.some(option => option.value === value)) {
         throw new BadRequestException(field.label + '选项已变更，请重新选择');
       }
@@ -124,6 +155,10 @@ export function crossIssueMutation(
   for (const field of bindings) {
     if (field.required && !values[field.key]) throw new BadRequestException('请填写' + field.label);
   }
+  if (values.year && (values.year !== current?.year || values.month !== current?.month)) {
+    const monthYear = /^(\d{4})[-/年]/u.exec(String(values.month))?.[1];
+    if (monthYear && monthYear !== String(values.year).slice(0, 4)) throw new BadRequestException('年度与月份不一致，请重新核对');
+  }
   if (values.reviewed === true && values.complete !== true) throw new BadRequestException('请先确认整改完成，再登记复核');
   return { summary, detail, values };
 }
@@ -131,7 +166,7 @@ export function crossIssueMutation(
 function compareValue(value: unknown): unknown {
   if (typeof value === 'boolean') return value;
   if (Array.isArray(value) && value.some(item => typeof item?.id === 'string')) return crossIssuePeople(value).map(person => person.value).sort();
-  return extractDisplayText(value);
+  return crossIssueText(value);
 }
 
 export function matchesCrossIssueFields(actual: Fields | undefined, expected: Fields): boolean {

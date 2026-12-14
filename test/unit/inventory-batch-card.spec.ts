@@ -35,6 +35,32 @@ describe('inventory batch card', () => {
     expect(inventoryNotificationBatchId('ordinary-id', 'inbound')).toBeNull();
   });
 
+  it('renders a callback from its own durable commit without a second lock or worker-pool read', async () => {
+    const service = new InventoryBatchCardService(gateway as never, path);
+    const io = require('node:fs/promises') as typeof import('node:fs/promises');
+    const lock = jest.spyOn(require('node:fs'), 'openSync');
+    const asyncOpen = jest.spyOn(io, 'open');
+    const asyncRead = jest.spyOn(io, 'readFile');
+    try {
+      const card = await service.stageForCallback('outbound', batchId, recipient,
+        [{ ...item('rec_1'), approvalVersion: 1, status: '同步中' }], 'om_original');
+      expect(JSON.stringify(card)).toContain('同步中');
+      expect(lock.mock.calls.filter(([file]) => file === path + '.lock')).toHaveLength(1);
+      expect(asyncOpen).not.toHaveBeenCalled();
+      expect(asyncRead).not.toHaveBeenCalled();
+      expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+      expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+    } finally {
+      lock.mockRestore();
+      asyncOpen.mockRestore();
+      asyncRead.mockRestore();
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    await service.flushPending();
+    expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(1);
+  });
+
   it('sends one card and patches it as later items finish, including after restart', async () => {
     const first = new InventoryBatchCardService(gateway as never, path);
     expect(await first.upsert('inbound', batchId, recipient, item('rec_1'))).toBe('om_batch_card');
@@ -51,6 +77,23 @@ describe('inventory batch card', () => {
     expect(content).toContain('物品rec_2');
     const ledger = JSON.parse(await readFile(path, 'utf8')) as Array<{ messageId: string; items: unknown[] }>;
     expect(ledger[0]).toMatchObject({ messageId: 'om_batch_card', items: [item('rec_1'), item('rec_2')] });
+  });
+
+  it('retries a transient Windows lock acquisition error before touching the approval', async () => {
+    const service = new InventoryBatchCardService(gateway as never, path);
+    const io = require('node:fs/promises') as typeof import('node:fs/promises');
+    const open = jest.spyOn(io, 'open');
+    for (let i = 0; i < 3; i++)
+      open.mockRejectedValueOnce(Object.assign(new Error('another writer'), { code: 'EEXIST' }));
+    open.mockRejectedValueOnce(Object.assign(new Error('closing handle'), { code: 'EPERM' }));
+    try {
+      await service.upsert('outbound', batchId, recipient, { ...item('rec_1'), approvalVersion:1, status:'待审批' });
+      expect(open.mock.calls[0][0]).toBe(path + '.lock');
+      expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);
+      const ledger=JSON.parse(await readFile(path,'utf8'));
+      expect(ledger).toHaveLength(1);
+      expect(ledger[0].items).toHaveLength(1);
+    } finally { open.mockRestore(); }
   });
 
   it('retries an uncertain send with the same persisted Feishu UUID', async () => {
@@ -87,13 +130,24 @@ describe('inventory batch card', () => {
 
   it('patches items accepted while the first card is still being sent', async () => {
     let finishSend!: (value: string) => void;
-    gateway.sendInteractiveCard.mockReturnValueOnce(new Promise<string>((resolve) => { finishSend = resolve; }));
+    let startSend!: () => void;
+    const sending = new Promise<void>(resolve => { startSend = resolve; });
+    gateway.sendInteractiveCard.mockImplementationOnce(() => new Promise<string>(resolve => {
+      finishSend = resolve;
+      startSend();
+    }));
     const service = new InventoryBatchCardService(gateway as never, path);
     const first = service.upsert('inbound', batchId, recipient, item('rec_1'));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await sending;
+    const staged = jest.spyOn(service as any, 'persistItem');
     const second = service.upsert('inbound', batchId, recipient, item('rec_2'));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    finishSend('om_batch_card');
+    try {
+      // The second item's durable commit must precede the first send receipt.
+      await expect(staged.mock.results[0].value).resolves.toMatchObject({ revision: 2 });
+    } finally {
+      staged.mockRestore();
+      finishSend('om_batch_card');
+    }
     await Promise.all([first, second]);
     await service.flushPending();
     expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);

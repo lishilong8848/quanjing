@@ -28,13 +28,21 @@ function callbackHost(file: string, name: string) {
 }
 
 describe('actual page refresh callbacks respect read-only capabilities', () => {
+  const toolsAccess = {
+    enabled: true,
+    canUsePageAction: (access: unknown, module: string, action: string, fallback: boolean) => {
+      expect(module).toBe('tools');
+      expect(action).toBe('refresh');
+      return fallback;
+    },
+  };
   const toolsFile = 'client/src/pages/OperationsToolsManagement/index.tsx';
   const contractsFile = 'client/src/pages/ContractManagement/index.tsx';
   it.each([false, true])('tools manual/return/retry refresh sends force=%s', async canForceRefresh => {
     const api = jest.fn(async () => ({}));
     const refreshInFlight = { current: false };
     const bindings = {
-      access: { capabilities: { canForceRefresh } }, queryKey: ['fixture'],
+      ...toolsAccess, access: { capabilities: { canForceRefresh } }, queryKey: ['fixture'],
       queryClient: { cancelQueries: jest.fn(), fetchQuery: ({ queryFn }: any) => queryFn({ signal: undefined }) },
       getToolsSnapshot: api, refreshInFlight, lastRefresh: { current: 0 },
       setManualRefresh: jest.fn(), setRefreshError: jest.fn(),
@@ -49,7 +57,7 @@ describe('actual page refresh callbacks respect read-only capabilities', () => {
     let finish!: (value: {}) => void;
     const api = jest.fn(() => new Promise(resolve => { finish = resolve; }));
     const bindings = {
-      access: { capabilities: { canForceRefresh: true } }, queryKey: ['fixture'],
+      ...toolsAccess, access: { capabilities: { canForceRefresh: true } }, queryKey: ['fixture'],
       queryClient: { cancelQueries: jest.fn(), fetchQuery: ({ queryFn }: any) => queryFn({}) },
       getToolsSnapshot: api, refreshInFlight: { current: false }, lastRefresh: { current: 0 },
       setManualRefresh: jest.fn(), setRefreshError: jest.fn(),
@@ -61,11 +69,11 @@ describe('actual page refresh callbacks respect read-only capabilities', () => {
     expect(api).toHaveBeenCalledWith(false, undefined);
     finish({}); await pending;
   });
-  it.each([false, true])('contract header/retry/mutation refresh sends force=%s and edit prefetch follows permission', async canForceRefresh => {
+  it.each([false, true])('contract header/retry/mutation refresh sends force=%s without reading unrelated dialog options', async canForceRefresh => {
     const dashboard = { contractRisks: [] };
     const api = jest.fn(async () => dashboard), prefetch = jest.fn();
     const bindings = {
-      capabilities: { canForceRefresh }, canManageContracts: canForceRefresh,
+      takeEntry: jest.fn(), canRefreshContracts: canForceRefresh,
       requestCoordinator: createLatestRequestCoordinator(),
       getContractManagementDashboard: api, prefetchContractDialogOptions: prefetch,
       dashboardRef: { current: dashboard }, hiddenNoPaymentRequiredRef: { current: new Set() },
@@ -73,7 +81,8 @@ describe('actual page refresh callbacks respect read-only capabilities', () => {
     };
     await callbackHost(contractsFile, 'loadDashboard')(bindings)(true);
     expect(api).toHaveBeenCalledWith(canForceRefresh);
-    expect(prefetch).toHaveBeenCalledTimes(canForceRefresh ? 1 : 0);
+    expect(bindings.takeEntry).not.toHaveBeenCalled();
+    expect(prefetch).not.toHaveBeenCalled();
     expect(bindings.setDashboard).toHaveBeenCalledWith(dashboard);
   });
   it('contract failure retains data; retry after downgrade uses ordinary reading and no editor prefetch', async () => {
@@ -81,7 +90,7 @@ describe('actual page refresh callbacks respect read-only capabilities', () => {
     const dashboard = { contractRisks: [] }, prefetch = jest.fn();
     const api = jest.fn().mockRejectedValueOnce(new Error('fixture unavailable')).mockResolvedValue(dashboard);
     const bindings = {
-      capabilities: { canForceRefresh: true }, canManageContracts: true,
+      takeEntry: jest.fn(), canRefreshContracts: true,
       requestCoordinator: createLatestRequestCoordinator(), getContractManagementDashboard: api,
       prefetchContractDialogOptions: prefetch, dashboardRef: { current: dashboard },
       hiddenNoPaymentRequiredRef: { current: new Set() }, setRefreshing: jest.fn(), setLoading: jest.fn(),
@@ -90,8 +99,9 @@ describe('actual page refresh callbacks respect read-only capabilities', () => {
     await render(bindings)(true);
     expect(bindings.dashboardRef.current).toBe(dashboard);
     expect(bindings.setDashboard).not.toHaveBeenCalled();
-    await render({ ...bindings, capabilities: { canForceRefresh: false }, canManageContracts: false })(true);
+    await render({ ...bindings, canRefreshContracts: false })(true);
     expect(api.mock.calls.map(args => args[0])).toEqual([true, false]);
+    expect(bindings.takeEntry).not.toHaveBeenCalled();
     expect(prefetch).not.toHaveBeenCalled();
   });
 });

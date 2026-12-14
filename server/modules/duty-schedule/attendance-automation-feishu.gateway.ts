@@ -135,6 +135,7 @@ interface CorrectionEvidenceRecord extends Omit<
 }
 
 interface ArchiveInput {
+  repairKeys?: readonly string[];
   businessDate: string;
   users: readonly DingTalkDirectoryUser[];
   results: readonly DingTalkAttendanceRawResult[];
@@ -369,6 +370,21 @@ export class AttendanceAutomationFeishuGateway {
       existingRecords,
     );
     const rows: ArchiveRow[] = [...reconciliation.rows, ...correctionRows];
+    if (input.repairKeys) {
+      const keys=new Set(input.repairKeys);
+      if(!keys.size || input.corrections?.length || !input.results.length || reconciliation.duplicates.length ||
+         input.results.some(row=>!keys.has(derivedExpectationKey(row)||'')) || rows.some(row=>!row.recordId)){
+        throw new Error('定向考勤修正缺少唯一原记录');
+      }
+      for(const row of rows){
+        const original=existingRecords.find(entry=>getRecordId(entry)===row.recordId);
+        const checks=parseArchivedOriginal(original?.fields||{}).attendanceChecks;
+        const user=extractDisplayText(original?.fields?.钉钉员工ID,'').trim();
+        if(!Array.isArray(checks)||!checks.some(check=>keys.has(check?.expectation?.key)&&
+          input.results.some(result=>result.userId===user&&derivedExpectationKey(result)===check.expectation.key)))
+          throw new Error('原归档未对应指定打卡点');
+      }
+    }
     if (reconciliation.duplicates.length) {
       persistAttendanceDedupBackup({
         version: 1,
@@ -444,6 +460,17 @@ export class AttendanceAutomationFeishuGateway {
       throw new Error(
         `飞书考勤归档语义回读失败：${missingKeys.length} 条唯一键未落表`,
       );
+    }
+    if(input.repairKeys){
+      const readbacks=rows.flatMap(row=>{
+        const checks=parseArchivedOriginal(verifiedRow(row)?.fields||{}).attendanceChecks;
+        return Array.isArray(checks)?checks:[];
+      });
+      for(const result of input.results){
+        const current=readbacks.find(check=>check?.expectation?.key===derivedExpectationKey(result));
+        if(!current || current.timeResult!==result.timeResult || toTimestamp(current.userCheckTime)!==toTimestamp(result.userCheckTime))
+          throw new Error('定向考勤修正回读不一致');
+      }
     }
     const missingEvidence = rows.filter(
       (row) =>
@@ -989,6 +1016,14 @@ export class AttendanceAutomationFeishuGateway {
     if (!messageId)
       throw new Error('发送考勤异常卡片失败：响应缺少 message_id');
     return messageId;
+  }
+
+  async updatePersonalCard(messageId:string,card:AttendanceAnomalyCard):Promise<void>{
+    if(!/^om_[A-Za-z0-9_-]+$/.test(messageId))throw new Error('异常提醒消息标识无效');
+    const token=await getTenantAccessToken(this.httpService);
+    const response=await this.httpService.axiosRef.patch(FEISHU_BASE_URL+'/im/v1/messages/'+encodeURIComponent(messageId),
+      {content:JSON.stringify(card)},{headers:{Authorization:'Bearer '+token},timeout:15000});
+    assertFeishuSuccess(response.data,'更新考勤提醒失败');
   }
 
   async sendSyncFailureAlert(alert: AttendanceSyncFailureAlert): Promise<void> {

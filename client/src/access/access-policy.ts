@@ -1,4 +1,4 @@
-import { businessModulesForPage, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
+import { businessModulesForPage, createPagePermissionChecker, hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { canReadPage, validPagePaths, effectivePagePaths } from '@shared/page-access';
 import { canAccessBuilding } from '@shared/building-access';
 import type {
@@ -24,7 +24,16 @@ export function professionalPageCapabilities(pathname: string, principal?: Acces
   const path = normalizePagePath(pathname);
   const allowed = [...PROFESSIONAL_PAGES].some(page => path === page || path.startsWith(`${page}/`));
   const modules = businessModulesForPage(path);
-  if (principal && modules.length) return { canEdit: modules.some(module => ['create', 'update', 'approve', 'order', 'receive', 'confirm'].some(action => hasBusinessPermissionSomewhere(principal, { module, action: action as never }))), canDelete: modules.some(module => hasBusinessPermissionSomewhere(principal, { module, action: 'delete' })), canForceRefresh: modules.some(module => hasBusinessPermissionSomewhere(principal, { module, action: 'refresh' })), canAccessContracts: hasBusinessPermissionSomewhere(principal, { module: 'contracts', action: 'read' }) };
+  if (principal && modules.length) {
+    const allowedSomewhere = createPagePermissionChecker(principal);
+    const editActions = ['create', 'update', 'approve', 'order', 'receive', 'confirm'] as const;
+    return {
+      canEdit: modules.some(module => editActions.some(action => allowedSomewhere({ module, action }))),
+      canDelete: modules.some(module => allowedSomewhere({ module, action: 'delete' })),
+      canForceRefresh: modules.some(module => allowedSomewhere({ module, action: 'refresh' })),
+      canAccessContracts: allowedSomewhere({ module: 'contracts', action: 'read' }),
+    };
+  }
   return { canEdit: allowed, canDelete: allowed, canForceRefresh: allowed, canAccessContracts: allowed };
 }
 

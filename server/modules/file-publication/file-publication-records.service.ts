@@ -9,9 +9,12 @@ import {
 } from './file-publication.gateway';
 import { FilePublicationRecordsJournal, type TableMutationReceipt } from './file-publication-records-journal';
 import { FilePublicationStore, publicationIdPattern } from './file-publication.store';
+import { assistantOperationText } from '../bitable-sync/nantong-assistant-operations';
 
 const MODULE = 'file_publication_table';
 const markers = new Set(['发布批次ID', '文件发布批次ID', '发布批次编号']);
+const assistantTitles = ['资料名称', '文件名称', '文档名称', '文件名', '发布名称', '名称', '标题'];
+const assistantCodes = ['文件编号', '资料编号', '文档编号', '文件编码', '编号'];
 const editableTypes = new Set([1, 2, 3, 4, 5, 7, 13, 15]);
 const recordIdPattern = /^rec[\w-]{1,120}$/u;
 const versionPattern = /^[0-9a-f]{64}$/u;
@@ -108,6 +111,19 @@ function plainText(value: unknown): string {
   if (typeof value === 'string') return value;
   if (!Array.isArray(value)) return '';
   return value.map(item => typeof item === 'string' ? item : String(object(item)?.text ?? '')).join('');
+}
+
+function assistantField(record: FilePublicationTableRecord, field?: string) {
+  if (!field) return;
+  const raw = record.fields[field];
+  // Mentions and embedded links can have display text, but are not plain labels.
+  if (Array.isArray(raw) && raw.some(part => {
+    if (typeof part === 'string') return false;
+    const segment = object(part);
+    return !segment || (segment.type !== undefined && segment.type !== 'text') ||
+      typeof segment.text !== 'string' || Object.keys(segment).some(key => key !== 'type' && key !== 'text');
+  })) return;
+  return assistantOperationText(plainText(raw));
 }
 
 function optionLabel(value: unknown, field: FilePublicationRecordColumn): string | null {
@@ -253,6 +269,39 @@ export class FilePublicationRecordsService {
   private readonly operations = new Map<string, Promise<unknown>>();
 
   constructor(private readonly gateway: FilePublicationGateway, private readonly batches: FilePublicationStore) {}
+
+  async assistant(principal: AccessPrincipal | undefined, query: Record<string, unknown>) {
+    requireAccess(principal, 'read');
+    if (Object.keys(query).some(key => key !== 'table')) throw new BadRequestException('仅支持按台账名称查询');
+    // The publishing presets may also contain manually added links. Record access is
+    // narrower: only the original server-configured record directory can supply a link.
+    const sources = this.gateway.recordSources();
+    if (query.table === undefined) {
+      const items = sources.flatMap(source => {
+        const name = assistantOperationText(source.label);
+        return name ? [{ name, category: '可查询台账' }] : [];
+      });
+      return { items, hasMore: false, ...(items.length < sources.length && { partial: true }) };
+    }
+    const name = assistantOperationText(query.table);
+    const matches = sources.filter(source => source.label === name);
+    if (!name || matches.length !== 1) throw new BadRequestException('请指定唯一的已配置台账名称');
+    const link = matches[0].url;
+    const schema = await this.gateway.getRecordSchema(link);
+    if (schema.sourceUrl !== link || schema.tableName !== name) throw new ConflictException('台账配置已变化，请重新查询');
+    const column = (names: string[]) => names.find(label => schema.fields.some(field => field.type === 1 && field.name === label));
+    const titleField = column(assistantTitles);
+    const codeField = column(assistantCodes);
+    if (!titleField && !codeField) throw new BadRequestException('台账未提供可查询的文本名称或编号');
+    const page = await this.gateway.listTableRecords(link, undefined, schema);
+    const items = page.records.flatMap(record => {
+      const title = assistantField(record, titleField);
+      const code = assistantField(record, codeField);
+      return title || code ? [{ ...(title && { title }), ...(code && { code }) }] : [];
+    });
+    return { items, hasMore: !!page.pageToken || (page.total ?? 0) > page.records.length,
+      ...(items.length < page.records.length && { partial: true }) };
+  }
 
   async query(principal: AccessPrincipal | undefined, body: { link?: unknown; pageToken?: unknown; search?: unknown }) {
     requireAccess(principal, 'read');

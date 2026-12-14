@@ -1,9 +1,11 @@
+import { projectAssistantPeople, assistantPeopleLabels } from './nantong-assistant-people';
 import type { TrainingParticipantDetail } from '../../../shared/campus-training-dashboard.interface';
 import { formatTrainingPercent, summarizeTrainingParticipation, trainingParticipationRate } from '../../../shared/training-participation-progress';
 
 // User-facing fields from the existing page responses. Attachment objects, workflow
 // envelopes, employee identifiers and configuration fields are not presentation fields.
 export const assistantBusinessFieldLabels: Record<string, string> = {
+  ...assistantPeopleLabels,
   trainingCompletionRate: '培训完成率', assessmentPassRate: '考核通过率', assignments: '应训人次',
   signedIn: '已签到', passed: '已通过', failed: '未通过', absent: '未签到', course: '课程',
   totalCourses: '课程数', passedCourses: '通过课程数', pendingCourses: '待考核课程数', instructor: '讲师',
@@ -46,19 +48,36 @@ const kpiUnits: Record<string, string> = {
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 
 const statusNames: Record<string, readonly string[]> = {
+  迟到: ['late'], 早退: ['early'], 未打卡: ['missing', '未打卡且未补卡'], 已补卡: ['corrected', '补卡后正常'],
+  待确认加班: [], 已确认加班: [],
   待审批: ['未开始（待审批）', 'approval'], 待下单: ['审批通过（待下单）', 'executing'],
   待签收: ['下单完成（待签收）', 'receiving'], 待入库: ['到货已签收（待入库）', 'inbound'],
   已入库: ['采购完成（已入库）', 'stocked'], 已归还: [], 未归还: [], 无需归还: [], 逾期未归还: [],
-  未开始: [], 实施中: ['进行中'], 未整改: ['未解决'], 待整改: ['未整改', '未解决'],
-  已整改: ['已解决'], 待维修: [], 未恢复: [], 待考核: ['pending'], 未签到: ['absent'],
+  未开始: [], 实施中: ['进行中'], 未销项: [], 未整改: ['未解决'], 待整改: ['未整改', '未解决'],
+  已整改: ['已解决'], 未解决: [], 待验收: [], 待核对: [], 挂起: [], 待维修: [], 未恢复: [], 待考核: ['pending'], 未签到: ['absent'],
+};
+const statusTerms = Object.keys(statusNames).sort((a, b) => b.length - a.length);
+const riskStatusCodes: Record<string, Record<string, string[]>> = {
+  'cross-inspection': {
+    已整改: ['closed'], 未销项: ['pending','unresolved','verification'], 未整改: ['pending', 'unresolved'], 待整改: ['pending'],
+    未解决: ['unresolved'], 待验收: ['verification'], 待核对: ['unknown'],
+  },
+  'site-risk': {
+    已整改: ['completed'], 未销项: ['rectifying'], 未整改: ['rectifying'], 待整改: ['rectifying'], 未解决: ['rectifying'],
+    挂起: ['suspended'], 待核对: ['unknown'],
+  },
 };
 export function explicitAssistantStatus(question: string): string | undefined {
   if (/是否|了吗|了没|通过率|完成率|达标率/u.test(question)) return;
-  return Object.keys(statusNames).sort((a, b) => b.length - a.length).find(s => question.includes(s));
+  return statusTerms.find(s => question.includes(s));
 }
 
 // undefined means the row has no reliable field for this filter.
 export function matchesAssistantStatus(sourceId: string, status: string, row: Record<string, unknown>): boolean | undefined {
+  const codes = riskStatusCodes[sourceId]?.[status];
+  if (codes && typeof row.status === 'string' && /^[a-z]+$/u.test(row.status)) {
+    return codes.includes(row.status);
+  }
   if (sourceId === 'purchase-inbounds' && status === '待入库') return true;
   if (status === '逾期未归还' && typeof row.overdue === 'boolean') return row.overdue;
   if (['待考核', '未签到'].includes(status) && sourceId.startsWith('training-')) {
@@ -123,6 +142,8 @@ export function projectAssistantTrainingProgress(data: unknown, sourceId: string
 }
 
 export function projectAssistantBusinessDetails(data: unknown, sourceId: string): Record<string, unknown> | undefined {
+  const personnel = projectAssistantPeople(data, sourceId);
+  if (personnel) return personnel;
   if (!object(data)) return;
   if (sourceId === 'daily-kpis') {
     const details = object(data.details) ? data.details.buildingMetrics : undefined;
@@ -137,24 +158,5 @@ export function projectAssistantBusinessDetails(data: unknown, sourceId: string)
     }
     return { ...data, assistantKpiBuildings: rows };
   }
-  if (!['leave-hour-details', 'overtime-hour-details'].includes(sourceId)) return projectAssistantTrainingProgress(data, sourceId);
-  if (!Array.isArray(data.people)) return { ...data, dataIncomplete: true };
-  const leave = sourceId === 'leave-hour-details';
-  const rows: Record<string, unknown>[] = [];
-  let incomplete = false;
-  for (const person of data.people) {
-    if (!object(person) || !object(person.details)) { incomplete = true; continue; }
-    for (const key of leave ? ['leave'] : ['overtime', 'pendingOvertime']) {
-      const list = person.details[key];
-      if (key === 'pendingOvertime' && list === undefined) continue;
-      if (!Array.isArray(list)) { incomplete = true; continue; }
-      for (const row of list) {
-        if (!object(row)) { incomplete = true; continue; }
-        rows.push({ name: person.name, building: person.building, date: row.date, startAt: row.startAt,
-          endAt: row.endAt, hours: row.hours, leaveType: row.leaveType, disposition: row.disposition,
-          travel: row.travel, ...(key === 'pendingOvertime' && { statusLabel: '待确认加班' }) });
-      }
-    }
-  }
-  return { ...data, ...(incomplete && { dataIncomplete: true }), [leave ? 'assistantLeaveDetails' : 'assistantOvertimeDetails']: rows };
+  return projectAssistantTrainingProgress(data, sourceId);
 }

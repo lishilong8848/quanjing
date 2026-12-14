@@ -118,7 +118,7 @@ export class TodayAttendanceController {
     const now = new Date();
     const task = resolveTodayAttendanceFinalTask(now, requestedTask);
     if (!task) {
-      throw new ConflictException('今日 09:30 考勤终检尚未到执行时间');
+      throw new ConflictException('今日 09:35 考勤终检尚未到执行时间');
     }
     const date = getShanghaiDateKey(now);
     return this.automationCoordinator.requestManualRetry(

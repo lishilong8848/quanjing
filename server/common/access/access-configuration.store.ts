@@ -50,6 +50,13 @@ export interface ConfigurationState {
 }
 const empty = (): ConfigurationState => ({ schemaVersion: 1, revision: 0, legacySessionsRevoked: false, accounts: {}, cardRules: {}, audit: [], mutations: {} });
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+// Only called on validated JSON, with no cycles or shared references. A caller
+// using a snapshot must never be able to edit the cached authorization state.
+function freezeConfig(value: unknown): void {
+  if (!value || typeof value !== 'object' || Object.isFrozen(value)) return;
+  for (const child of Object.values(value)) freezeConfig(child);
+  Object.freeze(value);
+}
 const stores = new Map<string, AccessConfigurationStore>();
 export function getAccessConfigurationStore(): AccessConfigurationStore {
   const file = process.env.ACCESS_CONFIGURATION_FILE || join(process.cwd(), '.runtime', 'access-configuration.json');
@@ -82,20 +89,32 @@ export class AccessConfigurationStore {
     } catch { return { allowed: false, reason: '迁移备份缺失或校验失败' }; }
   }
 
-  read(): ConfigurationState {
+  read(mode: 'snapshot'): Readonly<ConfigurationState>;
+  read(): ConfigurationState;
+  read(mode?: 'snapshot'): ConfigurationState {
     try {
       assertOrdinaryPath(this.filePath);
-      if (!existsSync(this.filePath)) { if (this.persisted) throw new Error('missing'); return empty(); }
+      if (!existsSync(this.filePath)) {
+        if (this.persisted) throw new Error('missing');
+        const state = empty();
+        if (mode === 'snapshot') freezeConfig(state);
+        return state;
+      }
       this.persisted = true;
       const stats = lstatSync(this.filePath);
       if (!stats.isFile() || stats.size > 8 * 1024 * 1024) throw new Error('file');
       const bytes = readFileSync(this.filePath);
       const digest = createHash('sha256').update(bytes).digest('hex');
-      if (this.cache?.digest === digest) return clone(this.cache.state);
-      const state: unknown = JSON.parse(bytes.toString('utf8'));
-      if (!validState(state)) throw new Error('schema');
-      this.cache = { digest, state };
-      return clone(state);
+      // Verify the actual bytes on every read, including same-size edits and
+      // external replacements. Only the validated in-memory object is reused.
+      if (this.cache?.digest !== digest) {
+        const state: unknown = JSON.parse(bytes.toString('utf8'));
+        if (!validState(state)) throw new Error('schema');
+        this.cache = { digest, state };
+      }
+      if (mode !== 'snapshot') return clone(this.cache.state);
+      freezeConfig(this.cache.state);
+      return this.cache.state;
     } catch { throw new ServiceUnavailableException('权限配置文件无效，已停止使用配置授权，请联系管理员'); }
   }
 

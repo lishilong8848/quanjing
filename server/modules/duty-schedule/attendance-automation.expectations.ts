@@ -282,15 +282,26 @@ export function matchDingTalkResultsToExpectations(
   });
 
   const matched: DingTalkAttendanceResult[] = [];
+  const points=new Map<string, AttendanceExpectation[]>();
+  const bucket=(e:AttendanceExpectation)=>normalizeName(e.name)+'|'+e.direction;
+  for(const e of expectations){
+    const k=bucket(e);
+    if(!points.has(k))points.set(k,[]);
+    points.get(k)!.push(e);
+  }
   expectations.forEach((expectation) => {
     const userIds = userIdsByName.get(normalizeName(expectation.name));
-    if (!userIds?.size) return;
+    if (userIds?.size !== 1) return;
     const expectedMillis = parseShanghaiLocalDateTime(expectation.expectedAt);
+    const belongs = (value:number) => !points.get(bucket(expectation))!.some(other => other.key!==expectation.key &&
+      normalizeName(other.name)===normalizeName(expectation.name) && other.direction===expectation.direction &&
+      Math.abs(value-parseShanghaiLocalDateTime(other.expectedAt))<=Math.abs(value-expectedMillis));
     const candidates = records
       .filter(
         (record) =>
           userIds.has(record.userId) &&
           record.checkType === expectation.direction &&
+          belongs(toEpochMillis(record.baseCheckTime)) &&
           Math.abs(toEpochMillis(record.baseCheckTime) - expectedMillis) <=
             90 * 60 * 1000,
       )
@@ -306,7 +317,8 @@ export function matchDingTalkResultsToExpectations(
         return (
           userIds.has(item.userId) &&
           item.checkType === expectation.direction &&
-          item.userCheckTime !== null &&
+          item.userCheckTime !== null && !item.invalidRecordMsg && !/^SYSTEM$/iu.test(item.sourceType||'') &&
+          Number.isFinite(toEpochMillis(item.userCheckTime)) && belongs(toEpochMillis(comparisonTime)) &&
           Math.abs(toEpochMillis(comparisonTime) - expectedMillis) <=
             3 * 60 * 60 * 1000
         );
@@ -320,7 +332,8 @@ export function matchDingTalkResultsToExpectations(
           Math.abs(
             toEpochMillis(right.baseCheckTime ?? right.userCheckTime) -
               expectedMillis,
-          ),
+          ) || (expectation.direction==='OnDuty'?1:-1) *
+            (toEpochMillis(left.userCheckTime)-toEpochMillis(right.userCheckTime)),
       )[0];
     const preferDetail = Boolean(
       candidate &&
@@ -362,7 +375,9 @@ export function matchDingTalkResultsToExpectations(
       matched.push({
         expectationKey: expectation.key,
         timeResult:
-          (onTime ? 'Normal' : expectation.status !== 'overtime' ? detail.timeResult : null) ||
+          (onTime ? 'Normal' : expectation.status !== 'overtime' &&
+            (!/^(USER|ATM)$/iu.test(detail.sourceType||'') || !['Normal','Late','SeriousLate','Early','EarlyLeave'].includes(detail.timeResult||''))
+            ? detail.timeResult : null) ||
           inferTimeResultFromPunch(
             expectation.direction,
             detail.userCheckTime,

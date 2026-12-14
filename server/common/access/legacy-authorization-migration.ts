@@ -136,7 +136,16 @@ function addKnownDeltas(account: ManagedAccount, overrides: AuthorizationOverrid
       const key = specialties.join(','), group = groups.get(key) || { buildings: [], specialties };
       group.buildings.push(building); groups.set(key, group);
     }
-    for (const group of groups.values()) addRule(account, overrides.rules, { module: context.module, actions: [context.action], effect, ...group });
+    for (const group of groups.values()) {
+      // An explicit list of all buildings still rejects a record without a building.
+      // Keep V1's building-independent grant only when the same specialties also
+      // passed the original check without a building. The full matrix is verified below.
+      const allBuildings = account.role === 'professional_admin' && context.action === 'read' &&
+        effect === 'allow' && group.buildings.length === BUILDING_ADMIN_BUILDINGS.length &&
+        group.specialties.every(specialty => before({ ...context, specialty }));
+      addRule(account, overrides.rules, { module: context.module, actions: [context.action], effect,
+        buildings: allBuildings ? null : group.buildings, specialties: group.specialties });
+    }
   }
 }
 /** Build on a copy; every difference is either visible and verified or an explicit conflict. */

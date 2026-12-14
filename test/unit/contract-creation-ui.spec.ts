@@ -111,11 +111,15 @@ describe('contract creation secondary page source contract', () => {
     expect(workflowPanelSource).not.toContain('window.confirm');
   });
 
-  it('prefetches deduplicated dialog options after the dashboard loads', () => {
-    expect(pageSource).toContain('getContractCreateOptions');
-    expect(pageSource).toContain('getContractPaymentFollowUpOptions');
-    expect(pageSource).toContain('Promise.allSettled');
-    expect(pageSource).toContain('new Set');
-    expect(pageSource).toContain('.slice(0, 12)');
+  it('reads only the dashboard on entry and requests dynamic options from the selected dialog', () => {
+    expect(pageSource).toContain('getContractManagementDashboard(forceRefresh && canRefreshContracts)');
+    expect(pageSource).not.toContain('getContractCreateOptions');
+    expect(pageSource).not.toContain('getContractPaymentFollowUpOptions');
+    expect(pageSource).not.toContain('dialogOptionPrefetches');
+    expect(dialogSource).toContain('getContractCreateOptions(selectedKind)');
+    for (const file of ['ContractPaymentFollowUpDialog.tsx', 'ContractExpiryDispositionDialog.tsx']) {
+      const content = readFileSync(resolve(root, 'client/src/pages/ContractManagement', file), 'utf8');
+      expect(content).toMatch(/getContractPaymentFollowUpOptions\((?:item\.)?contractRecordId\)/);
+    }
   });
 });

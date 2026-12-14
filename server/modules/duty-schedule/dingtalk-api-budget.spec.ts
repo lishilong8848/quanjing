@@ -20,6 +20,7 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
       DINGTALK_ATTENDANCE_API_DAILY_LIMIT: '', DINGTALK_CORRECTION_API_DAILY_LIMIT: '',
       DINGTALK_API_MONTHLY_OTHER_USAGE: '', DINGTALK_API_MONTHLY_LIMIT: '',
       DINGTALK_API_SUPPLEMENT_MONTHLY_LIMIT: '', DINGTALK_API_SUPPLEMENT_BACKGROUND_MONTHLY_LIMIT: '',
+      DINGTALK_API_SUPPLEMENT_DISCOVERY_MONTHLY_LIMIT: '',
       DINGTALK_ATTENDANCE_CLIENT_ID: 'fake-client-id', DINGTALK_ATTENDANCE_CLIENT_SECRET: 'fake-client-secret',
       DINGTALK_ATTENDANCE_API_BUDGET_DIR: directory, ATTENDANCE_AUTOMATION_STATE_DIR: directory,
     };
@@ -53,12 +54,12 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
       monthly: { totalCalls: 20, supplementCalls: 3, supplementBackgroundCalls: 3, dayMeteredCalls: 1 } });
   });
 
-  it('preserves the 18:35 reserve, historical daily policies, and legacy category cap messages', async () => {
+  it('preserves the 18:40 reserve, historical daily policies, and legacy category cap messages', async () => {
     jest.setSystemTime(new Date('2026-09-08T09:00:00Z'));
     await reserve('attendance', 62);
     const beforeReserve = budget();
-    await expect(reserve('correction')).rejects.toMatchObject({ code: 'daily', retryAfterMs: 95 * 60_000,
-      message: expect.stringContaining('已为18:35核验预留 8 次调用') });
+    await expect(reserve('correction')).rejects.toMatchObject({ code: 'daily', retryAfterMs: 100 * 60_000,
+      message: expect.stringContaining('已为18:40核验预留 8 次调用') });
     expect(budget()).toEqual(beforeReserve);
     await reserve('supplementInteractive');
     await reserve('legacyOther');
@@ -67,7 +68,7 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
       message: expect.stringContaining('合计已达到当日调用上限 70') });
     expect(budget()).toMatchObject({ attendanceCalls: 70, correctionCalls: 0, monthly: { totalCalls: 72, supplementCalls: 1 } });
 
-    jest.setSystemTime(new Date('2026-10-02T10:35:00Z'));
+    jest.setSystemTime(new Date('2026-10-02T10:40:00Z'));
     process.env.DINGTALK_CORRECTION_API_DAILY_LIMIT = '2';
     await reserve('correction', 2);
     await expect(reserve('correction')).rejects.toThrow('钉钉补卡审批接口已达到当日调用上限 2');
@@ -75,7 +76,7 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
     await expect(reserve('attendance')).rejects.toThrow('合计已达到当日调用上限 150');
   });
 
-  it('reserves 700 calls for new human activity after automated discovery reaches 900, independently of legacy limits', async () => {
+  it('reserves 700 calls for new human activity after background jobs reach 900, independently of legacy limits', async () => {
     await reserve('supplementBackground', 900);
     await expect(reserve('supplementBackground')).rejects.toMatchObject({ code: 'monthly', message: expect.stringContaining('已为人工操作保留额度') });
     await reserve('supplementInteractive', 700);
@@ -83,6 +84,42 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
     await reserve('attendance');
     expect(budget()).toMatchObject({ attendanceCalls: 1, correctionCalls: 0,
       monthly: { totalCalls: 1601, supplementCalls: 1600, supplementBackgroundCalls: 900 } });
+  });
+
+  it('caps fallback scans at 360 without blocking event delivery, approvals or token requests', async () => {
+    process.env.DINGTALK_API_SUPPLEMENT_DISCOVERY_MONTHLY_LIMIT = '5000';
+    await reserve('supplementDiscovery', 360);
+    const before = budget();
+    await expect(reserve('supplementDiscovery')).rejects.toMatchObject({ code:'monthly',
+      message: expect.stringContaining('已为实时事件保留额度') });
+    expect(budget()).toEqual(before);
+    await reserve('supplementBackground', 540);
+    await expect(reserve('supplementBackground')).rejects.toMatchObject({ code:'monthly' });
+    await reserve('supplementInteractive', 700);
+    await reserve('legacyOther');
+    expect(budget().monthly).toMatchObject({ supplementDiscoveryCalls:360, supplementBackgroundCalls:900,
+      supplementCalls:1600, totalCalls:1601 });
+    jest.setSystemTime(new Date('2026-12-31T16:00:00Z'));
+    await reserve('supplementDiscovery');
+    expect(budget().monthly).toMatchObject({ month:'2027-01', supplementDiscoveryCalls:1,
+      supplementBackgroundCalls:1, supplementCalls:1, totalCalls:1 });
+  });
+
+  it('preserves existing monthly counts on upgrade, supports a reduced cap and rejects corrupt subcounts', async () => {
+    const old = { ...legacy(), monthly: { month:'2026-12', totalCalls:100, dayMeteredCalls:12,
+      supplementCalls:70, supplementBackgroundCalls:40 } };
+    writeFileSync(file, JSON.stringify(old));
+    process.env.DINGTALK_API_SUPPLEMENT_DISCOVERY_MONTHLY_LIMIT = '2';
+    await reserve('supplementDiscovery', 2);
+    expect(budget().monthly).toMatchObject({ totalCalls:102, supplementCalls:72,
+      supplementBackgroundCalls:42, supplementDiscoveryCalls:2 });
+    await expect(reserve('supplementDiscovery')).rejects.toMatchObject({ code:'monthly' });
+    for (const invalid of [-1, 43, null, '0']) {
+      const before = JSON.stringify({ ...old, monthly:{ ...old.monthly, supplementDiscoveryCalls:invalid } });
+      writeFileSync(file, before);
+      await expect(reserve('legacyOther')).rejects.toMatchObject({ code:'invalid' });
+      expect(readFileSync(file,'utf8')).toBe(before);
+    }
   });
 
   it('enforces the default 9,000, clamps to 10,000, and switches buckets at Shanghai midnight', async () => {
@@ -122,7 +159,7 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
     expect(budget().monthly.totalCalls).toBe(1);
   });
 
-  it('counts actual legacy directory/attendance requests, exempts cached OAuth, and never dispatches after refusal', async () => {
+  it('bills directory/attendance requests and one OAuth refresh, then stops even on a cold token cache', async () => {
     const post = jest.fn(async (url: string) => {
       if (url.endsWith('oauth2/accessToken')) return { data: { accessToken: 'fixture-token', expireIn: 7200 } };
       if (url.endsWith('department/listsub')) return { data: { result: [] } };
@@ -130,15 +167,21 @@ describe('shared DingTalk API budget (isolated legacy-path JSON)', () => {
       if (url.endsWith('attendance/listRecord')) throw new Error('fixture request disconnected');
       throw new Error('unexpected fake request URL');
     });
-    const client = new DingTalkAttendanceClient({ axiosRef: { post } } as unknown as HttpService);
+    const http = { axiosRef: { post } } as unknown as HttpService;
+    const client = new DingTalkAttendanceClient(http);
     await client.listAllUsers();
     await client.listAllUsers();
     const query = { start: `${date} 09:00:00`, end: `${date} 10:00:00`, userIds: ['test-user'] };
     await expect(client.listAttendanceDetails(query)).rejects.toThrow('fixture request disconnected');
     expect(post).toHaveBeenCalledTimes(4);
-    expect(budget()).toMatchObject({ attendanceCalls: 1, correctionCalls: 0, monthly: { totalCalls: 3 } });
-    process.env.DINGTALK_API_MONTHLY_LIMIT = '3';
+    expect(post).toHaveBeenNthCalledWith(1, expect.stringContaining('/oauth2/accessToken'), expect.anything(),
+      expect.objectContaining({ maxRedirects:0 }));
+    expect(post).toHaveBeenNthCalledWith(4, expect.stringContaining('/attendance/listRecord'), expect.anything(),
+      expect.objectContaining({ maxRedirects:0 }));
+    expect(budget()).toMatchObject({ attendanceCalls: 1, correctionCalls: 0, monthly: { totalCalls: 4 } });
+    process.env.DINGTALK_API_MONTHLY_LIMIT = '4';
     await expect(client.listAttendanceDetails(query)).rejects.toMatchObject({ code: 'monthly' });
+    await expect(new DingTalkAttendanceClient(http).listAttendanceDetails(query)).rejects.toMatchObject({ code:'monthly' });
     expect(post).toHaveBeenCalledTimes(4);
   });
 });

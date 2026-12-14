@@ -264,7 +264,7 @@ export class TodayOperationsAnomalyService {
     const summaryDate = shiftDate(businessDate, -1);
     const [kpi, overview, alarms, scheduleConsistency, attendanceSummary] =
       await Promise.all([
-        settle(() => this.kpiService.getKpisForAnomalyScan()),
+        settle(() => this.kpiService.getKpisForAnomalyScan(businessDate)),
         settle(() => this.overviewService.getOverview(true)),
         settle(() => this.alarmService.getDashboard({ refresh: '1' })),
         settle(() =>

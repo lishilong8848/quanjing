@@ -15,7 +15,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { getShanghaiBusinessDateKey } from '@/pages/MonthlySchedule/business-date';
-import { formatCorrectionTime } from './presentation';
+import { formatCorrectionTime, hasCurrentCorrection } from './presentation';
 
 function imageDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -46,14 +46,14 @@ function approverNames(names: string[]) {
 }
 
 export function CorrectionForm({
-  dingTalkTodoEnabled,
+  records = [],
   evidenceRequired,
   approverChoices,
   compact = false,
   onSaved,
   onViewRequests,
 }: {
-  dingTalkTodoEnabled: boolean;
+  records?: readonly CorrectionRecord[];
   evidenceRequired: boolean;
   approverChoices?: CorrectionApproverChoices | null;
   compact?: boolean;
@@ -70,7 +70,6 @@ export function CorrectionForm({
   const [reason, setReason] = useState('');
   // '' means the server default approver group; only an explicit pick is submitted.
   const [approverAccountId, setApproverAccountId] = useState(APPROVER_DEFAULT);
-  const [dingTalkTodo, setDingTalkTodo] = useState(false);
   const [{ images, error: imageError }, setImageDraft] = useState<{ images: SelectedImage[]; error: string }>({ images: [], error: '' });
   const [dragging, setDragging] = useState(false);
   const imagePicker = useRef<HTMLInputElement>(null);
@@ -81,6 +80,7 @@ export function CorrectionForm({
   const active = useRef<AbortController | null>(null);
   const confirmed = useRef(false);
   const mutation = useRef<{ key: string; id: string } | null>(null);
+  const savedPoints = useRef(new Map<string, string>());
 
   useEffect(() => () => active.current?.abort(), []);
   useEffect(() => {
@@ -110,6 +110,7 @@ export function CorrectionForm({
   const currentPoints = pointResult?.date === workDate ? pointResult : undefined;
   const points = currentPoints?.points.filter((point) => point.workDate === workDate) ?? [];
   const selected = points.find((point) => point.id === pointId) ?? (points.length === 1 ? points[0] : undefined);
+  const existing = selected && hasCurrentCorrection(records, selected, savedPoints.current.get(selected.id));
 
   const approverDefaults = (approverChoices?.defaults ?? []).filter((item) => item?.accountId);
   const approverOptions = (approverChoices?.options ?? []).filter((item) => item?.accountId);
@@ -117,7 +118,10 @@ export function CorrectionForm({
   const defaultApproverLabel = approverDefaults.length > 1
     ? `默认（${defaultNames}，任一人审批）`
     : defaultNames ? `默认（${defaultNames}）` : '';
-  const showApprover = Boolean(approverChoices) && Boolean(defaultApproverLabel || approverOptions.length);
+  const missingApprover = !!approverAccountId && !approverOptions.some((person) => person.accountId === approverAccountId);
+  const showApprover = missingApprover || Boolean(defaultApproverLabel || approverOptions.length);
+  const canSubmit = !!selected && !existing && !missingApprover && (!showApprover || !!defaultApproverLabel || !!approverAccountId)
+    && !!actualAt && !!reason.trim() && (!evidenceRequired || images.length > 0);
 
   function changeWorkDate(date: string) {
     if (workDate === date) return;
@@ -134,7 +138,7 @@ export function CorrectionForm({
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (active.current || !selected || !actualAt || !reason.trim() || (evidenceRequired && !images.length)) return;
+    if (active.current || !selected || !canSubmit) return;
     const controller = new AbortController();
     const { signal } = controller;
     active.current = controller;
@@ -165,7 +169,6 @@ export function CorrectionForm({
         pointId: selected.id,
         actualAt,
         reason: reason.trim(),
-        ...(dingTalkTodoEnabled && dingTalkTodo ? { dingTalkTodo: true } : {}),
         ...(evidenceIds.length ? { evidenceIds } : {}),
       };
       // The approver is part of the draft identity for the mutation id, but is only
@@ -179,6 +182,7 @@ export function CorrectionForm({
       }, signal);
       if (signal.aborted) return;
       confirmed.current = true;
+      savedPoints.current.set(selected.id, record.id);
       // A new application after success starts from the default approver and a fresh mutation id.
       mutation.current = null;
       onSaved(record);
@@ -186,9 +190,8 @@ export function CorrectionForm({
       setActualAt('');
       setReason('');
       setApproverAccountId(APPROVER_DEFAULT);
-      setDingTalkTodo(false);
       setImageDraft({ images: [], error: '' });
-      setFeedback({ text: '申请已受理，可查看当前进度。' });
+      setFeedback({ text: '申请已受理，可在「我的申请」查看进度。' });
     } catch (error) {
       if (signal.aborted) return;
       setFeedback({
@@ -282,9 +285,10 @@ export function CorrectionForm({
           {showApprover && (
             <label className="grid min-w-0 gap-1.5 text-sm font-medium text-slate-700">
               审批人
-              <select value={approverAccountId} onChange={(event) => setApproverAccountId(event.target.value)}
+              <select required={!defaultApproverLabel} value={approverAccountId} onChange={(event) => setApproverAccountId(event.target.value)}
                 className="h-9 min-w-0 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:ring-[3px] focus-visible:ring-ring/20">
                 <option value="">{defaultApproverLabel || '请选择审批人'}</option>
+                {missingApprover && <option value={approverAccountId} disabled>原审批人已不可选，请重新选择</option>}
                 {approverOptions.map((option) => <option key={option.accountId} value={option.accountId}>{option.name}</option>)}
               </select>
             </label>
@@ -322,13 +326,12 @@ export function CorrectionForm({
               ))}
             </ul>}
           </div>
-          {dingTalkTodoEnabled && (
-            <label className="flex items-center gap-2 text-sm text-slate-700">
-              <input type="checkbox" checked={dingTalkTodo} onChange={(event) => setDingTalkTodo(event.target.checked)} />
-              同时推送钉钉待办
-            </label>
-          )}
+          <p className="text-xs text-slate-600">审批人在钉钉、飞书卡片或全景任一处处理即可。</p>
         </fieldset>
+        {existing && !feedback && <p role="status" className="mt-2 text-sm text-amber-800">
+          这个打卡点已有申请，请勿重复提交。
+          <Button type="button" variant="link" size="sm" className="h-auto px-1" onClick={onViewRequests}>查看我的申请</Button>
+        </p>}
         {feedback && (
           <div className="mt-4 flex flex-wrap items-center gap-x-2">
             <p className={`text-sm ${feedback.error ? 'text-rose-700' : 'text-blue-700'}`} role={feedback.error ? 'alert' : 'status'}>{feedback.text}</p>
@@ -336,7 +339,7 @@ export function CorrectionForm({
           </div>
         )}
         <div className={compact ? 'mt-2.5 flex justify-end border-t border-slate-100 pt-2.5' : 'mt-4 flex justify-end border-t border-slate-100 pt-4'}>
-          <Button type="submit" disabled={saving || !selected || !actualAt || !reason.trim() || (evidenceRequired && !images.length)}>
+          <Button type="submit" disabled={saving || !canSubmit}>
             {saving && <Loader2 className="size-4 animate-spin" aria-hidden="true" />}
             {saving ? '提交中…' : '提交补卡申请'}
           </Button>

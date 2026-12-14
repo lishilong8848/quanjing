@@ -189,8 +189,8 @@ describe('personnel permission requests grant only reviewed business permissions
     [{ kind: 'action', module: 'inventory', action: 'create', buildings: ['*'], specialties: null }],
     [{ kind: 'action', module: 'inventory', action: 'create', buildings: [], specialties: null }],
     [{ kind: 'action', module: 'organization', action: 'read', buildings: ['A楼'], specialties: null }],
-  ])('rejects invented/admin/external-system actions and illegal scope %#', async permissions => {
-    await expect(service.create(applicant, input({ permissions: permissions as RequestedPermission[] }))).rejects.toThrow('权限申请内容无效');
+  ])('rejects invented/admin/external-system actions and illegal scope %#', async permission => {
+    await expect(service.create(applicant, input({ permissions: [permission] as RequestedPermission[] }))).rejects.toThrow('权限申请内容无效');
     expect(ledger.read().audit).toEqual([]);
   });
   it('rejects caller-provided identity or grants and bounds text and request size', async () => {
@@ -477,7 +477,7 @@ describe('personnel permission requests grant only reviewed business permissions
     expect(readFileSync(ledger.filePath, 'utf8')).toBe(requestBytes);
   });
 
-  it('preserves the followed role, native building and unrelated denies when granting another exact module scope', async () => {
+  it('captures the followed role, native building and unrelated denies when granting another exact module scope', async () => {
     const original = config.snapshot().accounts.find(item => item.id === ids[0])!;
     const unrelated = grantRule({ id: 'unrelated-deny', module: 'thresholds', actions: ['update'], effect: 'deny', buildings: ['C楼'] });
     await config.saveAccount({ clientMutationId: randomUUID(), expectedRevision: configStore.read().revision, id: original.id,
@@ -489,7 +489,8 @@ describe('personnel permission requests grant only reviewed business permissions
     const row = await service.create(applicant, input({ permissions: [requested] }));
     await service.review(admin, reviewInput(row.id));
     const after = config.snapshot().accounts.find(item => item.id === ids[0])!;
-    expect(after.authorizationBinding).toEqual(before.authorizationBinding);
+    expect(before.authorizationBinding).toEqual({ mode: 'follow', templateId: 'builtin-building_admin' });
+    expect(after.authorizationBinding).toEqual({ mode: 'independent', policy: before.effectiveAuthorization!.baseline });
     expect(after.role).toBe('building_admin'); expect(after.building).toBe('A楼'); expect(after.buildings).toEqual(['A楼']);
     expect(after.authorizationOverrides!.rules).toContainEqual(unrelated);
     const evaluate = createBusinessPermissionEvaluator(config.currentPrincipal(after.id, after.version)!);
@@ -622,7 +623,7 @@ describe('personnel permission requests grant only reviewed business permissions
     const snapshot = config.snapshot(), feishu = snapshot.accounts.find(item => item.id === ids[0])!, local = snapshot.accounts.find(item => item.id === localId)!;
     expect(feishu.role).toBe('guest'); expect(feishu.building).toBeNull();
     expect(local.role).toBe('inventory_admin'); expect(local.building).toBe('B楼');
-    expect(local.authorizationBinding).toEqual({ mode: 'follow', templateId: 'builtin-inventory_admin' });
+    expect(local.authorizationBinding).toMatchObject({ mode: 'independent', policy: { nativeRole: 'inventory_admin' } });
     expect(createBusinessPermissionEvaluator(config.currentPrincipal(local.id, local.version)!)({ module: 'inventory', action: 'create', building: 'A楼', specialty: '电气' }).allowed).toBe(true);
     expect(createBusinessPermissionEvaluator(config.currentPrincipal(local.id, local.version)!)({ module: 'inventory', action: 'create', building: 'C楼', specialty: '电气' }).allowed).toBe(false);
     expect(config.currentPrincipal(local.id, 1)).toBeUndefined();

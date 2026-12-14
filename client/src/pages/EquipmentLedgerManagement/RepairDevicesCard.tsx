@@ -27,6 +27,7 @@ import type { EquipmentHistoryDevicesState } from '@shared/equipment-history.int
 import { classifyLedgerAsset } from '@shared/equipment-ledger-classification';
 import { formatUpdatedAt } from '../EquipmentLifecycleDashboard/model';
 import { getEquipmentHistoryDevices } from './api';
+import { ledgerPollDelay, type LedgerOpeningReads } from './opening-reads';
 import { useLedgerQuery, type LedgerCache } from './use-ledger-query';
 import {
   formatRepairFaultDate,
@@ -43,11 +44,13 @@ const REPAIR_POLL_MS = 1_500;
 const REPAIR_WAIT_MS = 90_000;
 
 export function RepairDevicesCard({
+  opening,
   cache,
   building,
   onAsset,
   revision = 0,
 }: {
+  opening?: LedgerOpeningReads | null;
   cache: LedgerCache;
   building: string;
   onAsset: (asset: LedgerAsset) => void;
@@ -60,7 +63,7 @@ export function RepairDevicesCard({
     (signal) => {
       const refresh = forceRefresh.current;
       forceRefresh.current = false;
-      return getEquipmentHistoryDevices(refresh, signal);
+      return opening ? opening.devices(refresh, signal) : getEquipmentHistoryDevices(refresh, signal);
     },
   );
   const started = useRef(Date.now());
@@ -104,14 +107,16 @@ export function RepairDevicesCard({
     };
     const timer = setTimeout(
       check,
-      polling ? REPAIR_POLL_MS : REPAIR_REVALIDATE_MS,
+      polling
+        ? ledgerPollDelay(Date.now() - started.current, query.data?.status === 'ready', REPAIR_POLL_MS)
+        : REPAIR_REVALIDATE_MS,
     );
     document.addEventListener('visibilitychange', check);
     return () => {
       clearTimeout(timer);
       document.removeEventListener('visibilitychange', check);
     };
-  }, [beginRefresh, expired, query.error, query.loading, refreshing, retry]);
+  }, [beginRefresh, expired, query.data?.status, query.error, query.loading, refreshing, retry]);
   const [open, setOpen] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const deviceList = useRef<HTMLDivElement>(null);

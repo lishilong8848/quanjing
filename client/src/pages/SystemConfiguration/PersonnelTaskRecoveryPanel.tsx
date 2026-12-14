@@ -1,3 +1,4 @@
+import { confirmationDelay } from '../../api/confirmation-delay';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -59,9 +60,9 @@ export function PersonnelTaskRecoveryPanel({ accountId }: { accountId: string })
         return;
       }
       if (++count >= 20) { setWaiting(undefined); setNotice('后台仍在处理，可稍后更新任务'); return; }
-      timer = setTimeout(() => void check(), 3000);
+      timer = setTimeout(() => void check(), confirmationDelay(count, 3000, 20));
     };
-    timer = setTimeout(() => void check(), 3000);
+    timer = setTimeout(() => void check(), confirmationDelay(0, 3000, 20));
     return () => { stopped = true; clearTimeout(timer); };
   }, [refreshList, waiting]);
 

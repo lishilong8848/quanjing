@@ -94,6 +94,7 @@ export class AttendanceCorrectionCardActions {
       const row = this.service.submit(member, {
         clientMutationId: token, pointId, workDate: draft.workDate, actualAt, reason: action.reason,
         evidenceIds: draft.evidenceIds, dingTalkTodo: action.dingTalkTodo,
+        ...(action.dingTalkNative ? { dingTalkNative: true } : {}),
         ...(action.approverAccountId ? { approverAccountId: action.approverAccountId } : {}),
       }, draft.id);
       return { toast: { type: 'info', content: '补卡申请已受理' }, card: toFeishuRawCardUpdate(this.service.cardFor(row, member, 'submit')) };
@@ -302,6 +303,7 @@ export class AttendanceCorrectionCardActions {
       quickDates: dateOptions.slice(0, 2).map((option, index) => ({ ...option, label: index ? '昨天' : '今天' })),
       pointOptions: draft.points.map(point => ({ value: point.id, label: `${point.label} · ${point.expectedAt}` })),
       evidenceCount: draft.evidenceIds.length, dingTalkTodoEnabled: this.service.isTodoEnabled(),
+      dingTalkNativeEnabled: this.service.isOaEnabled?.(),
       approverChoices: selected ? this.service.approverChoices(draft.owner) : undefined,
       detail,
     });

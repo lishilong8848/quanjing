@@ -1,3 +1,5 @@
+import type { AccessPrincipal } from '@shared/access-control.interface';
+import { createBusinessPermissionEvaluator, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import type {
   AliMonthlyQualityDataset,
   AliMonthlyQualityIssue,
@@ -6,6 +8,17 @@ import type {
 
 const GRADE_ORDER = ['A+', 'A', 'A-', 'B+', 'B', 'B-', 'C+', 'C', 'C-'];
 const ATTENTION_GRADE_INDEX = GRADE_ORDER.indexOf('B-');
+
+export function createQualityFollowUpChecker(principal: AccessPrincipal) {
+  const decide = createBusinessPermissionEvaluator(principal);
+  return (issue: Pick<AliMonthlyQualityIssue, 'permissionBuildings' | 'building' | 'specialty'>) => {
+    const buildings = issue.permissionBuildings ?? [issue.building];
+    if (!buildings.length && (principal.role === 'building_admin' ||
+      (principal.role !== 'admin' && isProfessionalBusinessPrincipal(principal)))) return false;
+    return (buildings.length ? buildings : [undefined]).every(building =>
+      decide({ module: 'quality', action: 'update', building, specialty: issue.specialty }).allowed);
+  };
+}
 
 export type MonthlyQualityFilters = {
   year?: string;

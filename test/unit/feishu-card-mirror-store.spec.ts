@@ -207,11 +207,12 @@ describe('isolated readonly card delivery ledger', () => {
     } finally { parse.mockRestore(); }
   });
 
-  it('reads unchanged callback ledger bytes once and keeps concurrent lookups on the verified generation', async () => {
+  it.each([false, true])('reads callback bytes once per verified generation, large file %s', async large => {
     await enroll('om_source');
     await store.complete((await store.claimNext(now))!, 'om_mirror', now);
+    if (large) writeFileSync(file, readFileSync(file, 'utf8') + ' '.repeat(1024 * 1024));
     const restarted = new FeishuCardMirrorStore(file, identity);
-    const open = jest.spyOn(require('node:fs/promises'), 'open');
+    const open = large ? jest.spyOn(require('node:fs/promises'), 'open') : jest.spyOn(require('node:fs'), 'openSync');
     try {
       await expect(Promise.all([
         restarted.isMirrorMessageId('om_mirror'),
@@ -222,9 +223,30 @@ describe('isolated readonly card delivery ledger', () => {
     } finally { open.mockRestore(); }
   });
 
+  it('does not enqueue a warm callback behind filesystem pool work or reread an idle generation', async () => {
+    await enroll('om_source');
+    await store.complete((await store.claimNext(now))!, 'om_mirror', now);
+    await expect(store.isMirrorMessageId('om_mirror')).resolves.toBe(true);
+    const stat = jest.spyOn(require('node:fs/promises'), 'lstat');
+    const read = jest.spyOn(require('node:fs'), 'readFileSync');
+    try {
+      await expect(store.isMirrorMessageId('om_mirror')).resolves.toBe(true);
+      expect(store.hasPendingWork(now)).toBe(false);
+      expect(stat).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+    } finally { stat.mockRestore(); read.mockRestore(); }
+    const second = new FeishuCardMirrorStore(file, identity);
+    await second.enroll({ sourceMessageId: 'om_external', groupKey: 'external', card: pending(), now });
+    expect(store.hasPendingWork(now)).toBe(true);
+    rmSync(file);
+    await expect(store.isMirrorMessageId('om_mirror')).rejects.toMatchObject({ code: 'LEDGER_MISSING' });
+    expect(() => store.hasPendingWork(now)).toThrow(MirrorStoreError);
+  });
+
   it('rechecks the actual callback ledger when another generation replaces it during a read', async () => {
     await enroll('om_source');
     await store.complete((await store.claimNext(now))!, 'om_mirror1', now);
+    writeFileSync(file, readFileSync(file, 'utf8') + ' '.repeat(1024 * 1024));
     const replacement = join(directory, 'replacement.json');
     writeFileSync(replacement, readFileSync(file, 'utf8').replace('om_mirror1', 'om_mirror2'));
     const restarted = new FeishuCardMirrorStore(file, identity);
@@ -244,6 +266,25 @@ describe('isolated readonly card delivery ledger', () => {
       expect(open).toHaveBeenCalledTimes(2);
       await expect(restarted.isMirrorMessageId('om_mirror2')).resolves.toBe(true);
     } finally { open.mockRestore(); }
+  });
+
+  it('discards a small cold read if the file is replaced before validation', async () => {
+    await enroll('om_source');
+    await store.complete((await store.claimNext(now))!, 'om_mirror1', now);
+    const replacement = join(directory, 'replacement-small.json');
+    writeFileSync(replacement, readFileSync(file, 'utf8').replace('om_mirror1', 'om_mirror2'));
+    const restarted = new FeishuCardMirrorStore(file, identity);
+    const fs = require('node:fs') as typeof import('node:fs');
+    const close = fs.closeSync;
+    const spy = jest.spyOn(fs, 'closeSync').mockImplementationOnce(fd => {
+      close(fd);
+      renameSync(replacement, file);
+    });
+    try {
+      await expect(restarted.isMirrorMessageId('om_mirror1')).resolves.toBe(false);
+      await expect(restarted.isMirrorMessageId('om_mirror2')).resolves.toBe(true);
+      expect(spy).toHaveBeenCalledTimes(2);
+    } finally { spy.mockRestore(); }
   });
 
   it('rejects same-size same-mtime corruption after warming the validated cache', async () => {

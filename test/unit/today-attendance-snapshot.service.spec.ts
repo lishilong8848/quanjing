@@ -13,7 +13,7 @@ describe('TodayAttendanceSnapshotService', () => {
       expectedAt: '2026-09-05 09:00:00',
     }));
     const archive = { readArchivedAttendanceSummary: async () => ({
-      normalByBuilding: {}, anomalies, fetchedAt: '2026-09-05 09:30',
+      normalByBuilding: {}, anomalies, fetchedAt: '2026-09-05 09:35',
     }) };
     const row = { scheduleDate: '2026-09-05', building: 'building_b', team: 'team_a' };
     const schedules = { getDutySchedules: async () => [
@@ -42,7 +42,7 @@ describe('TodayAttendanceSnapshotService', () => {
       entry('查无排班', '夜班'),
     ];
     const archive = { readArchivedAttendanceSummary: async () => ({
-      normalByBuilding: {}, anomalies, fetchedAt: date + ' 18:35',
+      normalByBuilding: {}, anomalies, fetchedAt: date + ' 18:40',
     }) };
     const row = (scheduleDate: string, shift: string, dutyStaffActual: string[]) =>
       ({ scheduleDate, building: 'building_b', team: 'team_a', shift, dutyStaffActual, substituteStaff: [] });
@@ -69,7 +69,7 @@ describe('TodayAttendanceSnapshotService', () => {
       readApprovedAttendanceLeave: jest.fn().mockResolvedValue([]),
       readApprovedAttendanceLeaveForDisplay: jest.fn().mockResolvedValueOnce([]).mockRejectedValue(new Error('approval timeout')),
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
-        businessDate: '2026-09-05', fetchedAt: '2026-09-05 09:30',
+        businessDate: '2026-09-05', fetchedAt: '2026-09-05 09:35',
         normalByBuilding: { H楼: 1 },
         anomalies: [{ key: 'fixture', name: '测试甲', building: 'H楼', shiftLabel: '白班', direction: 'OnDuty', expectedAt: '2026-09-05 09:00:00', reason: '未打卡' }],
       }),
@@ -100,7 +100,7 @@ describe('TodayAttendanceSnapshotService', () => {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-05',
-        generatedAt: '2026-09-05T01:31:00.000Z',
+        generatedAt: '2026-09-05T01:36:00.000Z',
         source: 'dingtalk-archive',
         expected: 1,
         normal: 0,
@@ -108,7 +108,7 @@ describe('TodayAttendanceSnapshotService', () => {
         anomalies: [],
         checks: {
           'morning-off-duty-check': {
-            generatedAt: '2026-09-05T01:31:00.000Z',
+            generatedAt: '2026-09-05T01:36:00.000Z',
             expectedKeys: ['d-on'],
             normalKeys: [],
             excludedKeys: [],
@@ -130,14 +130,14 @@ describe('TodayAttendanceSnapshotService', () => {
     expect(archive.readApprovedAttendanceLeaveForDisplay).toHaveBeenCalledTimes(1);
   });
 
-  it('shows the previous calendar day final anomalies before 09:30 Shanghai time', async () => {
-    const beforeMorningFinal = new Date('2026-09-06T01:29:59.999Z');
+  it('shows the previous calendar day final anomalies before 09:35 Shanghai time', async () => {
+    const beforeMorningFinal = new Date('2026-09-06T01:34:59.999Z');
     const archive = { readArchivedAttendanceSummary: jest.fn() };
     const summaryStore = {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-05',
-        generatedAt: '2026-09-05T10:35:10.000Z',
+        generatedAt: '2026-09-05T10:40:10.000Z',
         source: 'dingtalk-archive',
         expected: 2,
         normal: 1,
@@ -145,14 +145,14 @@ describe('TodayAttendanceSnapshotService', () => {
         anomalies: [],
         checks: {
           'morning-off-duty-check': {
-            generatedAt: '2026-09-05T01:30:10.000Z',
+            generatedAt: '2026-09-05T01:35:10.000Z',
             expectedKeys: ['morning-normal'],
             normalKeys: ['morning-normal'],
             excludedKeys: [],
             anomalies: [],
           },
           'evening-off-duty-check': {
-            generatedAt: '2026-09-05T10:35:10.000Z',
+            generatedAt: '2026-09-05T10:40:10.000Z',
             expectedKeys: ['evening-anomaly'],
             normalKeys: [],
             excludedKeys: [],
@@ -340,7 +340,7 @@ describe('TodayAttendanceSnapshotService', () => {
     });
   });
 
-  it('never returns waiting after 09:30 when only the archive fallback is available', async () => {
+  it('never returns waiting after 09:35 when only the archive fallback is available', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest
         .fn()
@@ -352,7 +352,7 @@ describe('TodayAttendanceSnapshotService', () => {
     });
   });
 
-  it('does not reuse a previous-day fallback after the 09:30 boundary', async () => {
+  it('does not reuse a previous-day fallback after the 09:35 boundary', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest
         .fn()
@@ -360,7 +360,7 @@ describe('TodayAttendanceSnapshotService', () => {
     };
     const service = new TodayAttendanceSnapshotService(archive as any);
     await expect(
-      service.getSnapshot(new Date('2026-09-05T01:29:59Z')),
+      service.getSnapshot(new Date('2026-09-05T01:34:59Z')),
     ).resolves.toMatchObject({
       date: '2026-09-04',
       displayScope: 'previous-day',
@@ -371,11 +371,11 @@ describe('TodayAttendanceSnapshotService', () => {
     );
   });
 
-  it('does not share a pre-09:30 in-flight response with the final phase', async () => {
+  it('does not share a pre-09:35 in-flight response with the final phase', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         businessDate: '2026-09-04',
-        fetchedAt: '2026-09-04 18:35',
+        fetchedAt: '2026-09-04 18:40',
         checkedTasks: ['morning-off-duty-check', 'evening-off-duty-check'],
         normalByBuilding: { H楼: 1 },
         anomalies: [],
@@ -386,8 +386,8 @@ describe('TodayAttendanceSnapshotService', () => {
       undefined,
       { getRunStatus: jest.fn().mockReturnValue(null) } as any,
     );
-    const waiting = service.getSnapshot(new Date('2026-09-05T01:29:59.000Z'));
-    const due = service.getSnapshot(new Date('2026-09-05T01:30:00.000Z'));
+    const waiting = service.getSnapshot(new Date('2026-09-05T01:34:59.000Z'));
+    const due = service.getSnapshot(new Date('2026-09-05T01:35:00.000Z'));
     await expect(waiting).resolves.toMatchObject({
       date: '2026-09-04',
       displayScope: 'previous-day',
@@ -401,7 +401,7 @@ describe('TodayAttendanceSnapshotService', () => {
     const archive = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         businessDate: '2026-09-05',
-        fetchedAt: '2026-09-05 18:35',
+        fetchedAt: '2026-09-05 18:40',
         checkedTasks: ['morning-off-duty-check', 'evening-off-duty-check'],
         anomalies: [],
         normalByBuilding: {},
@@ -425,7 +425,7 @@ describe('TodayAttendanceSnapshotService', () => {
     });
   });
 
-  it('does not read current-day preliminary reminders before the 09:30 final check', async () => {
+  it('does not read current-day preliminary reminders before the 09:35 final check', async () => {
     const beforeMorningFinal = new Date('2026-09-06T01:20:00.000Z');
     const archive = {
       readArchivedAttendanceSummary: jest.fn(),
@@ -434,7 +434,7 @@ describe('TodayAttendanceSnapshotService', () => {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-05',
-        generatedAt: '2026-09-05T10:35:10.000Z',
+        generatedAt: '2026-09-05T10:40:10.000Z',
         source: 'dingtalk-archive',
         expected: 1,
         normal: 0,
@@ -453,7 +453,7 @@ describe('TodayAttendanceSnapshotService', () => {
         ],
         checks: {
           'evening-off-duty-check': {
-            generatedAt: '2026-09-05T10:35:10.000Z',
+            generatedAt: '2026-09-05T10:40:10.000Z',
             expectedKeys: ['previous-final'],
             normalKeys: [],
             excludedKeys: [],
@@ -490,11 +490,11 @@ describe('TodayAttendanceSnapshotService', () => {
     expect(archive.readArchivedAttendanceSummary).not.toHaveBeenCalled();
   });
 
-  it('switches from the previous day to today exactly at 09:30', async () => {
+  it('switches from the previous day to today exactly at 09:35', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         businessDate: '2026-09-05',
-        fetchedAt: '2026-09-05 18:35',
+        fetchedAt: '2026-09-05 18:40',
         checkedTasks: ['morning-off-duty-check', 'evening-off-duty-check'],
         normalByBuilding: { H楼: 1 },
         anomalies: [],
@@ -507,14 +507,14 @@ describe('TodayAttendanceSnapshotService', () => {
     );
 
     await expect(
-      service.getSnapshot(new Date('2026-09-06T01:29:59.500Z')),
+      service.getSnapshot(new Date('2026-09-06T01:34:59.500Z')),
     ).resolves.toMatchObject({
       date: '2026-09-05',
       displayScope: 'previous-day',
       sourceStatus: 'fresh',
     });
     await expect(
-      service.getSnapshot(new Date('2026-09-06T01:30:00.000Z')),
+      service.getSnapshot(new Date('2026-09-06T01:35:00.000Z')),
     ).resolves.toMatchObject({ sourceStatus: 'not-run' });
     expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledTimes(1);
     expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledWith(
@@ -522,7 +522,7 @@ describe('TodayAttendanceSnapshotService', () => {
     );
   });
 
-  it('shows only the 09:30 and 18:35 final-check anomalies', async () => {
+  it('shows only the 09:35 and 18:40 final-check anomalies', async () => {
     const afterEveningFinal = new Date('2026-09-06T10:40:00.000Z');
     const archive = {
       readArchivedAttendanceSummary: jest.fn(),
@@ -545,7 +545,7 @@ describe('TodayAttendanceSnapshotService', () => {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-06',
-        generatedAt: '2026-09-06T10:35:10.000Z',
+        generatedAt: '2026-09-06T10:40:10.000Z',
         source: 'dingtalk-archive',
         expected: 3,
         normal: 0,
@@ -564,14 +564,14 @@ describe('TodayAttendanceSnapshotService', () => {
             anomalies: [anomaly('preliminary', '预提醒人员', 'OnDuty')],
           },
           'morning-off-duty-check': {
-            generatedAt: '2026-09-06T01:30:10.000Z',
+            generatedAt: '2026-09-06T01:35:10.000Z',
             expectedKeys: ['morning-final'],
             normalKeys: [],
             excludedKeys: [],
             anomalies: [anomaly('morning-final', '早间异常', 'OnDuty')],
           },
           'evening-off-duty-check': {
-            generatedAt: '2026-09-06T10:35:10.000Z',
+            generatedAt: '2026-09-06T10:40:10.000Z',
             expectedKeys: ['evening-final'],
             normalKeys: [],
             excludedKeys: [],
@@ -640,7 +640,7 @@ describe('TodayAttendanceSnapshotService', () => {
     );
   });
 
-  it('serves the scheduled 09:30 final summary before reading Feishu again', async () => {
+  it('serves the scheduled 09:35 final summary before reading Feishu again', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest
         .fn()
@@ -650,7 +650,7 @@ describe('TodayAttendanceSnapshotService', () => {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-05',
-        generatedAt: '2026-09-05T01:30:10.000Z',
+        generatedAt: '2026-09-05T01:35:10.000Z',
         source: 'dingtalk-archive',
         expected: 2,
         normal: 1,
@@ -669,7 +669,7 @@ describe('TodayAttendanceSnapshotService', () => {
         ],
         checks: {
           'morning-off-duty-check': {
-            generatedAt: '2026-09-05T01:30:10.000Z',
+            generatedAt: '2026-09-05T01:35:10.000Z',
             expectedKeys: [
               '2026-09-05:building_h:white:OnDuty:支佳伟',
               '2026-09-05:building_h:white:OnDuty:正常人员',
@@ -700,9 +700,9 @@ describe('TodayAttendanceSnapshotService', () => {
           state: 'completed',
           task: 'morning-off-duty-check',
           date: '2026-09-05',
-          scheduledAt: '2026-09-05T01:30:00.000Z',
-          lastAttemptAt: '2026-09-05T01:30:01.000Z',
-          completedAt: '2026-09-05T01:30:10.000Z',
+          scheduledAt: '2026-09-05T01:35:00.000Z',
+          lastAttemptAt: '2026-09-05T01:35:01.000Z',
+          completedAt: '2026-09-05T01:35:10.000Z',
           correctionSyncFailureReason: '钉钉补卡审批查询失败',
         }),
       } as any,
@@ -710,7 +710,7 @@ describe('TodayAttendanceSnapshotService', () => {
 
     await expect(service.getSnapshot(now)).resolves.toMatchObject({
       date: '2026-09-05',
-      fetchedAt: '2026-09-05 09:30',
+      fetchedAt: '2026-09-05 09:35',
       sourceStatus: 'fresh',
       runStatus: {
         state: 'completed',
@@ -775,7 +775,7 @@ describe('TodayAttendanceSnapshotService', () => {
     expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledTimes(2);
     resolveFresh({
       businessDate: '2026-09-05',
-      fetchedAt: '2026-09-05 09:31',
+      fetchedAt: '2026-09-05 09:36',
       checkedTasks: ['morning-off-duty-check'],
       anomalies: [],
       normalByBuilding: { H楼: 2 },
@@ -783,7 +783,7 @@ describe('TodayAttendanceSnapshotService', () => {
     const forcedSnapshot = await forcedSnapshotRequest;
     resolveOld({
       businessDate: '2026-09-05',
-      fetchedAt: '2026-09-05 09:30',
+      fetchedAt: '2026-09-05 09:35',
       checkedTasks: ['morning-off-duty-check'],
       anomalies: [],
       normalByBuilding: { H楼: 1 },
@@ -794,12 +794,12 @@ describe('TodayAttendanceSnapshotService', () => {
       service.getSnapshot(new Date(now.getTime() + 1_000)),
     ).resolves.toBe(forcedSnapshot);
     expect(forcedSnapshot).toMatchObject({
-      fetchedAt: '2026-09-05 09:31',
+      fetchedAt: '2026-09-05 09:36',
       summary: { normal: 2 },
     });
   });
 
-  it('reports a missing 09:30 run as not-run instead of waiting forever', async () => {
+  it('reports a missing 09:35 run as not-run instead of waiting forever', async () => {
     const archive = {
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         businessDate: '2026-09-05',
@@ -818,7 +818,7 @@ describe('TodayAttendanceSnapshotService', () => {
       sourceStatus: 'not-run',
       runStatus: {
         state: 'not-run',
-        scheduledAt: '2026-09-05 09:30',
+        scheduledAt: '2026-09-05 09:35',
       },
       summary: { expected: 0, normal: 0, anomaly: 0, excluded: 0 },
       entries: [],
@@ -827,7 +827,7 @@ describe('TodayAttendanceSnapshotService', () => {
   });
 
   it.each(['running', 'failed'] as const)(
-    'exposes a persisted %s 09:30 run instead of reporting pending',
+    'exposes a persisted %s 09:35 run instead of reporting pending',
     async (state) => {
       const archive = { readArchivedAttendanceSummary: jest.fn() };
       const service = new TodayAttendanceSnapshotService(
@@ -838,8 +838,8 @@ describe('TodayAttendanceSnapshotService', () => {
             state,
             task: 'morning-off-duty-check',
             date: '2026-09-05',
-            scheduledAt: '2026-09-05T01:30:00.000Z',
-            lastAttemptAt: '2026-09-05T01:31:00.000Z',
+            scheduledAt: '2026-09-05T01:35:00.000Z',
+            lastAttemptAt: '2026-09-05T01:36:00.000Z',
           }),
         } as any,
       );
@@ -848,8 +848,8 @@ describe('TodayAttendanceSnapshotService', () => {
         sourceStatus: state,
         runStatus: {
           state,
-          scheduledAt: '2026-09-05 09:30',
-          lastAttemptAt: '2026-09-05 09:31',
+          scheduledAt: '2026-09-05 09:35',
+          lastAttemptAt: '2026-09-05 09:36',
         },
       });
       expect(archive.readArchivedAttendanceSummary).not.toHaveBeenCalled();
@@ -865,7 +865,7 @@ describe('TodayAttendanceSnapshotService', () => {
           checks: {
             'morning-off-duty-check': {
               executionId,
-              generatedAt: '2026-09-05T01:30:10.000Z',
+              generatedAt: '2026-09-05T01:35:10.000Z',
               expectedKeys: ['normal'], normalKeys: ['normal'], excludedKeys: [], anomalies: [],
             },
           },
@@ -874,7 +874,7 @@ describe('TodayAttendanceSnapshotService', () => {
       {
         getRunStatus: jest.fn().mockReturnValue({
           state: 'running', executionId: 'this-execution', task: 'morning-off-duty-check',
-          date: '2026-09-05', scheduledAt: '2026-09-05T01:30:00.000Z', lastAttemptAt: '2026-09-05T01:30:01.000Z',
+          date: '2026-09-05', scheduledAt: '2026-09-05T01:35:00.000Z', lastAttemptAt: '2026-09-05T01:35:01.000Z',
           archiveSyncState: 'syncing',
         }),
       } as any,
@@ -895,8 +895,8 @@ describe('TodayAttendanceSnapshotService', () => {
           state: 'failed',
           task: 'morning-off-duty-check',
           date: '2026-09-05',
-          scheduledAt: '2026-09-05T01:30:00.000Z',
-          firstAttemptAt: '2026-09-05T01:31:00.000Z',
+          scheduledAt: '2026-09-05T01:35:00.000Z',
+          firstAttemptAt: '2026-09-05T01:36:00.000Z',
           lastAttemptAt: '2026-09-05T01:36:00.000Z',
           failedAt: '2026-09-05T01:36:20.000Z',
           attemptCount: 2,
@@ -913,8 +913,8 @@ describe('TodayAttendanceSnapshotService', () => {
       sourceStatus: 'failed',
       runStatus: {
         state: 'failed',
-        scheduledAt: '2026-09-05 09:30',
-        firstAttemptAt: '2026-09-05 09:31',
+        scheduledAt: '2026-09-05 09:35',
+        firstAttemptAt: '2026-09-05 09:36',
         lastAttemptAt: '2026-09-05 09:36',
         attemptCount: 2,
         maxAttempts: 6,
@@ -927,13 +927,13 @@ describe('TodayAttendanceSnapshotService', () => {
     });
   });
 
-  it('keeps a partial attendance result visible while the full 09:30 run is failed', async () => {
+  it('keeps a partial attendance result visible while the full 09:35 run is failed', async () => {
     const archive = { readArchivedAttendanceSummary: jest.fn() };
     const summaryStore = {
       read: jest.fn().mockResolvedValue({
         version: 1,
         businessDate: '2026-09-05',
-        generatedAt: '2026-09-05T01:30:10.000Z',
+        generatedAt: '2026-09-05T01:35:10.000Z',
         source: 'dingtalk-archive',
         expected: 1,
         normal: 0,
@@ -941,7 +941,7 @@ describe('TodayAttendanceSnapshotService', () => {
         anomalies: [],
         checks: {
           'morning-off-duty-check': {
-            generatedAt: '2026-09-05T01:30:10.000Z',
+            generatedAt: '2026-09-05T01:35:10.000Z',
             expectedKeys: ['normal-person'],
             normalKeys: ['normal-person'],
             excludedKeys: [],
@@ -958,21 +958,21 @@ describe('TodayAttendanceSnapshotService', () => {
           state: 'failed',
           task: 'morning-off-duty-check',
           date: '2026-09-05',
-          scheduledAt: '2026-09-05T01:30:00.000Z',
-          lastAttemptAt: '2026-09-05T01:31:00.000Z',
+          scheduledAt: '2026-09-05T01:35:00.000Z',
+          lastAttemptAt: '2026-09-05T01:36:00.000Z',
         }),
       } as any,
     );
 
     await expect(service.getSnapshot(now)).resolves.toMatchObject({
       sourceStatus: 'failed',
-      fetchedAt: '2026-09-05 09:30',
+      fetchedAt: '2026-09-05 09:35',
       summary: { expected: 1, normal: 1, anomaly: 0 },
     });
   });
 
   const archivedResult = (normal = 2, businessDate = '2026-09-05') => ({
-    businessDate, fetchedAt: `${businessDate} 09:30`, checkedTasks: ['morning-off-duty-check'],
+    businessDate, fetchedAt: `${businessDate} 09:35`, checkedTasks: ['morning-off-duty-check'],
     normalByBuilding: { H楼: normal }, anomalies: [],
   });
   const deferred = <T,>() => {
@@ -1055,7 +1055,7 @@ describe('TodayAttendanceSnapshotService', () => {
     const again = service.getSnapshot(new Date(), false, true);
     await jest.advanceTimersByTimeAsync(650);
     await expect(again).resolves.toMatchObject({ sourceStatus: 'stale', summary: verified.summary, fetchedAt: verified.fetchedAt });
-    const otherPhase = service.getSnapshot(new Date('2026-09-05T18:35:00+08:00'), false, true);
+    const otherPhase = service.getSnapshot(new Date('2026-09-05T18:40:00+08:00'), false, true);
     await jest.advanceTimersByTimeAsync(650);
     await expect(otherPhase).resolves.toMatchObject({ sourceStatus: 'checking', fetchedAt: '' });
     evening.resolve(archivedResult(3)); midday.resolve(archivedResult(1));
@@ -1114,11 +1114,11 @@ describe('TodayAttendanceSnapshotService', () => {
     const old = deferred<any>(), newer = deferred<any>();
     const archive = { readArchivedAttendanceSummary: jest.fn().mockReturnValueOnce(old.promise).mockReturnValueOnce(newer.promise) };
     const service = new TodayAttendanceSnapshotService(archive as any);
-    const previousDay = service.getSnapshot(new Date('2026-09-05T01:29:59Z'));
-    const currentDay = service.getSnapshot(new Date('2026-09-05T01:30:00Z'));
+    const previousDay = service.getSnapshot(new Date('2026-09-05T01:34:59Z'));
+    const currentDay = service.getSnapshot(new Date('2026-09-05T01:35:00Z'));
     newer.resolve(archivedResult(3)); const result = await currentDay;
     old.resolve(archivedResult(1, '2026-09-04')); await previousDay;
-    await expect(service.getSnapshot(new Date('2026-09-05T01:30:01Z'))).resolves.toBe(result);
+    await expect(service.getSnapshot(new Date('2026-09-05T01:35:01Z'))).resolves.toBe(result);
     expect(archive.readArchivedAttendanceSummary).toHaveBeenCalledTimes(2);
   });
 
@@ -1126,8 +1126,8 @@ describe('TodayAttendanceSnapshotService', () => {
     const source = deferred<any>();
     const archive = { readArchivedAttendanceSummary: jest.fn().mockResolvedValueOnce(archivedResult(2, '2026-09-04')).mockReturnValueOnce(source.promise) };
     const service = new TodayAttendanceSnapshotService(archive as any);
-    await service.getSnapshot(new Date('2026-09-05T01:29:59Z'));
-    const pending = service.getSnapshot(new Date('2026-09-05T01:30:00Z')).catch(error => error);
+    await service.getSnapshot(new Date('2026-09-05T01:34:59Z'));
+    const pending = service.getSnapshot(new Date('2026-09-05T01:35:00Z')).catch(error => error);
     await jest.advanceTimersByTimeAsync(50_000);
     expect((await pending).getStatus()).toBe(503);
     source.resolve(archivedResult(2)); await jest.advanceTimersByTimeAsync(0);

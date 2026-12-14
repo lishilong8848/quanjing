@@ -21,7 +21,9 @@ import {
   getYearlyChangeInfo,
 } from '../../client/src/api';
 
-const READ_TIMEOUT_MS = 15_000;
+// Transport deadlines for explicit refreshes, separate from first visible data timing.
+const CHANGE_READ_TIMEOUT_MS = 15_000;
+const PERSONNEL_REFRESH_TIMEOUT_MS = 60_000;
 
 describe('monthly schedule person and change reads', () => {
   beforeEach(() => {
@@ -40,7 +42,7 @@ describe('monthly schedule person and change reads', () => {
       url: '/api/change-info/2026',
       method: 'GET',
       params: { refresh: '1' },
-      timeout: READ_TIMEOUT_MS,
+      timeout: CHANGE_READ_TIMEOUT_MS,
       signal: controller.signal,
     });
   });
@@ -62,7 +64,7 @@ describe('monthly schedule person and change reads', () => {
         url,
         method: 'GET',
         params: { scope: 'leave', forceRefresh: '1' },
-        timeout: READ_TIMEOUT_MS,
+        timeout: PERSONNEL_REFRESH_TIMEOUT_MS,
         signal: controller.signal,
       });
     },

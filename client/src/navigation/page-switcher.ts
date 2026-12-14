@@ -26,11 +26,12 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 
-import type { AccessRole } from '@shared/access-control.interface';
+import type { AccessPrincipal, AccessRole } from '@shared/access-control.interface';
 import { ALI_DRILL_REVIEW_PAGE, ALI_DRILL_REVIEW_TITLE } from '@shared/ali-drill-review.interface';
 import { CROSS_INSPECTION_PAGE } from '@shared/page-access';
 
 import { canAccessPage, canAccessSessionPage } from '../access/access-policy';
+import { canAccessCreateOnlyPage, CREATE_ONLY_APPLICATIONS } from '../access/create-only-applications';
 import { ATTENDANCE_CORRECTION_PATH } from './attendance-correction-route';
 
 export interface SwitcherPage {
@@ -347,27 +348,50 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
   },
 ];
 
+const formEntries: readonly SwitcherPage[] = CREATE_ONLY_APPLICATIONS.map(({ module, path }) => {
+  const purchase = module === 'purchase';
+  return {
+    key: `create-${module}`, path,
+    domainKey: purchase ? 'supply' : 'people',
+    label: purchase ? '新建采购申请' : module === 'leave_requests' ? '请休假申请' : '加班申请',
+    icon: purchase ? ShoppingCart : module === 'leave_requests' ? Calendar : ClipboardList,
+    description: purchase ? '填写并提交采购申请' : module === 'leave_requests' ? '填写本人请休假申请' : '填写本人加班申请',
+  };
+});
+
 export function getAccessibleSwitcherPages(
   role: AccessRole,
   pagePaths?: readonly string[],
   signedIn = role !== 'guest',
+  principal?: AccessPrincipal,
 ): readonly SwitcherPage[] {
   const hasRiskDashboard = canAccessPage(role, '/risk-inspection-dashboard', pagePaths);
   const hasScheduleCenter = canAccessPage(role, '/monthly-schedule', pagePaths);
-  return PAGE_REGISTRY.filter(
+  const visible = PAGE_REGISTRY.filter(
     (page) => !page.hiddenFromSwitcher &&
       !(page.path === CROSS_INSPECTION_PAGE && hasRiskDashboard) &&
       !(page.path === ATTENDANCE_CORRECTION_PATH && hasScheduleCenter) &&
       canAccessSessionPage(role, page.path, pagePaths, signedIn),
   );
+  // Some grants allow filing a request without opening the parent list.
+  // Use the same three exact routes as the guard; never grant the parent.
+  if (signedIn && principal?.effectiveAuthorization && principal.role === role && !principal.requiresPasswordChange) {
+    for (const entry of formEntries) {
+      if (!visible.some(page => entry.path.startsWith(page.path + '/')) && canAccessCreateOnlyPage(principal, entry.path)) {
+        visible.push(entry);
+      }
+    }
+  }
+  return visible;
 }
 
 export function getAccessibleNavigationDomains(
   role: AccessRole,
   pagePaths?: readonly string[],
   signedIn = role !== 'guest',
+  principal?: AccessPrincipal,
 ): readonly AccessibleNavigationDomain[] {
-  const pages = getAccessibleSwitcherPages(role, pagePaths, signedIn);
+  const pages = getAccessibleSwitcherPages(role, pagePaths, signedIn, principal);
 
   return NAVIGATION_DOMAINS.map((domain) => ({
     ...domain,

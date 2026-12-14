@@ -1,14 +1,15 @@
-import { ArrowLeft, ArrowRight, Box, Search, Trash2, Zap } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Building2, ArrowLeft, ArrowRight, ArrowLeftRight, Box, Search, Shrink, Expand, Trash2, Zap } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
+  E_TRAINING_SCENE_ID,
   IMMERSIVE_SANDBOX_PAGE,
   UPS_BYPASS_SCENE_ID,
   type ImmersiveSandboxCatalog,
   type ImmersiveSandboxScene,
 } from '@shared/immersive-sandbox';
 import { useAccess } from '@/access/AccessProvider';
-import { getImmersiveSandboxCatalog, getImmersiveSandboxDocument, getImmersiveSandboxUpsDocument, ImmersiveSandboxRequestError, isUploadedSceneId, removeImmersiveSandboxScene, type ImmersiveSandboxDocument, type ImmersiveSandboxSceneLabel } from '@/api/immersive-sandbox';
+import { getImmersiveSandboxCatalog, getImmersiveSandboxDocument, getImmersiveSandboxUpsDocument, getTrainingDocument, getTrainingModel, ImmersiveSandboxRequestError, isUploadedSceneId, removeImmersiveSandboxScene, type ImmersiveSandboxSceneLabel } from '@/api/immersive-sandbox';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -23,51 +24,60 @@ const builtIn: ImmersiveSandboxScene = {
   category: '电气 · 3D 模拟',
   description: '练习 UPS 旁路切换与恢复，支持练习和考核。',
 };
+const training: ImmersiveSandboxScene = {
+  id: E_TRAINING_SCENE_ID,
+  title: 'E 楼设施运行训练',
+  category: '综合 · 3D 模拟',
+  description: '查看一层机房和设备，按 SOP 练习或考核。进入后可申请下载 Windows 客户端。',
+};
 const layout = 'mx-auto w-full max-w-[1600px] space-y-4 p-4 sm:p-6';
 
 function CatalogLink() {
   return (
-    <Button asChild variant="outline">
+    <Button asChild variant="secondary">
       <Link to={IMMERSIVE_SANDBOX_PAGE}><ArrowLeft aria-hidden="true" className="size-4" /> 返回场景目录</Link>
     </Button>
   );
 }
 
-type UpsWarmup = { current: { controller: AbortController; document: Promise<ImmersiveSandboxDocument | null> } | null };
-type SceneProps = { scene: ImmersiveSandboxScene; builtIn?: boolean; cache: SandboxPlaybackCache; warmup?: UpsWarmup; storageScope?: string };
-
-function cancelUpsWarmup(warmup: UpsWarmup) {
-  warmup.current?.controller.abort();
-  warmup.current = null;
-}
-
-function takeUpsDocument(signal: AbortSignal, warmup?: UpsWarmup) {
-  if (!warmup?.current) return getImmersiveSandboxUpsDocument(signal);
-  const pending = warmup.current;
-  warmup.current = null;
-  const cancel = () => pending.controller.abort();
-  signal.addEventListener('abort', cancel, { once: true });
-  return pending.document.then(document => {
-    signal.throwIfAborted();
-    return document ?? getImmersiveSandboxUpsDocument(signal);
-  }).finally(() => signal.removeEventListener('abort', cancel));
-}
+type SceneProps = { scene: ImmersiveSandboxScene; builtIn?: boolean; cache: SandboxPlaybackCache; storageScope?: string; preload?: boolean };
 
 function Scene(props: SceneProps) {
   const [attempt, setAttempt] = useState(0);
   return <ScenePlayback key={attempt} {...props} onRetry={() => setAttempt(current => current + 1)} />;
 }
 
-function ScenePlayback({ scene, builtIn, cache, warmup, storageScope, onRetry }: SceneProps & { onRetry: () => void }) {
+function ScenePlayback({ scene, builtIn, cache, storageScope, preload = false, onRetry }: SceneProps & { onRetry: () => void }) {
+  const isTraining = scene.id === training.id;
+  const navigate = useNavigate();
   const [phase, setPhase] = useState<'access' | 'download' | 'model' | 'ready'>(
     () => (builtIn && cache.peek(scene.id)) || cache.peek(scene.id)?.etag ? 'access' : 'download',
   );
   const [document, setDocument] = useState<{ url: string; nonce?: string } | null>(null);
   const [error, setError] = useState('');
   const [removed, setRemoved] = useState(false);
+  const [recheck, setRecheck] = useState(preload);
   const [slow, setSlow] = useState(false);
   const [label, setLabel] = useState<ImmersiveSandboxSceneLabel>();
   const frame = useRef<HTMLIFrameElement | null>(null);
+  const [toolsLeft, setToolsLeft] = useState(false);
+  const [fit, setFit] = useState(false);
+  const [scale, setScale] = useState(1);
+  const viewport = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    // Fixed-size uploads can use a larger virtual viewport without reading the opaque frame.
+    const element = viewport.current;
+    if (!fit || !element) return;
+    const measure = () => {
+      if (element.clientWidth && element.clientHeight) {
+        setScale(Math.min(1, element.clientWidth / 1920, element.clientHeight / 1080));
+      }
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [fit]);
   const documentRequest = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -75,10 +85,32 @@ function ScenePlayback({ scene, builtIn, cache, warmup, storageScope, onRetry }:
     let model: Blob | undefined;
     let nonce: string | undefined;
     let modelSent = false;
+    let trainingVersion: string | undefined;
     // The opaque UPS iframe reports actual model initialization, not just successful HTML navigation.
     const listen = (event: MessageEvent) => {
       const sourceWindow = frame.current?.contentWindow;
-      if (!sourceWindow || event.source !== sourceWindow || event.origin !== 'null' || (!builtIn && !model)) return;
+      if (!sourceWindow || event.source !== sourceWindow || event.origin !== 'null') return;
+      if (isTraining) {
+        if (!trainingVersion || event.data?.version !== trainingVersion) return;
+        if (event.data.type === 'etraining-return') {
+          navigate(IMMERSIVE_SANDBOX_PAGE);
+        } else if (event.data.type === 'etraining-ready') {
+          if (event.data.ok === true) setPhase('ready');
+          else setError('E 楼训练网页打开失败，请重新加载。');
+        } else if (event.data.type === 'etraining-model' && typeof event.data.key === 'string' && event.ports.length === 1) {
+          const port = event.ports[0];
+          void getTrainingModel(trainingVersion, event.data.key, controller.signal).then(bytes => {
+            if (!controller.signal.aborted) port.postMessage(bytes, [bytes]);
+          }).catch(failure => {
+            if (controller.signal.aborted) return;
+            port.postMessage(null);
+            setError(failure instanceof ImmersiveSandboxRequestError && [401, 403].includes(failure.status)
+              ? '当前会话已无法访问训练资源，请重新登录。' : '训练资源未能加载，请重新进入场景。');
+          }).finally(() => port.close());
+        }
+        return;
+      }
+      if (!builtIn && !model) return;
       if (nonce && event.data?.nonce !== nonce) return;
       if (event.data?.type === 'vnet-ups-model-request' && model && !modelSent && event.ports.length === 1) {
         modelSent = true;
@@ -97,18 +129,26 @@ function ScenePlayback({ scene, builtIn, cache, warmup, storageScope, onRetry }:
     documentRequest.current = controller;
     let objectUrl: string | undefined;
     const sameScene = cache.peek(scene.id);
-    const load = builtIn ? Promise.all([
+    const opening = cache.take(scene.id, controller.signal);
+    const load = isTraining ? getTrainingDocument(controller.signal) : builtIn ? Promise.all([
       getImmersiveSandboxCatalog(controller.signal, true).then(catalog => {
         if (catalog.builtInRemoved) throw new ImmersiveSandboxRequestError('该仿真已从场景目录删除。', 404);
       }),
-      sameScene ?? takeUpsDocument(controller.signal, warmup),
-    ]).then(([, document]) => document) : getImmersiveSandboxDocument(scene.id, controller.signal, sameScene, storageScope);
+      sameScene ?? (opening ? opening.document.then(result => {
+        controller.signal.throwIfAborted();
+        return result ?? getImmersiveSandboxUpsDocument(controller.signal);
+      }) : getImmersiveSandboxUpsDocument(controller.signal)),
+    ]).then(([, document]) => document) :
+      getImmersiveSandboxDocument(scene.id, controller.signal, sameScene, storageScope, { opening });
     load.then(
       response => {
         if (controller.signal.aborted) return;
+        // A newer authorized 200 may have won while the old version is still in flight.
+        opening?.controller.abort();
         objectUrl = URL.createObjectURL(response.blob);
+        trainingVersion = response.trainingVersion;
         model = response.model;
-        if (model) nonce = crypto.randomUUID();
+        if (model || builtIn && typeof crypto?.randomUUID === 'function') nonce = crypto.randomUUID();
         if (builtIn || response.etag) cache.remember(scene.id, response);
         else cache.remove(scene.id);
         if (response.label) setLabel(response.label);
@@ -132,7 +172,35 @@ function ScenePlayback({ scene, builtIn, cache, warmup, storageScope, onRetry }:
       documentRequest.current = null;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [builtIn, scene.id, cache, warmup, storageScope]);
+  }, [builtIn, isTraining, scene.id, cache, storageScope, navigate]);
+
+  useEffect(() => {
+    if (!builtIn) return;
+    if (preload) { setRecheck(true); return; }
+    if (!recheck) return;
+    const controller = new AbortController();
+    getImmersiveSandboxCatalog(controller.signal, true).then(current => {
+      if (controller.signal.aborted) return;
+      if (current.builtInRemoved) {
+        cache.remove(scene.id);
+        setRemoved(true);
+        setError('仿真场景已删除或不存在，请返回场景目录。');
+      }
+      setRecheck(false);
+    }, () => {
+      if (controller.signal.aborted) return;
+      cache.clear();
+      setError('无法核对场景权限，请重试。');
+      setRecheck(false);
+    });
+    return () => controller.abort();
+  }, [builtIn, cache, scene.id, preload, recheck]);
+
+  const hidden = preload || recheck;
+  useEffect(() => {
+    if (!builtIn || phase !== 'ready' || !document?.nonce) return;
+    frame.current?.contentWindow?.postMessage({ type: 'vnet-ups-visible', nonce: document.nonce, visible: !hidden }, '*');
+  }, [builtIn, phase, document, hidden]);
 
   const waiting = phase !== 'ready' && !error;
   useEffect(() => {
@@ -156,42 +224,74 @@ function ScenePlayback({ scene, builtIn, cache, warmup, storageScope, onRetry }:
   }, [document, error]);
 
   return (
-    <section aria-labelledby="scene-title" className={layout}>
-      <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:px-6">
-        <div className="min-w-0">
-          <p className="break-words text-xs font-medium text-blue-700">实境沙盘 / {label?.category || scene.category || '网页仿真'}</p>
-          <h1 id="scene-title" className="break-words text-xl font-semibold text-slate-900">{label?.title || scene.title}</h1>
-        </div>
-        <CatalogLink />
-      </header>
+    <>
+    {recheck && !preload && <div className="grid min-h-dvh place-content-center justify-items-center gap-4 bg-slate-950 text-slate-100">
+      <p role="status">正在核对场景访问权限…</p>
+      <CatalogLink />
+    </div>}
+    <section aria-labelledby={hidden ? undefined : 'scene-title'} aria-hidden={hidden || undefined}
+      data-sandbox-preload={hidden || undefined} inert={hidden || undefined}
+      className="fixed inset-0 z-20 overflow-hidden bg-[#101b26] text-white"
+      style={{ top: 'var(--access-impersonation-height, 0px)', ...(hidden && {
+        opacity: 0, pointerEvents: 'none', visibility: phase === 'ready' ? 'hidden' : undefined,
+      }) }}>
+      <h1 id={hidden ? undefined : 'scene-title'} className="sr-only">{label?.title || scene.title}</h1>
       {error ? (
-        <div role="alert" className="flex flex-wrap items-center gap-3 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+        <div role="alert" className="flex h-full flex-wrap content-center items-center justify-center gap-4 overflow-auto p-5 text-sm">
           {error}
-          {!removed && <Button type="button" variant="outline" size="sm" onClick={onRetry}>重试</Button>}
+          {!removed && <Button type="button" variant="secondary" size="sm" onClick={onRetry}>重试</Button>}
+          <CatalogLink />
         </div>
       ) : (
-        <div className="overflow-hidden rounded-xl border border-slate-200 bg-[#101b26]">
-          {phase !== 'ready' && <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-sm text-slate-200">
+        <div ref={viewport} className="absolute inset-0 overflow-hidden">
+          {phase !== 'ready' && <div className="absolute inset-0 z-10 flex flex-wrap content-center items-center justify-center gap-3 bg-[#101b26] px-5 text-sm text-slate-200">
             <p role="status">{phase === 'access' ? '正在核对场景访问权限…' : phase === 'download'
               ? slow ? '仿真文件仍在加载，网络较慢时可继续等待或重试。' : '正在下载仿真文件…'
               : slow ? '场景初始化用时较长，可继续等待或重试。' : builtIn || document?.nonce ? '正在初始化 UPS 3D 模型…' : '正在打开仿真网页…'}</p>
+            <CatalogLink />
             {slow && <Button type="button" variant="secondary" size="sm" onClick={onRetry}>重新加载</Button>}
           </div>}
           {document !== null && (
             <iframe
               ref={frame}
+              tabIndex={hidden ? -1 : undefined}
               title={label?.title || scene.title}
               src={document.url + (document.nonce ? '#' + document.nonce : '')}
-              sandbox="allow-scripts"
+              sandbox={isTraining ? 'allow-scripts allow-pointer-lock allow-popups allow-popups-to-escape-sandbox allow-downloads' : 'allow-scripts'}
+              allowFullScreen={isTraining}
               referrerPolicy="no-referrer"
-              className="block h-[80svh] min-h-[540px] w-full border-0"
-              onLoad={() => { if (!builtIn && !document.nonce) setPhase('ready'); }}
+              className="absolute inset-0 block h-full w-full origin-top-left border-0"
+              style={fit ? { width: 100 / scale + '%', height: 100 / scale + '%', transform: 'scale(' + scale + ')' } : undefined}
+              onLoad={() => { if (!builtIn && !isTraining && !document.nonce) setPhase('ready'); }}
             />
           )}
         </div>
       )}
-      <p className="text-xs text-slate-600">本场景仅用于模拟训练，不连接现场设备。</p>
+      {!isTraining && !hidden && !error && phase === 'ready' && (
+        <nav aria-label="仿真工具"
+          className={`absolute top-1/2 z-10 flex -translate-y-1/2 flex-col divide-y divide-white/20 rounded-xl border border-white/20 bg-slate-950/75 text-xs text-white shadow-md backdrop-blur-sm ${builtIn || document?.nonce ? 'max-sm:portrait:top-[max(16.75rem,32%)]' : ''}`}
+          style={toolsLeft ? { left: 'max(4px, env(safe-area-inset-left))' } : { right: 'max(4px, env(safe-area-inset-right))' }}>
+          <span className="py-1 text-center text-[10px] text-sky-100" title="本场景仅用于模拟训练，不连接现场设备。">
+            模拟<span className="sr-only">训练，不连接现场设备。</span>
+          </span>
+          <Link to={IMMERSIVE_SANDBOX_PAGE} aria-label="返回场景目录" title="返回场景目录"
+            className="flex size-11 flex-col items-center justify-center hover:bg-blue-600">
+            <ArrowLeft aria-hidden="true" className="size-4" />目录
+          </Link>
+          {!builtIn && !document?.nonce && (
+            <button type="button" onClick={() => setFit(current => !current)} aria-pressed={fit}
+              aria-label="适配固定尺寸网页" title={fit ? '恢复原始比例' : '按大屏网页等比缩小'}
+              className="flex size-11 flex-col items-center justify-center hover:bg-blue-600">
+              {fit ? <Expand className="size-4" /> : <Shrink className="size-4" />}{fit ? '还原' : '适配'}
+            </button>
+          )}
+          <button type="button" onClick={() => setToolsLeft(current => !current)}
+            aria-label="移动仿真工具到另一侧" title="移动到另一侧"
+            className="grid h-9 w-11 place-items-center rounded-b-xl hover:bg-blue-600"><ArrowLeftRight className="size-4" /></button>
+        </nav>
+      )}
     </section>
+    </>
   );
 }
 
@@ -208,12 +308,12 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
   const deleteRequest = useRef<AbortController | null>(null);
   const deleteTrigger = useRef<HTMLButtonElement | null>(null);
   const catalogTitle = useRef<HTMLHeadingElement | null>(null);
-  const [playbackCache] = useState(createSandboxPlaybackCache);
-  const upsTile = useRef<HTMLLIElement | null>(null);
-  const upsWarmup = useRef<UpsWarmup['current']>(null);
-  const upsWarmupAttempted = useRef(false);
+  const [playbackCache] = useState(() =>
+    createSandboxPlaybackCache((globalThis.navigator as Navigator & { deviceMemory?: number })?.deviceMemory));
+  const [upsPrepared, setUpsPrepared] = useState(false);
+  const tiles = useRef<HTMLUListElement | null>(null);
   useEffect(() => () => deleteRequest.current?.abort(), []);
-  useEffect(() => () => { cancelUpsWarmup(upsWarmup); playbackCache.clear(); }, [playbackCache]);
+  useEffect(() => () => playbackCache.clear(), [playbackCache]);
   useEffect(() => {
     if (sceneId) return;
     const controller = new AbortController();
@@ -230,50 +330,90 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
   };
   const ready = catalog && catalog !== 'failed' ? catalog : null;
   const canManage = canManageAccount && ready?.canUpload === true;
-  const scenes = ready ? [...(ready.builtInRemoved ? [] : [builtIn]), ...ready.scenes] : [];
+  const scenes = useMemo(() => ready ? [...(ready.trainingAvailable ? [training] : []), ...(ready.builtInRemoved ? [] : [builtIn]), ...ready.scenes] : [], [ready]);
   const disciplines = sceneDisciplines(scenes);
   const activeDiscipline = disciplines.some(option => option.key === discipline) ? discipline : '';
-  const shownScenes = filterSandboxScenes(scenes, activeDiscipline, query);
-  const upsVisible = !sceneId && shownScenes.some(item => item.id === builtIn.id);
+  const shownScenes = useMemo(() => filterSandboxScenes(scenes, activeDiscipline, query), [scenes, activeDiscipline, query]);
   useEffect(() => {
-    if (sceneId === builtIn.id) return;
-    const tile = upsTile.current;
-    if (!upsVisible || !tile) { cancelUpsWarmup(upsWarmup); return; }
-    if (typeof IntersectionObserver === 'undefined') return;
     const connection = (navigator as Navigator & { connection?: EventTarget & { saveData?: boolean; effectiveType?: string; downlink?: number } }).connection;
-    let active = true;
-    let visible = false;
-    let intent = false;
-    const tryWarm = () => {
-      if (!active) return;
-      if (!visible || document.visibilityState !== 'visible' || connection?.saveData !== false ||
-          connection.effectiveType !== '4g' || (connection.downlink ?? 0) < (intent ? 6 : 8)) {
-        cancelUpsWarmup(upsWarmup); return;
+    const canRender = ((navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0) >= 4 &&
+      typeof crypto?.randomUUID === 'function';
+    const allowed = () => document.visibilityState === 'visible' && !connection?.saveData &&
+      (!connection?.effectiveType || connection.effectiveType === '4g') && (connection?.downlink ?? 10) >= 4;
+    if (sceneId) {
+      playbackCache.cancelExcept(new Set([sceneId]));
+      if (sceneId === builtIn.id) setUpsPrepared(canRender && allowed());
+      else {
+        // Do not tear down a paused WebGL context in the same frame in which
+        // the newly selected scene asks the browser to create its context.
+        const release = window.setTimeout(() => setUpsPrepared(false), 3000);
+        return () => window.clearTimeout(release);
       }
-      if (upsWarmupAttempted.current || playbackCache.peek(builtIn.id)) return;
-      upsWarmupAttempted.current = true;
-      const controller = new AbortController();
-      upsWarmup.current = { controller, document: getImmersiveSandboxUpsDocument(controller.signal, true).catch(() => null) };
+      return;
+    }
+    if (!tiles.current) return;
+    const byId = new Map(shownScenes.map(scene => [scene.id, scene]));
+    playbackCache.cancelExcept(new Set(byId.keys()));
+    let active = true;
+    const visible = new Set<string>();
+    const attempted = new Set<string>();
+    const cost = (id: string) => id === builtIn.id ? Infinity : byId.get(id)?.transferBytes ?? byId.get(id)?.bytes ?? 0;
+    const pump = (preferred?: string) => {
+      if (!active) return;
+      if (!allowed()) {
+        playbackCache.cancelExcept(new Set());
+        setUpsPrepared(false);
+        return;
+      }
+      if (canRender && visible.has(builtIn.id) && playbackCache.peek(builtIn.id)) setUpsPrepared(true);
+      // Spend the bounded document slots first on scenes with the slowest network paths.
+      for (const id of preferred ? [preferred] : [...visible].sort((a, b) => cost(b) - cost(a))) {
+        if (playbackCache.has(id) || (!preferred && attempted.has(id))) continue;
+        const item = byId.get(id);
+        if (!item) continue;
+        const knownUps = id === builtIn.id;
+        const transfer = item.transferBytes ?? item.bytes;
+        if (!knownUps && (!item.bytes || !transfer || transfer > (preferred ? 100 : 8) * 1024 * 1024)) continue;
+        // Include the CSP header and optional observer in the reservation.
+        const bytes = (knownUps ? 24 * 1024 * 1024 : item.bytes!) + 4096;
+        const job = playbackCache.prepare(id, bytes, !!preferred, (signal, prefetch) =>
+          knownUps ? getImmersiveSandboxUpsDocument(signal, true) :
+            getImmersiveSandboxDocument(id, signal, undefined, storageScope, { prefetch }));
+        if (job) {
+          attempted.add(id);
+          void job.then(() => pump());
+        }
+      }
     };
-    const markIntent = () => { intent = true; tryWarm(); };
-    const observer = new IntersectionObserver(([entry]) => {
-      visible = entry?.isIntersecting ?? false;
-      tryWarm();
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const id = (entry.target as HTMLElement).dataset.scene;
+        if (id) entry.isIntersecting ? visible.add(id) : visible.delete(id);
+      }
+      if (!visible.has(builtIn.id)) setUpsPrepared(false);
+      pump();
     });
-    observer.observe(tile);
-    tile.addEventListener('pointerenter', markIntent);
-    tile.addEventListener('focusin', markIntent);
-    document.addEventListener('visibilitychange', tryWarm);
-    connection?.addEventListener('change', tryWarm);
+    const cards = Array.from(tiles.current.querySelectorAll<HTMLElement>('[data-scene]'));
+    const markIntent = (event: Event) => pump((event.currentTarget as HTMLElement).dataset.scene);
+    for (const tile of cards) {
+      observer?.observe(tile);
+      tile.addEventListener('pointerenter', markIntent);
+      tile.addEventListener('focusin', markIntent);
+    }
+    const resume = () => { attempted.clear(); pump(); };
+    document.addEventListener('visibilitychange', resume);
+    connection?.addEventListener('change', resume);
     return () => {
       active = false;
-      observer.disconnect();
-      tile.removeEventListener('pointerenter', markIntent);
-      tile.removeEventListener('focusin', markIntent);
-      document.removeEventListener('visibilitychange', tryWarm);
-      connection?.removeEventListener('change', tryWarm);
+      observer?.disconnect();
+      for (const tile of cards) {
+        tile.removeEventListener('pointerenter', markIntent);
+        tile.removeEventListener('focusin', markIntent);
+      }
+      document.removeEventListener('visibilitychange', resume);
+      connection?.removeEventListener('change', resume);
     };
-  }, [sceneId, upsVisible, playbackCache]);
+  }, [sceneId, shownScenes, playbackCache, storageScope]);
   function updateCatalog(update: (current: ImmersiveSandboxCatalog) => ImmersiveSandboxCatalog) {
     setCatalog(current => current && current !== 'failed' ? update(current) : current);
   }
@@ -299,13 +439,7 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
     }
   }
 
-  if (sceneId) {
-    if (sceneId === builtIn.id) return <Scene key={sceneId} scene={builtIn} cache={playbackCache} warmup={upsWarmup} builtIn />;
-    if (isUploadedSceneId(sceneId)) {
-      return <Scene key={sceneId} cache={playbackCache} storageScope={storageScope}
-        scene={ready?.scenes.find(item => item.id === sceneId) ?? { id: sceneId, title: '仿真场景', category: '网页仿真', description: '' }} />;
-    }
-
+  if (sceneId && sceneId !== training.id && sceneId !== builtIn.id && !isUploadedSceneId(sceneId)) {
     return (
       <section className={layout}>
         <h1 className="text-xl font-semibold text-slate-900">仿真场景已删除或不存在</h1>
@@ -314,8 +448,14 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
     );
   }
 
+  const openUps = sceneId === builtIn.id;
   return (
-    <section aria-labelledby="sandbox-title" className={layout}>
+    <>
+    {(openUps || (upsPrepared && shownScenes.some(s => s.id === builtIn.id))) &&
+      <Scene key={builtIn.id} scene={builtIn} cache={playbackCache} builtIn preload={!openUps} />}
+    {sceneId && !openUps && <Scene key={sceneId} cache={playbackCache} storageScope={storageScope}
+      scene={sceneId === training.id ? training : ready?.scenes.find(item => item.id === sceneId) ?? { id: sceneId, title: '仿真场景', category: '网页仿真', description: '' }} />}
+    {!sceneId && <section aria-labelledby="sandbox-title" className={layout}>
       <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gradient-to-r from-blue-950 to-blue-800 px-5 py-5 text-white sm:px-7">
         <div className="flex min-w-0 items-center gap-4">
           <Box aria-hidden="true" className="size-8 shrink-0 text-blue-200" />
@@ -364,13 +504,13 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
           </div>
         )}
         {ready && scenes.length > 0 && shownScenes.length === 0 && <p className="rounded-xl border bg-white p-4 text-sm text-slate-600">没有符合条件的场景，请更换专业或名称关键词。</p>}
-        <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        <ul ref={tiles} className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {shownScenes.map(item => (
-            <li key={item.id} ref={item.id === builtIn.id ? upsTile : undefined} className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white transition-colors hover:border-blue-300">
+            <li key={item.id} data-scene={item.id} className="flex min-w-0 flex-col rounded-xl border border-slate-200 bg-white transition-colors hover:border-blue-300">
               <Link to={IMMERSIVE_SANDBOX_PAGE + '/' + item.id} className="flex flex-1 flex-col gap-3 rounded-xl p-4 hover:bg-blue-50/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600">
                 <div className="flex items-start gap-3">
                   <span className="shrink-0 rounded-lg bg-blue-50 p-2.5 text-blue-700">
-                    <Zap aria-hidden="true" className="size-5" />
+                    {item.id === training.id ? <Building2 aria-hidden="true" className="size-5" /> : <Zap aria-hidden="true" className="size-5" />}
                   </span>
                   <div className="min-w-0 space-y-1">
                     <p className="break-words text-xs font-medium text-blue-700">{item.category}</p>
@@ -382,7 +522,7 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
                   进入仿真 <ArrowRight aria-hidden="true" className="size-4" />
                 </span>
               </Link>
-              {canManage && <div className="flex justify-end border-t border-slate-100 px-4 py-1"><Button type="button" variant="ghost" size="sm" className="min-h-11 text-destructive hover:text-destructive sm:min-h-9" aria-label={`删除仿真场景 ${item.title}`} onClick={event => {
+              {canManage && item.id !== training.id && <div className="flex justify-end border-t border-slate-100 px-4 py-1"><Button type="button" variant="ghost" size="sm" className="min-h-11 text-destructive hover:text-destructive sm:min-h-9" aria-label={`删除仿真场景 ${item.title}`} onClick={event => {
                 deleteTrigger.current = event.currentTarget; setDeleteError(''); setSelected(item);
               }}><Trash2 aria-hidden="true" className="size-4" />删除</Button></div>}
             </li>
@@ -396,7 +536,8 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
           <AlertDialogFooter><AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel><Button type="button" variant="destructive" disabled={deleting || !canManage} onClick={() => void deleteScene()}>{deleting ? '正在删除…' : deleteError ? '重试删除' : '确认删除'}</Button></AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
-    </section>
+    </section>}
+    </>
   );
 }
 

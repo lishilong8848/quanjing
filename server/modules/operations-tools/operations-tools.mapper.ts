@@ -342,6 +342,8 @@ export function scopeToolsSnapshot(
 }
 
 function scopedToolSources(sources: OperationsToolsSnapshot['sources']): OperationsToolsSnapshot['sources'] {
+  // Older snapshots can omit source metadata. Keep the already filtered tools and flows.
+  if (!sources) return sources;
   const { ledger, maintenance } = sources;
   if (!ledger || !maintenance || ledger.state === 'ready' || maintenance.state === 'error' || maintenance.state === 'loading') return sources;
   return {

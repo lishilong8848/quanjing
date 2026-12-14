@@ -1,3 +1,4 @@
+import { useEntryRead } from '../../navigation/entry-reads';
 import { createBusinessClockNotifier, createPanoramaReadCoalescer } from './panorama-refresh';
 import {
   Activity,
@@ -1444,6 +1445,7 @@ export default function TodayOperationsPanoramaPage() {
 }
 
 function TodayOperationsPanoramaContent() {
+  const takeEntry = useEntryRead();
   const access = useAccess();
   const { role } = access;
   const canForceRefresh = canUsePageAction(access, 'today_operations', 'refresh', access.capabilities.canForceRefresh);
@@ -1487,7 +1489,7 @@ function TodayOperationsPanoramaContent() {
       try {
         const response = await sharedRead(
           `kpis:${readIdentity}:${topKpiBusinessDateRef.current}:${canForceRefresh && forceRefresh}`,
-          () => getTodayOperationsKpis({ refresh: canForceRefresh && forceRefresh }),
+          () => (!forceRefresh && takeEntry?.(getTodayOperationsKpis)) || getTodayOperationsKpis({ refresh: canForceRefresh && forceRefresh }),
         );
         if (requestId !== topKpiRequestIdRef.current) return;
         setTopKpiData(response);
@@ -1497,7 +1499,7 @@ function TodayOperationsPanoramaContent() {
         setTopKpiLoadState('error');
       }
     },
-    [canForceRefresh, readIdentity, sharedRead],
+    [canForceRefresh, readIdentity, sharedRead, takeEntry],
   );
 
   const loadOverviewData = useCallback(
@@ -1513,7 +1515,7 @@ function TodayOperationsPanoramaContent() {
       try {
         const response = await sharedRead(
           `overview:${readIdentity}:${expectedBusinessDate}:${canForceRefresh && forceRefresh}`,
-          () => getTodayOperationsOverview(canForceRefresh && forceRefresh),
+          () => (!forceRefresh && takeEntry?.(getTodayOperationsOverview)) || getTodayOperationsOverview(canForceRefresh && forceRefresh),
         );
         if (requestId !== overviewRequestIdRef.current) return;
         if (response.businessDate !== expectedBusinessDate) {
@@ -1528,7 +1530,7 @@ function TodayOperationsPanoramaContent() {
         setOverviewLoadState('error');
       }
     },
-    [canForceRefresh, readIdentity, sharedRead],
+    [canForceRefresh, readIdentity, sharedRead, takeEntry],
   );
 
   const loadSealingInfo = useCallback(
@@ -1567,7 +1569,7 @@ function TodayOperationsPanoramaContent() {
         setSealingLoadState('error');
       }
     },
-    [canForceRefresh, readIdentity, sharedRead],
+    [canForceRefresh, readIdentity, sharedRead, takeEntry],
   );
 
   useEffect(() => {
@@ -1615,14 +1617,15 @@ function TodayOperationsPanoramaContent() {
   }, [businessDateKey, loadSealingInfo]);
 
   useEffect(() => {
-    if (overviewLoadState === 'loading') return;
+    // Start with the API; a later overview load also retries a failed chart import.
+    if (chartsReady) return;
     let active = true;
     void loadPanoramaCharts().then(
       () => { if (active) setChartsReady(true); },
       () => undefined,
     );
     return () => { active = false; };
-  }, [overviewLoadState]);
+  }, [chartsReady, overviewLoadState]);
 
   const onDutyLeadShift = resolveShanghaiOnDutyLeadShift(now);
   const topKpis = useMemo(

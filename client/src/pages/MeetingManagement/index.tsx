@@ -1,3 +1,4 @@
+import { confirmationDelay } from '../../api/confirmation-delay';
 import { canUsePageAction } from '../business-action-access';
 import {
   useCallback,
@@ -155,7 +156,7 @@ function MeetingWorkspace() {
           setSnapshot(data);
           polls += 1;
           if (data.syncState === 'refreshing' && polls < 20)
-            pollTimer.current = setTimeout(() => void poll(), 1500);
+            pollTimer.current = setTimeout(() => void poll(), confirmationDelay(polls, 1500, 20));
           else if (data.syncState === 'refreshing')
             setError('后台更新尚未完成，历史数据仍可查看；稍后可重试刷新');
         } catch (reason) {
@@ -164,7 +165,7 @@ function MeetingWorkspace() {
         }
       };
       if (data.syncState === 'refreshing')
-        pollTimer.current = setTimeout(() => void poll(), 1500);
+        pollTimer.current = setTimeout(() => void poll(), confirmationDelay(polls, 1500, 20));
     } catch (reason) {
       if (!controller.signal.aborted && mounted.current)
         setError(meetingError(reason));

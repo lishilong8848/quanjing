@@ -41,6 +41,14 @@ export interface NantongAssistantBusinessQuery {
   end?: string;
   keyword?: string;
   status?: string;
+  /** 交叉互查中仅查看基准月前仍未解决或待整改的问题。 */
+  legacy?: boolean;
+  crossStatuses?: string[];
+  proposer?: string;
+  inspectionType?: '演练' | '其他' | '变更';
+  /** Ordered periods and buildings explicitly requested by the user. */
+  analysis?: { months: string[]; buildings: string[]; byBuilding: boolean; explain: boolean };
+  purchaseTrace?: boolean;
   page?: number;
 }
 

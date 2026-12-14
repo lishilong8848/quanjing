@@ -92,7 +92,7 @@ describe('one account menu uses the real callbacks and identity boundaries', () 
   it.each(['independent', 'follow'] as const)('recognizes signed V2 guest transport identities in %s mode', mode => {
     authenticate({ role: 'guest', effectiveAuthorization: { mode, baseline: { nativeRole: null, pages: [], rules: [] }, overrides: { rules: [], allowPages: [], denyPages: [] } } });
     const tree = openMenu(); expect(labels(tree)).toEqual(['切换账号', '个人主页', '退出当前账号']);
-    expect(words(tree)).toContain(mode === 'independent' ? '已登录 · 独立授权' : '已登录 · 跟随角色'); expect(words(tree)).not.toContain('尚未登录');
+    expect(words(tree)).toContain(mode === 'independent' ? '已登录 · 自定义' : '已登录 · 跟随角色'); expect(words(tree)).not.toContain('尚未登录');
     expect(nodes(tree).filter(node => node.type === UserNameAvatar).every(node => node.props.isGuest === false && node.props.name === '合成人员')).toBe(true);
     expect(labels(tree)).not.toContain('系统配置');
   });

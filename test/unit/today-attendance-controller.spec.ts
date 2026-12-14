@@ -39,7 +39,7 @@ describe('TodayAttendanceController', () => {
     expect(source).toContain('resolveTodayAttendanceFinalTask');
     expect(source).toContain('@Body() body');
     expect(source).toContain('手动同步请求标识无效');
-    expect(source).toContain('今日 09:30 考勤终检尚未到执行时间');
+    expect(source).toContain('今日 09:35 考勤终检尚未到执行时间');
     expect(source).toContain('automationCoordinator.requestManualRetry');
   });
 });

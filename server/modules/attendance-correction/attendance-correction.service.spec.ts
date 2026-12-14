@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { AttendanceCorrectionService } from './attendance-correction.service';
 import { AttendanceCorrectionStore } from './attendance-correction.store';
-import type { DingTalkCorrectionGateway, DingTalkNativeApproval } from './dingtalk-correction.gateway';
+import { correctionFrame } from './attendance-correction.stream';
+import { DingTalkCorrectionGatewayError, type DingTalkCorrectionGateway, type DingTalkNativeApproval } from './dingtalk-correction.gateway';
 import type { AttendanceCorrectionFeishu } from './attendance-correction.feishu';
 import { DingTalkApiBudgetError } from '../duty-schedule/dingtalk-api-budget';
 
@@ -33,6 +34,7 @@ describe('isolated correction workflow with durable SQLite admission', () => {
   let service: AttendanceCorrectionService;
   let previous: NodeJS.ProcessEnv;
   const gateway = {
+    nativeApprovalListFingerprint: jest.fn(), startCorrectionApproval: jest.fn(),
     listPunchPoints: jest.fn(), writeApprovedCorrection: jest.fn(), verifyApprovedCorrection: jest.fn(),
     cancelApprovedCorrection: jest.fn(), createFlowInstance: jest.fn(), createFlowTask: jest.fn(), completeFlowTask: jest.fn(),
     completeFlowInstance: jest.fn(), listNativeApprovalIds: jest.fn(), getNativeApproval: jest.fn(), executeNativeTask: jest.fn(),
@@ -66,6 +68,297 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     jest.useRealTimers();
     rmSync(scratch, { recursive: true, force: true });
   });
+  function streamSetup() {
+    enableNative();
+    Object.assign(process.env, {ATTENDANCE_CORRECTION_DINGTALK_CORP_ID:'ding_fixture_test',
+      ATTENDANCE_CORRECTION_NATIVE_STREAM:'1', ATTENDANCE_CORRECTION_OA_START:'1',
+      ATTENDANCE_CORRECTION_OA_PROCESS_CODE:'PROC-oa-fixture', ATTENDANCE_CORRECTION_FEISHU_CARDS:'1'});
+    gateway.nativeApprovalListFingerprint.mockReturnValue('b'.repeat(64));
+    gateway.listNativeApprovalIds.mockResolvedValue([]);
+    gateway.startCorrectionApproval.mockResolvedValue('oa-fixture-1');
+    feishu.send.mockImplementation(async (openId:string) => 'om_'+openId);
+    return {instance:'oa-fixture-1',processCode:'PROC-oa-fixture',corpId:'ding_fixture_test',fingerprint:'b'.repeat(64),
+      born:Date.now(),change:'finish',id:'event-1'};
+  }
+  it('admits personal punch times only once, isolates users and never calls DingTalk on refresh', () => {
+    const {corpId, fingerprint} = streamSetup();
+    enableNative();
+    const principal = {accountId:owner.accountId,authorizationVersion:1,role:'site_member' as const,purchaseBuilding:null};
+    const time=Date.now();
+    const send=(userId:string,at:number)=>({userId,checkByUser:true,corpId,checkTime:at,address:'ignored'});
+    const raw=JSON.stringify({type:'EVENT',headers:{messageId:'p',eventType:'attendance_check_record',eventCorpId:corpId},
+      data:JSON.stringify({CorpId:corpId,dataList:[...Array.from({length:8},(_,i)=>send(owner.dingId,time-i*3600000)),
+        send(admin.dingId,time-1),send('outside',time),{...send(owner.dingId,time-2),checkByUser:false},
+        {...send(owner.dingId,time-3),corpId:'ding_other'},send(owner.dingId,time+600000)]})});
+    for(let i=0;i<2;i++)expect(correctionFrame(raw,fingerprint,()=>{throw Error('not approval')},
+      (org,fp,rows)=>service.acceptPunches(org,fp,rows))?.reply.data).toContain('SUCCESS');
+    store.onModuleDestroy();store=new AttendanceCorrectionStore();service=newService();
+    expect(service.list(principal).recentPunches).toEqual(Array.from({length:6},(_,i)=>time-i*3600000));
+    expect(service.list({...principal,accountId:admin.accountId}).recentPunches).toEqual([time-1]);
+    expect(correctionFrame(raw,fingerprint,jest.fn(),()=>{throw Error('db unavailable')})?.reply.data).toContain('LATER');
+    jest.setSystemTime(time+4*86400000);
+    expect(service.list(principal).recentPunches).toEqual([]);
+    expect(gateway.listPunchPoints).not.toHaveBeenCalled();
+    expect(gateway.getNativeApproval).not.toHaveBeenCalled();
+    expect(feishu.send).not.toHaveBeenCalled();
+  });
+  it('processes a decision ahead of its notifications while keeping backoff and older cards eligible', () => {
+    const now = Date.now();
+    store.enqueue('r1','card','first',now - 1000);
+    store.enqueue('r2','card','second',now - 1);
+    store.enqueue('r2','write',1,now);
+    store.enqueue('r3','event','',now + 1);
+    const first = store.claimNext(now)!;
+    expect(first.recordId).toBe('r1');
+    store.finish(first);
+    const decision = store.claimNext(now)!;
+    expect(decision.kind).toBe('write');
+    store.finish(decision,60_000);
+    const receipt = store.claimNext(now)!;
+    expect(receipt.kind).toBe('card');
+    store.finish(receipt);
+    expect(store.claimNext(now)).toBeUndefined();
+    expect(store.claimNext(now+1)?.kind).toBe('event');
+  });
+  it('keeps native OA unavailable when the workflow app is missing or templates overlap', () => {
+    streamSetup();
+    expect(service.isOaEnabled()).toBe(true);
+    gateway.nativeApprovalListFingerprint.mockImplementationOnce(() => { throw Error('missing workflow credentials'); });
+    expect(service.isOaEnabled()).toBe(false);
+    process.env.ATTENDANCE_CORRECTION_NATIVE_PROCESS_CODE = 'PROC-oa-fixture';
+    expect(service.isOaEnabled()).toBe(false);
+    expect(gateway.startCorrectionApproval).not.toHaveBeenCalled();
+  });
+  it('durably consumes direct DingTalk approvals before the discovery poll, de-duplicates and patches', async () => {
+    const hint = {...streamSetup(),instance:unbound.instanceId,processCode:unbound.processCode,change:'start'};
+    enableNative();
+    const original={...unbound,originatorUserId:owner.dingId};
+    gateway.getNativeApproval.mockResolvedValue(original);
+    service.acceptEvent({...hint,corpId:'ding_other'});
+    service.acceptEvent({...hint,processCode:'PROC-other'});
+    service.acceptEvent({...hint,born:Date.now()-3*86400000});
+    service.acceptEvent(hint);
+    service.acceptEvent({...hint,id:'event-2',taskId:'1201'});
+    service.acceptEvent(hint);
+    store.onModuleDestroy(); store = new AttendanceCorrectionStore(); service = newService();
+    await tick();
+    const current = store.native(original.instanceId)!;
+    expect(current.status).toBe('pending');
+    expect(service.view(current,admin).canApprove).toBe(true);
+    expect(current.cards[admin.openId]?.messageId).toEqual('om_'+admin.openId);
+    expect(feishu.send.mock.calls[0][0]).toEqual(admin.openId);
+    expect(gateway.getNativeApproval).toHaveBeenCalledTimes(1);
+    service.acceptEvent(hint);
+    service.acceptEvent({...hint,id:'event-3',taskId:'1201'});
+    await tick();
+    expect(gateway.getNativeApproval).toHaveBeenCalledTimes(1);
+    gateway.getNativeApproval.mockResolvedValue({...original,status:'COMPLETED',result:'agree'});
+    service.acceptEvent({...hint,id:'event-4',change:'finish'});
+    await tick();
+    expect(store.native(original.instanceId)!.status).toBe('completed');
+    expect(feishu.patch).toHaveBeenCalled();
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+  });
+  it('refreshes a changed native form even when the task has not changed', async () => {
+    const hint = {...streamSetup(),instance:unbound.instanceId,processCode:unbound.processCode,change:'start'};
+    enableNative();
+    const original = {...unbound,originatorUserId:owner.dingId};
+    gateway.getNativeApproval.mockResolvedValue(original);
+    service.acceptEvent(hint);
+    await tick();
+    const first = store.native(original.instanceId)!;
+    gateway.getNativeApproval.mockResolvedValue({...original, formValues:[
+      {...original.formValues[0],value:'2026-12-07 09:14'}, {name:'补卡原因',value:'修正时间'},
+    ]});
+    service.acceptEvent({...hint,id:'modified',change:'update'});
+    await tick();
+    const latest = store.native(original.instanceId)!;
+    expect(latest.revision).toBeGreaterThan(first.revision);
+    expect(latest.actualAt).toContain('09:14');
+    expect(latest.reason).toBe('修正时间');
+    expect(()=>service.decide(admin,first.id,{decision:'approve',revision:first.revision,clientMutationId:'stale-decision'})).toThrow();
+    expect(gateway.executeNativeTask).not.toHaveBeenCalled();
+  });
+  function oaInstance() {
+    const params = gateway.startCorrectionApproval.mock.calls[0][0];
+    return {...unbound, instanceId:'oa-fixture-1', originatorUserId:owner.dingId, processCode:'PROC-oa-fixture',
+      tasks: [admin,second].map((p,i) => ({taskId:String(1201+i),userId:p.dingId,status:'RUNNING',result:'none'})),
+      formValues:Object.entries(params.fields as Record<string,string>).map(([name,value])=>({id:name,name,value,extValue:''}))};
+  }
+  it.each(['agree','refuse','mismatch','unauthorized','wrong-task'])('native OA decision %s is read back before writing attendance',async result => {
+    const hint=streamSetup();
+    gateway.getNativeApproval.mockImplementation(async () => oaInstance());
+    const request = {...draft,dingTalkNative:true};
+    const row=service.submit(owner,request);
+    await tick();
+    expect(service.submit(owner,request).id).toBe(row.id);
+    expect(gateway.startCorrectionApproval).toHaveBeenCalledTimes(1);
+    expect(gateway.startCorrectionApproval.mock.invocationCallOrder[0]).toBeLessThan(feishu.send.mock.invocationCallOrder[0]);
+    const params=gateway.startCorrectionApproval.mock.calls[0][0];
+    expect(params.approvers).toEqual([admin.dingId,second.dingId]);
+    const pending=store.get(row.id)!;
+    expect(pending.status).toBe('pending');
+    expect(service.view(pending,admin).canApprove).toBe(true);
+    expect(service.view(pending,second).canApprove).toBe(true);
+    expect(service.view(pending,owner).canApprove).toBe(false);
+    expect(service.view(pending,admin).originalUrl).toContain('oa-fixture-1');
+    expect(()=>service.decide(stranger,row.id,{decision:'approve',revision:pending.revision,clientMutationId:'decision-not-allowed'})).toThrow();
+    const decision=result==='refuse'?'refuse':'agree';
+    const values={...params.fields};
+    if(result==='mismatch') values['补卡原因']='不同申请';
+    gateway.getNativeApproval.mockResolvedValue({...unbound,processCode:hint.processCode,instanceId:hint.instance,
+      status:'COMPLETED',result:decision, originatorUserId:owner.dingId,
+      tasks:[{taskId:result==='wrong-task'?'999':'1201',userId:result==='unauthorized'?stranger.dingId:admin.dingId,status:'COMPLETED',result:decision}],
+      formValues:Object.entries(values).map(([name,value])=>({name,value}))});
+    service.acceptEvent(hint);
+    service.acceptEvent({...hint,id:'finish-b'});
+    await tick();
+    service.acceptEvent({...hint,id:'finish-later'});
+    await tick();
+    expect(store.get(row.id)!.status).toEqual(result==='agree'?'completed':result==='refuse'?'rejected':'review');
+    expect(gateway.writeApprovedCorrection).toHaveBeenCalledTimes(result==='agree'?1:0);
+    expect(gateway.getNativeApproval).toHaveBeenCalledTimes(2);
+    expect(gateway.executeNativeTask).not.toHaveBeenCalled();
+    expect(gateway.createFlowInstance).not.toHaveBeenCalled();
+    expect(feishu.patch).toHaveBeenCalled();
+  });
+  it.each(['agree','refuse'])('uses one shared OA for legacy and current submissions and accepts the first signed result %s', async result => {
+    const hint = streamSetup();
+    gateway.getNativeApproval.mockImplementation(async () => oaInstance());
+    const row = service.submit(owner, {...draft, dingTalkNative:false, dingTalkTodo:true});
+    expect(service.submit(owner, draft).id).toBe(row.id);
+    await tick();
+    const pending = store.get(row.id)!;
+    expect(pending).toMatchObject({dingTalkTodo:false, dingTalkNative:true, status:'pending'});
+    expect(gateway.startCorrectionApproval).toHaveBeenCalledTimes(1);
+    const first = {decision:'approve', revision:pending.revision,clientMutationId:'first-click-oa'};
+    const reply = service.decide(admin,row.id,first,'om_'+admin.openId);
+    expect(reply.status).toBe('processing');
+    expect(service.decide(admin,row.id,first,'om_'+admin.openId).id).toBe(row.id);
+    expect(service.decide(second,row.id,{...first,clientMutationId:'other-click-oa'}).decision?.actor.dingId).toBe(admin.dingId);
+    expect(gateway.executeNativeTask).not.toHaveBeenCalled();
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+    // A different authorized signer won the race from the DingTalk UI.
+    const final = {...oaInstance(), status:'COMPLETED',result,
+      tasks:[{taskId:'1202',userId:second.dingId,status:'COMPLETED',result}]};
+    gateway.executeNativeTask.mockRejectedValue(new DingTalkCorrectionGatewayError('not-written','other signer'));
+    gateway.getNativeApproval.mockResolvedValue(final);
+    await tick();
+    const expected = result === 'agree' ? 'completed' : 'rejected';
+    expect(store.get(row.id)).toMatchObject({status:expected, oaResolved:true, decision:{actor:second,taskId:'1202'}});
+    expect(gateway.executeNativeTask).toHaveBeenCalledWith(expect.objectContaining({
+      instanceId:hint.instance,processCode:hint.processCode,taskId:'1201',actionerUserId:admin.dingId,
+    }));
+    service.acceptEvent(hint);
+    await tick(8*3600000);
+    expect(gateway.executeNativeTask).toHaveBeenCalledTimes(1);
+    expect(gateway.writeApprovedCorrection).toHaveBeenCalledTimes(result === 'agree' ? 1 : 0);
+    expect(gateway.createFlowInstance).not.toHaveBeenCalled();
+    for (const person of [admin,second,owner]) {
+      const latest = store.get(row.id)!;
+      expect(latest.cards[person.openId].revision).toBe(latest.revision);
+      expect(service.view(latest,person)).toMatchObject({canApprove:false,status:expected});
+    }
+  });
+  it('waits for real OA assignments, handles post-dispatch restart and never repeats the task or attendance write', async () => {
+    const hint=streamSetup();
+    gateway.getNativeApproval.mockImplementationOnce(async () => ({...oaInstance(),tasks:[]}))
+      .mockImplementation(async () => ({...oaInstance(),tasks:[oaInstance().tasks[0]]}));
+    const row=service.submit(owner,draft);
+    await tick();
+    expect(service.view(store.get(row.id)!,admin).canApprove).toBe(false);
+    await tick(2100);
+    const pending=store.get(row.id)!;
+    expect(service.view(pending,admin).canApprove).toBe(true);
+    expect(service.view(pending,second).canApprove).toBe(false);
+    expect(()=>service.decide(second,row.id,{revision:pending.revision,decision:'approve',clientMutationId:'no-current-task'})).toThrow();
+    gateway.executeNativeTask.mockRejectedValue(new DingTalkCorrectionGatewayError('unknown','lost reply'));
+    service.decide(admin,row.id,{revision:pending.revision,decision:'approve',clientMutationId:'real-current-task'});
+    await tick();
+    expect(store.get(row.id)).toMatchObject({status:'processing',effect:'unknown'});
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+    store.onModuleDestroy(); store = new AttendanceCorrectionStore(); service = newService();
+    gateway.getNativeApproval.mockResolvedValue({...oaInstance(),status:'COMPLETED',result:'agree',
+      tasks:[{taskId:'1201',userId:admin.dingId,status:'COMPLETED',result:'agree'}]});
+    service.acceptEvent(hint);
+    await tick();
+    await tick(7*3600000);
+    expect(store.get(row.id)).toMatchObject({status:'completed',effect:'applied'});
+    expect(gateway.startCorrectionApproval).toHaveBeenCalledTimes(1);
+    expect(gateway.executeNativeTask).toHaveBeenCalledTimes(1);
+    expect(gateway.writeApprovedCorrection).toHaveBeenCalledTimes(1);
+  });
+  it('refuses requests without the shared OA configuration instead of bypassing DingTalk', () => {
+    streamSetup();
+    process.env.ATTENDANCE_CORRECTION_OA_START='0';
+    expect(()=>service.submit(owner,draft)).toThrow('钉钉补卡审批暂不可用');
+    expect(store.list(owner.accountId)).toHaveLength(0);
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+  });
+  it('never starts a second OA process when creation has an unknown outcome',async()=>{
+    streamSetup();
+    gateway.startCorrectionApproval.mockRejectedValue(new Error('response lost'));
+    const row=service.submit(owner,{...draft,dingTalkNative:true});
+    await tick();
+    await tick(2*86400000);
+    expect(store.get(row.id)!.status).toBe('review');
+    expect(gateway.startCorrectionApproval).toHaveBeenCalledTimes(1);
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+  });
+
+  it('does not authorize an undated card or block future shifts for the same employee', async () => {
+    const hint = {...streamSetup(),instance:unbound.instanceId,processCode:unbound.processCode,change:'start'};
+    enableNative();
+    gateway.getNativeApproval.mockResolvedValue({...unbound,originatorUserId:owner.dingId,formValues:[]});
+    service.acceptEvent(hint);
+    await tick();
+    const old = store.native(unbound.instanceId)!;
+    expect(service.view(old,admin).canApprove).toBe(false);
+    expect(old.detail).toContain('原单核对');
+    expect(()=>service.submit(owner,draft)).toThrow('钉钉原生补卡');
+    jest.setSystemTime(new Date('2026-12-10T11:00:00+08:00'));
+    expect(service.submit(owner,{...draft,workDate:'2026-12-09',actualAt:'2026-12-10T09:04'}).status).toBe('validating');
+    expect(gateway.executeNativeTask).not.toHaveBeenCalled();
+  });
+  it('keeps the native duplicate guard outside the dashboard pagination', async()=>{
+    const hint={...streamSetup(), instance:unbound.instanceId,processCode:unbound.processCode,change:'start'};
+    enableNative();
+    gateway.getNativeApproval.mockResolvedValue({...unbound,originatorUserId:owner.dingId});
+    service.acceptEvent(hint);
+    await tick();
+    const original=store.native(unbound.instanceId)!;
+    jest.setSystemTime(Date.now()+1000);
+    store.transaction(()=>{
+      for(let i=0;i<103;i++) store.save({...original,id:'other-'+i,nativeId:'native-other-'+i,
+        owner:stranger,approvers:[owner],status:'rejected'});
+    });
+    expect(store.list(owner.accountId).some(r=>r.id===original.id)).toBe(false);
+    expect(()=>service.submit(owner,draft)).toThrow('钉钉原生补卡');
+  });
+  it('rechecks for a competing native correction after the pre-write await', async()=>{
+    const row=service.submit(owner,draft);
+    await tick();
+    service.decide(admin,row.id,{decision:'approve',revision:store.get(row.id)!.revision,clientMutationId:'test-race-approval'});
+    gateway.listPunchPoints.mockImplementationOnce(async()=>{
+      store.transaction(()=>store.save({...store.get(row.id)!,id:'native-race',nativeId:'native-race',
+        source:'dingtalk',status:'pending',claimKey:undefined}));
+      return [point];
+    });
+    await tick();
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+    expect(store.get(row.id)?.status).toBe('review');
+  });
+  it('does not redirect an already started OA process to another template',async()=>{
+    streamSetup();
+    gateway.getNativeApproval.mockImplementation(async () => oaInstance());
+    const row=service.submit(owner,{...draft,dingTalkNative:true});
+    await tick();
+    process.env.ATTENDANCE_CORRECTION_OA_PROCESS_CODE='PROC-other';
+    await tick(7*3600000);
+    expect(store.get(row.id)?.status).toBe('review');
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+  });
+
   function configureRouting(building: string) {
     const fallback = { ...second, name: '隔离兜底人员' };
     const elective = { accountId: 'choice-only', openId: 'ou_choiceOnly', dingId: 'ding-choice-only', name: '隔离可选人员', approvers: [] };
@@ -172,7 +465,7 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
     await tick();
     expect(gateway.writeApprovedCorrection).toHaveBeenCalledTimes(1);
-    expect(gateway.writeApprovedCorrection).toHaveBeenCalledWith(expect.objectContaining({ approveId: row.id, workDate: '2026-12-06', punchId: '701234' }));
+    expect(gateway.writeApprovedCorrection).toHaveBeenCalledWith(expect.objectContaining({ approveId: row.id, workDate: '2026-12-06', punchId: '701234' }), expect.any(Function));
     expect(store.get(row.id)).toMatchObject({ status: 'completed', effect: 'applied', decision: { actor: { accountId: admin.accountId } } });
     expect(service.decide(admin, row.id, approve).status).toBe('completed');
   });

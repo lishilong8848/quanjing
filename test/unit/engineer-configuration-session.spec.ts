@@ -45,7 +45,7 @@ describe('工程师配置、同步和双登录会话', () => {
       expect(access.renew(session.token)?.principal).toEqual(session.principal);
     }
   });
-  it('保存一次独立规则原子应用两种身份、审计幂等、撤销两种旧会话', async () => {
+  it('个人新增角色外授权时两种登录转自定义，重复保存幂等，原会话同步新权限', async () => {
     await sync();
     const sessions = [await access.login({ employeeName: '验收工程师', password: 'synthetic-engineer-only' }, 'fixture'), access.issueTrustedSession(configuration.feishuPrincipal('ou_engineer', appId)!)];
     const request = change([extra]); const actor = configuration.localTargets().find(target => target.principal.role === 'admin')!.principal;
@@ -53,18 +53,23 @@ describe('工程师配置、同步和双登录会话', () => {
     const linked = configuration.snapshot().accounts.filter(item => item.name === '验收工程师');
     expect(linked).toHaveLength(2); expect(linked.every(item => JSON.stringify(item.personalRules) === JSON.stringify([extra]))).toBe(true);
     expect(configuration.snapshot().revision).toBe(first.revision);
-    expect(linked.every(item => item.permissionSource === 'personnel')).toBe(true);
-    for (const session of sessions) expect(access.readSession(session.token).principal.role).toBe('guest');
+    expect(linked.every(item => item.permissionSource === 'manual' && item.authorizationBinding?.mode === 'independent')).toBe(true);
+    for (const session of sessions) {
+      expect(access.readSession(session.token).principal).toMatchObject({
+        role:'professional_engineer',personalRules:[extra],effectiveAuthorization:{mode:'independent'},
+        authorizationVersion:session.principal.authorizationVersion! + 1,
+      });
+    }
     expect(access.issueTrustedSession(configuration.feishuPrincipal('ou_engineer', appId)!).principal.personalRules).toEqual([extra]);
   });
-  it('每天默认楼栋变化保留个人规则，恢复继承只清空规则', async () => {
+  it('自定义权限不被每日默认楼栋变更覆盖，清空个人规则不会隐式恢复跟随', async () => {
     await sync(); const actor = configuration.localTargets().find(target => target.principal.role === 'admin')!.principal;
     await configuration.saveAccount(change([extra]), actor);
     await sync('C楼');
     const accounts = configuration.snapshot().accounts.filter(item => item.name === '验收工程师');
-    expect(accounts.every(item => item.building === 'C楼' && item.personalRules?.length === 1)).toBe(true);
+    expect(accounts.every(item => item.building === 'B楼' && item.personalRules?.length === 1 && item.authorizationBinding?.mode === 'independent')).toBe(true);
     await configuration.saveAccount(change([], 'engineer-restore-default'), actor);
-    expect(configuration.snapshot().accounts.filter(item => item.name === '验收工程师').every(item => item.personalRules?.length === 0)).toBe(true);
+    expect(configuration.snapshot().accounts.filter(item => item.name === '验收工程师').every(item => item.personalRules?.length === 0 && item.authorizationBinding?.mode === 'independent')).toBe(true);
   });
   it('非法规则和版本冲突不改变持久配置', async () => {
     await sync(); const actor = configuration.localTargets().find(target => target.principal.role === 'admin')!.principal;

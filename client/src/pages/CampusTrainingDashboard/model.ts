@@ -347,12 +347,14 @@ export function parseTrainingProgressLink(search: string) {
   };
 }
 
+const trainingMonthFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+});
+
 export function currentTrainingMonth(now: Date = new Date()): string {
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-  }).formatToParts(now);
+  const parts = trainingMonthFormatter.formatToParts(now);
   const values = Object.fromEntries(
     parts.map((part) => [part.type, part.value]),
   );

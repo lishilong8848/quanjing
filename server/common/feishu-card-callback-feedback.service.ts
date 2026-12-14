@@ -47,6 +47,7 @@ export class FeishuCardCallbackFeedbackService implements OnModuleInit, OnModule
   private timer?: NodeJS.Timeout;
   private wakeTimer?: NodeJS.Timeout;
   private active?: Promise<void>;
+  private wakeAfterDelivery = false;
   private stopped = true;
   private token?: { appId: string; value: string; expiresAt: number };
   private tokenRequest?: { appId: string; promise: Promise<string> };
@@ -88,12 +89,22 @@ export class FeishuCardCallbackFeedbackService implements OnModuleInit, OnModule
     } catch { return false; }
   }
   private wake(): void {
-    if (this.stopped || !enabled() || !this.store || this.wakeTimer) return;
+    if (this.stopped || !enabled() || !this.store) return;
+    // flushPending iterates a snapshot. A new arrival must not lose its wake
+    // while another hint is awaiting the network.
+    if (this.active) { this.wakeAfterDelivery = true; return; }
+    if (this.wakeTimer) return;
     this.wakeTimer = setTimeout(() => { this.wakeTimer = undefined; void this.flush(); }, 0); this.wakeTimer.unref?.();
   }
   flush(): Promise<void> {
     if (this.active) return this.active;
-    this.active = this.flushPending().finally(() => { this.active = undefined; });
+    this.active = this.flushPending().finally(() => {
+      this.active = undefined;
+      if (this.wakeAfterDelivery) {
+        this.wakeAfterDelivery = false;
+        this.wake();
+      }
+    });
     return this.active;
   }
   private async flushPending(): Promise<void> {

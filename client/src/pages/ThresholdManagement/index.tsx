@@ -37,6 +37,8 @@ import {
 import { ThresholdMatrix } from './ThresholdMatrix';
 import { weakCurrentAlertType, weakCurrentConvergenceRules } from './matrix-model';
 import { buildThresholdComparisonGroups } from './comparison-groups';
+import { THRESHOLD_BATCH_LIMIT } from '@shared/threshold-adjustment.interface';
+import { BatchForm, type BatchSelection } from './ThresholdBatch';
 import './styles.css';
 
 import { useThresholdAdjustments } from './use-threshold-adjustments';
@@ -85,8 +87,15 @@ export function ThresholdPage({
   const canRefresh = canUsePageAction(access, 'thresholds', 'refresh', !readOnlyPage);
   const data = useThresholds(identity);
   const canReadHistory = canUsePageAction(access, 'thresholds', 'read', !readOnlyPage);
-  const adjustments = useThresholdAdjustments(identity, data.acceptAdjustment, canReadHistory && Boolean(data.snapshot), canCreate);
+  const adjustments = useThresholdAdjustments(
+    identity,
+    data.acceptAdjustment,
+    canReadHistory && (data.status === 'loading' || Boolean(data.snapshot)),
+    canCreate,
+  );
   const [adjusting, setAdjusting] = useState<ThresholdRecord | null>(null);
+  const [selected, setSelected] = useState<Map<string, ThresholdRecord> | null>(null);
+  const [reviewBatch, setReviewBatch] = useState(false);
   const [editing, setEditing] = useState<ThresholdRecord | null>(null);
   const [historyScope, setHistoryScope] = useState<string | null>(null);
   const [profession, setProfession] = useState('电气');
@@ -103,6 +112,8 @@ export function ThresholdPage({
   useEffect(() => {
     if (data.status === 'denied') {
       setEditing(null);
+      setSelected(null);
+      setReviewBatch(false);
       setAdjusting(null);
       setDetail(null);
       setHistoryScope(null);
@@ -120,30 +131,19 @@ export function ThresholdPage({
     ],
     [data.records],
   );
-  const devices = useMemo(
-    () => [
-      ...new Set(
-        data.records
-          .filter((r) => r.profession === profession)
-          .map((r) => r.device),
-      ),
-    ],
-    [data.records, profession],
-  );
-  const activeDevice = devices.includes(device) ? device : devices[0] || '';
-  const DeviceIcon = thresholdDeviceIcon(activeDevice);
   const professionRecords = useMemo(
     () => data.records.filter((r) => r.profession === profession),
     [data.records, profession],
   );
+  const devices = useMemo(
+    () => [...new Set(professionRecords.map((r) => r.device))],
+    [professionRecords],
+  );
+  const activeDevice = devices.includes(device) ? device : devices[0] || '';
+  const DeviceIcon = thresholdDeviceIcon(activeDevice);
   const comparisonGroups = useMemo(
-    () =>
-      buildThresholdComparisonGroups(
-        data.records.filter(
-          (r) => r.profession === profession && r.device === activeDevice,
-        ),
-      ),
-    [data.records, profession, activeDevice],
+    () => buildThresholdComparisonGroups(professionRecords.filter((r) => r.device === activeDevice)),
+    [professionRecords, activeDevice],
   );
   const activeComparison =
     comparisonGroups.find((group) => group.key === comparisonKey) ||
@@ -191,6 +191,55 @@ export function ThresholdPage({
     (record: ThresholdRecord) => setDetail(record.id),
     [],
   );
+  const { inApproval, approvalCount } = useMemo(() => {
+    const inApproval = new Set<string>();
+    let approvalCount = 0;
+    for (const item of adjustments.records) {
+      if (['completed', 'rejected', 'conflict'].includes(item.state)) continue;
+      inApproval.add(item.before.id);
+      approvalCount++;
+    }
+    return { inApproval, approvalCount };
+  }, [adjustments.records]);
+  const batchAllowed = canCreate && !readOnlyPage;
+  const selecting = selected !== null;
+  const current = useMemo(() => selecting ? new Map(data.records.map(r => [r.id, r])) : null, [selecting, data.records]);
+  // One permission check per building and specialty, scoped to this render's access and staff snapshot.
+  const batchScopes = new Map<string, string>();
+  function scopeError(record: ThresholdRecord) {
+    if (!record.building) return '缺少楼栋，无法匹配审批人';
+    if (access.effectiveAuthorization && !decideBusinessPermission(access, {
+      module: 'thresholds', action: 'create', building: record.building, specialty: record.profession,
+    }).allowed) return '没有该楼栋或专业的申请权限';
+    if (!canDelegate && adjustments.context.applicant && !adjustments.context.engineers.some(person =>
+      person.openId === adjustments.context.applicant?.openId && person.profession === record.profession &&
+      person.buildings.includes(record.building))) return '仅对应楼栋和专业的工程师可申请';
+    return '';
+  }
+  const batch: BatchSelection | undefined = batchAllowed && selected ? {
+    selected,
+    blocked: record => {
+      if (pending.has(record.id)) return '正在同步';
+      if (inApproval.has(record.id)) return '已有未完成申请';
+      if (current?.get(record.id)?.version !== record.version) return '原值已变化，请移除后重新选择';
+      const key = JSON.stringify([record.building, record.profession]);
+      if (!batchScopes.has(key)) batchScopes.set(key, scopeError(record));
+      return batchScopes.get(key)!;
+    },
+    toggle: records => {
+      const next = new Map(selected);
+      const remove = records.every(record => next.has(record.id));
+      for (const record of records) {
+        if (remove) next.delete(record.id);
+        else if (!next.has(record.id)) next.set(record.id, record);
+      }
+      if (next.size > THRESHOLD_BATCH_LIMIT) {
+        toast.error(`每批最多 ${THRESHOLD_BATCH_LIMIT} 项，请缩小筛选范围或分批选择`);
+        return;
+      }
+      setSelected(next);
+    },
+  } : undefined;
   const openEdit = useCallback(
     (record: ThresholdRecord) => {
       if (canDirectEdit) {
@@ -204,19 +253,13 @@ export function ThresholdPage({
       }
       if (!canCreate || (access.effectiveAuthorization && !decideBusinessPermission(access, { module: 'thresholds', action: 'create', building: record.building, specialty: record.profession }).allowed)) return;
       setDetail(null);
-      if (
-        adjustments.records.some(
-          (a) =>
-            a.before.id === record.id &&
-            !['completed', 'rejected', 'conflict'].includes(a.state),
-        )
-      ) {
+      if (inApproval.has(record.id)) {
         setHistoryScope(record.id);
         return;
       }
       setAdjusting(record);
     },
-    [adjustments.records, canCreate, canDirectEdit, pending, access],
+    [inApproval, canCreate, canDirectEdit, pending, access],
   );
   const selectBuilding = useCallback((value: string) => {
     setBuilding(value);
@@ -299,20 +342,9 @@ export function ThresholdPage({
         refreshDisabled={pending.size > 0}
         onRefresh={() => void data.refresh(canRefresh)}
       >
-        {canReadHistory && <Button className="threshold-add" onClick={() => setHistoryScope('all')}>
+        {canReadHistory && available && <Button className="threshold-add" onClick={() => setHistoryScope('all')}>
           调整记录
-          {adjustments.records.filter(
-            (a) => !['completed', 'rejected', 'conflict'].includes(a.state),
-          ).length > 0 && (
-            <span>
-              {
-                adjustments.records.filter(
-                  (a) =>
-                    !['completed', 'rejected', 'conflict'].includes(a.state),
-                ).length
-              }
-            </span>
-          )}
+          {approvalCount > 0 && <span>{approvalCount}</span>}
         </Button>}
       </ThresholdHeader>
       <main className="threshold-main">
@@ -395,6 +427,22 @@ export function ThresholdPage({
                       <span role="status" className="threshold-sync">
                         {pending.size} 项同步中
                       </span>
+                    )}
+                    {batchAllowed && (
+                      <div className="threshold-batch-actions">
+                        {batch ? (
+                          <>
+                            <Button size="sm" variant="outline" onClick={() => setSelected(null)}>退出批量</Button>
+                            <Button size="sm" disabled={!batch.selected.size} onClick={() => setReviewBatch(true)}>
+                              填写调整（{batch.selected.size}）
+                            </Button>
+                          </>
+                        ) : (
+                          <Button size="sm" variant="outline" disabled={!scoped.length} onClick={() => setSelected(new Map())}>
+                            批量调整
+                          </Button>
+                        )}
+                      </div>
                     )}
                   </div>
                   {comparisonGroups.length > 1 && (
@@ -499,6 +547,7 @@ export function ThresholdPage({
                     ) ? (
                       <div className="threshold-matrix-scroll">
                         <ThresholdList
+                          batch={batch}
                           records={scoped.filter(
                             (record) =>
                               !query ||
@@ -517,6 +566,7 @@ export function ThresholdPage({
                       </div>
                     ) : (
                       <ThresholdMatrix
+                        batch={batch}
                         key={`${activeDevice}:${activeComparison?.key}:${query}:${kind}:${building}:${onlyDifferences}`}
                         records={scoped}
                         building={selectedBuilding}
@@ -570,6 +620,23 @@ export function ThresholdPage({
             setEditing(null);
             const text = result.operation === 'delete' ? '阈值已删除' : '阈值已保存';
             const message = result.sync?.state === 'pending' ? `${text}，正在同步飞书` : text;
+            setAnnouncement(message);
+            toast.success(message);
+          }}
+        />
+      )}
+      {reviewBatch && batch && (
+        <BatchForm
+          batch={batch}
+          context={adjustments.context}
+          canDelegate={canDelegate}
+          onRefresh={() => void adjustments.refreshContext()}
+          onClose={() => setReviewBatch(false)}
+          onSubmit={async input => {
+            const result = await adjustments.submitBatch(input);
+            const message = `已受理 ${result.items.length} 项调整，原阈值保持不变`;
+            setSelected(null);
+            setReviewBatch(false);
             setAnnouncement(message);
             toast.success(message);
           }}

@@ -243,6 +243,26 @@ describe('阈值双审批、计划日期与工程师确认', () => {
     });
     await expect(service.submit(request(), principal('ou_qa_engineer'))).rejects.toThrow('工程师');
   });
+  test('同一台账连续读取与卡片决策只解析一次，失败写入和等长外部改动不会污染回执', async () => {
+    const id = await submit();
+    const ledger = new ThresholdAdjustmentStore(join(dir, 'approvals.json'));
+    const parse = jest.spyOn(JSON, 'parse');
+    const first = ledger.get(id)!;
+    first.adjustment.value = '999';
+    expect(ledger.get(id)!.adjustment.value).toBe('230');
+    await expect(ledger.change(id, entry => {
+      entry.adjustment.value = '999';
+      throw new Error('模拟写入失败');
+    }, true)).rejects.toThrow('模拟写入失败');
+    const count = parse.mock.calls.filter(([raw]) => raw.includes('"entries"') && raw.includes(id)).length;
+    parse.mockRestore();
+    expect(count).toBe(1);
+    expect(ledger.get(id)!.adjustment.value).toBe('230');
+    await service.ledger.change(id, entry => { entry.adjustment.value = '231'; });
+    expect(ledger.get(id)!.adjustment.value).toBe('231');
+    writeFileSync(ledger.path, '{"schema":1,"entries":{');
+    expect(() => ledger.get(id)).toThrow('台账无效');
+  });
   test('一个角色通过不足以生效，双方并发通过也仅记录一次', async () => {
     const id = await submit();
     await approve(id, 'building');

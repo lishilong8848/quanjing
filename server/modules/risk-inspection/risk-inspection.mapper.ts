@@ -1,5 +1,6 @@
 import { qualitySupplementalText } from '../../../shared/quality-supplemental';
-import { summarizeCrossClosure } from '../../../shared/cross-inspection-closure';
+import { summarizeCrossClosure, summarizeSiteRectification } from '../../../shared/cross-inspection-closure';
+import { normalizedBusinessBuildings } from '../../../shared/business-permissions';
 import type {
   AliMonthlyQualityDataset,
   AliMonthlyQualityEvidence,
@@ -30,7 +31,7 @@ import {
   pickField,
 } from '../../common/feishu/bitable-direct-read';
 import type { ActivePersonnelDirectory } from '../bitable-sync/active-personnel-directory';
-import { CROSS_ISSUE_SOURCES, crossIssueKind, crossIssueLinks } from './cross-issue-editor';
+import { CROSS_ISSUE_SOURCES, crossIssueKind, crossIssueLinks, crossIssueText, emptyCrossIssueLink } from './cross-issue-editor';
 
 interface AliRiskMapperOptions {
   month: string;
@@ -43,6 +44,7 @@ interface CrossInspectionMapperOptions {
   syncedAt: string;
   details?: ReadonlyMap<string, BitableRecordItem>;
   canEdit?: (record: BitableRecordItem) => boolean;
+  canReadDetail?: (record: BitableRecordItem, kind: CrossIssueKind, detail: BitableRecordItem) => boolean;
   canDraftRectification?: (record: BitableRecordItem, kind: CrossIssueKind, detail: BitableRecordItem) => boolean;
 }
 
@@ -241,6 +243,12 @@ export function mapAliMonthlyQualityIssues(
   );
 }
 
+export function qualityRecordBuildings(record: BitableRecordItem) {
+  const labels = extractDisplayText(record.fields?.['楼栋'], '、').split(/[、,，;；/]/u)
+    .map(label => label.trim().replace(/^南通/u, '').replace(/^([ABCDEH])栋$/iu, '$1楼'));
+  return normalizedBusinessBuildings(labels);
+}
+
 function mapAliMonthlyQualityIssue(
   record: BitableRecordItem,
   personnelDirectory?: ActivePersonnelDirectory,
@@ -259,6 +267,7 @@ function mapAliMonthlyQualityIssue(
     id: recordId,
     month: normalizeMonth(extractDisplayText(fields['月份'])) || '未填写',
     building,
+    permissionBuildings: qualityRecordBuildings(record),
     specialty: recordProfessionalSpecialty(record),
     item: extractDisplayText(fields['检查项目']) || '其他',
     issue,
@@ -396,13 +405,7 @@ export function mapAliRiskInspectionDashboard(
       .flatMap(value => value.split(/[、,，;；\n]/u))
       .some(name => excludedFollowers.has(name.trim())))
     .map(record => mapAliRiskIssue(record, asOfDate));
-  const completedCount = issues.filter(
-    ({ status }) => status === 'completed',
-  ).length;
-  const rectifyingCount = issues.filter(
-    ({ status }) => status === 'rectifying',
-  ).length;
-  const eligibleForRectification = completedCount + rectifyingCount;
+  const { rate: rectificationRate } = summarizeSiteRectification(issues);
   const unresolvedIssues = issues
     .filter(({ status }) => status !== 'completed')
     .sort(compareRiskIssues);
@@ -418,10 +421,7 @@ export function mapAliRiskInspectionDashboard(
       monthlyAdded: issues.filter(({ discoveredAt }) =>
         discoveredAt?.startsWith(options.month),
       ).length,
-      rectificationRate:
-        eligibleForRectification === 0
-          ? 0
-          : roundOne((completedCount / eligibleForRectification) * 100),
+      rectificationRate,
       monthlyClosed: issues.filter(({ closedAt }) =>
         closedAt?.startsWith(options.month),
       ).length,
@@ -468,7 +468,17 @@ export function mapCrossInspectionDashboard(
   records: BitableRecordItem[],
   options: CrossInspectionMapperOptions,
 ): CrossInspectionDashboard {
-  const issues = records.map(record => mapCrossInspectionRecord(record, options));
+  let sourceUpdatedAt: string | null = null;
+  const trackUpdate = (record: BitableRecordItem) => {
+    for (const value of [record.last_modified_time, record.fields?.['更新时间'], record.fields?.['创建时间'], record.created_time]) {
+      const time = extractDateTimeIso(value);
+      if (time && (!sourceUpdatedAt || time > sourceUpdatedAt)) sourceUpdatedAt = time;
+    }
+  };
+  const issues = records.map(record => {
+    trackUpdate(record);
+    return mapCrossInspectionRecord(record, options, trackUpdate);
+  });
   const months = unique(issues.map(({ month }) => month).filter(month => crossMonthOrder(month) > 0))
     .sort((left, right) => crossMonthOrder(right) - crossMonthOrder(left));
   const [currentYear, currentMonth] = formatShanghaiDate(new Date(options.syncedAt)).split('-').map(Number);
@@ -503,7 +513,7 @@ export function mapCrossInspectionDashboard(
       months,
       types: unique(issues.map(({ type }) => type)).filter(Boolean),
     },
-    sourceUpdatedAt: getLatestRecordDateTime(records, ['创建时间', '更新时间']),
+    sourceUpdatedAt,
     syncedAt: options.syncedAt,
     sourceStatus: 'fresh',
     warnings: [
@@ -577,31 +587,47 @@ export function mapAliRiskIssue(
 function mapCrossInspectionRecord(
   record: BitableRecordItem,
   options: CrossInspectionMapperOptions,
+  trackUpdate: (record: BitableRecordItem) => void,
 ): CrossInspectionIssue {
   const fields = record.fields || {};
   const type = extractDisplayText(fields['类型']);
   const kind = crossIssueKind(type);
-  const links = kind ? crossIssueLinks(fields[CROSS_ISSUE_SOURCES[kind].label]) : [];
-  const detailRecord = kind && links.length === 1 ? options.details?.get(kind + ':' + links[0]) : undefined;
+  const link = kind && fields[CROSS_ISSUE_SOURCES[kind].label];
+  const links = crossIssueLinks(link);
+  const mixed = Object.entries(CROSS_ISSUE_SOURCES).some(([key, source]) =>
+    key !== kind && !emptyCrossIssueLink(fields[source.label]));
+  const candidate = kind && !mixed && links.length === 1 ? options.details?.get(kind + ':' + links[0]) : undefined;
+  const detailRecord = candidate && kind && (!options.canReadDetail || options.canReadDetail(record, kind, candidate))
+    ? candidate : undefined;
+  if (detailRecord) trackUpdate(detailRecord);
   const detail = detailRecord?.fields;
-  const canEdit = kind && options.canEdit ? links.length <= 1 && options.canEdit(record) : undefined;
-  const detailUnavailable = links.length > 0 && !detail;
-  const rectification = detailUnavailable ? '' : extractDisplayText(detail ? detail['整改措施'] : fields['整改情况']);
+  const detailUnavailable = mixed || (!emptyCrossIssueLink(link) && !detail);
+  const canEdit = kind && options.canEdit ? !detailUnavailable && options.canEdit(record) : undefined;
+  const rectification = detailUnavailable ? '' : crossIssueText(detail ? detail['整改措施'] : fields['整改情况']);
   const unlinkedWithoutEvidence = !!options.details && !!kind && !links.length && !rectification.trim();
   const createdAt = extractDateTimeIso(fields['创建时间']) || extractDateTimeIso(record.created_time);
   const month = crossMonthParts(extractDisplayText(fields['月份']));
-  const recordedYear = /^(\d{4})(?:年|[-/](?:1[0-2]|0?[1-9]))?$/u.exec(extractDisplayText(fields['年度']).trim());
-  const year = Number(recordedYear?.[1]) || month?.year ||
+  const yearText = extractDisplayText(fields['年度']).trim();
+  const recordedYear = Number(/^((?!0000)\d{4})(?:年|[-/](?:1[0-2]|0?[1-9]))?$/u.exec(yearText)?.[1]);
+  const conflictingYear = yearText && (!recordedYear || (month?.year && recordedYear !== month.year));
+  const year = conflictingYear ? 0 : recordedYear || month?.year ||
     (month && createdAt ? crossMonthYearAtCreation(month.month, createdAt) : 0);
   return {
     id: getRecordId(record),
     ...(kind && canEdit !== undefined ? { sourceKind: kind, canEdit } : {}),
     ...(kind && canEdit && detailRecord && options.canDraftRectification?.(record, kind, detailRecord) ? { canDraftRectification: true } : {}),
     building: normalizeBuilding(extractDisplayText(fields['楼栋'])),
-    month: month && year ? crossMonthLabel(year, month.month) : normalizeMonth(extractDisplayText(fields['月份'])),
-    tag: extractDisplayText(fields['检查范围']) || '其他',
+    month: month && year ? crossMonthLabel(year, month.month) : month && !conflictingYear ? `${month.month}月` : '',
+    ...(kind && detail && {
+      inspectionItem: crossIssueText(detail[CROSS_ISSUE_SOURCES[kind].item]),
+      issueLevel: crossIssueText(detail['问题等级']),
+      ...(typeof detail['整改完成'] === 'boolean' && { rectificationComplete: detail['整改完成'] }),
+      ...(typeof detail['整改复核'] === 'boolean' && { rectificationReviewed: detail['整改复核'] }),
+    }),
+    ...(recordProfessionalSpecialty(record) && { specialty: recordProfessionalSpecialty(record) }),
+    tag: crossIssueText(fields['检查范围']) || '其他',
     type: type || '其他',
-    description: extractDisplayText(fields['问题']) || '—',
+    description: crossIssueText(fields['问题']) || '—',
     owner: extractDisplayText(fields['问题提交人']) || '—',
     rectification,
     status: detailUnavailable || unlinkedWithoutEvidence ? 'unknown' : normalizeCrossStatus(rectification, detail),
@@ -778,14 +804,19 @@ function normalizeAliStatus(value: string): AliRiskStatus {
 
 function normalizeCrossStatus(value: string, detail?: Record<string, unknown>): CrossRectificationStatus {
   if (detail) {
+    if (detail['整改复核'] === true && detail['整改完成'] !== true) return 'unknown';
     if (detail['整改完成'] === true) return detail['整改复核'] === true ? 'closed' : 'verification';
     return value.trim() ? 'pending' : 'unresolved';
   }
-  return value.trim() ? 'closed' : 'unresolved';
+  const text = value.trim();
+  if (!text || /^(未整改|未解决|未完成|未销项)$/u.test(text)) return 'unresolved';
+  if (/^(待整改|整改中|进行中|待处理)$/u.test(text)) return 'pending';
+  if (/^(待验收|待复核)$/u.test(text)) return 'verification';
+  return text === '待核对' ? 'unknown' : 'closed';
 }
 
 function crossMonthParts(value: string) {
-  const match = /^(?:(\d{4})[-/年])?(1[0-2]|0?[1-9])月?$/u.exec(value.trim());
+  const match = /^(?:((?!0000)\d{4})[-/年])?(1[0-2]|0?[1-9])月?$/u.exec(value.trim());
   return match ? { year: Number(match[1]) || undefined, month: Number(match[2]) } : null;
 }
 
@@ -892,13 +923,15 @@ function getLatestRecordDateTime(
   return values.sort().at(-1) || null;
 }
 
+const shanghaiDateFormatter = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function formatShanghaiDate(date: Date): string {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(date);
+  return shanghaiDateFormatter.format(date);
 }
 
 function roundOne(value: number): number {

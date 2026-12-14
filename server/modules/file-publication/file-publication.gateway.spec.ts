@@ -1,14 +1,23 @@
 import type { HttpService } from '@nestjs/axios';
+import { ForbiddenException } from '@nestjs/common';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { FilePublicationDeliveryRejected, FilePublicationGateway } from './file-publication.gateway';
+import { fetchBitableRecords, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
 import { readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
+import { readEmployeeOnboardingConfig } from '../bitable-sync/employee-onboarding.config';
 
 jest.mock('../../common/feishu/bitable-direct-read', () => ({
+  ...jest.requireActual('../../common/feishu/bitable-direct-read'),
+  fetchBitableRecords: jest.fn(),
   getTenantAccessToken: jest.fn().mockResolvedValue('test-tenant-token'),
+  resolveBitableAppToken: jest.fn(),
 }));
-jest.mock('../bitable-sync/active-personnel-directory', () => ({ readCachedActivePersonnel: jest.fn() }));
+jest.mock('../bitable-sync/active-personnel-directory', () => ({
+  ...jest.requireActual('../bitable-sync/active-personnel-directory'),
+  readCachedActivePersonnel: jest.fn(),
+}));
 
 const LINK = 'https://enterprise.feishu.cn/base/appFileFixture?table=tblFileFixture';
 const WIKI = 'https://enterprise.feishu.cn/wiki/wikiFileFixture?table=tblFileFixture';
@@ -32,12 +41,18 @@ const COLUMNS = [
 const ok = (data: unknown) => ({ data: { code: 0, data } });
 
 describe('file publication Feishu adapter', () => {
-  const envNames = ['FILE_PUBLICATION_TABLES_JSON', 'FILE_PUBLICATION_GROUPS_JSON', 'PUBLIC_BASE_URL', 'CLIENT_BASE_PATH'];
+  const envNames = ['FILE_PUBLICATION_TABLES_JSON', 'FILE_PUBLICATION_GROUPS_JSON', 'PUBLIC_BASE_URL', 'CLIENT_BASE_PATH',
+    'FEISHU_ORG_APP_TOKEN', 'FEISHU_ORG_TABLE_ID', 'FEISHU_ORG_VIEW_ID', 'FEISHU_ORGANIZATION_APP_TOKEN',
+    'FEISHU_EMPLOYEE_ONBOARDING_SOURCE_URL', 'FEISHU_EMPLOYEE_ONBOARDING_APP_TOKEN', 'FEISHU_EMPLOYEE_ONBOARDING_WIKI_TOKEN',
+    'FEISHU_EMPLOYEE_ONBOARDING_TABLE_ID'];
   let oldEnv: (string | undefined)[];
   let http: { get: jest.Mock; post: jest.Mock };
   let gateway: FilePublicationGateway;
 
   beforeEach(() => {
+    jest.mocked(readCachedActivePersonnel).mockReset().mockResolvedValue(null);
+    jest.mocked(fetchBitableRecords).mockReset();
+    jest.mocked(resolveBitableAppToken).mockReset();
     oldEnv = envNames.map(name => process.env[name]);
     process.env.FILE_PUBLICATION_TABLES_JSON = JSON.stringify([
       { label: '试验台账', url: LINK, extraFields: ['专业分类', '系统公式'] },
@@ -46,6 +61,9 @@ describe('file publication Feishu adapter', () => {
     process.env.FILE_PUBLICATION_GROUPS_JSON = JSON.stringify([{ id: 'oc_allowed', name: '试验群' }]);
     process.env.PUBLIC_BASE_URL = 'https://portal.example.test:3001';
     delete process.env.CLIENT_BASE_PATH;
+    process.env.FEISHU_ORG_APP_TOKEN = 'appDirectoryFixture';
+    process.env.FEISHU_ORG_TABLE_ID = 'tblDirectoryFixture';
+    process.env.FEISHU_ORG_VIEW_ID = 'vewDirectoryFixture';
     http = { get: jest.fn(), post: jest.fn() };
     gateway = new FilePublicationGateway({ axiosRef: http } as unknown as HttpService);
   });
@@ -171,7 +189,7 @@ describe('file publication Feishu adapter', () => {
       ...Array.from({ length: 24 }, (_, index) => ({ ...first, openId: `ou_extra_${index}` })),
     ];
     const cached = readCachedActivePersonnel as jest.Mock;
-    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: false } });
+    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: false, fetchedAt: Date.now() } });
     const people = await gateway.searchRecipientPeople('测试');
     expect(people).toHaveLength(20);
     expect(people.slice(0, 2)).toEqual([
@@ -180,9 +198,61 @@ describe('file publication Feishu adapter', () => {
     ]);
     expect(people.map(person => person.openId)).not.toContain('invalid');
     expect(people.map(person => person.openId)).not.toContain('ou_other');
-    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: true } });
-    await expect(gateway.searchRecipientPeople('测试')).rejects.toThrow('在职人员资料正在同步');
+    expect(fetchBitableRecords).not.toHaveBeenCalled();
     expect(http.get).not.toHaveBeenCalled();
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing', 'expired', 'old but unexpired', 'read error'])('recovers recipient search from a %s snapshot', async state => {
+    const cached = readCachedActivePersonnel as jest.Mock;
+    if (state === 'read error') cached.mockRejectedValue(new Error('unreadable snapshot'));
+    else cached.mockResolvedValue(state === 'missing' ? null : {
+      selectablePersonnel: [{ name: '测试旧员工', openId: 'ou_old' }],
+      snapshot: { stale: state === 'expired', fetchedAt: Date.now() - 310_000 },
+    });
+    jest.mocked(fetchBitableRecords).mockResolvedValue([
+      { record_id: 'recActive', fields: { 姓名: '测试在职', 员工姓名: [{ id: 'ou_active' }], 岗位: '工程师', '机楼/专业': ['H楼'] } },
+      { record_id: 'recInactive', fields: { 姓名: '测试离职', 员工姓名: [{ id: 'ou_inactive' }], '离职/异动情况': true } },
+      { record_id: 'recUnbound', fields: { 姓名: '测试未绑定', 员工姓名: [] } },
+    ]);
+    expect(await gateway.searchRecipientPeople('测试')).toEqual([
+      { name: '测试在职', openId: 'ou_active', building: 'H楼', position: '工程师' },
+    ]);
+    expect(fetchBitableRecords).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      appToken: 'appDirectoryFixture', tableId: 'tblDirectoryFixture', viewId: 'vewDirectoryFixture',
+      fieldNames: ['姓名', '员工姓名', '机楼/专业', '岗位', '离职/异动情况'], strict: true, allowStale: false,
+    }));
+    await expect(gateway.resolveManualRecipients(['ou_active'])).resolves.toEqual([{ id: 'ou_active', name: '测试在职', kind: 'person' }]);
+    await expect(gateway.resolveManualRecipients(['ou_inactive'])).rejects.toThrow('未找到通知人员');
+    await expect(gateway.resolveManualRecipients(['ou_old'])).rejects.toThrow('未找到通知人员');
+    expect(http.post).not.toHaveBeenCalled();
+  });
+
+  it('reads the configured personnel pool when only a Wiki source is provided', async () => {
+    delete process.env.FEISHU_ORG_APP_TOKEN;
+    delete process.env.FEISHU_ORGANIZATION_APP_TOKEN;
+    delete process.env.FEISHU_EMPLOYEE_ONBOARDING_SOURCE_URL;
+    delete process.env.FEISHU_EMPLOYEE_ONBOARDING_APP_TOKEN;
+    process.env.FEISHU_EMPLOYEE_ONBOARDING_WIKI_TOKEN = 'wikiDirectoryFixture';
+    process.env.FEISHU_EMPLOYEE_ONBOARDING_TABLE_ID = 'tblWikiDirectoryFixture';
+    expect(readEmployeeOnboardingConfig()).toMatchObject({ wikiToken: 'wikiDirectoryFixture', tableId: 'tblWikiDirectoryFixture' });
+    jest.mocked(resolveBitableAppToken).mockResolvedValue('resolvedDirectoryFixture');
+    jest.mocked(fetchBitableRecords).mockResolvedValue([]);
+    await expect(gateway.searchRecipientPeople('测试')).resolves.toEqual([]);
+    expect(resolveBitableAppToken).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ wikiToken: 'wikiDirectoryFixture' }));
+    expect(fetchBitableRecords).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      appToken: 'resolvedDirectoryFixture', tableId: 'tblWikiDirectoryFixture', viewId: undefined,
+    }));
+  });
+
+  it('keeps an expired roster out of both search and submission when the table cannot be read', async () => {
+    (readCachedActivePersonnel as jest.Mock).mockResolvedValue({
+      selectablePersonnel: [{ name: '测试旧员工', openId: 'ou_old' }],
+      snapshot: { stale: true, fetchedAt: Date.now() - 310_000 },
+    });
+    jest.mocked(fetchBitableRecords).mockRejectedValue(new ForbiddenException('sensitive diagnostic'));
+    await expect(gateway.searchRecipientPeople('测试')).rejects.toThrow('请联系管理员核对多维表访问权限');
+    await expect(gateway.resolveManualRecipients(['ou_old'])).rejects.toThrow('请联系管理员核对多维表访问权限');
     expect(http.post).not.toHaveBeenCalled();
   });
 
@@ -193,7 +263,7 @@ describe('file publication Feishu adapter', () => {
       { name: '同名人员', openId: 'ou_person_three' },
       { name: '未绑定', openId: '' },
     ];
-    (readCachedActivePersonnel as jest.Mock).mockResolvedValue({ selectablePersonnel: roster, snapshot: { stale: false } });
+    (readCachedActivePersonnel as jest.Mock).mockResolvedValue({ selectablePersonnel: roster, snapshot: { stale: false, fetchedAt: Date.now() } });
     http.get.mockResolvedValueOnce(ok({ name: '测试工作群', chat_mode: 'group' }));
     const result = await gateway.resolveManualRecipients(['测试甲', 'oc_manual', 'ou_person_two', 'oc_allowed']);
     expect(result).toEqual([

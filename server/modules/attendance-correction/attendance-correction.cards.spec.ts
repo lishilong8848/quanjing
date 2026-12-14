@@ -98,7 +98,7 @@ describe('attendance correction Card 2.0', () => {
     expect((card as Card).header.title.content).toContain('3/3 填写申请');
     expect(elements(card)[0].text?.content).toBe('排班日期 2026-12-03\n打卡点 夜班下班\n计划打卡 2026-12-04 09:00（北京时间）');
     expect(JSON.stringify(card)).toContain('提交后先走审批，审批通过后才同步钉钉考勤');
-    expect(JSON.stringify(card)).toContain('不发钉钉待办');
+    expect(JSON.stringify(card)).not.toContain('correction_dingtalk_todo');
     const approval = buildAttendanceCorrectionApprovalCard({ ...binding, workDate: date, pointLabel: '夜班下班',
       expectedAt, actualAt, reason: '交接后漏打卡', evidenceCount: 1, evidenceUrl: 'https://example.com/evidence' });
     expect(elements(approval).some(item => item.text?.content === '补卡原因\n交接后漏打卡')).toBe(true);
@@ -120,6 +120,23 @@ describe('attendance correction Card 2.0', () => {
     expect(resolveCardActualAt('09:06', '2026-12-04T01:00:00Z')).toBe('2026-12-04T09:06');
     expect(resolveCardActualAt('09:06', '2026-12-04 09:00:00')).toBe('2026-12-04T09:06');
     expect(resolveCardActualAt('09:06', '')).toBeUndefined();
+  });
+
+  it('uses server routing without a channel selector and still parses previously sent drafts', () => {
+    const card = buildAttendanceCorrectionDraftCard({ ...binding, date, point, dingTalkTodoEnabled: true, dingTalkNativeEnabled: true });
+    expect(JSON.stringify(card)).toContain('钉钉、飞书或全景处理同一张单');
+    expect(JSON.stringify(card)).not.toMatch(/correction_dingtalk_todo|审批渠道|钉钉待办/u);
+    const submit = (legacyFields = {}) => parseAttendanceCorrectionCardAction(callback(formAction(card, 'submit', {
+      correction_actual_at: '09:06', correction_reason: '交接', ...legacyFields,
+    })));
+    const action = submit();
+    expect(action).toMatchObject({ kind: 'submit', actualAt: '09:06', reason: '交接' });
+    expect(action).not.toHaveProperty('dingTalkNative');
+    expect(action).not.toHaveProperty('dingTalkTodo');
+    expect(submit({ correction_dingtalk_todo: 'native' })).toMatchObject({ kind: 'submit', dingTalkNative: true });
+    expect(submit({ correction_dingtalk_todo: 'yes' })).toMatchObject({ kind: 'submit', dingTalkTodo: true });
+    expect(submit({ correction_dingtalk_todo: 'no' })).toEqual(action);
+    expect(submit({ correction_dingtalk_todo: 'forged' })).toBeNull();
   });
 
   it('shows actual default or-sign approvers and submits only an explicitly selected single account', () => {
@@ -199,5 +216,17 @@ describe('attendance correction Card 2.0', () => {
     expect(elements(card).find(e => e.text?.content === '打开钉钉原单')?.behaviors)
       .toEqual([{ type: 'open_url', default_url: 'https://aflow.dingtalk.com/example' }]);
     expect(elements(card).some(e => e.text?.content === '同意补卡')).toBe(true);
+  });
+
+  it('binds direct approval and rejection of a Panorama-originated OA to the same record', () => {
+    const card = buildAttendanceCorrectionApprovalCard({ ...binding, dingTalkNative: true,
+      originalUrl: 'https://aflow.dingtalk.com/example' });
+    expect(JSON.stringify(card)).toContain('以钉钉原单为准');
+    expect(elements(card).find(e => e.text?.content === '打开钉钉原单')?.behaviors)
+      .toEqual([{ type: 'open_url', default_url: 'https://aflow.dingtalk.com/example' }]);
+    const value = elements(card).find(e => e.text?.content === '同意补卡')?.behaviors?.[0]?.value;
+    expect(parseAttendanceCorrectionCardAction(callback({ tag: 'button', value }))).toMatchObject({ ...binding, kind: 'approve' });
+    const reject = formAction(card, 'reject', { correction_rejection_reason: '时间有误' });
+    expect(parseAttendanceCorrectionCardAction(callback(reject))).toMatchObject({ ...binding, kind: 'reject', reason: '时间有误' });
   });
 });

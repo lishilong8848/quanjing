@@ -1,14 +1,16 @@
 import { HttpService } from '@nestjs/axios';
-import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import FormData = require('form-data');
+import { withPersonnelDirectoryDeadline } from '../../common/access/personnel-directory-deadline';
 import { readEnv } from '../../common/config/external-services.config';
 import { readPublicApplicationUrl } from '../../common/config/public-application-url';
-import { getTenantAccessToken } from '../../common/feishu/bitable-direct-read';
-import { readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
+import { fetchBitableRecords, getTenantAccessToken, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
+import { activePersonnelSource, buildActivePersonnelDirectory, readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
+import { readEmployeeOnboardingConfig } from '../bitable-sync/employee-onboarding.config';
 import { filePublicationStateRoot, writeFilePublicationJson } from './file-publication.store';
 
 const FEISHU = 'https://open.feishu.cn/open-apis';
@@ -21,6 +23,9 @@ const RECORD_ID = /^rec[\w-]{1,120}$/u;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,125}$/u;
 const OPEN_ID = /^ou_[A-Za-z0-9_-]{1,125}$/u;
+const RECIPIENT_PERSONNEL_FIELDS = ['姓名', '员工姓名', '机楼/专业', '岗位', '离职/异动情况'];
+const RECIPIENT_PERSONNEL_TTL_MS = 5 * 60_000;
+const RECIPIENT_PERSONNEL_WAIT_MS = 8_000;
 const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
 const RECORD_MISSING_CODE = 1254043;
 const RECORD_PAGE_SIZE = 50;
@@ -607,8 +612,48 @@ export class FilePublicationGateway {
   }
 
   private async recipientRoster() {
-    const directory = await readCachedActivePersonnel();
-    if (!directory || directory.snapshot.stale) throw new ServiceUnavailableException('在职人员资料正在同步，请稍后重试');
+    try {
+      return await withPersonnelDirectoryDeadline(this.loadRecipientRoster(), RECIPIENT_PERSONNEL_WAIT_MS);
+    } catch (error: unknown) {
+      let message = '暂时无法读取在职人员表，请稍后重试';
+      if (error instanceof ForbiddenException) message = '飞书应用无法读取在职人员表，请联系管理员核对多维表访问权限';
+      if (error instanceof GatewayTimeoutException) message = '在职人员表读取超时，请稍后重试';
+      throw new ServiceUnavailableException(message);
+    }
+  }
+
+  private async loadRecipientRoster() {
+    const source = activePersonnelSource();
+    let { appToken, tableId } = source;
+    if (!appToken) {
+      const configured = readEmployeeOnboardingConfig();
+      tableId = configured.tableId;
+      appToken = await resolveBitableAppToken(this.http, {
+        appToken: configured.appToken,
+        wikiToken: configured.wikiToken,
+        tableName: '在职人员',
+        requestTimeoutMs: () => RECIPIENT_PERSONNEL_WAIT_MS,
+      });
+    }
+    const viewId = tableId === source.tableId ? source.viewId : '';
+    const cached = await readCachedActivePersonnel({ appToken, tableId, viewId }).catch(() => null);
+    if (cached && !cached.snapshot.stale && Date.now() - cached.snapshot.fetchedAt < RECIPIENT_PERSONNEL_TTL_MS) {
+      return cached.selectablePersonnel ?? cached.personnel;
+    }
+
+    // The background sync can miss a refresh. Search and submission share this fresh read.
+    const records = await fetchBitableRecords(this.http, {
+      appToken,
+      tableId,
+      viewId: viewId || undefined,
+      tableName: '在职人员',
+      fieldNames: RECIPIENT_PERSONNEL_FIELDS,
+      cacheTtlMs: RECIPIENT_PERSONNEL_TTL_MS,
+      strict: true,
+      allowStale: false,
+    });
+    const now = Date.now();
+    const directory = buildActivePersonnelDirectory({ records, fetchedAt: now, expiresAt: now + RECIPIENT_PERSONNEL_TTL_MS }, now);
     return directory.selectablePersonnel ?? directory.personnel;
   }
 

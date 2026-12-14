@@ -23,6 +23,8 @@ export interface PermissionRouteDefinition {
 
 /** Reviewed literal controller routes. No runtime prefix inference or implicit write permission. */
 export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinition[] = [
+  {method:'GET',path:'/api/lighthouse/peer-key',kind:'protocol',protection:'public-ephemeral-pairing-key-only',source:'server/modules/lighthouse-todos/lighthouse-todos.controller.ts#peerKey'},
+  {method:'GET',path:'/api/lighthouse/personal-todos',kind:'protocol',protection:'signed-lighthouse-personal-todos-read-only',source:'server/modules/lighthouse-todos/lighthouse-todos.controller.ts#read'},
   {method:'GET',path:'/api/immersive-sandbox/scenes',kind:'auxiliary',protection:'immersive-sandbox-page-read',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#list'},
   {method:'GET',path:'/api/risk-inspection/ali-drill-review',kind:'auxiliary',protection:'ali-drill-review-member-read',source:'server/modules/ali-drill-review/ali-drill-review.module.ts#read'},
   {method:'GET',path:'/api/immersive-sandbox/scenes/:id/document',kind:'auxiliary',protection:'immersive-sandbox-page-read',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#document'},
@@ -66,6 +68,8 @@ export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinitio
   {"method":"POST","path":"/api/access/configuration/roles","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#saveRole"},
   {"method":"GET","path":"/api/access/configuration/permissions/effective","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#permissions"},
   {"method":"POST","path":"/api/access/configuration/permissions/preview","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#previewPermissions"},
+  {"method":"POST","path":"/api/access/configuration/permissions/features/preview","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#previewFeatureGrants"},
+  {"method":"POST","path":"/api/access/configuration/permissions/features","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#grantFeatures"},
   {"method":"POST","path":"/api/access/configuration/personnel-baseline/preview","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#baselinePreview"},
   {"method":"POST","path":"/api/access/configuration/personnel-baseline/confirm","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#baselineConfirm"},
   {"method":"POST","path":"/api/access/configuration/personnel-source/preview","kind":"admin","protection":"configuration-administrator","source":"server/common/access/access-configuration.controller.ts#sourcePreview"},
@@ -109,6 +113,7 @@ export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinitio
   {method:'POST',path:'/api/file-publication/batches/:id/review',kind:'business',permission:{module:'file_publication',action:'approve'},source:'server/modules/file-publication/file-publication.controller.ts#review'},
   {method:'POST',path:'/api/file-publication/batches/:id/deliveries/retry',kind:'business',permission:{module:'file_publication',action:'approve'},source:'server/modules/file-publication/file-publication.controller.ts#retryDeliveries'},
   {method:'GET',path:'/api/file-publication/batches/:id/files/:fileId',kind:'business',permission:{module:'file_publication',action:'export'},source:'server/modules/file-publication/file-publication.controller.ts#download'},
+  {method:'GET',path:'/api/file-publication/records/assistant',kind:'business',permission:{module:'file_publication_table',action:'read'},source:'server/modules/file-publication/file-publication-records.controller.ts#assistant'},
   {method:'POST',path:'/api/file-publication/records/query',kind:'business',permission:{module:'file_publication_table',action:'read'},source:'server/modules/file-publication/file-publication-records.controller.ts#query'},
   {method:'POST',path:'/api/file-publication/records',kind:'business',permission:{module:'file_publication_table',action:'create'},source:'server/modules/file-publication/file-publication-records.controller.ts#create'},
   {method:'PATCH',path:'/api/file-publication/records/:id',kind:'business',permission:{module:'file_publication_table',action:'update'},source:'server/modules/file-publication/file-publication-records.controller.ts#update'},

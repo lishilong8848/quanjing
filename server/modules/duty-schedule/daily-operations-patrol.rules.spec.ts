@@ -44,18 +44,58 @@ describe('daily operations patrol rules', () => {
     expect(result.issues[0].detail).toContain('前2日均值 1');
   });
 
-  it.each([[0.5, false], [1.5, false], [0.49, true], [1.51, true]])(
-    'corrects PUE %p only outside the exact 50%% boundaries', (value, expected) => {
-      const result = detectFacilityMetricIssues({ businessDate: '2026-11-20', metrics: [{
-        key: 'averagePue', label: 'PUE', unit: '', history: [
-          period('2026-11-19', { A楼: value }),
-          { date: '2026-11-18', rows: [{ building: 'A楼', value: 0.056, comparisonValue: 1 }] },
-          period('2026-11-17', { A楼: 1 }),
-        ],
-      }] });
-      expect(Boolean(result.issues[0]?.pueCorrection)).toBe(expected);
-    },
-  );
+  it.each([
+    ['A楼', 1, false], ['B楼', 1.5, false], ['C楼', 0.99999, true], ['D楼', 1.50001, true],
+    ['D楼', 1.05, false], ['D楼', 1.6, true], ['E楼', 1.05, true], ['E楼', 1.6, false],
+    ['E楼', 1.1, false], ['E楼', 1.7, false], ['E楼', 1.09999, true], ['E楼', 1.70001, true],
+    ['A楼', 0, true], ['E楼', -1, true],
+  ] as const)('checks %s PUE %p without rounding or a percentage baseline', (building, value, expected) => {
+    const result = detectFacilityMetricIssues({ businessDate: '2026-11-20', thresholdPercent: 0, metrics: [{
+      key: 'averagePue', label: 'PUE', unit: '', history: [
+        period('2026-11-19', { [building]: value }),
+        period('2026-11-18', { [building]: 1.2 }),
+      ],
+    }] });
+    expect(result.count).toBe(expected ? 1 : 0);
+    if (expected) {
+      expect(result.issues[0].pueCorrection).toEqual({ building, rawValue: value });
+      expect(result.issues[0].detail).toContain(building === 'E楼' ? '1.1～1.7' : '1～1.5');
+      expect(JSON.stringify(result.issues)).not.toMatch(/均值|%|上升|下降/u);
+    }
+  });
+
+  it('checks PUE with no historical readings and never suppresses alerts for lack of a baseline', () => {
+    const check = (value: number) => detectFacilityMetricIssues({ businessDate: '2026-12-13', metrics: [{
+      key: 'averagePue', label: 'PUE', unit: '', history: [period('2026-12-12', { E楼: value })],
+    }] });
+    expect(check(1.7)).toMatchObject({ status: 'normal', count: 0 });
+    const high = check(1.70001);
+    expect(high).toMatchObject({ status: 'alert', count: 1 });
+    expect(high.issues[0].pueCorrection).toBeUndefined();
+  });
+
+  it('never borrows older readings or another building', () => {
+    const result = detectFacilityMetricIssues({ businessDate: '2027-01-01', metrics: [{
+      key: 'averagePue', label: 'PUE', unit: '', history: [
+        period('2026-12-31', { A楼: 1.2, B楼: 1.6, C楼: 0.8, D楼: 1.6, E楼: 1.8 }),
+        period('2026-12-30', { A楼: 1.2, C楼: 1.6, D楼: 1.5, E楼: 1.05 }),
+        period('2026-12-29', { B楼: 1.2, C楼: 1.2, E楼: 1.2 }),
+      ],
+    }] });
+    expect(result.count).toBe(4);
+    expect(result.issues.flatMap((row) => row.pueCorrection ?? [])).toEqual([{ building: 'D楼', rawValue: 1.6 }]);
+    expect(result.issues.filter((row) => row.detail.includes('未自动修正'))).toHaveLength(3);
+  });
+
+  it('allows an in-range corrected previous day but alerts on the current raw reading', () => {
+    const result = detectFacilityMetricIssues({ businessDate: '2026-11-20', metrics: [{
+      key: 'averagePue', label: 'PUE', unit: '', history: [
+        { date: '2026-11-19', rows: [{ building: 'E楼', value: 0.056, comparisonValue: 1.2 }] },
+        { date: '2026-11-18', rows: [{ building: 'E楼', value: 0.073, comparisonValue: 1.7 }] },
+      ],
+    }] });
+    expect(result.issues[0].pueCorrection).toEqual({ building: 'E楼', rawValue: 0.056 });
+  });
 
   it('reports unavailable facility data instead of silently treating it as normal', () => {
     const result = detectFacilityMetricIssues({
@@ -77,7 +117,7 @@ describe('daily operations patrol rules', () => {
     expect(result.issues[0].detail).toContain('2026-09-04 水耗未取得完整有效日数据');
   });
 
-  it('uses only the three calendar days before the patrol date', () => {
+  it('evaluates only the previous calendar day for PUE', () => {
     const result = detectFacilityMetricIssues({
       businessDate: '2026-09-17',
       metrics: [{
@@ -94,14 +134,14 @@ describe('daily operations patrol rules', () => {
     expect(result.status).toBe('alert');
     expect(result.count).toBe(1);
     expect(result.issues[0]).toMatchObject({ date: '2026-09-16', severity: 'warning' });
-    expect(result.issues[0].title).toContain('60%');
+    expect(result.issues[0].title).toBe('A楼 PUE 高于 1.5');
   });
 
   it('does not replace a missing calendar day with an older complete day', () => {
     const result = detectFacilityMetricIssues({
       businessDate: '2026-09-17',
       metrics: [{
-        key: 'pue', label: 'PUE', unit: '',
+        key: 'waterTons', label: '水耗', unit: '吨',
         history: [
           period('2026-09-16', { A楼: 1 }),
           period('2026-09-15', { A楼: 1 }),
@@ -111,7 +151,7 @@ describe('daily operations patrol rules', () => {
     });
 
     expect(result.status).toBe('unavailable');
-    expect(result.issues[0].detail).toContain('2026-09-14 PUE未取得完整有效日数据');
+    expect(result.issues[0].detail).toContain('2026-09-14 水耗未取得完整有效日数据');
   });
 
   it('reports an empty metric day even if another metric can be compared', () => {

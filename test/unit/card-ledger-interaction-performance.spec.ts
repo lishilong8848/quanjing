@@ -61,6 +61,29 @@ describe('content-verified ledger snapshots', () => {
   });
   const purchase = (file: string) => { const store = new PurchaseWorkflowStore(file); stores.push(store); return store; };
 
+  it('small purchase and overtime decisions do not queue behind shared fs workers', async () => {
+    const purchases = purchase(join(directory, 'purchase.json'));
+    await purchases.recordReminder('synthetic');
+    const file = join(directory, 'overtime.json');
+    const overtime = new OvertimeWorkflowStore(file, file);
+    await overtime.acceptApplication({ clientMutationId: 'synthetic-local-io', snapshot: overtimeSnapshot });
+    await overtime.patchApplication(overtimeSnapshot.recordId, {
+      phase: 'approval_pending', approvers: [{ openId: 'ou_approver', name: 'SYNTHETIC' }],
+      approvalCards: [{ recipientOpenId: 'ou_approver', messageId: 'om_synthetic', businessKey: 'synthetic-card' }],
+    });
+    const queued = ['open', 'readFile', 'writeFile', 'rename', 'mkdir', 'unlink'].map(
+      name => jest.spyOn(fs as any, name));
+    try {
+      expect((await purchases.claimCardAction({eventId:'evt_card',recordId:'rec_synthetic',action:'approve',actorOpenId:'ou_actor'})).claimed).toBe(true);
+      expect((await overtime.claimApprovalAction({eventId:'evt_overtime',recordId:overtimeSnapshot.recordId,
+        action:'approve',actorOpenId:'ou_approver',messageId:'om_synthetic'})).claimed).toBe(true);
+      for (const call of queued) expect(call).not.toHaveBeenCalled();
+    } finally {
+      for (const call of queued) call.mockRestore();
+    }
+    expect(await new OvertimeWorkflowStore(file, file).getApprovalAction(overtimeSnapshot.recordId)).toBeTruthy();
+  });
+
   it('observes same-length external changes even with mtime restored, across two instances', async () => {
     const file = join(directory, 'purchase.json');
     const first = purchase(file), second = purchase(file);
@@ -137,7 +160,7 @@ describe('content-verified ledger snapshots', () => {
     await store.getApplication(overtimeSnapshot.recordId);
     const bytes = await fs.readFile(file);
     const input = { eventId: 'evt_overtime_retry', recordId: overtimeSnapshot.recordId, action: 'approve' as const, actorOpenId: 'ou_approver', messageId: 'om_synthetic' };
-    jest.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('synthetic rename failure'), { code: 'EIO' }));
+    jest.spyOn(require('node:fs'), 'renameSync').mockImplementationOnce(() => { throw Object.assign(new Error('synthetic rename failure'), { code: 'EIO' }); });
     await expect(store.claimApprovalAction(input)).rejects.toThrow('synthetic rename failure');
     expect(await fs.readFile(file)).toEqual(bytes);
     expect(await store.getApprovalAction(overtimeSnapshot.recordId)).toBeNull();

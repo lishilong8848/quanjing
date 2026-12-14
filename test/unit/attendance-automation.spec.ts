@@ -52,11 +52,11 @@ describe('attendance automation scheduler', () => {
     ).toEqual({
       task: 'morning-off-duty-check',
       date: '2026-08-30',
-      scheduledAt: new Date('2026-08-30T01:30:00.000Z'),
+      scheduledAt: new Date('2026-08-30T01:35:00.000Z'),
     });
 
     expect(
-      getNextAttendanceAutomationRun(new Date('2026-08-30T01:30:00.000Z')),
+      getNextAttendanceAutomationRun(new Date('2026-08-30T01:35:00.000Z')),
     ).toEqual({
       task: 'evening-on-duty-reminder',
       date: '2026-08-30',
@@ -68,11 +68,11 @@ describe('attendance automation scheduler', () => {
     ).toEqual({
       task: 'evening-off-duty-check',
       date: '2026-08-30',
-      scheduledAt: new Date('2026-08-30T10:35:00.000Z'),
+      scheduledAt: new Date('2026-08-30T10:40:00.000Z'),
     });
 
     expect(
-      getNextAttendanceAutomationRun(new Date('2026-08-30T10:35:00.000Z')),
+      getNextAttendanceAutomationRun(new Date('2026-08-30T10:40:00.000Z')),
     ).toEqual({
       task: 'archive-yesterday',
       date: '2026-08-30',
@@ -101,7 +101,7 @@ describe('attendance automation scheduler', () => {
     );
 
     const beforeEveningCheck = getDueAttendanceAutomationRuns(
-      new Date('2026-08-30T10:34:59.000Z'),
+      new Date('2026-08-30T10:39:59.000Z'),
       0,
     );
     expect(beforeEveningCheck.map((run) => run.task)).not.toContain(
@@ -109,7 +109,7 @@ describe('attendance automation scheduler', () => {
     );
 
     const atEveningCheck = getDueAttendanceAutomationRuns(
-      new Date('2026-08-30T10:35:00.000Z'),
+      new Date('2026-08-30T10:40:00.000Z'),
       0,
     );
     expect(atEveningCheck.map((run) => run.task)).toContain(
@@ -117,18 +117,18 @@ describe('attendance automation scheduler', () => {
     );
   });
 
-  it('queries the two final daily checks through 09:30 and 18:35', () => {
+  it('queries the two final daily checks through 09:35 and 18:40', () => {
     expect(
       buildLiveAttendanceWindow('morning-off-duty-check', '2026-09-07'),
     ).toEqual({
       start: '2026-09-07 00:00:00',
-      end: '2026-09-07 09:30:59',
+      end: '2026-09-07 09:35:59',
     });
     expect(
       buildLiveAttendanceWindow('evening-off-duty-check', '2026-09-07'),
     ).toEqual({
       start: '2026-09-07 00:00:00',
-      end: '2026-09-07 18:35:59',
+      end: '2026-09-07 18:40:59',
     });
   });
 
@@ -774,7 +774,7 @@ describe('attendance anomaly card', () => {
       date: '2026-08-30',
       fetchedAt: '2026-08-30 19:29',
       label: '测试',
-      dueSlots: ['08:55', '09:30', '17:55', '18:35'],
+      dueSlots: ['08:55', '09:35', '17:55', '18:40'],
       futureSlots: [],
       anomalies: [
         {
@@ -801,7 +801,7 @@ describe('attendance anomaly card', () => {
     const card = buildAttendanceAnomalyCard({
       date: '2026-09-04',
       fetchedAt: '2026-09-05 00:31',
-      label: '09:30 · 昨日考勤',
+      label: '09:35 · 昨日考勤',
       summaryPeriod: 'yesterday',
       dueSlots: ['00:30 归档'],
       futureSlots: [],
@@ -819,8 +819,8 @@ describe('attendance anomaly card', () => {
   it('builds one concise personal card for all anomalies of the employee', () => {
     const card = buildPersonalAttendanceAnomalyCard({
       date: '2026-08-31',
-      fetchedAt: '2026-08-31 09:30',
-      label: '09:30 个人',
+      fetchedAt: '2026-08-31 09:35',
+      label: '09:35 个人',
       recipientName: '曹毅',
       anomalies: [
         {

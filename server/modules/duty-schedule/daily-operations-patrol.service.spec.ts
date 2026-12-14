@@ -53,7 +53,7 @@ describe('DailyOperationsPatrolService', () => {
         ]);
         expect(content).not.toMatch(/0\.056|1\.127|A楼 PUE 下降|沿用 2026-11-18|A楼直流输出电压过低报警检修|A楼第二项检修|A楼 用电 上升 900%/u);
       } else {
-        expect(content).toMatch(/\n *原始读数 0\.056，前2日均值 1\.127\n *整栋能耗数据修正未确认/u);
+        expect(content).toMatch(/\n *原始读数 0\.056，正常范围 1～1\.5\n *整栋能耗数据修正未确认/u);
         expect(content).toMatch(/\n *当日以下检修可能导致数据异常：\n *A楼直流输出电压过低报警检修\n *A楼第二项检修/u);
         expect(content).not.toContain('已修正');
         expect(content).toContain('A楼 用电 上升 900%');
@@ -61,6 +61,32 @@ describe('DailyOperationsPatrolService', () => {
     }
     expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledWith('2026-11-19', 'A楼', 0.056);
     expect(fixture.overview.getPatrolInspectionTitles).toHaveBeenCalledWith('2026-11-19');
+  });
+
+  it('corrects D only, keeps the E warning and does not hide missing readings in other buildings', async () => {
+    const fixture = createFixture();
+    const averagePue = {
+      includedBuildings: ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'],
+      history: [
+        { date: '2026-12-12', rows: [{ building: 'D楼', value: 1.6 }, { building: 'E楼', value: 1.05 }] },
+        { date: '2026-12-11', rows: [{ building: 'D楼', value: 1.3 }, { building: 'E楼', value: 1.05 }] },
+        { date: '2026-12-10', rows: [{ building: 'E楼', value: 1.2 }] },
+      ],
+    };
+    const history = averagePue.history.map(({ date }) => ({ date, rows: [{ building: 'D楼', value: 100 }] }));
+    fixture.kpi.getKpisForAnomalyScan.mockResolvedValueOnce({
+      details: { buildingMetrics: { averagePue, electricityKwh: { history }, waterTons: { history } } },
+    });
+    fixture.kpi.correctPatrolFacility.mockResolvedValueOnce(1.3);
+    const report = await createService(fixture).collectReport('2026-12-13');
+    expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledTimes(1);
+    expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledWith('2026-12-12', 'D楼', 1.6);
+    const text = JSON.stringify(buildDailyOperationsPatrolCard(report));
+    expect(text).toContain('D楼 PUE 已修正为 1.3');
+    expect(text).toContain('E楼 PUE 低于 1.1');
+    expect(text).toContain('未自动修正');
+    expect(text).toContain('A楼 PUE日数据缺失');
+    expect(text).not.toContain('E楼 PUE 已修正');
   });
 
   it('collects all four checks and sends exactly one normal card', async () => {
@@ -76,6 +102,8 @@ describe('DailyOperationsPatrolService', () => {
     expect(fixture.gateway.sendCard).toHaveBeenCalledTimes(1);
     const card = fixture.gateway.sendCard.mock.calls[0][0];
     expect(JSON.stringify(card)).toContain('南通每日运维巡视同步 · 正常');
+    expect(JSON.stringify(card)).toContain('A–D 楼 1～1.5，E 楼 1.1～1.7');
+    expect(JSON.stringify(card)).not.toContain('PUE 较前');
     expect(fixture.kpi.getKpisForAnomalyScan).toHaveBeenCalledWith('2026-09-07');
     expect(fixture.schedule.getSchedulesForRiskScan).toHaveBeenCalledWith(
       '2026-09-06',
@@ -203,7 +231,9 @@ describe('DailyOperationsPatrolService', () => {
     fixture.kpi.getKpisForAnomalyScan.mockResolvedValueOnce({
       details: {
         buildingMetrics: {
-          averagePue: { history },
+          averagePue: { history: history.map(({ date }) => ({
+            date, rows: [{ building: 'A楼', value: date === '2026-09-07' ? 10 : 1.25 }],
+          })) },
           electricityKwh: { history },
           waterTons: { history },
         },
@@ -229,7 +259,9 @@ describe('DailyOperationsPatrolService', () => {
     fixture.kpi.getKpisForAnomalyScan.mockResolvedValueOnce({
       details: {
         buildingMetrics: {
-          averagePue: { history },
+          averagePue: { history: history.map(({ date }) => ({
+            date, rows: [{ building: 'A楼', value: date === '2026-09-07' ? 10 : 1.25 }],
+          })) },
           electricityKwh: { history },
           waterTons: { history: history.slice(0, 1) },
         },
@@ -501,7 +533,7 @@ function createFixture() {
       getKpisForAnomalyScan: jest.fn().mockResolvedValue({
         details: {
           buildingMetrics: {
-            averagePue: { history: periods },
+            averagePue: { history: [{ date: '2026-09-06', rows: [{ building: 'A楼', value: 1.25 }] }] },
             electricityKwh: { history: periods },
             waterTons: { history: periods },
           },

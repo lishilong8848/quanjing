@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import { Check, ChevronDown, PanelsTopLeft } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
@@ -28,7 +28,8 @@ export function PageSwitcher({
   const { role, pagePaths } = access;
   const location = useLocation();
   const navigate = useNavigate();
-  const pages = getAccessibleSwitcherPages(role, pagePaths, hasSignedInSelfServiceIdentity(access));
+  const signedIn = hasSignedInSelfServiceIdentity(access);
+  const pages = useMemo(() => getAccessibleSwitcherPages(role, pagePaths, signedIn, access), [role, pagePaths, signedIn, access]);
   const pageListRef = useRef<HTMLDivElement>(null);
   const hasOverflowPages = pages.length > PAGE_SWITCHER_VISIBLE_PAGE_COUNT;
   const activePage =

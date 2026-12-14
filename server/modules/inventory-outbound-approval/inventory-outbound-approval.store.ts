@@ -748,6 +748,26 @@ export class InventoryOutboundApprovalStore {
     });
   }
 
+  // Dashboard reads must never recover leases or persist the ledger.
+  async pendingFor(openId: string) {
+    return this.withLedgerLock(async () => {
+      if (this.failed) throw this.failed;
+      if (!existsSync(this.ledgerPath)) return [];
+      if (statSync(this.ledgerPath).size > this.maxFileBytes) throw new Error('出库审批账本过大');
+      const raw = readFileSync(this.ledgerPath,'utf8');
+      const { entries } = this.validatedRead?.raw === raw ? this.validatedRead.parsed : parseLedger(raw);
+      const versions = new Map<string,number>();
+      for (const { snapshot } of entries) versions.set(snapshot.recordId,Math.max(
+        versions.get(snapshot.recordId) || 0,snapshot.version));
+      return entries.filter(row => !row.decision && !supersededByVersion(row) &&
+        row.snapshot.version === versions.get(row.snapshot.recordId) && row.registration.status === 'ready' &&
+        row.snapshot.approvers.some(person => person.openId === openId) &&
+        row.approvalCards.some(card => card.recipientOpenId === openId && card.status === 'completed' && card.messageId)
+      ).map(({snapshot}) => ({ id:snapshot.recordId + ':' + snapshot.version, building:snapshot.building,
+        name:snapshot.itemName, number:snapshot.outboundNumber }));
+    });
+  }
+
   async listEntries(): Promise<InventoryOutboundApprovalEntry[]> {
     return this.withLedgerLock(async () => {
       const loaded = this.readLatestAndRecover();
@@ -963,37 +983,36 @@ export class InventoryOutboundApprovalStore {
           '待审批 Base 状态尚未确认，不能提交审批决定',
         );
       }
-      if (entry.decision) {
-        if (decisionMatchesInput(entry.decision, input)) {
-          if (loaded.changed) await this.persistLocked(loaded.entries, key);
-          return {
-            claimed: false,
-            idempotent: true,
-            decision: clone(entry.decision),
-            entry: clonePublicEntry(entry),
-          };
-        }
-        if (entry.decision.eventId === input.eventId) {
-          throw new ConflictException('审批事件标识已被不同载荷占用');
-        }
-        throw new ConflictException('该出库申请已经完成审批');
-      }
-
       const approver = entry.snapshot.approvers.find(
         (candidate) => candidate.openId === input.actorOpenId,
       );
       if (!approver) {
         throw new ForbiddenException('当前人员不在审批人快照中');
       }
-      const actorCard = entry.approvalCards.find(
-        (card) => card.recipientOpenId === input.actorOpenId,
-      );
-      if (
-        !actorCard ||
-        actorCard.status !== 'completed' ||
-        actorCard.messageId !== input.messageId
-      ) {
-        throw new ForbiddenException('审批消息不属于当前审批人');
+      const bound = (candidate: PersistedEntry) => candidate.approvalCards.some(card =>
+        card.recipientOpenId === input.actorOpenId && card.status === 'completed' && card.messageId === input.messageId);
+      if (!bound(entry)) throw new ForbiddenException('审批消息不属于当前审批人');
+
+      // Only report rows belonging to this recipient's original card, from the
+      // same locked commit. The ledger must not be read and cloned a second time.
+      const receipt = (decision: InventoryOutboundApprovalDecision, claimed: boolean) => {
+        const batchId = inventoryNotificationBatchId(entry.snapshot.outboundNumber, 'outbound');
+        return {
+          claimed, idempotent: !claimed, decision: clone(decision), entry: clonePublicEntry(entry),
+          ...(batchId ? { boundBatch: loaded.entries.filter(candidate =>
+            bound(candidate) && inventoryNotificationBatchId(candidate.snapshot.outboundNumber, 'outbound') === batchId,
+          ).map(clonePublicEntry) } : {}),
+        };
+      };
+      if (entry.decision) {
+        if (decisionMatchesInput(entry.decision, input)) {
+          if (loaded.changed) await this.persistLocked(loaded.entries, key);
+          return receipt(entry.decision, false);
+        }
+        if (entry.decision.eventId === input.eventId) {
+          throw new ConflictException('审批事件标识已被不同载荷占用');
+        }
+        throw new ConflictException('该出库申请已经完成审批');
       }
 
       const decidedAt = this.now().toISOString();
@@ -1026,12 +1045,7 @@ export class InventoryOutboundApprovalStore {
       entry.updatedAt = decidedAt;
       refreshEntryCompletion(entry, decidedAt);
       await this.persistLocked(loaded.entries, key);
-      return {
-        claimed: true,
-        idempotent: false,
-        decision: clone(decision),
-        entry: clonePublicEntry(entry),
-      };
+      return receipt(decision, true);
     });
   }
 

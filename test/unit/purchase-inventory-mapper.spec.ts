@@ -73,6 +73,29 @@ function mapProcurementRequest(input: {
 }
 
 describe('purchase inventory mapper', () => {
+  it('limits cross-code matching to normalized candidate groups without guessing among duplicate codes', () => {
+    const size = 160;
+    const createdAt = Date.parse('2026-11-01T06:00:00Z');
+    let checked = 0;
+    const submissions = Array.from({ length: size }, (_, i) => timedRecord('s' + i, createdAt, {
+      采购编码: 'S' + i, 申请楼栋: 'Ａ楼', 需求人: '甲', 新增物品名称: '零件 X ' + i,
+      采购数量: 1, 提交成功: i % 2 === 0,
+    }));
+    const executions = Array.from({ length: size }, (_, i) => timedRecord('e' + i, createdAt + 1000, {
+      采购编码: 'E' + i, 楼栋: 'A楼', 需求人: '甲', 物品名称: '零件x' + i, 采购申请数量: 1,
+      get 采购流程() { checked++; return '未开始（待审批）'; },
+    }));
+    submissions.push(timedRecord('ambiguous', createdAt, { ...submissions[0].fields, 采购编码: 'other' }));
+    const { requests } = buildPurchaseInventoryView({
+      generatedAt: new Date(createdAt).toISOString(), submissions, executions,
+      catalog: [], inventory: [], inbound: [], outbound: [], sectionStatus,
+    });
+    expect(requests).toHaveLength(size + 2);
+    expect(requests.filter(r => r.executionRecordId && r.submissionRecordId)).toHaveLength(size - 1);
+    expect(requests.find(r => r.executionRecordId === 'e0')?.submissionRecordId).toBeFalsy();
+    expect(checked).toBeLessThan(size * 5);
+  });
+
   it.each([
     ['未开始（待审批）', 'approval', '未开始（待审批）'],
     ['审批通过（待下单）', 'executing', '审批通过（待下单）'],

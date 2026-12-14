@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ledgerPollDelay } from './opening-reads';
 import { ChevronDown, History, Link2, RefreshCw, Search } from 'lucide-react';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -95,7 +96,7 @@ export function EquipmentHistoryCard({
           } else
             timer = setTimeout(() => {
               void read(false);
-            }, 1500);
+            }, ledgerPollDelay(Date.now() - started, next.status === 'ready' || !!cached, 1500));
         }
       } catch {
         if (!controller.signal.aborted) {

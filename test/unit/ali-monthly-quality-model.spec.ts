@@ -5,8 +5,26 @@ import type {
 } from '../../shared/risk-inspection.interface';
 import {
   buildAliMonthlyQualityView,
+  createQualityFollowUpChecker,
   selectMonthlyQualityIssues,
 } from '../../client/src/pages/RiskInspectionDashboard/monthly-quality-model';
+
+it('checks every quality issue building for updates, including individual grants and denials', () => {
+  const principal = { role: 'building_admin' as const, purchaseBuilding: 'A楼' as const };
+  const issue = { building: 'A楼', permissionBuildings: ['A楼', 'B楼'], specialty: '电气' };
+  const original = createQualityFollowUpChecker(principal);
+  expect(original(issue)).toBe(false);
+  expect(original({ ...issue, permissionBuildings: ['A楼'] })).toBe(true);
+  const extra = createQualityFollowUpChecker({ ...principal, personalRules: [
+    { id: 'extra', effect: 'allow', module: 'quality', actions: ['update'], buildings: ['B楼'], specialties: ['电气'] },
+    { id: 'exclude', effect: 'deny', module: 'quality', actions: ['update'], buildings: ['A楼'], specialties: ['暖通'] },
+  ] });
+  expect(extra(issue)).toBe(true);
+  expect(extra({ ...issue, permissionBuildings: [] })).toBe(false);
+  expect(extra({ building: 'B楼', specialty: '电气' })).toBe(true);
+  expect(extra({ building: 'B楼', specialty: '暖通' })).toBe(false);
+  expect(extra({ building: 'A楼', specialty: '暖通' })).toBe(false);
+});
 
 const BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼', 'H楼', '110站'];
 const GRADES: Record<string, string[]> = {

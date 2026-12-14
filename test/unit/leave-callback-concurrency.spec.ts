@@ -207,9 +207,9 @@ describe('leave callback concurrency and recovery', () => {
     observations.push({case:'2 authorized approvers',actions:ledger.actions.length,acceptedResponses:responses.filter(r=>r.card?.type==='raw').length});
   });
   it('stability: failed atomic save reports failure and retry accepts exactly once', async () => {
-    const router=await makeRouter(), fs=require('node:fs/promises');
+    const router=await makeRouter(), fs=require('node:fs');
     const original=await readFile(join(directory,'ledger.json'),'utf8');
-    const rename=jest.spyOn(fs,'rename').mockRejectedValue(Object.assign(new Error('synthetic write denied'),{code:'EACCES'}));
+    const rename=jest.spyOn(fs,'renameSync').mockImplementation(() => { throw Object.assign(new Error('synthetic write denied'),{code:'EACCES'}); });
     let failed;
     try { failed=await router.handle(payload()); } finally { rename.mockRestore(); }
     expect(failed.toast.type).toBe('error'); expect(failed.card).toBeUndefined();

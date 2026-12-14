@@ -335,6 +335,12 @@ export function hasBusinessPermissionSomewhere(principal: PolicyPrincipal, conte
   return hasPermissionSomewhere(createBusinessPermissionEvaluator(principal),context);
 }
 
+/** Validate once when deriving several button capabilities for a single render. */
+export function createPagePermissionChecker(principal: PolicyPrincipal) {
+  const decide = createBusinessPermissionEvaluator(principal);
+  return (context: BusinessPermissionContext) => hasPermissionSomewhere(decide, context);
+}
+
 /** An independent authorization profile can represent a signed-in account with no built-in role. */
 export function isSignedInBusinessPrincipal(principal: AccessPrincipal | undefined): principal is AccessPrincipal {
   return !!principal && !principal.requiresPasswordChange &&

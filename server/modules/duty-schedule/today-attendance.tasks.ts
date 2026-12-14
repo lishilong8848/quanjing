@@ -12,9 +12,9 @@ const TASK_TIME: ReadonlyArray<{
   minute: number;
 }> = [
   { task: 'morning-on-duty-reminder', hour: 8, minute: 55 },
-  { task: 'morning-off-duty-check', hour: 9, minute: 30 },
+  { task: 'morning-off-duty-check', hour: 9, minute: 35 },
   { task: 'evening-on-duty-reminder', hour: 17, minute: 55 },
-  { task: 'evening-off-duty-check', hour: 18, minute: 35 },
+  { task: 'evening-off-duty-check', hour: 18, minute: 40 },
 ];
 
 const FINAL_TASKS = new Set<TodayAttendanceTask>([

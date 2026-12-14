@@ -1,14 +1,14 @@
 import type { INestApplication } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { brotliDecompressSync, gzipSync } from 'node:zlib';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
-import { IMMERSIVE_SANDBOX_API, IMMERSIVE_SANDBOX_PAGE, IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_SCENE_MAX_BYTES, UPS_BYPASS_SCENE, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
+import { E_TRAINING_SCENE_ID, IMMERSIVE_SANDBOX_API, IMMERSIVE_SANDBOX_PAGE, IMMERSIVE_SCENE_DOCUMENT_PREFIX, IMMERSIVE_SCENE_MAX_BYTES, UPS_BYPASS_SCENE, UPS_BYPASS_SCENE_ID } from '../../shared/immersive-sandbox';
 import { effectivePagePaths } from '../../shared/page-access';
 import { UnifiedAccessGuard } from '../../server/common/access/unified-access.guard';
 import { UnifiedAccessService } from '../../server/common/access/unified-access.service';
@@ -80,7 +80,7 @@ describe('immersive scene upload through the real controller, guard and persiste
   });
   afterAll(async()=>{
     await app?.close();
-    for (const key of ['CLIENT_BASE_PATH','PUBLIC_BASE_URL']) {
+    for (const key of ['CLIENT_BASE_PATH','PUBLIC_BASE_URL','ETRAINING_ORIGIN']) {
       if (saved[key] === undefined) delete process.env[key]; else process.env[key] = saved[key];
     }
     if (directory) rmSync(directory,{recursive:true,force:true});
@@ -150,7 +150,7 @@ describe('immersive scene upload through the real controller, guard and persiste
     const response = await upload('admin');
     expect(response.status).toBe(201);
     const {scene} = await response.json();
-    expect(scene).toEqual({id:expect.any(String),title:'隔离 UPS 仿真',category:'电气',description:'隔离数据，不连接任何设备'});
+    expect(scene).toEqual({id:expect.any(String),title:'隔离 UPS 仿真',category:'电气',description:'隔离数据，不连接任何设备',bytes:expect.any(Number),transferBytes:expect.any(Number)});
     expect(scene.id).not.toContain('模拟');
     expect(await (await get('siteMember')).json()).toEqual({scenes:[scene],canUpload:false});
     expect(await (await get('siteMember','?builtInOnly=1')).json()).toEqual({scenes:[],canUpload:false});
@@ -376,5 +376,47 @@ describe('immersive scene upload through the real controller, guard and persiste
     expect(deleted.status).toBe(404);
     expect(deleted.headers.get(keyHeader)).toBeNull();
     expect(deleted.headers.get('etag')).toBeNull();
+  });
+
+  it('serves a managed training HTML and only its same-release models to authorized sandbox readers', async () => {
+    const base=join(directory,'immersive-e-training');
+    const version='b'.repeat(64);
+    const path='/'+E_TRAINING_SCENE_ID+'/document';
+    const room=path+'?key=E-127&version='+version;
+    expect((await get('admin',path)).status).toBe(404);
+    mkdirSync(join(base,version),{recursive:true});
+    writeFileSync(join(base,'current'),version);
+    writeFileSync(join(base,version,'index.htm.gz'),gzipSync(html));
+    writeFileSync(join(base,version,'E-127.gz'),gzipSync('model'));
+    process.env.ETRAINING_ORIGIN='https://training.example.invalid';
+    expect((await (await get('siteMember')).json()).trainingAvailable).toBe(true);
+    for (const actor of [undefined,'revoked','customDenied','firstLogin']) {
+      expect((await get(actor,path)).status).toBe(403);
+      expect((await get(actor,room)).status).toBe(403);
+    }
+    const page=await get('siteMember',path);
+    expect(page.status).toBe(200);
+    expect(page.headers.get('x-training-access')).toBe(origin+'/e-training/access');
+    expect(page.headers.get('x-training-version')).toBe(version);
+    expect(page.headers.get('content-disposition')).toMatch(/^attachment/);
+    expect(await page.text()).toBe(html);
+    const data=await get('siteMember',room);
+    expect(data.status).toBe(200);
+    expect(data.headers.get('x-training-access')).toBeNull();
+    expect(Buffer.from(await data.arrayBuffer())).toEqual(gzipSync('model'));
+    for(const key of ['ETraining.exe','../current','unknown','E-999','index.htm','E-127/..','']) {
+      expect((await get('admin',path+'?key='+encodeURIComponent(key)+'&version='+version)).status).toBe(404);
+    }
+    expect((await get('admin',room.replace(version,'c'.repeat(64)))).status).toBe(404);
+    expect((await get('admin',path+'?key=E-127')).status).toBe(404);
+    expect((await remove(E_TRAINING_SCENE_ID,'admin')).status).toBe(404);
+    process.env.CLIENT_BASE_PATH='/app/supply-chain/';
+    expect((await get('siteMember',path)).headers.get('x-training-access')).toBe(origin+'/app/supply-chain/e-training/access');
+    delete process.env.CLIENT_BASE_PATH;
+    for (const invalid of ['https://example.invalid/access','javascript:alert(1)','http://example.invalid']) {
+      process.env.PUBLIC_BASE_URL=invalid;
+      expect((await get('siteMember',path)).headers.get('x-training-access')).toBeNull();
+    }
+    process.env.PUBLIC_BASE_URL=origin;
   });
 });

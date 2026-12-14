@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { logger } from '@lark-apaas/client-toolkit/logger';
 import { getOrganizations, getDutyStaff } from '@/api';
 import { useAccess } from '@/access/AccessProvider';
+import { sessionAuthorizationScope } from '@/access/session-commit-coordinator';
+import { createOrganizationReader } from './organization-read';
 import { canUsePageAction } from '../business-action-access';
 import type {
   DutyStaff,
@@ -25,45 +27,14 @@ import {
   Users,
 } from 'lucide-react';
 
-const ORGANIZATION_CACHE_TTL_MS = 10 * 60 * 1000;
 const BUILDINGS = ['H楼', 'A楼', 'B楼', 'C楼', 'D楼', 'E楼', '110站'];
 const MANAGEMENT_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'];
 const SHIFT_ORDER = ['A班', 'B班', 'C班', 'D班'];
 
-let organizationDataCache: {
-  organizations: NantongOrganization[];
-  dutyStaff: DutyStaffByBuilding[];
-  fetchedAt: number;
-} | null = null;
-
-let organizationDataPromise: Promise<{
-  organizations: NantongOrganization[];
-  dutyStaff: DutyStaffByBuilding[];
-}> | null = null;
-
-async function fetchOrganizationData(forceRefresh = false) {
-  if (!forceRefresh && organizationDataPromise) {
-    return organizationDataPromise;
-  }
-
-  organizationDataPromise = Promise.all([getOrganizations(), getDutyStaff()])
-    .then(([orgResponse, staffResponse]) => {
-      const data = {
-        organizations: orgResponse.organizations,
-        dutyStaff: staffResponse.staff,
-      };
-      organizationDataCache = {
-        ...data,
-        fetchedAt: Date.now(),
-      };
-      return data;
-    })
-    .finally(() => {
-      organizationDataPromise = null;
-    });
-
-  return organizationDataPromise;
-}
+const organizationReader = createOrganizationReader(async () => {
+  const [org, staff] = await Promise.all([getOrganizations(), getDutyStaff()]);
+  return { organizations: org.organizations, dutyStaff: staff.staff };
+});
 
 const positionPriority: Record<string, number> = {
   设施运维经理: 1,
@@ -728,11 +699,21 @@ const DutyMatrix: React.FC<{
 
 const OrganizationPage: React.FC = () => {
   const access = useAccess();
+  const identity = JSON.stringify([
+    sessionAuthorizationScope(access), access.role, access.impersonation?.actorAccountId,
+    access.buildings, access.purchaseBuilding, access.specialties,
+  ]);
+  return <OrganizationDirectory key={identity} identity={identity} />;
+};
+
+function OrganizationDirectory({ identity }: { identity: string }) {
+  const access = useAccess();
   const canOpenProfiles = canViewOrganizationPersonProfile(access);
   const canRefreshOrganization = canUsePageAction(access, 'organization', 'refresh', true);
-  const [organizations, setOrganizations] = useState<NantongOrganization[]>([]);
-  const [dutyStaff, setDutyStaff] = useState<DutyStaffByBuilding[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [reader] = useState(() => organizationReader(identity));
+  const [snapshot, setSnapshot] = useState(reader.snapshot);
+  const { organizations = [], dutyStaff = [] } = snapshot ?? {};
+  const [loading, setLoading] = useState(!snapshot);
   const [error, setError] = useState<string | null>(null);
   const [selectedProfile, setSelectedProfile] =
     useState<OrganizationPersonProfileSummary | null>(null);
@@ -743,7 +724,7 @@ const OrganizationPage: React.FC = () => {
   };
 
   useEffect(() => {
-    void loadData();
+    if (!snapshot) void loadData();
   }, []);
 
   useEffect(() => {
@@ -751,36 +732,11 @@ const OrganizationPage: React.FC = () => {
   }, [canOpenProfiles]);
 
   const loadData = async (forceRefresh = false) => {
-    forceRefresh = forceRefresh && canRefreshOrganization;
     try {
-      const hasUsableCache =
-        !forceRefresh &&
-        organizationDataCache &&
-        (organizationDataCache.organizations.length > 0 ||
-          organizationDataCache.dutyStaff.length > 0) &&
-        Date.now() - organizationDataCache.fetchedAt < ORGANIZATION_CACHE_TTL_MS;
-
-      if (
-        organizationDataCache &&
-        !forceRefresh &&
-        (organizationDataCache.organizations.length > 0 ||
-          organizationDataCache.dutyStaff.length > 0)
-      ) {
-        setOrganizations(organizationDataCache.organizations);
-        setDutyStaff(organizationDataCache.dutyStaff);
-        setLoading(false);
-        setError(null);
-        if (hasUsableCache) {
-          return;
-        }
-      } else {
-        setLoading(true);
-      }
-
       setError(null);
-      const data = await fetchOrganizationData(forceRefresh);
-      setOrganizations(data.organizations);
-      setDutyStaff(data.dutyStaff);
+      const cached = !forceRefresh || !canRefreshOrganization ? reader.snapshot() : undefined;
+      if (!cached) setLoading(true);
+      setSnapshot(cached ?? await reader.read());
     } catch (err) {
       logger.error('加载组织架构失败', err);
       setError('加载组织架构失败，请稍后重试');
@@ -951,6 +907,6 @@ const OrganizationPage: React.FC = () => {
       />
     </main>
   );
-};
+}
 
 export default OrganizationPage;

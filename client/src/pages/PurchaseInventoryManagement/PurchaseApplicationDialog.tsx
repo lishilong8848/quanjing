@@ -1,3 +1,4 @@
+import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
 import { accessBuildings } from '@shared/building-access';
 import { purchaseApplicationDeliveryDateIssue, purchaseApplicationToday } from '@shared/purchase-application-date';
 import {
@@ -2899,7 +2900,9 @@ async function monitorPurchaseApplicationTask(
   ) => Promise<void> | void,
   shouldContinue: () => boolean,
 ): Promise<void> {
-  const slowPollingAt = Date.now() + SUBMISSION_TASK_POLL_TIMEOUT_MS;
+  const startedAt = Date.now();
+  const slowPollingAt = startedAt + SUBMISSION_TASK_POLL_TIMEOUT_MS;
+  let attempt = 0;
   let uncertaintyReported = false;
   let consecutiveQueryFailures = 0;
   while (shouldContinue()) {
@@ -2954,7 +2957,9 @@ async function monitorPurchaseApplicationTask(
     await waitForSubmissionTask(
       Date.now() >= slowPollingAt
         ? SUBMISSION_TASK_SLOW_POLL_INTERVAL_MS
-        : SUBMISSION_TASK_POLL_INTERVAL_MS,
+        : consecutiveQueryFailures
+          ? SUBMISSION_TASK_POLL_INTERVAL_MS
+          : inventoryTaskPollDelay(startedAt, attempt++, SUBMISSION_TASK_POLL_INTERVAL_MS, Date.now()),
     );
   }
 }

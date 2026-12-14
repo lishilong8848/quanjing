@@ -98,7 +98,7 @@ interface PublicationHistoryQuery {
   focus?: string;
 }
 
-interface PublicationHistoryPage {
+export interface PublicationHistoryPage {
   batches: PublicationBatch[];
   page: number;
   pageSize: number;
@@ -255,10 +255,11 @@ export async function submitPublication(
 }
 
 export async function reviewPublication(id: string, decision: 'approve' | 'reject', reason?: string) {
-  await axiosForBackend({
+  const { data } = await axiosForBackend<PublicationBatch>({
     url: `${ROOT}/batches/${encodeURIComponent(id)}/review`, method: 'POST',
     headers: csrfHeaders(), data: { decision, ...(reason ? { reason } : {}) }, timeout: 30_000,
   });
+  return data;
 }
 
 export async function downloadPublicationFile(batchId: string, file: PublicationFile, signal: AbortSignal) {
