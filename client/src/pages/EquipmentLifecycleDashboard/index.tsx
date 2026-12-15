@@ -5,15 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
-  Clock3,
-  Database,
-  FileCheck2,
-  Package,
   RefreshCw,
-  Settings,
-  ShieldCheck,
-  Wrench,
-  type LucideIcon,
 } from 'lucide-react';
 import {
   useCallback,
@@ -27,15 +19,9 @@ import {
 import { getEquipmentLifecycleDashboard } from '@/api';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent } from '@/components/ui/card';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from '@/components/ui/select';
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select';
 import {
   Table,
   TableBody,
@@ -45,13 +31,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 
-import {
-  ExpiryHeatmap,
-  GradientBarChart,
-  MetricStatusLamp,
-  TopDevicesList,
-  UsageRingGroup,
-} from './charts';
+import LifecycleOverview from './LifecycleOverview';
 import { LifecycleDrilldownDialog } from './LifecycleDrilldownDialog';
 import {
   DEFAULT_LIFECYCLE_FILTERS,
@@ -65,332 +45,49 @@ import {
   type LifecycleAsset,
   type LifecycleFilters,
   type LifecycleMonth,
-  type LifecycleSummary,
 } from './model';
 
 import './styles.css';
-
-type MetricTone = 'blue' | 'green' | 'red' | 'purple' | 'indigo' | 'orange';
-
-interface MetricDefinition {
-  key: keyof LifecycleSummary;
-  label: string;
-  icon: LucideIcon;
-  tone: MetricTone;
-  drilldown: Omit<LifecycleDrilldownTarget, 'title'>;
-}
-
-const METRIC_DEFINITIONS: readonly MetricDefinition[] = [
-  {
-    key: 'equipmentTotal',
-    label: '设备总数',
-    icon: Database,
-    tone: 'blue',
-    drilldown: {
-      source: 'equipment',
-      description: '全部设备生命周期台账',
-    },
-  },
-  {
-    key: 'keyPartTotal',
-    label: '关键零件总数',
-    icon: Settings,
-    tone: 'green',
-    drilldown: {
-      source: 'keyParts',
-      description: '全部关键器件更换项目',
-    },
-  },
-  {
-    key: 'expiringEquipment',
-    label: '设备到期数',
-    icon: Clock3,
-    tone: 'red',
-    drilldown: {
-      source: 'equipment',
-      status: '待评估',
-      description: '设备状态为“待评估”的台账记录',
-    },
-  },
-  {
-    key: 'expiredContracts',
-    label: '过保合同数',
-    icon: ShieldCheck,
-    tone: 'purple',
-    drilldown: {
-      source: 'maintenanceContracts',
-      status: '过保',
-      description: '合同当前状态为“过保”的维护合同',
-    },
-  },
-  {
-    key: 'maintenanceContracts',
-    label: '维护合同总数',
-    icon: FileCheck2,
-    tone: 'indigo',
-    drilldown: {
-      source: 'maintenanceContracts',
-      description: '全部维护合同记录',
-    },
-  },
-  {
-    key: 'longTermMaintenance',
-    label: '长期维护总数',
-    icon: Wrench,
-    tone: 'orange',
-    drilldown: {
-      source: 'longTermMaintenance',
-      description: '已排除主变条目的长期维护清单',
-    },
-  },
-];
-
-const LONG_TERM_SERIES = [
-  {
-    dataKey: 'inWarranty',
-    label: '在保',
-    startColor: 'var(--lifecycle-chart-blue-start)',
-    endColor: 'var(--lifecycle-chart-blue-end)',
-  },
-  {
-    dataKey: 'expired',
-    label: '到期',
-    startColor: 'var(--lifecycle-chart-red-start)',
-    endColor: 'var(--lifecycle-chart-red-end)',
-  },
-] as const;
-
-const CONTRACT_SERIES = [
-  {
-    dataKey: 'inWarranty',
-    label: '在保',
-    startColor: 'var(--lifecycle-chart-blue-start)',
-    endColor: 'var(--lifecycle-chart-blue-end)',
-  },
-  {
-    dataKey: 'warning',
-    label: '三月预警',
-    startColor: 'var(--lifecycle-chart-orange-start)',
-    endColor: 'var(--lifecycle-chart-orange-end)',
-  },
-  {
-    dataKey: 'expired',
-    label: '过保',
-    startColor: 'var(--lifecycle-chart-red-start)',
-    endColor: 'var(--lifecycle-chart-red-end)',
-  },
-] as const;
-
-const KEY_PART_SERIES = [
-  {
-    dataKey: 'inWarranty',
-    label: '在保',
-    startColor: 'var(--lifecycle-chart-blue-start)',
-    endColor: 'var(--lifecycle-chart-blue-end)',
-  },
-  {
-    dataKey: 'warning',
-    label: '三月预警',
-    startColor: 'var(--lifecycle-chart-orange-start)',
-    endColor: 'var(--lifecycle-chart-orange-end)',
-  },
-  {
-    dataKey: 'expired',
-    label: '过保',
-    startColor: 'var(--lifecycle-chart-red-start)',
-    endColor: 'var(--lifecycle-chart-red-end)',
-  },
-] as const;
+import './overview.css';
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error && error.message.trim()) return error.message;
   return '无法读取设备生命周期数据，请稍后重试';
 }
 
-function getChartMax<T extends object>(
-  data: readonly T[],
-  keys: readonly (keyof T)[],
-): number {
-  const maximum = Math.max(
-    0,
-    ...data.flatMap((item) =>
-      keys.map((key) => {
-        const value = Number(item[key]);
-        return Number.isFinite(value) ? value : 0;
-      }),
-    ),
-  );
-  if (maximum <= 6) return 6;
-  if (maximum <= 15) return 15;
-  return Math.ceil(maximum / 10) * 10;
-}
-
-function Panel({
-  title,
-  legend,
-  className = '',
-  onTitleClick,
-  children,
-}: {
-  title: string;
-  legend?: ReactNode;
-  className?: string;
-  onTitleClick?: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <Card className={`lifecycle-panel ${className}`}>
-      <CardContent className="lifecycle-panel-content">
-        <div className="lifecycle-panel-header">
-          <h2>
-            {onTitleClick ? (
-              <button
-                type="button"
-                className="lifecycle-panel-title-trigger"
-                aria-haspopup="dialog"
-                onClick={onTitleClick}
-              >
-                {title}
-              </button>
-            ) : (
-              title
-            )}
-          </h2>
-          {legend ? (
-            <div className="lifecycle-panel-legend" aria-label={`${title}图例`}>
-              {legend}
-            </div>
-          ) : null}
-        </div>
-        <div className="lifecycle-panel-body">{children}</div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function LegendItem({
-  label,
-  tone,
-  onClick,
-}: {
-  label: string;
-  tone: 'blue' | 'red' | 'orange' | 'green';
-  onClick?: () => void;
-}) {
-  const content = (
-    <>
-      <i className={`lifecycle-legend-dot lifecycle-legend-${tone}`} />
-      {label}
-    </>
-  );
-
-  return onClick ? (
-    <button
-      type="button"
-      className="lifecycle-legend-trigger"
-      aria-haspopup="dialog"
-      onClick={onClick}
-    >
-      {content}
-    </button>
-  ) : (
-    <span>{content}</span>
-  );
-}
-
-function MetricCard({
-  definition,
-  value,
-  rate,
-  onClick,
-}: {
-  definition: MetricDefinition;
-  value: number | null;
-  rate?: number | null;
-  onClick: () => void;
-}) {
-  const Icon = definition.icon;
-
-  return (
-    <Card
-      className={`lifecycle-metric-card lifecycle-metric-${definition.tone}`}
-      role="button"
-      tabIndex={0}
-      aria-haspopup="dialog"
-      aria-label={`查看${definition.label}清单`}
-      onClick={onClick}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          onClick();
-        }
-      }}
-    >
-      <CardContent className="lifecycle-metric-content">
-        <span className="lifecycle-metric-icon" aria-hidden="true">
-          <Icon />
-        </span>
-        <div className="lifecycle-metric-copy">
-          <p>{definition.label}</p>
-          <strong>{value === null ? '—' : value.toLocaleString()}</strong>
-          {rate !== undefined ? (
-            <small>在保率 {rate === null ? '—' : `${rate.toFixed(1)}%`}</small>
-          ) : null}
-        </div>
-        <MetricStatusLamp />
-      </CardContent>
-    </Card>
-  );
-}
-
 function FilterSelect({
   label,
+  allLabel,
   value,
   options,
   onValueChange,
 }: {
   label: string;
+  allLabel: string;
   value: string;
   options: readonly string[];
   onValueChange: (value: string) => void;
 }) {
   return (
-    <div className="lifecycle-filter-control">
-      <span>{label}</span>
-      <Select value={value} onValueChange={onValueChange}>
-        <SelectTrigger aria-label={label}>
-          <SelectValue placeholder="请选择" />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value="all">请选择</SelectItem>
-          {options.map((option) => (
-            <SelectItem value={option} key={option}>
-              {option}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
-    </div>
+    <label>
+      <span className="sr-only">{label}</span>
+      <NativeSelect value={value} onChange={(event) => onValueChange(event.currentTarget.value)}>
+        <NativeSelectOption value="all">{allLabel}</NativeSelectOption>
+        {options.map((option) => <NativeSelectOption value={option} key={option}>{option}</NativeSelectOption>)}
+      </NativeSelect>
+    </label>
   );
 }
 
 function getStatusTone(status: string): string {
   if (status.includes('未到期') || status.includes('在保')) return 'success';
-  if (status.includes('即将') || status.includes('预警')) return 'orange';
-  if (status.includes('过保') || status.includes('到期')) return 'danger';
-  if (status.includes('评估')) return 'warning';
-  return 'neutral';
-}
-
-function getSpecialtyTone(specialty: string): string {
-  if (specialty.includes('暖通')) return 'amber';
-  if (specialty.includes('消防')) return 'orange';
-  if (specialty.includes('弱电')) return 'sky';
-  if (specialty.includes('电气') || specialty.includes('强电')) return 'blue';
-  return 'neutral';
+  if (status.includes('即将') || status.includes('预警') || status.includes('评估')) return 'warning';
+  if (status.includes('过保') || status.includes('到期')) return 'error';
+  return 'muted';
 }
 
 function AssetLedger({
+  filters,
   items,
   filteredTotal,
   catalogTotal,
@@ -405,6 +102,7 @@ function AssetLedger({
   onPageSizeChange,
   onClearFilters,
 }: {
+  filters: ReactNode;
   items: readonly LifecycleAsset[];
   filteredTotal: number;
   catalogTotal: number;
@@ -429,15 +127,16 @@ function AssetLedger({
           : [1, -1, page, -1, totalPages];
 
   return (
-    <Card className="lifecycle-ledger-card">
-      <CardContent className="lifecycle-ledger-content">
-        <div className="lifecycle-ledger-header">
-          <div>
-            <h2>设备台账清单</h2>
-            <span>描述</span>
-          </div>
-          <span className="lifecycle-updated-at">更新于 {updatedAt}</span>
+    <Card data-slot="card" className="lifecycle-ledger-card">
+      <CardHeader data-slot="card-header" className="lifecycle-ledger-header">
+        <div>
+          <h2 data-slot="card-title">设备台账清单</h2>
+          <span>共 {filteredTotal.toLocaleString()} 条 · 每页 {pageSize} 条</span>
         </div>
+        <span className="lifecycle-updated-at">更新于 {updatedAt}</span>
+      </CardHeader>
+      <CardContent data-slot="card-content" className="lifecycle-ledger-content">
+        {filters}
 
         <div
           className="lifecycle-ledger-scroll"
@@ -467,21 +166,13 @@ function AssetLedger({
                       {asset.description}
                     </TableCell>
                     <TableCell>
-                      <Badge className="lifecycle-building-badge">
-                        {asset.building}
-                      </Badge>
+                      {asset.building}
                     </TableCell>
                     <TableCell>
-                      <Badge className="lifecycle-device-badge">
-                        {asset.deviceName}
-                      </Badge>
+                      {asset.deviceName}
                     </TableCell>
                     <TableCell>
-                      <Badge
-                        className={`lifecycle-specialty-badge lifecycle-specialty-${getSpecialtyTone(asset.specialty)}`}
-                      >
-                        {asset.specialty}
-                      </Badge>
+                      {asset.specialty}
                     </TableCell>
                     <TableCell>
                       <span className="lifecycle-manager">
@@ -496,7 +187,8 @@ function AssetLedger({
                     <TableCell>{asset.currentExpiryDate ?? '—'}</TableCell>
                     <TableCell>
                       <Badge
-                        className={`lifecycle-status-badge lifecycle-status-${getStatusTone(asset.status)}`}
+                        variant="outline"
+                        className={`equipment-ledger-status tone-${getStatusTone(asset.status)}`}
                       >
                         {asset.status}
                       </Badge>
@@ -532,8 +224,8 @@ function AssetLedger({
           </span>
           <Button
             type="button"
-            variant="ghost"
-            size="icon-xs"
+            variant="outline"
+            size="icon-sm"
             aria-label="上一页"
             disabled={page <= 1}
             onClick={() => onPageChange(page - 1)}
@@ -559,29 +251,23 @@ function AssetLedger({
           </div>
           <Button
             type="button"
-            variant="ghost"
-            size="icon-xs"
+            variant="outline"
+            size="icon-sm"
             aria-label="下一页"
             disabled={page >= totalPages}
             onClick={() => onPageChange(page + 1)}
           >
             <ChevronRight aria-hidden="true" />
           </Button>
-          <Select
+          <NativeSelect
+            className="lifecycle-page-size"
+            aria-label="每页显示条数"
             value={String(pageSize)}
-            onValueChange={(value) => onPageSizeChange(Number(value))}
+            onChange={(event) => onPageSizeChange(Number(event.currentTarget.value))}
           >
-            <SelectTrigger
-              className="lifecycle-page-size"
-              aria-label="每页显示条数"
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="10">10条/页</SelectItem>
-              <SelectItem value="20">20条/页</SelectItem>
-            </SelectContent>
-          </Select>
+            <NativeSelectOption value="10">10 条 / 页</NativeSelectOption>
+            <NativeSelectOption value="20">20 条 / 页</NativeSelectOption>
+          </NativeSelect>
           <label className="lifecycle-page-jump">
             跳至
             <Input
@@ -736,11 +422,12 @@ export default function EquipmentLifecycleDashboard({
       ? view.availableMonths
       : [view.month]
     : [];
+  const sourceWarnings = view?.warnings.filter(warning => !warning.includes('未纳入使用状态比例')) ?? [];
   const sourceHasWarning =
     Boolean(error) ||
     view?.sourceStatus === 'stale' ||
     view?.sourceStatus === 'partial' ||
-    Boolean(view?.warnings.length);
+    sourceWarnings.length > 0;
   const hasMissingStatusWarning = Boolean(
     view?.warnings.some((warning) => warning.includes('状态未填写')),
   );
@@ -752,7 +439,7 @@ export default function EquipmentLifecycleDashboard({
         ? '部分数据源读取失败'
         : '数据质量提示';
   const sourceWarningDetail =
-    error || view?.warnings.join('；') || '请稍后刷新重试';
+    error || sourceWarnings.join('；') || '请稍后刷新重试';
 
   if (!view) {
     return (
@@ -800,6 +487,7 @@ export default function EquipmentLifecycleDashboard({
     );
   }
 
+  const DashboardTitle = embedded ? 'h2' : 'h1';
   return (
     <Container
       className={`equipment-lifecycle-dashboard ${embedded ? 'lifecycle-embedded' : ''}`}
@@ -822,10 +510,7 @@ export default function EquipmentLifecycleDashboard({
 
           <header className="lifecycle-dashboard-header">
             <div className="lifecycle-title">
-              <span aria-hidden="true">
-                <Package />
-              </span>
-              <h1>设备全生命周期</h1>
+              <DashboardTitle>设备生命周期</DashboardTitle>
             </div>
             <div className="lifecycle-header-actions">
               {sourceHasWarning ? (
@@ -852,34 +537,29 @@ export default function EquipmentLifecycleDashboard({
                   </span>
                 </button>
               ) : null}
-              <div className="lifecycle-month-picker">
+              <label className="lifecycle-month-picker">
                 <CalendarDays aria-hidden="true" />
-                <Select
+                <span className="sr-only">统计月份</span>
+                <NativeSelect
                   value={month || view.month}
                   disabled={isRefreshing}
-                  onValueChange={(value) => {
+                  onChange={(event) => {
+                    const value = event.currentTarget.value;
                     setMonth(value);
                     setFilters(DEFAULT_LIFECYCLE_FILTERS);
                     setPage(1);
                     void loadDashboard({ month: value });
                   }}
                 >
-                  <SelectTrigger aria-label="统计月份">
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {availableMonths.map((option) => (
-                      <SelectItem value={option} key={option}>
-                        {option}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
+                  {availableMonths.map((option) => (
+                    <NativeSelectOption value={option} key={option}>{option}</NativeSelectOption>
+                  ))}
+                </NativeSelect>
+              </label>
               <Button
                 type="button"
                 variant="outline"
-                size="icon"
+                size="sm"
                 className="lifecycle-refresh-button"
                 aria-label="刷新设备生命周期数据"
                 disabled={isRefreshing}
@@ -894,372 +574,67 @@ export default function EquipmentLifecycleDashboard({
                   className={isRefreshing ? 'is-spinning' : undefined}
                   aria-hidden="true"
                 />
+                刷新
               </Button>
             </div>
           </header>
 
-          <section className="lifecycle-metric-grid" aria-label="生命周期摘要">
-            {METRIC_DEFINITIONS.map((definition) => (
-              <MetricCard
-                definition={definition}
-                value={view.summary[definition.key]}
-                rate={
-                  definition.key === 'maintenanceContracts'
-                    ? view.maintenanceContractInWarrantyRate
-                    : undefined
-                }
-                onClick={() =>
-                  openDrilldown({
-                    ...definition.drilldown,
-                    title: `${definition.label}清单`,
-                  })
-                }
-                key={definition.key}
-              />
-            ))}
-          </section>
-
-          <section className="lifecycle-analytics-row lifecycle-analytics-primary">
-            <Panel
-              title="设备使用状态"
-              className="lifecycle-usage-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'equipment',
-                  title: '设备使用状态清单',
-                  description: '全部设备使用状态台账',
-                })
-              }
-              legend={
-                <>
-                  <LegendItem
-                    label="未到期"
-                    tone="blue"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'equipment',
-                        title: '未到期设备清单',
-                        status: '未到期',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="需评估"
-                    tone="orange"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'equipment',
-                        title: '需评估设备清单',
-                        status: '待评估',
-                      })
-                    }
-                  />
-                </>
-              }
-            >
-              <UsageRingGroup
-                data={view.buildingUsage}
-                onSelect={({ building, status }) =>
-                  openDrilldown({
-                    source: 'equipment',
-                    title: `${building}${status ? ` · ${status}` : ''}设备清单`,
-                    description: status
-                      ? `${building}状态为“${status}”的设备`
-                      : `${building}全部设备台账`,
-                    building,
-                    status,
-                  })
-                }
-              />
-            </Panel>
-            <Panel
-              title="长期维护项情况"
-              className="lifecycle-bar-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'longTermMaintenance',
-                  title: '长期维护项清单',
-                  description: '已排除主变条目的长期维护清单',
-                })
-              }
-              legend={
-                <>
-                  <LegendItem
-                    label="在保"
-                    tone="blue"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'longTermMaintenance',
-                        title: '在保长期维护清单',
-                        status: '在保',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="到期"
-                    tone="red"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'longTermMaintenance',
-                        title: '到期长期维护清单',
-                        status: '到期',
-                      })
-                    }
-                  />
-                </>
-              }
-            >
-              <GradientBarChart
-                data={view.longTermMaintenance}
-                series={LONG_TERM_SERIES}
-                gradientPrefix="lifecycle-long-term"
-                ariaLabel="各楼栋长期维护在保与到期数量"
-                maxValue={getChartMax(view.longTermMaintenance, [
-                  'inWarranty',
-                  'expired',
-                ])}
-                onSelect={({ datum, series }) =>
-                  openDrilldown({
-                    source: 'longTermMaintenance',
-                    title: `${datum.building} · ${series.label}长期维护清单`,
-                    building: datum.building,
-                    status: series.label,
-                  })
-                }
-              />
-            </Panel>
-            <Panel
-              title="维护合同情况"
-              className="lifecycle-bar-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'maintenanceContracts',
-                  title: '维护合同清单',
-                })
-              }
-              legend={
-                <>
-                  <LegendItem
-                    label="在保"
-                    tone="blue"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'maintenanceContracts',
-                        title: '在保维护合同清单',
-                        status: '在保',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="三月预警"
-                    tone="orange"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'maintenanceContracts',
-                        title: '三月预警维护合同清单',
-                        status: '三月预警',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="过保"
-                    tone="red"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'maintenanceContracts',
-                        title: '过保维护合同清单',
-                        status: '过保',
-                      })
-                    }
-                  />
-                </>
-              }
-            >
-              <GradientBarChart
-                data={view.maintenanceContracts}
-                series={CONTRACT_SERIES}
-                gradientPrefix="lifecycle-contract"
-                ariaLabel="各楼栋维护合同状态数量"
-                maxValue={getChartMax(view.maintenanceContracts, [
-                  'inWarranty',
-                  'warning',
-                  'expired',
-                ])}
-                onSelect={({ datum, series }) =>
-                  openDrilldown({
-                    source: 'maintenanceContracts',
-                    title: `${datum.building} · ${series.label}维护合同清单`,
-                    building: datum.building,
-                    status: series.label,
-                  })
-                }
-              />
-            </Panel>
-          </section>
-
-          <section className="lifecycle-analytics-row lifecycle-analytics-secondary">
-            <Panel
-              title="关键器件预警情况"
-              className="lifecycle-bar-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'keyParts',
-                  title: '关键器件清单',
-                })
-              }
-              legend={
-                <>
-                  <LegendItem
-                    label="在保"
-                    tone="blue"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'keyParts',
-                        title: '在保关键器件清单',
-                        status: '在保',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="三月预警"
-                    tone="orange"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'keyParts',
-                        title: '三月预警关键器件清单',
-                        status: '三月预警',
-                      })
-                    }
-                  />
-                  <LegendItem
-                    label="过保"
-                    tone="red"
-                    onClick={() =>
-                      openDrilldown({
-                        source: 'keyParts',
-                        title: '过保关键器件清单',
-                        status: '过保',
-                      })
-                    }
-                  />
-                </>
-              }
-            >
-              <GradientBarChart
-                data={view.keyPartWarnings}
-                series={KEY_PART_SERIES}
-                gradientPrefix="lifecycle-key-parts"
-                ariaLabel="各楼栋关键器件在保、三月预警与过保数量"
-                maxValue={getChartMax(view.keyPartWarnings, [
-                  'inWarranty',
-                  'warning',
-                  'expired',
-                ])}
-                onSelect={({ datum, series }) =>
-                  openDrilldown({
-                    source: 'keyParts',
-                    title: `${datum.building} · ${series.label}关键器件清单`,
-                    building: datum.building,
-                    status: series.label,
-                  })
-                }
-              />
-            </Panel>
-            <Panel
-              title="设备到期情况"
-              className="lifecycle-heatmap-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'equipment',
-                  title: '设备到期日期清单',
-                })
-              }
-            >
-              <ExpiryHeatmap
-                data={view.expiryHeatmap}
-                onSelect={({ building, monthIndex, monthLabel }) =>
-                  openDrilldown({
-                    source: 'equipment',
-                    title: `${building} · ${monthLabel}到期设备清单`,
-                    description: `${building}历年${monthLabel}到期设备`,
-                    building,
-                    expiryMonth: monthIndex + 1,
-                  })
-                }
-              />
-            </Panel>
-            <Panel
-              title="设备数量 TOP5"
-              className="lifecycle-top-panel"
-              onTitleClick={() =>
-                openDrilldown({
-                  source: 'equipment',
-                  title: '全部设备清单',
-                })
-              }
-            >
-              <TopDevicesList
-                data={view.topDevices}
-                onSelect={(item) =>
-                  openDrilldown({
-                    source: 'equipment',
-                    title: `${item.name}设备清单`,
-                    description: `设备名称为“${item.name}”的台账记录`,
-                    deviceName: item.name,
-                  })
-                }
-              />
-            </Panel>
-          </section>
-
-          <section className="lifecycle-filter-grid" aria-label="设备台账筛选">
-            <FilterSelect
-              label="按楼栋查询"
-              value={filters.building}
-              options={filterOptions?.buildings || []}
-              onValueChange={(value) =>
-                updateFilter(
-                  'building',
-                  value as LifecycleFilters['building'],
-                  '楼栋筛选',
-                )
-              }
-            />
-            <FilterSelect
-              label="按专业查询"
-              value={filters.specialty}
-              options={filterOptions?.specialties || []}
-              onValueChange={(value) =>
-                updateFilter(
-                  'specialty',
-                  value as LifecycleFilters['specialty'],
-                  '专业筛选',
-                )
-              }
-            />
-            <FilterSelect
-              label="按管理员查询"
-              value={filters.manager}
-              options={filterOptions?.managers || []}
-              onValueChange={(value) =>
-                updateFilter('manager', value, '管理员筛选')
-              }
-            />
-            <FilterSelect
-              label="按状态查询"
-              value={filters.status}
-              options={filterOptions?.statuses || []}
-              onValueChange={(value) =>
-                updateFilter(
-                  'status',
-                  value as LifecycleFilters['status'],
-                  '状态筛选',
-                )
-              }
-            />
-          </section>
+          <LifecycleOverview view={view} open={openDrilldown} />
 
           <AssetLedger
+            filters={
+              <section className="equipment-ledger-filters lifecycle-filter-grid" aria-label="设备台账筛选">
+                <FilterSelect
+                  label="按楼栋查询"
+                  allLabel="全部楼栋"
+                  value={filters.building}
+                  options={filterOptions?.buildings || []}
+                  onValueChange={(value) =>
+                    updateFilter(
+                      'building',
+                      value as LifecycleFilters['building'],
+                      '楼栋筛选',
+                    )
+                  }
+                />
+                <FilterSelect
+                  label="按专业查询"
+                  allLabel="全部专业"
+                  value={filters.specialty}
+                  options={filterOptions?.specialties || []}
+                  onValueChange={(value) =>
+                    updateFilter(
+                      'specialty',
+                      value as LifecycleFilters['specialty'],
+                      '专业筛选',
+                    )
+                  }
+                />
+                <FilterSelect
+                  label="按管理员查询"
+                  allLabel="全部管理员"
+                  value={filters.manager}
+                  options={filterOptions?.managers || []}
+                  onValueChange={(value) =>
+                    updateFilter('manager', value, '管理员筛选')
+                  }
+                />
+                <FilterSelect
+                  label="按状态查询"
+                  allLabel="全部状态"
+                  value={filters.status}
+                  options={filterOptions?.statuses || []}
+                  onValueChange={(value) =>
+                    updateFilter(
+                      'status',
+                      value as LifecycleFilters['status'],
+                      '状态筛选',
+                    )
+                  }
+                />
+                <Button type="button" variant="outline" onClick={clearFilters}>重置</Button>
+              </section>
+            }
             items={pagination.items}
             filteredTotal={pagination.total}
             catalogTotal={view.summary.equipmentTotal ?? view.assets.length}

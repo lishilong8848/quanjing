@@ -1,6 +1,13 @@
 import type { PublicationPreview, PublicationRecipientPerson, PublicationSubmissionMode } from './api';
 import type { FilePublicationNotice } from '@shared/file-publication-notice';
 
+export type PublicationFieldEdits = Record<string, { name: string; value: string }>;
+
+export type PublicationFileDraft = {
+  fields?: PublicationFieldEdits;
+  notice?: Partial<FilePublicationNotice>;
+};
+
 export type PublicationDraft = {
   link: string;
   files: File[];
@@ -9,12 +16,35 @@ export type PublicationDraft = {
   recipientPeople?: PublicationRecipientPerson[];
   legacyRecipientInputs?: string[];
   preview: PublicationPreview | null;
-  fieldEdits: Record<string, { name: string; value: string }>;
+  fieldEdits: PublicationFieldEdits;
   notice?: Partial<FilePublicationNotice>;
+  fileEdits?: Record<string, PublicationFileDraft>;
   schemaStale: boolean;
   pendingRequestId: string | null;
   pendingMode?: PublicationSubmissionMode;
+  groupedRelease?: boolean;
 };
+
+export function fileKey(file: File) {
+  return JSON.stringify([file.name, file.size, file.lastModified]);
+}
+
+export function restorePublicationFileEdits(draft: PublicationDraft): Record<string, PublicationFileDraft> {
+  if (draft.fileEdits) return draft.fileEdits;
+  if (draft.files.length === 1) {
+    return { [fileKey(draft.files[0])]: { fields: draft.fieldEdits, notice: draft.notice } };
+  }
+  const nature = draft.notice?.nature;
+  return nature ? Object.fromEntries(draft.files.map(file => [fileKey(file), { notice: { nature } }])) : {};
+}
+
+export function remainingPublicationDraft(draft: PublicationDraft): PublicationDraft | null {
+  // Older drafts with a pending request had one server record for the entire upload.
+  if (draft.groupedRelease || !draft.fileEdits || draft.files.length <= 1) return null;
+  const fileEdits = { ...draft.fileEdits };
+  delete fileEdits[fileKey(draft.files[0])];
+  return { ...draft, files: draft.files.slice(1), fileEdits, pendingRequestId: null, pendingMode: undefined };
+}
 
 export const PUBLICATION_GROUP_ID = /^oc_[A-Za-z0-9_-]{1,125}$/u;
 

@@ -60,6 +60,7 @@ export interface PublicationPreview {
   attachmentField?: { key: string; name: string };
   batchField?: { key: string; name: string };
   schemaVersion?: string;
+  fileDefaults?: Array<{ name: string; size: number; code: string; values: Record<string, string> }>;
 }
 
 export interface PublicationFile {
@@ -70,6 +71,8 @@ export interface PublicationFile {
 
 export interface PublicationBatch {
   id: string;
+  documentId?: string;
+  documents?: Array<{ fileId: string; title: string; code: string; notice?: FilePublicationNotice; archived: boolean }>;
   title: string;
   code: string;
   groups: PublicationGroup[];
@@ -249,16 +252,18 @@ export async function submitPublication(
   files: File[], recipientInputs: string[] = [], schemaVersion?: string,
   mode: PublicationSubmissionMode = 'release',
   notice?: FilePublicationNotice,
+  documents?: Array<{ metadata: Record<string, string>; notice?: FilePublicationNotice }>,
 ) {
   const body = new FormData();
   body.set('requestId', requestId);
   body.set('link', link);
   body.set('groupIds', JSON.stringify(mode === 'archive' ? [] : groupIds));
-  body.set('metadata', JSON.stringify(metadata));
+  if (documents) body.set('documents', JSON.stringify(documents));
+  else body.set('metadata', JSON.stringify(metadata));
   if (mode === 'archive') body.set('mode', mode);
   else if (recipientInputs.length) body.set('recipientInputs', JSON.stringify(recipientInputs));
   if (schemaVersion) body.set('schemaVersion', schemaVersion);
-  if (mode === 'release' && notice) body.set('notice', JSON.stringify(notice));
+  if (mode === 'release' && notice && !documents) body.set('notice', JSON.stringify(notice));
   for (const file of files) body.append('files', file);
   await axiosForBackend({ url: `${ROOT}/batches`, method: 'POST', headers: csrfHeaders(), data: body, timeout: 120_000 });
 }
@@ -309,6 +314,11 @@ export function publicationVersionConflict(error: unknown): boolean {
 export function publicationSchemaChanged(error: unknown): boolean {
   return isAxiosError(error) && error.response?.status === 400 &&
     error.response.data?.code === 'PUBLICATION_SCHEMA_CHANGED';
+}
+
+export function publicationNeedsFileDetails(error: unknown): boolean {
+  return isAxiosError(error) && error.response?.status === 400 &&
+    error.response.data?.code === 'PUBLICATION_FILE_DETAILS_REQUIRED';
 }
 
 export async function lookupPublicationSubmission(requestId: string, signal?: AbortSignal) {

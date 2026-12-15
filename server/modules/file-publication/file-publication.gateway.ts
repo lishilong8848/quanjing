@@ -75,6 +75,7 @@ export interface FilePublicationPreview {
   noticeVersionFieldKey?: string;
   noticeNatureFieldKey?: string;
   schemaVersion: string;
+  fileDefaults?: Array<FilePublicationFile & { code: string; values: Record<string, string> }>;
 }
 
 export interface PreparedFilePublication {
@@ -136,7 +137,7 @@ const METADATA_NAMES = {
   title: ['资料名称', '文件名称', '文档名称', '文件名', '发布名称', '名称', '标题'],
   code: ['文件编号', '资料编号', '文档编号', '文件编码', '编号'],
   nature: ['发布文件性质', '发布性质', '文件性质'],
-  version: ['更新的版本号', '更新版本号', '文件版本号', '版本号'],
+  version: ['发布版本号', '更新的版本号', '更新版本号', '文件版本号', '版本号'],
   notes: ['备注', '文件备注', '发布说明', '备注说明', '说明', '摘要'],
   batch: ['文件发布批次ID', '发布批次ID', '发布批次编号'],
   attachment: ['发布文件', '文件附件', '附件', '上传文件', '文件', '资料'],
@@ -236,7 +237,7 @@ function checkFiles(files: readonly FilePublicationFile[], allowEmpty: boolean):
 function inferMetadata(files: readonly FilePublicationFile[]) {
   if (!files.length) return { title: '', code: '', notes: '' };
   const stem = files[0].name.trim().replace(/\.[^.]+$/u, '');
-  const prefix = /^(?<code>[A-Za-z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)*[-_]\d{2,})(?=$|[\s_\-—·：:]|[\u3400-\u9fff])/u.exec(stem);
+  const prefix = /^(?<code>(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*[-_]\d{2,})(?=$|[\s_\-—·：:]|[\u3400-\u9fff])/u.exec(stem);
   const code = prefix?.groups?.code || `FP-${createHash('sha256').update(JSON.stringify(files.map(file => [file.name, file.size]))).digest('hex').slice(0, 10).toUpperCase()}`;
   const title = stem.slice(prefix?.[0].length || 0).replace(/^[\s_\-—·：:]+/u, '') || stem || files[0].name;
   const notes = `附件 ${files.length} 个：${files.map(file => file.name).join('、')}`;
@@ -306,6 +307,7 @@ type FilePublicationCardData = {
   title: string; code: string; files: readonly FilePublicationFile[];
   notice?: FilePublicationNotice;
   sourceUrl?: string;
+  documents?: readonly { title: string; code: string; notice?: FilePublicationNotice }[];
 };
 
 export function buildFilePublicationCard(batch: FilePublicationCardData, pageUrl: string): Record<string, unknown> {
@@ -314,20 +316,26 @@ export function buildFilePublicationCard(batch: FilePublicationCardData, pageUrl
     tag: 'button', type, text: { tag: 'plain_text', content },
     behaviors: [{ type: 'open_url', default_url: url }],
   });
-  const notice = batch.notice && FILE_PUBLICATION_NATURE[batch.notice.nature];
-  const archiveLink = notice ? parseLink(batch.sourceUrl) : null;
+  const archiveLink = parseLink(batch.sourceUrl);
+  const entries = (batch.documents ?? [batch]).flatMap((document, index) => {
+    const notice = document.notice && FILE_PUBLICATION_NATURE[document.notice.nature];
+    return [
+      ...(index > 0 ? [{ tag: 'hr' }] : []),
+      ...(notice ? [{
+        tag: 'markdown',
+        content: `${batch.documents ? `${index + 1}.` : ''}发布文件性质：<font color='${notice.color}'>${notice.label}</font>`,
+      }] : []),
+      line(notice ? `文件名称：${document.title}` : document.title),
+      ...(document.code ? [line(`文件编号：${document.code}`)] : []),
+      ...(notice ? [line(`更新的版本号：${document.notice?.version || '—'}`)] : []),
+      ...(notice && archiveLink ? [button('存档多维链接', archiveLink.url, 'default')] : []),
+    ];
+  });
   return {
     schema: '2.0',
     header: { template: 'blue', title: { tag: 'plain_text', content: '文件发布通知' } },
     body: { elements: [
-      ...(notice ? [{
-        tag: 'markdown',
-        content: `发布文件性质：<font color='${notice.color}'>${notice.label}</font>`,
-      }] : []),
-      line(notice ? `文件名称：${batch.title}` : batch.title),
-      ...(batch.code ? [line(`文件编号：${batch.code}`)] : []),
-      ...(notice ? [line(`更新的版本号：${batch.notice?.version || '—'}`)] : []),
-      ...(archiveLink ? [button('存档多维链接', archiveLink.url, 'default')] : []),
+      ...entries,
       line(`附件 ${batch.files.length} 个`),
       ...batch.files.map(file => line(`${file.name}（${file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / (1024 * 1024)).toFixed(1)} MB`}）`)),
       button('查看并下载文件', pageUrl, 'primary'),
@@ -542,7 +550,15 @@ export class FilePublicationGateway {
 
   async parse(link: string, files: readonly FilePublicationFile[]): Promise<FilePublicationPreview> {
     checkFiles(files, true);
-    return (await this.inspect(link, files)).preview;
+    const { preview, title, code, notes } = await this.inspect(link, files);
+    return { ...preview, fileDefaults: files.map(file => {
+      const inferred = inferMetadata([file]);
+      return { name: file.name, size: file.size, code: inferred.code, values: {
+        [title.id]: inferred.title,
+        ...(code ? { [code.id]: inferred.code } : {}),
+        ...(notes ? { [notes.id]: inferred.notes } : {}),
+      } };
+    }) };
   }
 
   async prepareBatch(input: {
@@ -898,7 +914,7 @@ export class FilePublicationGateway {
     const schemaVersion = nature || version
       ? hashSchema([...schemaIdentity, [nature && mapping(nature), version && mapping(version)]])
       : legacySchemaVersion;
-    return { target, attachment, title, code, batch, nature, version, legacySchemaVersion, preview: {
+    return { target, attachment, title, code, batch, nature, version, notes, legacySchemaVersion, preview: {
       tableName: target.label, sourceUrl: target.url,
       title: inferred.title, code: inferred.code, fields: previewFields,
       attachmentField: mapping(attachment), schemaVersion,

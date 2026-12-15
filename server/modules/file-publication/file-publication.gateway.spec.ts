@@ -114,6 +114,37 @@ describe('file publication Feishu adapter', () => {
     expect(http.get).toHaveBeenNthCalledWith(2, FIELD_URL, expect.any(Object));
   });
 
+  it('puts each document version and archive link in its numbered notice section', () => {
+    const card = buildFilePublicationCard({ title: '开机规程', code: 'OPS-010', files: FILES, sourceUrl: LINK,
+      documents: [
+        { title: '开机规程', code: 'OPS-010', notice: { nature: 'new', version: 'V1.0' } },
+        { title: '巡检表', code: 'OPS-011', notice: { nature: 'update', version: 'V2.1' } },
+      ],
+    }, 'https://example.invalid/file-publication') as { body: { elements: Array<{ content?: string; text?: { content: string } }> } };
+    const text = card.body.elements.flatMap(item => item.content ?? item.text?.content ?? []);
+    expect(text.slice(0, 10)).toEqual([
+      "1.发布文件性质：<font color='red'>新增</font>", '文件名称：开机规程', '文件编号：OPS-010', '更新的版本号：V1.0', '存档多维链接',
+      "2.发布文件性质：<font color='green'>更新</font>", '文件名称：巡检表', '文件编号：OPS-011', '更新的版本号：V2.1', '存档多维链接',
+    ]);
+  });
+
+  it('infers each uploaded file independently with one schema read', async () => {
+    http.get.mockResolvedValue(ok({ items: COLUMNS, has_more: false }));
+    const preview = await gateway.parse(LINK, [
+      { name: '21V-JSNTFOC-SOP-RD-310-开机规程.pdf', size: 128 },
+      { name: 'GL-2026-039 巡检记录.xlsx', size: 256 },
+    ]);
+    expect(preview.fileDefaults).toEqual([
+      { name: '21V-JSNTFOC-SOP-RD-310-开机规程.pdf', size: 128, code: '21V-JSNTFOC-SOP-RD-310', values: {
+        fldName: '开机规程', fldCode: '21V-JSNTFOC-SOP-RD-310', fldNote: '附件 1 个：21V-JSNTFOC-SOP-RD-310-开机规程.pdf',
+      } },
+      { name: 'GL-2026-039 巡检记录.xlsx', size: 256, code: 'GL-2026-039', values: {
+        fldName: '巡检记录', fldCode: 'GL-2026-039', fldNote: '附件 1 个：GL-2026-039 巡检记录.xlsx',
+      } },
+    ]);
+    expect(http.get).toHaveBeenCalledTimes(1);
+  });
+
   it('prepares both attachments, writes one record and reads back a lost acknowledgment by the original UUID', async () => {
     const root = await mkdtemp(join(tmpdir(), 'file-publication-gateway-owned-'));
     try {

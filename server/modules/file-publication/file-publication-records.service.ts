@@ -449,10 +449,10 @@ export class FilePublicationRecordsService {
   }
 
   private async protection(schema: FilePublicationRecordSchema) {
-    const relevant = (await this.batches.list()).filter(batch => batch.prepared
-      ? batch.prepared.appToken === schema.appToken && batch.prepared.tableId === schema.tableId
-      : batch.sourceUrl === schema.sourceUrl);
-    const ids = new Set(relevant.flatMap(batch => batch.recordId ? [batch.recordId] : []));
+    const relevant = (await this.batches.list()).flatMap(batch => (batch.documents ?? [batch]).filter(row => row.prepared
+      ? row.prepared.appToken === schema.appToken && row.prepared.tableId === schema.tableId
+      : batch.sourceUrl === schema.sourceUrl));
+    const ids = new Set(relevant.flatMap(row => row.recordId ? [row.recordId] : []));
     const markerNames = new Set(schema.fields.filter(field => field.type === 1 && markers.has(field.name.trim())).map(field => field.name));
     const unresolved = relevant.some(batch => batch.commitStartedAt !== undefined && !batch.recordId &&
       (!batch.prepared?.batchField || !markerNames.has(batch.prepared.batchField)));

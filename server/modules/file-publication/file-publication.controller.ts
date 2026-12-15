@@ -111,7 +111,7 @@ export class FilePublicationController {
     @Req() request: AccessRequest,
     @Body() body: {
       requestId?: unknown; link?: unknown; groupIds?: unknown; metadata?: unknown;
-      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown; notice?: unknown;
+      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown; notice?: unknown; documents?: unknown;
     },
     @UploadedFiles() uploads: Express.Multer.File[] = [],
   ) {
@@ -126,7 +126,8 @@ export class FilePublicationController {
         requestId: body?.requestId,
         link: body?.link,
         groupIds: decodeMultipartJson(body?.groupIds),
-        metadata: decodeMultipartJson(body?.metadata),
+        metadata: body?.documents === undefined ? decodeMultipartJson(body?.metadata) : undefined,
+        documents: body?.documents === undefined ? undefined : decodeMultipartJson(body.documents),
         recipientInputs: body?.recipientInputs === undefined ? undefined : decodeMultipartJson(body.recipientInputs),
         schemaVersion: body?.schemaVersion,
         mode: body?.mode,

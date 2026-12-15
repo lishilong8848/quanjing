@@ -91,7 +91,7 @@ describe('file publication durable workflow', () => {
     gateway.notifyRecipient
       .mockResolvedValueOnce('om_a')
       .mockRejectedValueOnce(new Error('Lost group B receipt'));
-    const files = [await upload('巡视说明.pdf', 'first'), await upload('记录.xlsx', 'second')];
+    const files = [await upload('巡视说明.pdf', 'first')];
     const request = input();
     const boundPublisher = { ...publisher, accountId: 'feishu-' + 'a'.repeat(64) };
     const original = service(gateway);
@@ -140,6 +140,45 @@ describe('file publication durable workflow', () => {
     expect(await app.list(viewer, { page: '1' })).toMatchObject({ total: 0, batches: [] });
     await expect(app.list(publisher, { from: '2026-02-30' })).rejects.toThrow('日期无效');
     await expect(app.list(publisher, { status: 'published', pageSize: '101' })).rejects.toThrow('分页参数');
+  });
+
+  it('notifies once with the ordered files, archives separate rows, and sends one receipt after recovery', async () => {
+    const { gateway, rows, createRecord, records } = prepareGateway('发布批次ID');
+    const boundPublisher = { ...publisher, accountId: 'feishu-' + 'b'.repeat(64) };
+    const files = [await upload('开机规程.pdf', 'first'), await upload('巡检表.xlsx', 'second')];
+    const documents = [
+      { metadata: { fldTitle: '开机规程' }, notice: { nature: 'new', code: 'OPS-010', version: 'V1.0' } },
+      { metadata: { fldTitle: '巡检表' }, notice: { nature: 'update', code: 'OPS-011', version: 'V2.1' } },
+    ];
+    const request = { ...input(['oc_a']), notice: undefined, documents };
+    const app = service(gateway);
+    await expect(app.submit(boundPublisher, { ...request, documents: [{ ...documents[0], notice: { nature: 'new' } }, documents[1]] }, files))
+      .rejects.toThrow('第 1 个文件：请填写发布版本号');
+    gateway.prepareBatch.mockImplementation(async input => ({ ...records, title: input.metadata.fldTitle, code: input.notice.code }));
+    gateway.commitBatch.mockImplementationOnce(createRecord).mockImplementationOnce(async (body, id) => {
+      await createRecord(body, id);
+      throw new Error('Archive response lost');
+    });
+    const batch = await app.submit(boundPublisher, request, files);
+    expect((await app.submit(boundPublisher, request, files)).id).toBe(batch.id);
+    const now = Date.now();
+    await app.processPending(now);
+    expect(gateway.notifyRecipient.mock.calls).toHaveLength(1);
+    expect(gateway.notifyRecipient.mock.calls[0][0]).toMatchObject({ documents });
+    expect(gateway.prepareBatch.mock.calls.map(([entry]) => entry.files.map(file => file.name)))
+      .toEqual([['开机规程.pdf'], ['巡检表.xlsx']]);
+    expect(new Set(gateway.commitBatch.mock.calls.map(([, id]) => id)).size).toBe(2);
+    expect(rows.size).toBe(2);
+    const restarted = service(gateway);
+    await restarted.processPending(now + 60_000);
+    expect(gateway.commitBatch).toHaveBeenCalledTimes(2);
+    expect(gateway.notifyRecipient.mock.calls.map(([, group, receipt]) => [group.id, !!receipt]))
+      .toEqual([['oc_a', false], ['ou_publisher', true]]);
+    const history = await restarted.list(boundPublisher, { pageSize: '20' });
+    expect(history).toMatchObject({ total: 2, batches: [
+      { title: '开机规程', files: [{ name: '开机规程.pdf' }], notice: { version: 'V1.0' } },
+      { title: '巡检表', files: [{ name: '巡检表.xlsx' }], notice: { version: 'V2.1' } },
+    ] });
   });
 
   it('retries only explicit failures and never turns an earlier lost receipt into a retryable failure', async () => {

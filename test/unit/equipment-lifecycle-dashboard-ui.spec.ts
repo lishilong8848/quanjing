@@ -147,282 +147,35 @@ describe('equipment lifecycle dashboard UI', () => {
     }
   });
 
-  it('renders the reference hierarchy, six metrics and complete ledger controls', () => {
-    const pageSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/index.tsx',
-    );
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(pageSource).toContain(
-      'data-screenshot-target="equipment-lifecycle-dashboard"',
-    );
-    expect(pageSource).toContain('设备全生命周期');
-    expect(pageSource).toContain('设备总数');
-    expect(pageSource).toContain('关键零件总数');
-    expect(pageSource).toContain('设备到期数');
-    expect(pageSource).toContain('过保合同数');
-    expect(pageSource).toContain('维护合同总数');
-    expect(pageSource).toContain('长期维护总数');
-    expect(pageSource).toContain('设备使用状态');
-    expect(pageSource).toContain('长期维护项情况');
-    expect(pageSource).toContain('维护合同情况');
-    expect(pageSource).toContain('关键器件预警情况');
-    expect(pageSource).toContain('设备到期情况');
-    expect(pageSource).toContain('设备数量 TOP5');
-    expect(pageSource).toContain('设备台账清单');
-    expect(pageSource).toContain('className="lifecycle-metric-content"');
-    expect(pageSource).toContain('className="lifecycle-panel-content"');
-    expect(pageSource).toContain('className="lifecycle-ledger-content"');
-    expect(pageSource).toContain('按楼栋查询');
-    expect(pageSource).toContain('按专业查询');
-    expect(pageSource).toContain('按管理员查询');
-    expect(pageSource).toContain('按状态查询');
-    expect(pageSource).toContain('清除筛选');
-    expect(pageSource).toContain('aria-busy={isLoading}');
-    expect(pageSource).toContain('aria-live="polite"');
-    expect(pageSource).toContain('设备生命周期看板暂时无法加载');
-    expect(chartSource).toContain('<linearGradient');
-    expect(chartSource).toContain('<BarChart');
-    expect(chartSource).toContain('<PieChart');
-    expect(chartSource).toContain('ticks={yAxisTicks}');
-    expect(chartSource).toContain('lifecycle-heatmap-legend-levels');
-    expect(styles).toMatch(
-      /\.lifecycle-heatmap-legend-levels\s*\{[^}]*display:\s*flex;/s,
-    );
-  });
-
-  it('renders gradient bar charts without cartesian grid lines', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-
-    expect(chartSource).not.toContain('CartesianGrid');
-    expect(chartSource).toContain('<BarChart');
-    expect(chartSource).toContain('<XAxis');
-    expect(chartSource).toContain('<YAxis');
-    expect(chartSource).toContain('<linearGradient');
-  });
-
-  it('uses an unscaled responsive stage with natural vertical scrolling', () => {
-    const pageSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/index.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-    const intermediateDesktopMediaStart = styles.indexOf(
-      '@media (min-width: 1401px) and (max-width: 1671px)',
-    );
-    const compactMediaStart = styles.indexOf('@media (max-width: 1400px)');
-    const twoColumnMediaStart = styles.indexOf('@media (max-width: 780px)');
-    const mobileMediaStart = styles.indexOf('@media (max-width: 520px)');
-
-    expect(pageSource).not.toContain('useResponsiveStage');
-    expect(pageSource).not.toContain('transform: `scale(${scale})`');
-    expect(pageSource).not.toContain('style={frameStyle}');
-    expect(pageSource).not.toContain('style={stageStyle}');
-    expect(styles).not.toContain('transform-origin');
-    expect(styles).toMatch(
-      /\.lifecycle-dashboard-frame\s*\{[^}]*width:\s*min\(100%,\s*1672px\);[^}]*height:\s*1240px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-dashboard-stage\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%;/s,
-    );
-    expect(styles).toContain('@media (max-width: 1400px)');
-    expect(styles).toContain('@media (max-width: 780px)');
-    expect(styles).not.toContain('@media (max-width: 680px)');
-    expect(styles).toMatch(
-      /\.equipment-lifecycle-dashboard\s*\{[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-ledger-scroll\s*\{[^}]*overflow-x:\s*auto;/s,
-    );
-    expect(intermediateDesktopMediaStart).toBeGreaterThanOrEqual(0);
-    expect(compactMediaStart).toBeGreaterThan(intermediateDesktopMediaStart);
-
-    const intermediateDesktopStyles = styles.slice(
-      intermediateDesktopMediaStart,
-      compactMediaStart,
-    );
-    expect(intermediateDesktopStyles).toMatch(
-      /\.lifecycle-usage-ring-trigger\s*\{[^}]*width:\s*100%;/s,
-    );
-    expect(intermediateDesktopStyles).toMatch(
-      /\.lifecycle-usage-ring-chart\s*\{[^}]*width:\s*min\(100%,\s*106px\);[^}]*height:\s*auto;[^}]*aspect-ratio:\s*1;[^}]*align-self:\s*center;/s,
-    );
-    expect(intermediateDesktopStyles).toMatch(
-      /\.lifecycle-usage-ring-center\s*\{[^}]*inset:\s*20\.75%;/s,
-    );
-    expect(twoColumnMediaStart).toBeGreaterThan(compactMediaStart);
-    expect(mobileMediaStart).toBeGreaterThan(twoColumnMediaStart);
-
-    const twoColumnStyles = styles.slice(twoColumnMediaStart, mobileMediaStart);
-    expect(twoColumnStyles).toMatch(
-      /\.lifecycle-metric-grid\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);/s,
-    );
-    expect(twoColumnStyles).toMatch(
-      /\.lifecycle-metric-content\s*\{[^}]*grid-template-columns:\s*58px minmax\(70px,\s*1fr\) 66px;/s,
-    );
-  });
-
-  it('uses layered gradient rings and readable ledger density', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(chartSource).toContain('const trackGradientId');
-    expect(chartSource).toContain('const blueGradientId');
-    expect(chartSource).toContain('const orangeGradientId');
-    expect(chartSource).toContain('className="lifecycle-usage-ring-track"');
-    expect(chartSource).toContain('cornerRadius={6}');
-    expect(styles).toMatch(
-      /\.lifecycle-metric-copy strong\s*\{[^}]*font-size:\s*34px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-panel-header h2\s*\{[^}]*font-size:\s*18px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-ledger-table\s*\{[^}]*font-size:\s*12px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-ledger-table th\s*\{[^}]*height:\s*30px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-ledger-table td\s*\{[^}]*height:\s*30px;/s,
-    );
-    expect(styles).toContain(
-      '.lifecycle-ledger-scroll::-webkit-scrollbar-thumb',
-    );
-  });
-
-  it('uses restrained percentage typography and single-line usage status labels', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(
-      chartSource.match(/className="lifecycle-usage-status-label"/g) || [],
-    ).toHaveLength(2);
-    expect(
-      chartSource.match(/className="lifecycle-usage-status-count"/g) || [],
-    ).toHaveLength(2);
-    expect(styles).toMatch(
-      /\.lifecycle-usage-ring-center strong\s*\{(?=[^}]*font-size:\s*16px;)(?=[^}]*line-height:\s*18px;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-ring-center span\s*\{(?=[^}]*font-size:\s*11px;)(?=[^}]*line-height:\s*14px;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-counts strong\s*\{[^}]*font-size:\s*11px;/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-status-label,\s*\.lifecycle-usage-status-count\s*\{(?=[^}]*display:\s*block;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-status-label\s*\{(?=[^}]*white-space:\s*nowrap;)[^}]*\}/s,
-    );
-  });
-
-  it('keeps the visible evaluation label mapped to the pending-evaluation drill-down status', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const statusIndex = chartSource.indexOf("status: '待评估'");
-    const labelIndex = chartSource.indexOf('>需评估</span>', statusIndex);
-    const buttonEndIndex = chartSource.indexOf('</button>', statusIndex);
-
-    expect(statusIndex).toBeGreaterThan(-1);
-    expect(labelIndex).toBeGreaterThan(statusIndex);
-    expect(buttonEndIndex).toBeGreaterThan(labelIndex);
-  });
-
-  it('uses compact numeric month labels that stay on one line', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    const chineseWordMonthLabels = [
-      '一月',
-      '二月',
-      '三月',
-      '四月',
-      '五月',
-      '六月',
-      '七月',
-      '八月',
-      '九月',
-      '十月',
-      '十一月',
-      '十二月',
-    ] as const;
-
-    for (let month = 1; month <= 12; month += 1) {
-      expect(chartSource).toContain(`'${month}月'`);
+  it('puts four risk measures before the overview, trends, and filterable ledger', () => {
+    const page = readSource('client/src/pages/EquipmentLifecycleDashboard/index.tsx');
+    const overview = readSource('client/src/pages/EquipmentLifecycleDashboard/LifecycleOverview.tsx');
+    const hierarchy = ['已过保 / 超期合同', '三月内临期预警', '设备到期数', '待评估设备',
+      'title="生命周期阶段分布"', 'title="资产概览"', 'title="按楼栋 · 合同状态分布"', 'name="关键器件预警"',
+      'name="长期维护项"', 'title="设备到期时间分布"', 'title="设备数量 TOP5"'];
+    const positions = hierarchy.map(label => overview.indexOf(label, overview.indexOf('aria-label="生命周期风险"')));
+    expect(positions.every((value, index) => value >= 0 && (index === 0 || value > positions[index - 1]))).toBe(true);
+    expect(page.indexOf('<LifecycleOverview')).toBeLessThan(page.indexOf('<AssetLedger'));
+    expect(page).toContain('设备台账清单');
+    expect(page).toContain('data-screenshot-target="equipment-lifecycle-dashboard"');
+    expect(page).toContain('<AssetLedger');
+    for (const label of ['按楼栋查询', '按专业查询', '按管理员查询', '按状态查询', '清除筛选']) {
+      expect(page).toContain(label);
     }
-    for (const month of chineseWordMonthLabels) {
-      expect(chartSource).not.toContain(`'${month}'`);
-    }
-    expect(styles).toMatch(
-      /\.lifecycle-heatmap-month\s*\{(?=[^}]*font-size:\s*10px;)(?=[^}]*line-height:\s*14px;)(?=[^}]*white-space:\s*nowrap;)[^}]*\}/s,
-    );
+    expect(page).toContain('aria-live="polite"');
   });
 
-  it('fits usage status rows inside the fixed track at narrow desktop widths', () => {
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(styles).toMatch(
-      /\.lifecycle-usage-ring\s*\{(?=[^}]*grid-template-rows:\s*106px 26px 42px;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-counts\s*\{(?=[^}]*width:\s*100%;)(?=[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\);)(?=[^}]*gap:\s*4px;)(?=[^}]*line-height:\s*13px;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-counts button\s*\{(?=[^}]*width:\s*100%;)(?=[^}]*padding:\s*1px 2px;)[^}]*\}/s,
-    );
-    expect(styles).toMatch(
-      /\.lifecycle-usage-status-count\s*\{(?=[^}]*font-size:\s*10px;)(?=[^}]*line-height:\s*12px;)[^}]*\}/s,
-    );
-
-    const statusLineHeight = 13;
-    const countLineHeight = 12;
-    const verticalButtonPadding = 1;
-    const statusTrackHeight = 42;
-
-    expect(
-      statusLineHeight * 2 + countLineHeight + verticalButtonPadding * 2,
-    ).toBeLessThanOrEqual(statusTrackHeight);
-  });
-
-  it('keeps narrow heatmap month labels separated with local scrolling', () => {
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-    const narrowMobileMediaStart = styles.indexOf('@media (max-width: 520px)');
-
-    expect(narrowMobileMediaStart).toBeGreaterThanOrEqual(0);
-    const narrowMobileStyles = styles.slice(narrowMobileMediaStart);
-    expect(narrowMobileStyles).toMatch(
-      /\.lifecycle-heatmap-panel \.lifecycle-panel-body\s*\{(?=[^}]*overflow-x:\s*auto;)(?=[^}]*overflow-y:\s*hidden;)[^}]*\}/s,
-    );
-    expect(narrowMobileStyles).toMatch(
-      /\.lifecycle-heatmap\s*\{(?=[^}]*min-width:\s*360px;)[^}]*\}/s,
-    );
+  it('keeps natural scrolling, compact month labels, and readable columns on smaller screens', () => {
+    const styles = readSource('client/src/pages/EquipmentLifecycleDashboard/overview.css');
+    const charts = readSource('client/src/pages/EquipmentLifecycleDashboard/charts.tsx');
+    expect(styles).toMatch(/lifecycle-dashboard-stage\s*\{\s*height:\s*auto/);
+    expect(styles).toContain('@media (max-width: 760px)');
+    expect(styles).toContain('repeat(12, minmax(0, 1fr))');
+    expect(styles).toMatch(/lifecycle-ledger-scroll\s*\{[^}]*overflow-x:\s*auto;/);
+    expect(charts).toContain("'1月'");
+    expect(charts).toContain("'12月'");
+    expect(charts).toContain('lifecycle-heatmap-legend-levels');
+    expect(charts).toContain('item.count * 100 / maximum');
   });
 
   it('loads real dashboard data with retry, refresh and request race protection', () => {
@@ -451,65 +204,17 @@ describe('equipment lifecycle dashboard UI', () => {
     expect(modelSource).not.toContain('ASSET_TEMPLATES');
   });
 
-  it('renders metric visuals and bar scales from the response instead of fixed fixtures', () => {
-    const pageSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/index.tsx',
-    );
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-
-    expect(chartSource).not.toContain('METRIC_CHART_DATA');
-    expect(chartSource).not.toContain('value: 72');
-    expect(chartSource).not.toContain('value="72%"');
-    expect(chartSource).toContain('MetricStatusLamp');
-    expect(chartSource).not.toContain('MetricMiniChart');
-    expect(pageSource).toContain('LifecycleDrilldownDialog');
-    expect(pageSource).toContain('buildLifecycleDrilldown');
-    expect(pageSource).toContain('openDrilldown');
-    expect(chartSource).toContain('onSelect');
-    expect(chartSource).toContain('type="button"');
-    expect(pageSource).toContain('maintenanceContractInWarrantyRate');
-    expect(pageSource).toContain('getChartMax');
-    expect(pageSource).not.toContain('maxValue={15}');
-    expect(pageSource).not.toContain('maxValue={40}');
-    expect(pageSource).not.toContain('maxValue={6}');
-    expect(pageSource).toContain("value === null ? '—'");
-    expect(pageSource).toContain("dataKey: 'expired'");
-    expect(pageSource).not.toContain("dataKey: 'inProcurement'");
-  });
-
-  it('uses a slow semantic breathing lamp with reduced-motion support', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(chartSource).toContain('export function MetricStatusLamp');
-    expect(chartSource).toContain('aria-hidden="true"');
-    expect(styles).toContain('@keyframes lifecycle-status-breathe');
-    expect(styles).toMatch(
-      /\.lifecycle-status-lamp-halo\s*\{[^}]*animation:\s*lifecycle-status-breathe 3\.6s/s,
-    );
-    expect(styles).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.lifecycle-status-lamp-halo[\s\S]*animation:\s*none/s,
-    );
-  });
-
-  it('removes the tinted metric-card corner layer while keeping status lamps', () => {
-    const chartSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/charts.tsx',
-    );
-    const styles = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/styles.css',
-    );
-
-    expect(styles).not.toContain('.lifecycle-metric-card::after');
-    expect(chartSource).toContain('export function MetricStatusLamp');
-    expect(chartSource).toContain('className="lifecycle-status-lamp"');
-    expect(styles).toContain('.lifecycle-status-lamp-halo');
+  it('derives status counts from the loaded responses and preserves detail drilldowns', () => {
+    const overview = readSource('client/src/pages/EquipmentLifecycleDashboard/LifecycleOverview.tsx');
+    expect(overview).toContain('view.maintenanceContracts.reduce');
+    expect(overview).toContain('view.assets');
+    expect(overview).toContain('equipmentStatuses');
+    expect(overview).toContain("status: '未填写'");
+    expect(overview).toContain("contractDetails('三月预警')");
+    expect(overview).toContain('view.maintenanceContractInWarrantyRate');
+    expect(overview).toContain('expiryMonth: monthIndex + 1');
+    expect(overview).toContain('deviceName: item.name');
+    expect(overview).toContain('aria-haspopup="dialog"');
   });
 
   it('provides one accessible detail dialog for all dashboard drilldowns', () => {
@@ -531,25 +236,13 @@ describe('equipment lifecycle dashboard UI', () => {
     expect(pageSource).toContain('onOpenChange');
   });
 
-  it('uses the full asset ledger total and labels long-term expiry correctly', () => {
-    const pageSource = readSource(
-      'client/src/pages/EquipmentLifecycleDashboard/index.tsx',
-    );
-    const longTermSeries = pageSource.slice(
-      pageSource.indexOf('const LONG_TERM_SERIES'),
-      pageSource.indexOf('const CONTRACT_SERIES'),
-    );
-
-    expect(pageSource).toContain(
-      'catalogTotal={view.summary.equipmentTotal ?? view.assets.length}',
-    );
-    expect(pageSource).toContain('已排除主变条目的长期维护清单');
-    expect(longTermSeries).toContain("label: '到期'");
-    expect(longTermSeries).not.toContain("label: '过保'");
-    expect(pageSource).toMatch(
-      /<LegendItem\s+label="到期"\s+tone="red"[\s\S]*?status:\s*'到期'/,
-    );
-    expect(pageSource).toContain('ariaLabel="各楼栋长期维护在保与到期数量"');
-    expect(pageSource).toContain('formatUpdatedAt(view.updatedAt)');
+  it('keeps the full ledger total and distinguishes maintenance expiry from contract warranty', () => {
+    const page = readSource('client/src/pages/EquipmentLifecycleDashboard/index.tsx');
+    const overview = readSource('client/src/pages/EquipmentLifecycleDashboard/LifecycleOverview.tsx');
+    expect(page).toContain('catalogTotal={view.summary.equipmentTotal ?? view.assets.length}');
+    expect(page).toContain('formatUpdatedAt(view.updatedAt)');
+    expect(overview).toContain("status: warning !== undefined ? '过保' : '到期'");
+    expect(overview).toContain('rows={view.longTermMaintenance}');
+    expect(overview).toContain('rows={view.maintenanceContracts}');
   });
 });

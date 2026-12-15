@@ -12,9 +12,9 @@ import { FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_VERSION_LIMIT, type FileP
 import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
 import { cancelHotfixInitialization, currentHotfixActivation, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
-import { FilePublicationDeliveryRejected, FilePublicationGateway, type FilePublicationFile } from './file-publication.gateway';
+import { FilePublicationDeliveryRejected, FilePublicationGateway, type FilePublicationFile, type FilePublicationPreview } from './file-publication.gateway';
 import {
-  FilePublicationStore, publicationIdPattern, type PublicationBatch, type PublicationStatus, type PublicationUpload,
+  FilePublicationStore, publicationIdPattern, type PublicationArchiveRow, type PublicationBatch, type PublicationStatus, type PublicationUpload,
 } from './file-publication.store';
 
 export const FILE_PUBLICATION_LIMITS = {
@@ -147,7 +147,7 @@ function parseMetadata(value: unknown): Record<string, string> {
   return Object.fromEntries(entries.map(([key, text]) => [key, (text as string).trim()]));
 }
 
-function parseNotice(value: unknown): FilePublicationNotice {
+function parseNotice(value: unknown, requireVersion = false): FilePublicationNotice {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BadRequestException('请选择发布文件性质');
   const { nature, version, code } = value as Partial<FilePublicationNotice>;
   if (nature !== 'new' && nature !== 'update') throw new BadRequestException('请选择发布文件性质');
@@ -159,9 +159,30 @@ function parseNotice(value: unknown): FilePublicationNotice {
     return input.trim();
   };
   const fileCode = excerpt(code, FILE_PUBLICATION_CODE_LIMIT, '文件编号');
-  const releaseVersion = nature === 'update' ? excerpt(version, FILE_PUBLICATION_VERSION_LIMIT, '更新的版本号') : '';
+  const releaseVersion = requireVersion || nature === 'update' ? excerpt(version, FILE_PUBLICATION_VERSION_LIMIT, '发布版本号') : '';
   if (nature === 'update' && !releaseVersion) throw new BadRequestException('更新文件时请填写更新的版本号');
+  if (requireVersion && !releaseVersion) throw new BadRequestException('请填写发布版本号');
   return { nature, ...(releaseVersion ? { version: releaseVersion } : {}), ...(fileCode ? { code: fileCode } : {}) };
+}
+
+function publicationFields(
+  preview: FilePublicationPreview, metadata: Record<string, string>, notice?: FilePublicationNotice,
+  defaults?: NonNullable<FilePublicationPreview['fileDefaults']>[number],
+) {
+  for (const [key, value] of Object.entries(metadata)) {
+    const field = preview.fields.find(item => item.key === key);
+    if (!field) throw new BadRequestException('多维表字段已变化，请重新解析后提交');
+    if ((field.required && !value) || Array.from(value).length > (field.maxLength ?? 2_000)) {
+      throw new BadRequestException(`请检查“${field.name}”的内容和字数`);
+    }
+  }
+  const titleField = preview.fields.find(field => field.required);
+  const title = (titleField ? metadata[titleField.key] ?? defaults?.values[titleField.key] ?? titleField.value : preview.title).trim();
+  if (!title) throw new BadRequestException('请填写文件名称');
+  const defaultCode = defaults?.code ?? preview.code;
+  const code = (preview.codeFieldKey ? metadata[preview.codeFieldKey] ?? defaultCode : notice?.code ?? defaultCode).trim();
+  if (notice && !code) throw new BadRequestException('请填写文件编号');
+  return { title, code, metadata, notice };
 }
 
 async function fileHash(file: PublicationUpload): Promise<string> {
@@ -273,7 +294,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const viewer = requirePermission(principal, 'read');
     if (!query || Object.keys(query).length === 0) {
       const batches = (await this.store.list()).filter(batch => this.visible(batch, viewer));
-      return { batches: batches.map(batch => this.present(batch, viewer)) };
+      return { batches: batches.flatMap(batch => this.historyEntries(batch, viewer)) };
     }
     const requestedPage = historyInteger(query.page, 1, 1_000_000);
     const pageSize = historyInteger(query.pageSize, 20, 100);
@@ -291,14 +312,19 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       if (!this.visible(batch, viewer) || (status && batch.status !== status)) return false;
       const time = Date.parse(batch.submittedAt);
       if ((from !== undefined && !(time >= from)) || (to !== undefined && !(time <= to))) return false;
-      return !needle || [batch.id, batch.title, batch.code, batch.publisher, ...batch.files.map(file => file.name)]
-        .some(value => value?.toLocaleLowerCase().includes(needle));
-    });
+      return true;
+    }).flatMap(batch => this.historyEntries(batch, viewer)).filter(entry =>
+      !needle || [entry.id, entry.title, entry.code, entry.publisher, ...entry.files.map(file => file.name)]
+        .some(value => value?.toLocaleLowerCase().includes(needle)),
+    );
     const focused = focus ? batches.findIndex(batch => batch.id === focus) : -1;
     const page = focused >= 0 ? Math.floor(focused / pageSize) + 1 :
       Math.min(requestedPage, Math.max(1, Math.ceil(batches.length / pageSize)));
-    return { batches: batches.slice((page - 1) * pageSize, page * pageSize).map(batch => this.present(batch, viewer)),
-      total: batches.length, page, pageSize };
+    return { batches: batches.slice((page - 1) * pageSize, page * pageSize), total: batches.length, page, pageSize };
+  }
+
+  private historyEntries(batch: PublicationBatch, viewer: AccessPrincipal) {
+    return batch.documents?.map(document => this.present(batch, viewer, document)) ?? [this.present(batch, viewer)];
   }
 
   async detail(principal: AccessPrincipal | undefined, batchId: string) {
@@ -364,7 +390,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     principal: AccessPrincipal | undefined,
     input: {
       requestId?: unknown; link?: unknown; metadata?: unknown; groupIds?: unknown;
-      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown; notice?: unknown;
+      recipientInputs?: unknown; schemaVersion?: unknown; mode?: unknown; notice?: unknown; documents?: unknown;
     },
     uploads: PublicationUpload[],
   ) {
@@ -381,9 +407,24 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     }
     const batchId = batchIdFor(publisherId, requestId);
     const link = validateLink(input.link);
-    const metadata = parseMetadata(input.metadata);
+    const metadata = input.documents === undefined ? parseMetadata(input.metadata) : {};
     const notice = !archive && input.notice !== undefined ? parseNotice(input.notice) : undefined;
     const files = validateFileList(uploads, true);
+    let details: Array<{ metadata: Record<string, string>; notice: FilePublicationNotice }> | undefined;
+    if (input.documents !== undefined) {
+      const values = input.documents;
+      if (archive || !Array.isArray(values) || values.length !== files.length) {
+        throw new BadRequestException('请为每个发布文件填写独立的发布信息');
+      }
+      details = values.map((value, index) => {
+        try {
+          return { metadata: parseMetadata(value?.metadata), notice: parseNotice(value?.notice, true) };
+        } catch (error) {
+          if (error instanceof BadRequestException) throw new BadRequestException(`第 ${index + 1} 个文件：${error.message}`);
+          throw error;
+        }
+      });
+    }
     const manual = manualRecipients(input.recipientInputs);
     const schemaVersion = input.schemaVersion;
     if (schemaVersion !== undefined && (typeof schemaVersion !== 'string' || !/^[0-9a-f]{64}$/u.test(schemaVersion))) {
@@ -405,29 +446,30 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       ...(manual.length || schemaVersion ? [manual, schemaVersion ?? null] : []),
       ...(archive ? ['archive'] : []),
       ...(notice ? [notice] : []),
+      ...(details ? [details.map(item => [Object.entries(item.metadata).sort(), item.notice])] : []),
     ])).digest('hex');
     const existing = await this.findSubmission(batchId, fingerprint);
     if (existing) return this.present(existing, publisher);
 
-    if (!archive && !notice) throw new BadRequestException('请选择发布文件性质');
+    // Already admitted multi-file records can still be recovered by their original request ID.
+    if (!details && files.length !== 1) {
+      throw new BadRequestException({
+        code: 'PUBLICATION_FILE_DETAILS_REQUIRED', message: '每个文件需要独立发布或存入台账，请刷新页面后逐文件填写。',
+      });
+    }
+
+    if (!archive && !notice && !details) throw new BadRequestException('请选择发布文件性质');
     const preview = await this.gateway.parse(link, files);
     if (schemaVersion && schemaVersion !== preview.schemaVersion) {
       throw new BadRequestException({
         code: 'PUBLICATION_SCHEMA_CHANGED', message: '多维表写入字段已变化，请重新解析后提交',
       });
     }
-    for (const [key, value] of Object.entries(metadata)) {
-      const field = preview.fields.find(item => item.key === key);
-      if (!field) throw new BadRequestException('多维表字段已变化，请重新解析后提交');
-      if ((field.required && !value) || Array.from(value).length > (field.maxLength ?? 2_000)) {
-        throw new BadRequestException(`请检查“${field.name}”的内容和字数`);
-      }
-    }
-    const titleField = preview.fields.find(field => field.required);
-    const title = (titleField ? metadata[titleField.key] ?? titleField.value : preview.title).trim();
-    if (!title) throw new BadRequestException('请填写文件名称');
-    const code = (preview.codeFieldKey ? metadata[preview.codeFieldKey] ?? preview.code : notice?.code ?? preview.code).trim();
-    if (notice && !code) throw new BadRequestException('请填写文件编号');
+    const documents = details?.map((item, index) => ({
+      id: uploads[index].id,
+      ...publicationFields(preview, item.metadata, item.notice, preview.fileDefaults?.[index]),
+    }));
+    const { title, code } = documents?.[0] ?? publicationFields(preview, metadata, notice);
     const added = manual.length ? await this.gateway.resolveManualRecipients(manual).catch(error => {
       if (error instanceof BadGatewayException || error instanceof ServiceUnavailableException) {
         throw new UnprocessableEntityException(error.message);
@@ -455,6 +497,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         submittedAt: new Date().toISOString(), metadata, groups: [...recipientsById.values()],
         mode: archive ? 'archive' : 'publish',
         ...(notice ? { notice } : {}),
+        ...(documents ? { documents } : {}),
         ...(publisherFeishuAccountId ? { publisherFeishuAccountId } : {}),
         ...(preview.schemaVersion ? { schemaVersion: preview.schemaVersion } : {}),
         files: files.map((file, i) => ({ ...file, id: uploads[i].id })),
@@ -530,37 +573,43 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
 
   private async register(batch: PublicationBatch, now: number): Promise<void> {
     const started = Date.now();
+    let row: PublicationArchiveRow | undefined;
     try {
-      const prepared = await this.prepare(batch);
-      const commitTime = now + Math.max(0, Date.now() - started);
-      const previousAttempt = batch.commitStartedAt;
-      if (previousAttempt === undefined) {
+      for (row of batch.documents ?? [batch]) {
+        if (row.recordId) continue;
         if (!this.mayProcess()) return;
-        batch.commitStartedAt = commitTime;
-        await this.store.save(batch);
+        const prepared = await this.prepare(batch, row);
+        const previousAttempt = row.commitStartedAt;
+        if (previousAttempt === undefined) {
+          if (!this.mayProcess()) return;
+          row.commitStartedAt = now + Math.max(0, Date.now() - started);
+          await this.store.save(batch);
+        }
+        if (!this.mayProcess()) return;
+        const recovered = previousAttempt !== undefined && prepared.batchField
+          ? await this.gateway.findCommittedBatch(prepared, row.id)
+          : null;
+        if (recovered) {
+          row.recordId = recovered;
+        } else if (previousAttempt !== undefined &&
+          now + Math.max(0, Date.now() - started) - previousAttempt >= TABLE_RETRY_WINDOW_MS) {
+          batch.status = 'failed';
+          batch.error = '多维表写入结果待核对，请联系管理员检查原批次';
+          await this.store.save(batch);
+          return;
+        } else if (this.mayProcess()) {
+          row.recordId = await this.gateway.commitBatch(prepared, row.id);
+        } else return;
+        if (batch.documents) await this.store.save(batch);
       }
-      if (!this.mayProcess()) return;
-      const recovered = previousAttempt !== undefined && prepared.batchField
-        ? await this.gateway.findCommittedBatch(prepared, batch.id)
-        : null;
-      if (recovered) {
-        batch.recordId = recovered;
-      } else if (previousAttempt !== undefined &&
-        now + Math.max(0, Date.now() - started) - previousAttempt >= TABLE_RETRY_WINDOW_MS) {
-        batch.status = 'failed';
-        batch.error = '多维表写入结果待核对，请联系管理员检查原批次';
-        await this.store.save(batch);
-        return;
-      } else if (this.mayProcess()) {
-        batch.recordId = await this.gateway.commitBatch(prepared, batch.id);
-      } else return;
+      batch.recordId ??= batch.documents?.[0]?.recordId;
       batch.status = batch.mode === 'publish' ? 'published' : batch.mode === 'archive' ? 'archived' : 'pending';
       batch.failures = 0;
       batch.nextAttemptAt = 0;
       delete batch.error;
     } catch (error) {
       batch.failures += 1;
-      if (batch.commitStartedAt === undefined && (error instanceof BadRequestException || batch.failures >= 5)) {
+      if (row?.commitStartedAt === undefined && (error instanceof BadRequestException || batch.failures >= 5)) {
         batch.status = 'failed';
         batch.error = error instanceof BadRequestException ? error.message : '多维表资料或附件同步失败，请核对本批次';
       } else {
@@ -571,24 +620,28 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     await this.store.save(batch);
   }
 
-  private async prepare(batch: PublicationBatch) {
-    if (batch.prepared) return batch.prepared;
+  private async prepare(batch: PublicationBatch, row: PublicationArchiveRow) {
+    if (row.prepared) return row.prepared;
+    const files = row === batch ? batch.files : batch.files.filter(file => file.id === row.id);
     const prepared = await this.gateway.prepareBatch({
-      batchId: batch.id, link: batch.sourceUrl, metadata: batch.metadata, schemaVersion: batch.schemaVersion,
-      notice: batch.notice,
-      files: batch.files.map(file => ({ ...file, path: this.store.filePath(batch.id, file.id) })),
+      batchId: row.id, link: batch.sourceUrl, metadata: row.metadata, schemaVersion: batch.schemaVersion,
+      notice: row.notice,
+      files: files.map(file => ({ ...file, path: this.store.filePath(batch.id, file.id) })),
     });
-    batch.prepared = prepared;
-    batch.title = prepared.title;
-    batch.code = prepared.code;
+    row.prepared = prepared;
+    row.title = prepared.title;
+    row.code = prepared.code;
     await this.store.save(batch);
     return prepared;
   }
 
   private async publish(batch: PublicationBatch, now: number): Promise<void> {
-    if (batch.mode === 'publish' && !batch.prepared) {
+    if (batch.mode === 'publish') {
       try {
-        await this.prepare(batch);
+        for (const row of batch.documents ?? [batch]) {
+          if (!this.mayProcess()) return;
+          await this.prepare(batch, row);
+        }
       } catch (error) {
         batch.failures += 1;
         if (error instanceof BadRequestException || batch.failures >= 5) {
@@ -738,13 +791,18 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       allowed(principal, 'approve');
   }
 
-  private present(batch: PublicationBatch, principal: AccessPrincipal) {
-    const { id, title, code, groups, publisher, submittedAt, status, mode, notice, files, publishedAt, error, reviewed } = batch;
+  private present(batch: PublicationBatch, principal: AccessPrincipal, document?: PublicationArchiveRow) {
+    const { id, groups, publisher, submittedAt, status, mode, publishedAt, error, reviewed } = batch;
+    const { title, code, notice } = document ?? batch;
+    const files = document ? batch.files.filter(file => file.id === document.id) : batch.files;
     const canApprove = allowed(principal, 'approve');
     const canRetry = this.canRetry(batch, principal);
     const receipt = batch.publisherReceipt;
     return {
       id, title, code, groups, publisher, submittedAt, status, mode, notice, files, publishedAt, error,
+      ...(document ? { documentId: document.id } : {}),
+      ...(batch.documents && !document ? { documents: batch.documents.map(({ id: fileId, title, code, notice, recordId }) =>
+        ({ fileId, title, code, notice, archived: !!recordId })) } : {}),
       ...(mode === 'publish' && status === 'published' && this.isPublisher(batch, principal) ? {
         receiptStatus: receipt?.messageId ? 'sent' : receipt?.needsCheck ? 'uncertain' :
           receipt?.phase === 'failed' || !batch.publisherFeishuAccountId ? 'unavailable' : 'pending',

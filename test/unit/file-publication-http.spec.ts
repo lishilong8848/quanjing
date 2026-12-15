@@ -17,7 +17,7 @@ jest.mock('../../server/common/hotfix-runtime-activation', () => ({
 }));
 
 describe('file publication HTTP flow', () => {
-  it('accepts one multipart batch, publishes before archival, and returns its files', async () => {
+  it('publishes each file independently and creates a different archive record per file', async () => {
     const stateRoot = await mkdtemp(join(tmpdir(), 'file-publication-http-'));
     const previousRoot = process.env.FILE_PUBLICATION_STATE_DIR;
     process.env.FILE_PUBLICATION_STATE_DIR = stateRoot;
@@ -26,18 +26,24 @@ describe('file publication HTTP flow', () => {
     try {
       const link = 'https://example.feishu.cn/base/PublicationBase?table=tblPublication';
       const groups = [{ id: 'oc_first', name: '一号群' }, { id: 'oc_second', name: '二号群' }];
-      const fields = [{ key: 'fldTitle', name: '资料名称', value: '巡检指引' }];
+      const fields = [
+        { key: 'fldTitle', name: '资料名称', value: '巡检指引', required: true },
+        { key: 'fldCode', name: '文件编号', value: 'GL-2026-038' },
+      ];
       const preview = {
         tableName: '发布台账', sourceUrl: link, title: '巡检指引', code: 'GL-2026-038', fields,
-        schemaVersion: 'a'.repeat(64),
+        schemaVersion: 'a'.repeat(64), codeFieldKey: 'fldCode',
       };
       const manualGroup = { id: 'oc_custom', name: '测试定向群', kind: 'group' };
       const person = { id: 'ou_person', name: '测试收件人', kind: 'person' };
       const people = [{ openId: person.id, name: person.name, building: 'B楼', position: '值班员' }];
       const searchRecipientPeople = jest.fn(async () => people);
       const resolveManualRecipients = jest.fn(async () => [manualGroup, person, groups[0]]);
-      const prepareBatch = jest.fn(async () => ({ ...preview, title: '巡检指引（新版）' }));
-      const commitBatch = jest.fn(async () => 'recPublication');
+      const prepareBatch = jest.fn(async (input: Parameters<FilePublicationGateway['prepareBatch']>[0]) => ({
+        ...preview, title: input.metadata.fldTitle, code: input.metadata.fldCode,
+        fields: { 文件名称: input.metadata.fldTitle, 附件: input.files.map(file => ({ file_token: file.name })) },
+      }));
+      const commitBatch = jest.fn(async (_body: unknown, id: string) => 'rec_' + id);
       const notifyRecipient = jest.fn(async (_batch: { id: string }, _group: { id: string; name: string }) => 'om_publication');
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
@@ -79,19 +85,26 @@ describe('file publication HTTP flow', () => {
       expect(await parsed.json()).toMatchObject({ fields });
 
       const requestId = randomUUID();
-      const upload = (version = preview.schemaVersion) => {
+      const otherId = randomUUID();
+      const upload = (version = preview.schemaVersion, second = false) => {
         const data = new FormData();
-        data.set('requestId', requestId);
+        data.set('requestId', second ? otherId : requestId);
         data.set('link', link);
-        data.set('metadata', JSON.stringify({ fldTitle: '巡检指引（新版）' }));
+        data.set('metadata', JSON.stringify(second
+          ? { fldTitle: '巡检记录表', fldCode: 'GL-2026-039' }
+          : { fldTitle: '巡检指引（新版）', fldCode: 'GL-2026-038' }));
         data.set('groupIds', JSON.stringify(groups.map(group => group.id)));
         data.set('recipientInputs', JSON.stringify([people[0].openId, 'oc_custom', groups[0].id]));
         data.set('schemaVersion', version);
-        data.set('notice', JSON.stringify({ nature: 'update', version: 'V2.1' }));
-        data.append('files', new Blob(['file one']), '巡检.pdf');
-        data.append('files', new Blob(['file two']), '记录.xlsx');
+        data.set('notice', JSON.stringify(second ? { nature: 'new' } : { nature: 'update', version: 'V2.1' }));
+        data.append('files', new Blob([second ? 'file two' : 'file one']), second ? '记录.xlsx' : '巡检.pdf');
         return data;
       };
+      const grouped = upload();
+      grouped.append('files', new Blob(['file two']), '记录.xlsx');
+      const rejected = await send('/batches', 'publisher', grouped);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ code: 'PUBLICATION_FILE_DETAILS_REQUIRED' });
       const outdated = await send('/batches', 'publisher', upload('b'.repeat(64)));
       expect(outdated.status).toBe(400);
       expect(await outdated.json()).toMatchObject({ code: 'PUBLICATION_SCHEMA_CHANGED' });
@@ -107,17 +120,34 @@ describe('file publication HTTP flow', () => {
       expect(repeated.id).toBe(batch.id);
       expect(batch.groups).toEqual([manualGroup, person, ...groups]);
       expect(batch.notice).toEqual({ nature: 'update', version: 'V2.1' });
-      expect(batch.files.map(file => file.name)).toEqual(['巡检.pdf', '记录.xlsx']);
+      expect(batch.files.map(file => file.name)).toEqual(['巡检.pdf']);
+      const secondResponse = await send('/batches', 'publisher', upload(preview.schemaVersion, true));
+      expect(secondResponse.status).toBe(201);
+      const second = await secondResponse.json();
+      expect(second.id).not.toBe(batch.id);
+      expect(second).toMatchObject({ title: '巡检记录表', code: 'GL-2026-039', notice: { nature: 'new' }, files: [{ name: '记录.xlsx' }] });
       expect(await (await send('/batches', 'other-editor')).json()).toEqual({ batches: [] });
 
       await service.processPending();
-      expect(prepareBatch).toHaveBeenCalledTimes(1);
-      expect(commitBatch).toHaveBeenCalledTimes(1);
-      expect(notifyRecipient).toHaveBeenCalledTimes(batch.groups.length);
-      expect(notifyRecipient.mock.calls[0][0]).toMatchObject({ notice: batch.notice, sourceUrl: link });
-      expect(Math.max(...notifyRecipient.mock.invocationCallOrder)).toBeLessThan(commitBatch.mock.invocationCallOrder[0]);
+      expect(prepareBatch).toHaveBeenCalledTimes(2);
+      expect(commitBatch).toHaveBeenCalledTimes(2);
+      expect(notifyRecipient).toHaveBeenCalledTimes(batch.groups.length * 2);
+      for (const entry of [batch, second]) {
+        const commitIndex = commitBatch.mock.calls.findIndex(([, id]) => id === entry.id);
+        expect(commitIndex).toBeGreaterThanOrEqual(0);
+        expect(commitBatch.mock.calls[commitIndex][0]).toMatchObject({
+          title: entry.title, code: entry.code, fields: { 附件: [{ file_token: entry.files[0].name }] },
+        });
+        const deliveries = notifyRecipient.mock.calls.flatMap(([card], index) => card.id === entry.id ? [index] : []);
+        expect(deliveries).toHaveLength(entry.groups.length);
+        for (const index of deliveries) {
+          expect(notifyRecipient.mock.calls[index][0]).toMatchObject({ notice: entry.notice, sourceUrl: link, files: entry.files });
+          expect(notifyRecipient.mock.invocationCallOrder[index]).toBeLessThan(commitBatch.mock.invocationCallOrder[commitIndex]);
+        }
+      }
       expect(await (await send('/batches', 'reviewer')).json()).toMatchObject({
-        batches: [{ id: batch.id, title: '巡检指引（新版）', status: 'published', canReview: false, groups: batch.groups }],
+        batches: expect.arrayContaining([expect.objectContaining({ id: batch.id, title: '巡检指引（新版）',
+          status: 'published', canReview: false, groups: batch.groups })]),
       });
       const review = `/batches/${batch.id}/review`;
       const approve = JSON.stringify({ decision: 'approve' });
@@ -126,15 +156,37 @@ describe('file publication HTTP flow', () => {
 
       await service.processPending();
       await service.processPending();
-      expect(notifyRecipient.mock.calls.map(call => call[1])).toEqual(batch.groups);
-      expect(commitBatch).toHaveBeenCalledTimes(1);
+      expect(notifyRecipient.mock.calls.filter(([card]) => card.id === batch.id).map(call => call[1])).toEqual(batch.groups);
+      expect(commitBatch).toHaveBeenCalledTimes(2);
       expect(await (await send('/batches', 'other-editor')).json()).toMatchObject({
-        batches: [{ id: batch.id, status: 'published', canDownload: true }],
+        batches: expect.arrayContaining([expect.objectContaining({ id: batch.id, status: 'published', canDownload: true })]),
       });
       const download = await send(`/batches/${batch.id}/files/${batch.files[0].id}`, 'other-editor');
       expect(download.headers.get('Content-Disposition')).toContain('attachment;');
       expect(download.headers.get('X-Content-Type-Options')).toBe('nosniff');
       expect(await download.text()).toBe('file one');
+
+      const numbered = upload();
+      numbered.set('requestId', randomUUID());
+      numbered.delete('metadata');
+      numbered.delete('notice');
+      numbered.append('files', new Blob(['second attachment']), '更新记录.xlsx');
+      numbered.set('documents', JSON.stringify([
+        { metadata: { fldTitle: '首次发布', fldCode: 'FP-010' }, notice: { nature: 'new', version: 'V1.0' } },
+        { metadata: { fldTitle: '更新记录', fldCode: 'FP-011' }, notice: { nature: 'update', version: 'V2.1' } },
+      ]));
+      const numberedResponse = await send('/batches', 'publisher', numbered);
+      expect(numberedResponse.status).toBe(201);
+      const numberedBatch = await numberedResponse.json();
+      expect(numberedBatch).toMatchObject({ documents: [
+        { title: '首次发布', notice: { version: 'V1.0' } }, { title: '更新记录', notice: { version: 'V2.1' } },
+      ] });
+      await service.processPending();
+      expect(notifyRecipient.mock.calls.filter(([card]) => card.id === numberedBatch.id)).toHaveLength(numberedBatch.groups.length);
+      expect(commitBatch.mock.calls.slice(2).map(([body]) => body)).toMatchObject([
+        { fields: { 附件: [{ file_token: '巡检.pdf' }] } },
+        { fields: { 附件: [{ file_token: '更新记录.xlsx' }] } },
+      ]);
     } finally {
       await app?.close();
       if (previousRoot === undefined) delete process.env.FILE_PUBLICATION_STATE_DIR;
@@ -207,7 +259,6 @@ describe('file publication HTTP flow', () => {
         data.set('schemaVersion', preview.schemaVersion);
         if (recipientInputs) data.set('recipientInputs', JSON.stringify(recipientInputs));
         data.append('files', new Blob(['first']), '演练文档.pdf');
-        data.append('files', new Blob(['second']), '演练表格.xlsx');
         return data;
       };
 
@@ -222,11 +273,17 @@ describe('file publication HTTP flow', () => {
       await service.processPending();
       expect(commitBatch).not.toHaveBeenCalled();
 
+      const grouped = upload();
+      grouped.append('files', new Blob(['second']), '演练表格.xlsx');
+      const rejected = await send('/batches', 'uploader', grouped);
+      expect(rejected.status).toBe(400);
+      expect(await rejected.json()).toMatchObject({ code: 'PUBLICATION_FILE_DETAILS_REQUIRED' });
+
       const response = await send('/batches', 'uploader', upload());
       expect(response.status).toBe(201);
       const batch = await response.json();
       expect(batch).toMatchObject({ mode: 'archive', status: 'syncing', groups: [], canReview: false });
-      expect(batch.files.map((file: { name: string }) => file.name)).toEqual(['演练文档.pdf', '演练表格.xlsx']);
+      expect(batch.files.map((file: { name: string }) => file.name)).toEqual(['演练文档.pdf']);
 
       await service.processPending();
       const archived = { id: batch.id, mode: 'archive', status: 'archived', groups: [], canReview: false };

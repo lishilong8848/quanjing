@@ -30,28 +30,32 @@ type Delivery = {
   message?: string;
 };
 
-export interface PublicationBatch {
+export interface PublicationArchiveRow {
   id: string;
+  title: string;
+  code: string;
+  notice?: FilePublicationNotice;
+  metadata: Record<string, string>;
+  prepared?: PreparedFilePublication;
+  recordId?: string;
+  commitStartedAt?: number;
+}
+
+export interface PublicationBatch extends PublicationArchiveRow {
   requestId: string;
   fingerprint: string;
   publisherId: string;
   publisher: string;
   sourceUrl: string;
-  title: string;
-  code: string;
   status: PublicationStatus;
   mode?: 'archive' | 'publish';
-  notice?: FilePublicationNotice;
   publisherFeishuAccountId?: string;
   publisherReceipt?: Delivery;
   submittedAt: string;
-  metadata: Record<string, string>;
   groups: FilePublicationGroup[];
   schemaVersion?: string;
   files: PublicationFile[];
-  prepared?: PreparedFilePublication;
-  recordId?: string;
-  commitStartedAt?: number;
+  documents?: PublicationArchiveRow[];
   reviewed?: { decision: 'approve' | 'reject'; actorId: string; actor: string; at: string; reason?: string };
   publishedAt?: string;
   deliveries: Delivery[];
