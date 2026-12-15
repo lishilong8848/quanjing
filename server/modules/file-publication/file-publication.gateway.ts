@@ -5,6 +5,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import FormData = require('form-data');
+import { parseFilePublicationTableLink, type FilePublicationTableLink } from '../../../shared/file-publication-link';
 import { FILE_PUBLICATION_NATURE, type FilePublicationNotice } from '../../../shared/file-publication-notice';
 import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { withPersonnelDirectoryDeadline } from '../../common/access/personnel-directory-deadline';
@@ -112,15 +113,7 @@ export interface FilePublicationTableRecord {
   fields: Record<string, unknown>;
 }
 
-interface TableLink {
-  key: string;
-  url: string;
-  kind: 'base' | 'wiki';
-  token: string;
-  tableId: string;
-}
-
-interface ConfiguredTable extends TableLink {
+interface ConfiguredTable extends FilePublicationTableLink {
   label: string;
   extraFields: string[];
 }
@@ -171,26 +164,8 @@ function configuration<T>(name: string, parse: (row: Record<string, unknown>) =>
   }
 }
 
-function parseLink(raw: unknown): TableLink | null {
-  if (typeof raw !== 'string' || raw.length > 1000 || CONTROL.test(raw) || raw.includes('\\')) return null;
-  try {
-    const url = new URL(raw.trim());
-    if (url.protocol !== 'https:' || url.username || url.password || url.port ||
-      !/^(?:[a-z0-9-]+\.)*feishu\.cn$/u.test(url.hostname)) return null;
-    const match = /^\/(base|wiki|bitable)\/([A-Za-z0-9_-]{1,160})\/?$/u.exec(url.pathname);
-    const tableIds = url.searchParams.getAll('table');
-    if (!match || tableIds.length !== 1 || !/^tbl[A-Za-z0-9_-]{1,100}$/u.test(tableIds[0])) return null;
-    const kind = match[1] === 'wiki' ? 'wiki' : 'base';
-    const tableId = tableIds[0];
-    const key = `${url.hostname}/${kind}/${match[2]}?table=${tableId}`;
-    return { key, url: `https://${key}`, kind, token: match[2], tableId };
-  } catch {
-    return null;
-  }
-}
-
 function parseConfiguredTable(row: Record<string, unknown>): ConfiguredTable | null {
-  const link = parseLink(row.url);
+  const link = parseFilePublicationTableLink(row.url);
   const name = label(row.label);
   const extras = row.extraFields ?? [];
   if (!link || !name || !Array.isArray(extras) || extras.length > 12 || extras.some(value => !label(value))) return null;
@@ -310,13 +285,19 @@ type FilePublicationCardData = {
   documents?: readonly { title: string; code: string; notice?: FilePublicationNotice }[];
 };
 
-export function buildFilePublicationCard(batch: FilePublicationCardData, pageUrl: string): Record<string, unknown> {
+export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'files'>, pageUrl: string): Record<string, unknown> {
   const line = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } });
   const button = (content: string, url: string, type: 'default' | 'primary') => ({
     tag: 'button', type, text: { tag: 'plain_text', content },
     behaviors: [{ type: 'open_url', default_url: url }],
   });
-  const archiveLink = parseLink(batch.sourceUrl);
+  const archiveLink = parseFilePublicationTableLink(batch.sourceUrl);
+  const downloadButton = button('查看并下载文件', pageUrl, 'primary');
+  const actions = archiveLink ? {
+    tag: 'column_set', flex_mode: 'flow', horizontal_spacing: '8px',
+    columns: [downloadButton, button('存档多维链接', archiveLink.url, 'default')]
+      .map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
+  } : downloadButton;
   const entries = (batch.documents ?? [batch]).flatMap((document, index) => {
     const notice = document.notice && FILE_PUBLICATION_NATURE[document.notice.nature];
     return [
@@ -328,18 +309,12 @@ export function buildFilePublicationCard(batch: FilePublicationCardData, pageUrl
       line(notice ? `文件名称：${document.title}` : document.title),
       ...(document.code ? [line(`文件编号：${document.code}`)] : []),
       ...(notice ? [line(`更新的版本号：${document.notice?.version || '—'}`)] : []),
-      ...(notice && archiveLink ? [button('存档多维链接', archiveLink.url, 'default')] : []),
     ];
   });
   return {
     schema: '2.0',
     header: { template: 'blue', title: { tag: 'plain_text', content: '文件发布通知' } },
-    body: { elements: [
-      ...entries,
-      line(`附件 ${batch.files.length} 个`),
-      ...batch.files.map(file => line(`${file.name}（${file.size < 1024 * 1024 ? `${Math.max(1, Math.round(file.size / 1024))} KB` : `${(file.size / (1024 * 1024)).toFixed(1)} MB`}）`)),
-      button('查看并下载文件', pageUrl, 'primary'),
-    ] },
+    body: { elements: [...entries, actions] },
   };
 }
 
@@ -926,7 +901,7 @@ export class FilePublicationGateway {
   }
 
   private async target(link: string, recordAccess = false): Promise<ConfiguredTable & { appToken: string }> {
-    const parsed = parseLink(link);
+    const parsed = parseFilePublicationTableLink(link);
     if (!parsed) throw new BadRequestException('请输入包含数据表的飞书多维表链接');
     const table = (recordAccess ? configuredTables() : this.publicationTables()).find(entry => entry.key === parsed.key);
     if (!table) throw new BadRequestException('该多维表尚未配置为文件发布台账');

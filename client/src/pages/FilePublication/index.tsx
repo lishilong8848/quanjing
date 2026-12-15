@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
+import { findFilePublicationTableLinks, parseFilePublicationTableLink } from '@shared/file-publication-link';
 import {
   FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_NATURE, FILE_PUBLICATION_VERSION_LIMIT, type FilePublicationNotice,
 } from '@shared/file-publication-notice';
@@ -36,6 +37,8 @@ import './delivery-layout.css';
 
 const DEFAULT_LIMITS = { maxFiles: 10, maxFileBytes: 20 * 1024 ** 2, maxTotalBytes: 50 * 1024 ** 2 };
 const MAX_RECIPIENTS = 20;
+const TABLE_LINK_REQUIRED = '请复制飞书具体数据表的链接，链接中需包含 table=tbl…';
+const SINGLE_TABLE_LINK_REQUIRED = '检测到多个飞书数据表链接，请一次粘贴一个。';
 const PUBLICATION_UUID = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
 const EXTENSIONS = [
   '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.ppt', '.pptx', '.txt', '.md',
@@ -75,18 +78,6 @@ function formatSize(bytes: number) {
   if (bytes >= 1024 ** 2) return `${Number((bytes / 1024 ** 2).toFixed(1))} MB`;
   if (bytes >= 1024) return `${Math.ceil(bytes / 1024)} KB`;
   return `${bytes} B`;
-}
-
-function isFeishuLink(value: string) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && /^(?:[a-z0-9-]+\.)*feishu\.cn$/u.test(url.hostname) &&
-      !url.username && !url.password && !url.port &&
-      /^\/(base|wiki|bitable)\/[A-Za-z0-9_-]+\/?$/u.test(url.pathname) &&
-      /^tbl[A-Za-z0-9_-]+$/u.test(url.searchParams.get('table') || '') && url.searchParams.getAll('table').length === 1;
-  } catch {
-    return false;
-  }
 }
 
 function publicationFavoritesKey(account: string) {
@@ -154,6 +145,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const hadVisibleDraft = useRef(false);
   const pendingDraft = useRef<PublicationDraft | null>(null);
   const [link, setLink] = useState('');
+  const [linkError, setLinkError] = useState('');
   const [favoriteUrls, setFavoriteUrls] = useState(() => readPublicationFavorites(draftAccount));
   const [favoriteFeedback, setFavoriteFeedback] = useState('');
   const [files, setFiles] = useState<File[]>([]);
@@ -253,7 +245,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const titleField = preview?.fields.find(field => field.required);
   const codeFieldKey = preview?.codeFieldKey;
   const fileRows = files.map(file => publicationFileRow(file, preview, fileEdits[fileKey(file)]));
-  const archiveUrl = preview && !parsing && !schemaStale && !sourceUnavailable && isFeishuLink(preview.sourceUrl) ? preview.sourceUrl : '';
+  const archiveUrl = preview && !parsing && !schemaStale && !sourceUnavailable
+    ? parseFilePublicationTableLink(preview.sourceUrl)?.url ?? '' : '';
   const extraFields = preview?.fields.filter(field => ![
     titleField?.key, codeFieldKey, preview?.noticeNatureFieldKey, preview?.noticeVersionFieldKey,
   ].includes(field.key)) ?? [];
@@ -261,7 +254,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const missingNotice = fileRows.some(row => !row.nature || !row.code.trim() || !row.version.trim());
   const missingFileDefaults = fileRows.length > 1 && fileRows.some(row => !row.hasDefaults);
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
-    parsing || (!submitUncertain && (schemaStale || missingTitle || missingFileDefaults)) || sourceUnavailable || !preview || !files.length;
+    parsing || (!submitUncertain && (!!linkError || schemaStale || missingTitle || missingFileDefaults)) || sourceUnavailable || !preview || !files.length;
   const visible = historyAuthorized && !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
   const total = history.data?.total ?? 0;
   const page = history.data?.page ?? 1;
@@ -274,6 +267,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     hadVisibleDraft.current = true;
     pendingDraft.current = draft.pendingRequestId ? draft : null;
     setLink(draft.link);
+    setLinkError('');
     setFiles(draft.files);
     setGroupIds(draft.groupIds);
     const recipients = restorePublicationRecipients(draft);
@@ -334,6 +328,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     hadVisibleDraft.current = false;
     pendingDraft.current = null;
     setLink('');
+    setLinkError('');
     setFiles([]);
     setGroupIds([]);
     setRecipientText('');
@@ -425,6 +420,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   function changeLink(value: string) {
     if (locked) return;
     setLink(value);
+    setLinkError('');
     setFormError('');
     setFeedback('');
     setFavoriteFeedback('');
@@ -460,11 +456,18 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   }
 
   async function parse(nextLink = link, nextFiles = files) {
-    const target = nextLink.trim();
-    if (!target || locked) return;
+    if (!nextLink.trim() || locked) return;
+    const targets = findFilePublicationTableLinks(nextLink);
+    if (targets.length !== 1) {
+      setLinkError(targets.length ? SINGLE_TABLE_LINK_REQUIRED : TABLE_LINK_REQUIRED);
+      return;
+    }
+    const [target] = targets;
     parseRequest.current?.abort();
     const request = new AbortController();
     parseRequest.current = request;
+    setLink(target);
+    setLinkError('');
     setParsing(true);
     setFormError('');
     setFeedback('');
@@ -491,7 +494,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setFileEdits(current => Object.fromEntries(Object.entries(current).filter(([key]) => retained.has(key))));
     setFeedback('');
     setFormError('');
-    if (link.trim()) void parse(link, next);
+    if (link.trim() && !linkError) void parse(link, next);
   }
 
   function addFiles(incoming: FileList | null) {
@@ -552,10 +555,9 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
 
   async function submit(mode: PublicationSubmissionMode) {
     if (!canPublish || (mode === 'archive' && !canArchive) ||
-        (submitUncertain && mode !== pendingMode) || !draftReady || draftResetting || !preview || !files.length ||
-        parsing || sourceUnavailable || (!submitUncertain && (schemaStale || missingTitle || missingFileDefaults)) ||
+        (submitUncertain && mode !== pendingMode) || submitDisabled || !preview ||
         (mode === 'release' && (recipientError || ((!hasRecipients || missingNotice || !archiveUrl) && !submitUncertain))) ||
-        submitInFlight.current || original.isFetching || original.data) return;
+        submitInFlight.current) return;
     submitInFlight.current = true;
     setSendingMode(mode);
     setFormError('');
@@ -658,7 +660,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
               </Button>
             )}
             {options.data?.presetRevision !== undefined && (
-              <PresetManager revision={options.data.presetRevision} sources={sources} checkLink={isFeishuLink}
+              <PresetManager revision={options.data.presetRevision} sources={sources} checkLink={value => !!parseFilePublicationTableLink(value)}
                 reload={async () => { await options.refetch({ throwOnError: true }); }}
                 onSaved={async result => {
                   await queryClient.cancelQueries({ queryKey: optionsKey, exact: true });
@@ -741,14 +743,27 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                     )}
                     <div className="file-publication__source-input">
                       <Input
-                         id="publication-bitable" type="url" value={link}
+                        id="publication-bitable" inputMode="url" value={link}
                         placeholder="粘贴飞书多维表链接" maxLength={1000}
+                        aria-invalid={!!linkError || (schemaStale && !!formError)}
+                        aria-describedby={linkError || (schemaStale && formError) ? 'publication-bitable-error' : undefined}
                         onChange={event => changeLink(event.target.value)}
                         onPaste={event => {
-                          const target = event.clipboardData.getData('text').trim();
-                          if (locked || target.length > 1000 || !isFeishuLink(target)) return;
+                          if (locked) return;
+                          const data = event.clipboardData;
+                          const template = document.createElement('template');
+                          template.innerHTML = data.getData('text/html');
+                          const hrefs = Array.from(template.content.querySelectorAll('a[href]'), anchor => anchor.getAttribute('href') ?? '');
+                          const targets = findFilePublicationTableLinks(
+                            [data.getData('text/plain'), data.getData('text/uri-list')].join('\n'), hrefs,
+                          );
                           event.preventDefault();
-                          changeLink(target);
+                          if (targets.length !== 1) {
+                            setLinkError(targets.length ? SINGLE_TABLE_LINK_REQUIRED : TABLE_LINK_REQUIRED);
+                            return;
+                          }
+                          const [target] = targets;
+                          if (target !== link) changeLink(target);
                           void parse(target);
                         }}
                         onKeyDown={event => {
@@ -768,14 +783,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                       {parsing ? <p className="file-publication__state">正在核对台账字段…</p> : preview && !schemaStale && !sourceUnavailable && (
                         <p className="file-publication__source-ready">
                           <CheckCircle2 aria-hidden="true" /><span>已解析 {preview.tableName}</span>
-                          {isFeishuLink(preview.sourceUrl) && <a href={preview.sourceUrl} target="_blank" rel="noreferrer">打开飞书台账</a>}
+                          {archiveUrl && <a href={archiveUrl} target="_blank" rel="noreferrer">打开飞书台账</a>}
                         </p>
                       )}
                     </div>
                     {sourceUnavailable && <p className="file-publication__alert" role="alert">
                       当前台账已从共享预存列表移除。链接和附件仍保留，请选择或粘贴其他已获准的台账。
                     </p>}
-                    {schemaStale && formError && <p className="file-publication__alert" role="alert">{formError}</p>}
+                    {(linkError || (schemaStale && formError)) &&
+                      <p id="publication-bitable-error" className="file-publication__alert" role="alert">{linkError || formError}</p>}
                   </fieldset>
                   {preview && archiveUrl && fileRows.length > 0 && (
                     <fieldset disabled={locked} className="file-publication__notice-fields">
@@ -859,13 +875,18 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             <div><dt>文件名称</dt><dd>{row.title || '—'}</dd></div>
                             <div><dt>文件编号</dt><dd>{row.code || '—'}</dd></div>
                             <div><dt>更新的版本号</dt><dd>{row.version || '—'}</dd></div>
-                            <div><dt>存档多维链接</dt><dd>{archiveUrl
-                              ? <a href={archiveUrl} target="_blank" rel="noreferrer">打开{preview?.tableName || '飞书台账'}</a> : '待解析'}</dd></div>
                           </dl>
                         </li>)}
                       </ol>
                       <dl><div><dt>通知对象</dt><dd>{hasRecipients ? recipientNames.join('、') : '待选择'}</dd></div></dl>
-                      {hasRecipients && <p><Download aria-hidden="true" />收件人可从发布卡片进入发布记录</p>}
+                      <div className="file-publication__notice-actions">
+                        <Button type="button" variant="outline" size="sm" disabled>查看并下载文件</Button>
+                        {archiveUrl
+                          ? <Button asChild variant="outline" size="sm">
+                            <a href={archiveUrl} target="_blank" rel="noreferrer">存档多维链接</a>
+                          </Button>
+                          : <span>存档多维链接待解析</span>}
+                      </div>
                     </div>}
                   </details>
                 </div>

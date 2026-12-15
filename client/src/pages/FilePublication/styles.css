@@ -530,7 +530,14 @@ label.file-publication__metadata-field {
 .file-publication__notice-entries > li + li { border-top: 1px solid var(--fp-border); margin-top: .45rem; padding-top: .45rem; }
 .file-publication__notice-entries dt { min-width: 0; }
 
-.file-publication__preview > p { margin-top: .65rem; font-size: .82rem; }
+.file-publication__notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem;
+  margin-top: .65rem;
+}
+.file-publication__preview .file-publication__notice-actions a { text-decoration: none; }
 
 .file-publication__history-heading { margin-bottom: .65rem; }
 #publication-history-title { scroll-margin-top: 5rem; }

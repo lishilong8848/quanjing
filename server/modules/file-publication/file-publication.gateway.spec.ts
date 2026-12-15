@@ -114,18 +114,24 @@ describe('file publication Feishu adapter', () => {
     expect(http.get).toHaveBeenNthCalledWith(2, FIELD_URL, expect.any(Object));
   });
 
-  it('puts each document version and archive link in its numbered notice section', () => {
-    const card = buildFilePublicationCard({ title: '开机规程', code: 'OPS-010', files: FILES, sourceUrl: LINK,
+  it('shows numbered versions with one row of actions and no repeated attachment list', () => {
+    const card = buildFilePublicationCard({ title: '开机规程', code: 'OPS-010', sourceUrl: LINK,
       documents: [
         { title: '开机规程', code: 'OPS-010', notice: { nature: 'new', version: 'V1.0' } },
         { title: '巡检表', code: 'OPS-011', notice: { nature: 'update', version: 'V2.1' } },
       ],
     }, 'https://example.invalid/file-publication') as { body: { elements: Array<{ content?: string; text?: { content: string } }> } };
     const text = card.body.elements.flatMap(item => item.content ?? item.text?.content ?? []);
-    expect(text.slice(0, 10)).toEqual([
-      "1.发布文件性质：<font color='red'>新增</font>", '文件名称：开机规程', '文件编号：OPS-010', '更新的版本号：V1.0', '存档多维链接',
-      "2.发布文件性质：<font color='green'>更新</font>", '文件名称：巡检表', '文件编号：OPS-011', '更新的版本号：V2.1', '存档多维链接',
+    expect(text).toEqual([
+      "1.发布文件性质：<font color='red'>新增</font>", '文件名称：开机规程', '文件编号：OPS-010', '更新的版本号：V1.0',
+      "2.发布文件性质：<font color='green'>更新</font>", '文件名称：巡检表', '文件编号：OPS-011', '更新的版本号：V2.1',
     ]);
+    expect(card.body.elements.at(-1)).toMatchObject({ tag: 'column_set', flex_mode: 'flow', columns: [
+      { elements: [{ tag: 'button', text: { content: '查看并下载文件' },
+        behaviors: [{ type: 'open_url', default_url: 'https://example.invalid/file-publication' }] }] },
+      { elements: [{ tag: 'button', text: { content: '存档多维链接' },
+        behaviors: [{ type: 'open_url', default_url: LINK }] }] },
+    ] });
   });
 
   it('infers each uploaded file independently with one schema read', async () => {
@@ -207,16 +213,19 @@ describe('file publication Feishu adapter', () => {
     { nature: 'update', label: '更新', color: 'green', version: 'V2.1' },
   ] as const)('renders the $label notice with its colour, version and archive link', ({ nature, label, color, version }) => {
     const card = buildFilePublicationCard({
-      title: '机房巡检指引', code: 'GL-2026-038', files: FILES, sourceUrl: LINK, notice: { nature, version },
+      title: '机房巡检指引', code: 'GL-2026-038', sourceUrl: LINK, notice: { nature, version },
     }, 'https://portal.example.test/file-publication');
-    expect(card).toMatchObject({ body: { elements: expect.arrayContaining([
+    expect(card).toMatchObject({ body: { elements: [
       { tag: 'markdown', content: `发布文件性质：<font color='${color}'>${label}</font>` },
       { tag: 'div', text: { tag: 'plain_text', content: '文件名称：机房巡检指引' } },
       { tag: 'div', text: { tag: 'plain_text', content: '文件编号：GL-2026-038' } },
       { tag: 'div', text: { tag: 'plain_text', content: `更新的版本号：${version ?? '—'}` } },
-      { tag: 'button', type: 'default', text: { tag: 'plain_text', content: '存档多维链接' },
-        behaviors: [{ type: 'open_url', default_url: LINK }] },
-    ]) } });
+      { tag: 'column_set', columns: [
+        { elements: [{ tag: 'button', text: { content: '查看并下载文件' } }] },
+        { elements: [{ tag: 'button', type: 'default', text: { tag: 'plain_text', content: '存档多维链接' },
+          behaviors: [{ type: 'open_url', default_url: LINK }] }] },
+      ] },
+    ] } });
   });
 
   it('builds a single aggregate card per registered group with a stable send UUID and no public token', async () => {
@@ -230,8 +239,8 @@ describe('file publication Feishu adapter', () => {
     const [, original, config] = http.post.mock.calls[0];
     expect(config.params).toEqual({ receive_id_type: 'chat_id' });
     expect(original).toMatchObject({ receive_id: group.id, msg_type: 'interactive' });
-    expect(original.content).toContain(FILES[0].name);
-    expect(original.content).toContain(FILES[1].name);
+    expect(original.content).not.toContain(FILES[0].name);
+    expect(original.content).not.toContain(FILES[1].name);
     expect(original.content).toContain(`https://portal.example.test:3001/file-publication?batch=${UUID}`);
     await gateway.notifyRecipient(batch, group);
     expect(http.post.mock.calls[1][1]).toEqual(original);
