@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Leaf, Network, ShieldCheck } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import campusScene from '../../../campus-scene.json';
 import { CAMPUS_STOPS } from './portal-data';
 import { portalAsset } from './portal-asset';
 import { createCampusAnimation } from './campus-animation';
@@ -11,7 +12,7 @@ const route = roundedRoutePath(CAMPUS_STOPS.flatMap((stop) => stop.route));
 const mount = (process.env.CLIENT_BASE_PATH || '')
   .trim()
   .replace(/^\/+|\/+$/g, '');
-const modelUrl = (mount ? '/' + mount : '') + '/portal/campus-998f4c85c228.htm';
+const modelUrl = (mount ? '/' + mount : '') + '/portal/' + campusScene.file;
 
 export function CampusTour({ onExplore }: { onExplore: () => void }) {
   const frame = useRef<HTMLIFrameElement>(null);
@@ -20,15 +21,9 @@ export function CampusTour({ onExplore }: { onExplore: () => void }) {
   );
   const id = useId();
   useLayoutEffect(() => {
-    const element = frame.current;
-    if (state !== 'loading' || !element) return;
-    const fallback = () => setState('unavailable');
-    let timer = window.setTimeout(fallback, 15000);
-    // Even an HTTP error page can fire load. Only the scene can confirm readiness.
-    function loaded() {
-      window.clearTimeout(timer);
-      timer = window.setTimeout(fallback, 500);
-    }
+    if (state !== 'loading') return;
+    // Only the scene can confirm readiness. WebGL can initialize after iframe load.
+    const timer = window.setTimeout(() => setState('unavailable'), 15000);
     function ready(event: MessageEvent) {
       if (
         event.source === frame.current?.contentWindow &&
@@ -37,11 +32,9 @@ export function CampusTour({ onExplore }: { onExplore: () => void }) {
         setState('ready');
       }
     }
-    element.addEventListener('load', loaded);
     window.addEventListener('message', ready);
     return () => {
       window.clearTimeout(timer);
-      element.removeEventListener('load', loaded);
       window.removeEventListener('message', ready);
     };
   }, [state]);

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import campusScene from '../../client/campus-scene.json';
 
 import {
   countAt,
@@ -120,10 +121,11 @@ describe('Nantong portal production layout guard', () => {
   });
 
   it('ships the isolated 3D overview, with signed inline scripts and no embedded business pages', () => {
-    const asset = portalTourSource.match(/\/portal\/(campus-([a-f0-9]{12})\.htm)/);
+    const asset = campusScene.file.match(/^campus-([a-f0-9]{12})\.htm$/);
     expect(asset).not.toBeNull();
-    const html = readFileSync(join(process.cwd(), 'client/public/portal', asset![1]), 'utf8').replace(/\r\n/g, '\n');
-    expect(createHash('sha256').update(html).digest('hex').slice(0, 12)).toBe(asset![2]);
+    expect(portalTourSource).toContain('campusScene.file');
+    const html = readFileSync(join(process.cwd(), 'client/public/portal', campusScene.file), 'utf8').replace(/\r\n/g, '\n');
+    expect(createHash('sha256').update(html).digest('hex').slice(0, 12)).toBe(asset![1]);
     expect(Buffer.byteLength(html)).toBeLessThan(900_000);
     expect(html).toContain("default-src 'none'");
     const scripts = Array.from(html.matchAll(/<script>([\s\S]*?)<\/script>/g));

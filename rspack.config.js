@@ -5,6 +5,7 @@ const { brotliCompressSync, constants: zlib } = require('node:zlib');
 const { BannerPlugin, Compilation, sources, util } = require('@rspack/core');
 const preset = require('@lark-apaas/fullstack-rspack-preset/preset.config.js');
 const { createPackedUpsHtml } = require('./client/immersive-ups-build.cjs');
+const campusScene = require('./client/campus-scene.json');
 
 // Raw JavaScript banners corrupt the first CSS rule during minification.
 const safePreset = {
@@ -95,7 +96,34 @@ const precompressScenario = {
   },
 };
 
-module.exports = util.cleverMerge({ ...safePreset, plugins: isDev ? safePreset.plugins : [...safePreset.plugins, new ShellAssetHints(), precompressScenario] }, {
+const emitCampusScene = {
+  apply(compiler) {
+    compiler.hooks.thisCompilation.tap('EmitCampusScene', compilation => {
+      compilation.hooks.processAssets.tap({
+        name: 'EmitCampusScene', stage: Compilation.PROCESS_ASSETS_STAGE_REPORT,
+      }, () => {
+        const name = /^campus-([a-f0-9]{12})\.htm$/.exec(campusScene.file);
+        if (!name) throw new Error('Invalid portal model name');
+        const assetName = `portal/${campusScene.file}`;
+        const file = path.join(__dirname, 'client/public', assetName);
+        compilation.fileDependencies.add(file);
+        const html = readFileSync(file);
+        if (!createHash('sha256').update(html).digest('hex').startsWith(name[1])) {
+          throw new Error(`Portal model fingerprint differs: ${assetName}`);
+        }
+        const existing = compilation.getAsset(assetName);
+        if (existing && !Buffer.from(existing.source.buffer()).equals(html)) {
+          throw new Error(`Copied portal model differs: ${assetName}`);
+        }
+        if (!existing) {
+          compilation.emitAsset(assetName, new sources.RawSource(html));
+        }
+      });
+    });
+  },
+};
+
+module.exports = util.cleverMerge({ ...safePreset, plugins: isDev ? safePreset.plugins : [...safePreset.plugins, new ShellAssetHints(), precompressScenario, emitCampusScene] }, {
   entry: {
     main: './client/src/index.tsx',
   },
