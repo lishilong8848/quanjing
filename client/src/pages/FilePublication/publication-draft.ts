@@ -1,7 +1,8 @@
 import type { PublicationPreview, PublicationRecipientPerson, PublicationSubmissionMode } from './api';
 import type { FilePublicationNotice } from '@shared/file-publication-notice';
+import type { FilePublicationFieldValue } from '@shared/file-publication-fields';
 
-export type PublicationFieldEdits = Record<string, { name: string; value: string }>;
+export type PublicationFieldEdits = Record<string, { name: string; value: FilePublicationFieldValue }>;
 
 export type PublicationFileDraft = {
   fields?: PublicationFieldEdits;

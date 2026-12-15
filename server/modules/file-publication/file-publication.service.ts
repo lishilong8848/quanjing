@@ -9,10 +9,12 @@ import { lstat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_VERSION_LIMIT, type FilePublicationNotice } from '../../../shared/file-publication-notice';
+import type { FilePublicationMetadata } from '../../../shared/file-publication-fields';
 import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
 import { cancelHotfixInitialization, currentHotfixActivation, runHotfixInitialization } from '../../common/hotfix-runtime-activation';
-import { FilePublicationDeliveryRejected, FilePublicationGateway, type FilePublicationFile, type FilePublicationPreview } from './file-publication.gateway';
+import { FilePublicationDeliveryRejected, FilePublicationGateway, publicationMetadataValues,
+  type FilePublicationFile, type FilePublicationPreview } from './file-publication.gateway';
 import {
   FilePublicationStore, publicationIdPattern, type PublicationArchiveRow, type PublicationBatch, type PublicationStatus, type PublicationUpload,
 } from './file-publication.store';
@@ -135,16 +137,16 @@ function validateLink(value: unknown): string {
   return value.trim();
 }
 
-function parseMetadata(value: unknown): Record<string, string> {
+function parseMetadata(value: unknown): FilePublicationMetadata {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new BadRequestException('发布资料字段无效');
   }
   const entries = Object.entries(value);
-  if (entries.length > 60 || entries.some(([key, text]) =>
-    !/^fld[A-Za-z0-9_-]{1,80}$/u.test(key) || typeof text !== 'string' || Array.from(text).length > 2_000)) {
+  if (entries.some(([key]) => !/^fld[A-Za-z0-9_-]{1,100}$/u.test(key))) {
     throw new BadRequestException('发布资料字段无效');
   }
-  return Object.fromEntries(entries.map(([key, text]) => [key, (text as string).trim()]));
+  // Types and limits are checked against the live schema before admitting the submission.
+  return Object.fromEntries(entries.map(([key, raw]) => [key, typeof raw === 'string' ? raw.trim() : raw]));
 }
 
 function parseNotice(value: unknown, requireVersion = false): FilePublicationNotice {
@@ -166,21 +168,15 @@ function parseNotice(value: unknown, requireVersion = false): FilePublicationNot
 }
 
 function publicationFields(
-  preview: FilePublicationPreview, metadata: Record<string, string>, notice?: FilePublicationNotice,
+  preview: FilePublicationPreview, metadata: FilePublicationMetadata, notice?: FilePublicationNotice,
   defaults?: NonNullable<FilePublicationPreview['fileDefaults']>[number],
 ) {
-  for (const [key, value] of Object.entries(metadata)) {
-    const field = preview.fields.find(item => item.key === key);
-    if (!field) throw new BadRequestException('多维表字段已变化，请重新解析后提交');
-    if ((field.required && !value) || Array.from(value).length > (field.maxLength ?? 2_000)) {
-      throw new BadRequestException(`请检查“${field.name}”的内容和字数`);
-    }
-  }
+  const values = publicationMetadataValues(preview.fields, metadata);
   const titleField = preview.fields.find(field => field.required);
-  const title = (titleField ? metadata[titleField.key] ?? defaults?.values[titleField.key] ?? titleField.value : preview.title).trim();
+  const title = String(titleField ? values[titleField.key] ?? defaults?.values[titleField.key] ?? titleField.value : preview.title).trim();
   if (!title) throw new BadRequestException('请填写文件名称');
-  const defaultCode = defaults?.code ?? preview.code;
-  const code = (preview.codeFieldKey ? metadata[preview.codeFieldKey] ?? defaultCode : notice?.code ?? defaultCode).trim();
+  const defaultCode = defaults?.recognizedCode === false ? '' : defaults?.code ?? preview.code;
+  const code = String(preview.codeFieldKey ? values[preview.codeFieldKey] ?? defaultCode : notice?.code ?? defaultCode).trim();
   if (notice && !code) throw new BadRequestException('请填写文件编号');
   return { title, code, metadata, notice };
 }
@@ -410,7 +406,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const metadata = input.documents === undefined ? parseMetadata(input.metadata) : {};
     const notice = !archive && input.notice !== undefined ? parseNotice(input.notice) : undefined;
     const files = validateFileList(uploads, true);
-    let details: Array<{ metadata: Record<string, string>; notice: FilePublicationNotice }> | undefined;
+    let details: Array<{ metadata: FilePublicationMetadata; notice: FilePublicationNotice }> | undefined;
     if (input.documents !== undefined) {
       const values = input.documents;
       if (archive || !Array.isArray(values) || values.length !== files.length) {
@@ -465,10 +461,14 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         code: 'PUBLICATION_SCHEMA_CHANGED', message: '多维表写入字段已变化，请重新解析后提交',
       });
     }
-    const documents = details?.map((item, index) => ({
-      id: uploads[index].id,
-      ...publicationFields(preview, item.metadata, item.notice, preview.fileDefaults?.[index]),
-    }));
+    const documents = details?.map((item, index) => {
+      try {
+        return { id: uploads[index].id, ...publicationFields(preview, item.metadata, item.notice, preview.fileDefaults?.[index]) };
+      } catch (error) {
+        if (error instanceof BadRequestException) throw new BadRequestException(`第 ${index + 1} 个文件：${error.message}`);
+        throw error;
+      }
+    });
     const { title, code } = documents?.[0] ?? publicationFields(preview, metadata, notice);
     const added = manual.length ? await this.gateway.resolveManualRecipients(manual).catch(error => {
       if (error instanceof BadGatewayException || error instanceof ServiceUnavailableException) {

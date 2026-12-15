@@ -124,7 +124,7 @@ describe('shared publication presets', () => {
     expect(results.map(result => result.status).sort()).toEqual(['fulfilled', 'rejected']);
     const f = join(root, 'fixture.pdf');
     await writeFile(f, 'test');
-    const batch = await service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-01' } },
+    const batch = await service.submit(admin, { requestId: randomUUID(), link: original, metadata: { fldExtra: '示例范围' }, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-01' } },
       [{ id: randomUUID(), path: f, name: 'fixture.pdf', size: 4 }]);
     expect(batch.status).toBe('publishing');
     await expect(service.changePresets(admin, { revision: revision(), action: 'delete', currentUrl: original })).rejects.toThrow('正在处理');
@@ -146,7 +146,7 @@ describe('shared publication presets', () => {
       await continueAdmission;
       return preview;
     });
-    const rejected = expect(service.submit(admin, { requestId: randomUUID(), link: original, metadata: {}, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-02' } },
+    const rejected = expect(service.submit(admin, { requestId: randomUUID(), link: original, metadata: { fldExtra: '示例范围' }, groupIds: ['oc_demo'], notice: { nature: 'new', code: 'DOC-02' } },
       [{ id: randomUUID(), path: filePath, name: 'race.pdf', size: 4 }])).rejects.toThrow('不再可选');
     await parsed;
     try {

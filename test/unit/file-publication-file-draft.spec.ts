@@ -41,6 +41,23 @@ it('keeps each filename, code and edit linked to its own attachment', () => {
   });
 });
 
+it('prompts for missing numbering and manual table fields without treating zero or false as blank', () => {
+  const source: PublicationPreview = {
+    ...preview,
+    fields: [...preview.fields,
+      { key: 'fldDays', name: '保留天数', value: '', manual: { type: 2 } },
+      { key: 'fldFlag', name: '是否有历史版本', value: '', manual: { type: 7 } },
+    ],
+    fileDefaults: [{ ...preview.fileDefaults![0], recognizedCode: false }, preview.fileDefaults![1]],
+  };
+  expect(publicationFileRow(first, source)).toMatchObject({ code: '', missingLedgerFields: [
+    { key: 'fldDays' }, { key: 'fldFlag' },
+  ] });
+  expect(publicationFileRow(first, source, { fields: {
+    fldCode: { name: '文件编号', value: 'OPS-010' }, fldDays: { name: '保留天数', value: '0' }, fldFlag: { name: '是否有历史版本', value: false },
+  } })).toMatchObject({ code: 'OPS-010', missingLedgerFields: [] });
+});
+
 it('removes only the confirmed file and keeps the other attachment and edits after recovery', () => {
   const value = draft();
   const remaining = remainingPublicationDraft(value)!;

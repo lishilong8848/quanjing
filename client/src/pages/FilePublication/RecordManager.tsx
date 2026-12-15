@@ -426,18 +426,21 @@ function RecordDialog({ operation, view, close, refresh, onSuccess }: {
   );
 }
 
-function RecordField({ field, value, onChange }: {
-  field: PublicationRecordField;
+export function RecordField({ field, value, onChange, required, maxLength = 20_000 }: {
+  field: Pick<PublicationRecordField, 'name' | 'type' | 'options'>;
   value?: PublicationRecordValue;
   onChange: (value: PublicationRecordValue) => void;
+  required?: boolean;
+  maxLength?: number;
 }) {
   const id = useId();
   const options = field.options ?? [];
   const stringValue = typeof value === 'string' ? value : '';
+  const labelText = `${field.name}${required ? '（必填）' : ''}`;
   if (field.type === 4) {
     const selected = Array.isArray(value) ? value : [];
     return <fieldset className="file-publication__record-choice">
-      <legend className="file-publication__label">{field.name}</legend>
+      <legend className="file-publication__label">{labelText}</legend>
       <div className="file-publication__groups">
         {options.map(option => <label key={option.id}>
           <input type="checkbox" checked={selected.includes(option.name)} onChange={event => {
@@ -451,7 +454,7 @@ function RecordField({ field, value, onChange }: {
   if (field.type === 15) {
     const url = value && typeof value === 'object' && !Array.isArray(value) ? value : { text: '', link: '' };
     return <fieldset className="file-publication__metadata-field file-publication__record-link">
-      <legend className="file-publication__label">{field.name}</legend>
+      <legend className="file-publication__label">{labelText}</legend>
       <Input aria-label={`${field.name}网址`} type="url" value={url.link} placeholder="https://" maxLength={2048}
         onChange={event => onChange(event.target.value || url.text ? { ...url, link: event.target.value } : null)} />
       <Input aria-label={`${field.name}显示文字`} value={url.text} placeholder="显示文字" maxLength={2000}
@@ -461,7 +464,7 @@ function RecordField({ field, value, onChange }: {
   }
 
   return <div className="file-publication__metadata-field">
-    <label htmlFor={id}>{field.name}{field.type === 5 && '（UTC+8）'}</label>
+    <label htmlFor={id}>{labelText}{field.type === 5 && '（UTC+8）'}</label>
     {field.type === 3 ? (
       <select id={id} className="file-publication__record-select" value={stringValue} onChange={event => onChange(event.target.value || null)}>
         <option value="">未选择</option>
@@ -475,13 +478,18 @@ function RecordField({ field, value, onChange }: {
       <Input id={id} type="datetime-local" value={typeof value === 'number' && Number.isFinite(new Date(value + taipeiOffset).getTime())
         ? new Date(value + taipeiOffset).toISOString().slice(0, 16) : ''}
         onChange={event => onChange(event.target.value ? Date.parse(`${event.target.value}+08:00`) : null)} />
+    ) : field.type === 7 && required ? (
+      <select id={id} className="file-publication__record-select" value={typeof value === 'boolean' ? String(value) : ''}
+        onChange={event => onChange(event.target.value ? event.target.value === 'true' : null)}>
+        <option value="">请选择</option><option value="true">是</option><option value="false">否</option>
+      </select>
     ) : field.type === 7 ? (
       <input className="file-publication__record-checkbox" id={id} type="checkbox" checked={value === true}
         onChange={event => onChange(event.currentTarget.checked)} />
     ) : field.type === 1 ? (
-      <Textarea id={id} rows={2} maxLength={20_000} value={stringValue} onChange={event => onChange(event.target.value || null)} />
+      <Textarea id={id} rows={2} maxLength={maxLength} value={stringValue} onChange={event => onChange(event.target.value || null)} />
     ) : (
-      <Input id={id} type={field.type === 13 ? 'tel' : 'text'} maxLength={20_000} value={stringValue}
+      <Input id={id} type={field.type === 13 ? 'tel' : 'text'} maxLength={maxLength} value={stringValue}
         onChange={event => onChange(event.target.value || null)} />
     )}
   </div>;

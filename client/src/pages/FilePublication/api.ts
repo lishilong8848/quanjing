@@ -1,5 +1,6 @@
 import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBackend';
 import { isAxiosError } from 'axios';
+import type { FilePublicationFieldValue, FilePublicationMetadata, FilePublicationPreviewField } from '@shared/file-publication-fields';
 import type { FilePublicationNotice } from '@shared/file-publication-notice';
 import { getCurrentCsrfToken } from '@/api/csrf-token';
 
@@ -52,7 +53,7 @@ export type PublicationSubmissionMode = 'release' | 'archive';
 export interface PublicationPreview {
   tableName: string;
   sourceUrl: string;
-  fields: Array<{ key: string; name: string; value: string; maxLength?: number; required?: true }>;
+  fields: FilePublicationPreviewField[];
   code?: string;
   codeFieldKey?: string;
   noticeVersionFieldKey?: string;
@@ -60,7 +61,7 @@ export interface PublicationPreview {
   attachmentField?: { key: string; name: string };
   batchField?: { key: string; name: string };
   schemaVersion?: string;
-  fileDefaults?: Array<{ name: string; size: number; code: string; values: Record<string, string> }>;
+  fileDefaults?: Array<{ name: string; size: number; code: string; recognizedCode?: boolean; values: Record<string, string> }>;
 }
 
 export interface PublicationFile {
@@ -116,8 +117,8 @@ export interface PublicationHistoryPage {
 }
 
 export type PublicationRecordLink = { text: string; link: string };
-export type PublicationRecordValue = string | number | boolean | string[] | PublicationRecordLink | null;
-export type PublicationRecordValues = Record<string, PublicationRecordValue>;
+export type PublicationRecordValue = FilePublicationFieldValue;
+export type PublicationRecordValues = FilePublicationMetadata;
 
 export interface PublicationRecordField {
   key: string;
@@ -248,11 +249,11 @@ export async function mutatePublicationRecord(mutation: PublicationRecordMutatio
 }
 
 export async function submitPublication(
-  requestId: string, link: string, groupIds: string[], metadata: Record<string, string>,
+  requestId: string, link: string, groupIds: string[], metadata: FilePublicationMetadata,
   files: File[], recipientInputs: string[] = [], schemaVersion?: string,
   mode: PublicationSubmissionMode = 'release',
   notice?: FilePublicationNotice,
-  documents?: Array<{ metadata: Record<string, string>; notice?: FilePublicationNotice }>,
+  documents?: Array<{ metadata: FilePublicationMetadata; notice?: FilePublicationNotice }>,
 ) {
   const body = new FormData();
   body.set('requestId', requestId);

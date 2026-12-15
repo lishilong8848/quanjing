@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react'
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ArrowDown, Bookmark, Check, CheckCircle2, ChevronDown, Clock3, CloudUpload, Download, FileText, History, Link2,
-  Loader2, Megaphone, Pencil, Search, Send, ShieldCheck, Table2, Upload, X,
+  ArrowDown, Bookmark, CheckCircle2, ChevronDown, Clock3, CloudUpload, Download, FileText, History, Link2,
+  Loader2, Megaphone, Search, Send, ShieldCheck, Table2, Upload, X,
 } from 'lucide-react';
 import { useAccess } from '@/access/AccessProvider';
 import { Button } from '@/components/ui/button';
@@ -26,7 +26,8 @@ import { canStartPublicationHistory, projectReview } from './history-load';
 import PresetManager from './PresetManager';
 import PublicationSourcePicker from './PublicationSourcePicker';
 import RecipientPeoplePicker from './RecipientPeoplePicker';
-import RecordManager from './RecordManager';
+import RecordManager, { RecordField } from './RecordManager';
+import type { FilePublicationFieldValue } from '@shared/file-publication-fields';
 import {
   PUBLICATION_GROUP_ID, fileKey, publicationRecipientLines, readPublicationDraft, remainingPublicationDraft,
   restorePublicationFileEdits, restorePublicationRecipients, updatePublicationDraft, type PublicationDraft, type PublicationFileDraft,
@@ -155,7 +156,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const [legacyRecipientInputs, setLegacyRecipientInputs] = useState<string[]>([]);
   const [preview, setPreview] = useState<PublicationPreview | null>(null);
   const [fileEdits, setFileEdits] = useState<Record<string, PublicationFileDraft>>({});
-  const [editing, setEditing] = useState(false);
   const [formError, setFormError] = useState('');
   const [feedback, setFeedback] = useState('');
   const [parsing, setParsing] = useState(false);
@@ -252,9 +252,11 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   ].includes(field.key)) ?? [];
   const missingTitle = fileRows.some(row => !row.title.trim());
   const missingNotice = fileRows.some(row => !row.nature || !row.code.trim() || !row.version.trim());
+  const missingLedgerInfo = fileRows.some(row => row.missingLedgerFields.length || (codeFieldKey && row.codeNeedsInput && !row.code.trim()));
   const missingFileDefaults = fileRows.length > 1 && fileRows.some(row => !row.hasDefaults);
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
-    parsing || (!submitUncertain && (!!linkError || schemaStale || missingTitle || missingFileDefaults)) || sourceUnavailable || !preview || !files.length;
+    parsing || (!submitUncertain && (!!linkError || schemaStale || missingTitle || missingFileDefaults || missingLedgerInfo)) ||
+    sourceUnavailable || !preview || !files.length;
   const visible = historyAuthorized && !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
   const total = history.data?.total ?? 0;
   const page = history.data?.page ?? 1;
@@ -280,7 +282,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setPendingRequestId(draft.pendingRequestId);
     setPendingMode(draft.pendingMode === 'archive' && draft.pendingRequestId ? 'archive' : 'release');
     setParsing(false);
-    setEditing(false);
     setFormError('');
     setDraftNotice(draft.pendingRequestId ? '已恢复原提交内容。' : '已恢复此浏览器中保存的草稿。');
   }, []);
@@ -340,7 +341,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setParsing(false);
     setPreview(null);
     setSchemaStale(false);
-    setEditing(false);
     setFormError('');
     setDraftNotice('');
     setDraftSaved(false);
@@ -414,7 +414,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setParsing(false);
     setSchemaStale(false);
     setPreview(null);
-    setEditing(false);
   }
 
   function changeLink(value: string) {
@@ -443,7 +442,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     }
   }
 
-  function editPublicationField(file: string, key: string, name: string, value: string) {
+  function editPublicationField(file: string, key: string, name: string, value: FilePublicationFieldValue) {
     setFileEdits(current => ({ ...current, [file]: {
       ...current[file], fields: { ...current[file]?.fields, [key]: { name, value } },
     } }));
@@ -471,7 +470,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setParsing(true);
     setFormError('');
     setFeedback('');
-    setEditing(false);
     try {
       const result = await parsePublication(target, nextFiles, request.signal);
       if (request.signal.aborted) return;
@@ -818,6 +816,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             <div className="file-publication__metadata-field">
                               <label htmlFor={`publication-file-code-${index}`}>文件编号 <span>（发布时必填）</span></label>
                               <Input id={`publication-file-code-${index}`} value={row.code} maxLength={FILE_PUBLICATION_CODE_LIMIT}
+                                placeholder={row.codeNeedsInput ? '未识别到文件编号，请填写' : undefined}
                                 onChange={event => {
                                   if (codeFieldKey) editPublicationField(row.key, codeFieldKey, preview.fields.find(field => field.key === codeFieldKey)?.name ?? '文件编号', event.target.value);
                                   else editNotice(row.key, { code: event.target.value });
@@ -826,14 +825,28 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             <div className="file-publication__metadata-field">
                               <label htmlFor={`publication-version-${index}`}>发布版本号 <span>（发布时必填）</span></label>
                               <Input id={`publication-version-${index}`} value={row.version} maxLength={FILE_PUBLICATION_VERSION_LIMIT}
-                                placeholder="例如 V1.0 或 V2.1" onChange={event => {
-                                  const value = event.target.value;
-                                  editNotice(row.key, { version: value });
-                                  const field = preview.fields.find(item => item.key === preview.noticeVersionFieldKey);
-                                  if (field) editPublicationField(row.key, field.key, field.name, value);
-                                }} />
+                                placeholder="例如 V1.0 或 V2.1" onChange={event => editNotice(row.key, { version: event.target.value })} />
                             </div>
                           </div>
+                          {extraFields.length > 0 && <>
+                            <p className="file-publication__label file-publication__archive-label">台账资料 <span>仅写入当前文件的多维表记录</span></p>
+                            <div className="file-publication__metadata">
+                              {extraFields.map(field => <RecordField key={field.key}
+                                field={{ name: field.name, type: 1, ...field.manual }} required={!!field.manual}
+                                value={row.metadata[field.key]} maxLength={field.maxLength}
+                                onChange={raw => editPublicationField(row.key, field.key, field.name, field.manual ? raw : raw ?? '')} />)}
+                            </div>
+                            {row.missingLedgerFields.length > 0 && <p className="file-publication__state">
+                              待补填 {row.missingLedgerFields.map(field => field.name).join('、')}
+                            </p>}
+                          </>}
+                          {row.oldEdits.length > 0 && <div className="file-publication__alert" role="status">
+                            <p>这些已编辑的字段已从台账移除，可复制到当前字段。</p>
+                            <ul>{row.oldEdits.map(([key, field]) => <li key={key}>{field.name} · {
+                              Array.isArray(field.value) ? field.value.join('、') : typeof field.value === 'object'
+                                ? field.value?.link || '空白' : String(field.value ?? '') || '空白'
+                            }</li>)}</ul>
+                          </div>}
                         </div>
                       ))}
                     </fieldset>
@@ -895,37 +908,6 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
               {preview && !parsing && !sourceUnavailable && (
                 <fieldset disabled={locked}>
                   <legend className="sr-only">台账写入预览</legend>
-                  <div className="file-publication__metadata-heading">
-                    <p className="file-publication__label">
-                      台账写入预览 <span>{schemaStale ? '待重新解析' : editing ? '手动编辑' : '上传后可调整自动识别内容'}</span>
-                    </p>
-                    <Button type="button" size="sm" variant={editing ? 'outline' : 'ghost'} disabled={parsing || !extraFields.length}
-                      onClick={() => setEditing(value => !value)}>
-                      {editing ? <Check aria-hidden="true" /> : <Pencil aria-hidden="true" />}
-                      {editing ? '完成编辑' : '编辑资料'}
-                    </Button>
-                  </div>
-                  {fileRows.filter(row => extraFields.length || row.oldEdits.length).map(row => (
-                    <div className="file-publication__file-metadata" key={row.key}>
-                      <p className="file-publication__file-label">{row.file.name}</p>
-                      {extraFields.length > 0 && <div className="file-publication__metadata">
-                        {extraFields.map(field => {
-                          const Editor = /备注|说明|描述/u.test(field.name) ? Textarea : Input;
-                          return (
-                            <label key={field.key} className="file-publication__metadata-field">
-                              {field.name}
-                              <Editor value={row.metadata[field.key] ?? ''} readOnly={!editing} maxLength={field.maxLength ?? 2000}
-                                placeholder="空白" onChange={event => editPublicationField(row.key, field.key, field.name, event.target.value)} />
-                            </label>
-                          );
-                        })}
-                      </div>}
-                      {row.oldEdits.length > 0 && <div className="file-publication__alert" role="status">
-                        <p>这些已编辑的字段已从台账移除，可复制到当前字段。</p>
-                        <ul>{row.oldEdits.map(([key, field]) => <li key={key}>{field.name} · {field.value || '空白'}</li>)}</ul>
-                      </div>}
-                    </div>
-                  ))}
                   <dl className="file-publication__write-target">
                     <div>
                       <dt>附件写入字段</dt>
@@ -960,7 +942,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
               <div className="file-publication__footer">
                  <span>
                    <ShieldCheck aria-hidden="true" />{!archiveUrl ? '请先解析存档多维链接'
-                     : missingTitle || missingNotice ? '请填齐每个文件的性质、名称、编号和发布版本号' : !hasRecipients ? '请选择通知人员或群后发布'
+                     : missingLedgerInfo ? '请补齐每份文件的台账资料'
+                       : missingTitle || missingNotice ? '请填齐每个文件的性质、名称、编号和发布版本号' : !hasRecipients ? '请选择通知人员或群后发布'
                        : '先发送发布通知，存档完成后再向发布人发送回执'}
                  </span>
                 <div>

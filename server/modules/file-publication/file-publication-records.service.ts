@@ -5,6 +5,10 @@ import { createHash } from 'node:crypto';
 import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import {
+  FILE_PUBLICATION_BATCH_FIELDS, isEditableFilePublicationField as isEditable, normalizeFilePublicationField,
+  readEditableFilePublicationField, type FilePublicationFieldValue as FieldValue, type FilePublicationMetadata as Values,
+} from '../../../shared/file-publication-fields';
+import {
   FilePublicationGateway, type FilePublicationRecordColumn, type FilePublicationRecordSchema, type FilePublicationTableRecord,
 } from './file-publication.gateway';
 import { FilePublicationRecordsJournal, type TableMutationReceipt } from './file-publication-records-journal';
@@ -12,16 +16,13 @@ import { FilePublicationStore, publicationIdPattern } from './file-publication.s
 import { assistantOperationText } from '../bitable-sync/nantong-assistant-operations';
 
 const MODULE = 'file_publication_table';
-const markers = new Set(['发布批次ID', '文件发布批次ID', '发布批次编号']);
+const markers = new Set<string>(FILE_PUBLICATION_BATCH_FIELDS);
 const assistantTitles = ['资料名称', '文件名称', '文档名称', '文件名', '发布名称', '名称', '标题'];
 const assistantCodes = ['文件编号', '资料编号', '文档编号', '文件编码', '编号'];
-const editableTypes = new Set([1, 2, 3, 4, 5, 7, 13, 15]);
 const recordIdPattern = /^rec[\w-]{1,120}$/u;
 const versionPattern = /^[0-9a-f]{64}$/u;
 const maxTextLength = 20_000;
 const timeDisplay = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai' });
-type FieldValue = string | number | boolean | string[] | { text: string; link: string } | null;
-type Values = Record<string, FieldValue>;
 type WriteRequest = { link?: unknown; requestId?: unknown; version?: unknown; schemaVersion?: unknown; values?: unknown };
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -53,11 +54,6 @@ function recordIdOf(id: string): string {
 function versionOf(version: unknown): string {
   if (typeof version !== 'string' || !versionPattern.test(version)) throw new BadRequestException('数据版本无效，请刷新多维表');
   return version;
-}
-
-function isEditable(field: FilePublicationRecordColumn): boolean {
-  return editableTypes.has(field.type) && !markers.has(field.name.trim()) &&
-    ((field.type !== 3 && field.type !== 4) || (field.options?.length ?? 0) > 0);
 }
 
 function digest(value: unknown): string {
@@ -126,24 +122,6 @@ function assistantField(record: FilePublicationTableRecord, field?: string) {
   return assistantOperationText(plainText(raw));
 }
 
-function optionLabel(value: unknown, field: FilePublicationRecordColumn): string | null {
-  const item = object(value);
-  const label = typeof value === 'string' ? value : item?.name ?? item?.id;
-  if (typeof label !== 'string') return null;
-  return field.options?.find(option => option.id === label)?.name ?? label;
-}
-
-function webLink(raw: unknown): string | null {
-  if (typeof raw !== 'string' || /[\x00-\x1f\x7f]/u.test(raw) || raw.length > 2_048) return null;
-  try {
-    const parsed = new URL(raw);
-    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null;
-    return raw;
-  } catch {
-    return null;
-  }
-}
-
 function displayOnly(value: unknown, depth = 0): string {
   if (typeof value === 'string' || typeof value === 'number') return String(value);
   if (typeof value === 'boolean') return value ? '是' : '否';
@@ -162,63 +140,7 @@ function readValue(field: FilePublicationRecordColumn, raw: unknown): FieldValue
     }
     return displayOnly(raw).slice(0, 1_000) || null;
   }
-  switch (field.type) {
-    case 1:
-    case 13:
-      return plainText(raw) || null;
-    case 2:
-    case 5:
-      return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
-    case 3:
-      return optionLabel(raw, field) || null;
-    case 4:
-      return Array.isArray(raw) ? raw.map(item => optionLabel(item, field)).filter((item): item is string => !!item).sort() : [];
-    case 7:
-      return raw === true;
-    case 15: {
-      const data = object(raw);
-      const link = webLink(data?.link ?? raw);
-      return link ? { text: typeof data?.text === 'string' ? data.text : link, link } : null;
-    }
-    default:
-      return null;
-  }
-}
-
-function writeValue(field: FilePublicationRecordColumn, raw: unknown): FieldValue {
-  const invalid = () => new BadRequestException(`字段「${field.name}」的值不符合类型或选项要求`);
-  const options = new Set(field.options?.map(option => option.name));
-  if (raw === null) return field.type === 7 ? false : field.type === 4 ? [] : null;
-  switch (field.type) {
-    case 1:
-    case 13:
-      if (typeof raw === 'string' && raw.length <= maxTextLength && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(raw)) return raw || null;
-      break;
-    case 2:
-      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
-      break;
-    case 3:
-      if (typeof raw === 'string' && options.has(raw)) return raw;
-      break;
-    case 4:
-      if (Array.isArray(raw) && raw.length <= options.size && raw.every(value => typeof value === 'string' && options.has(value))) {
-        return [...new Set(raw as string[])].sort();
-      }
-      break;
-    case 5:
-      if (typeof raw === 'number' && Number.isSafeInteger(raw) && Math.abs(raw) <= 8.64e15) return raw;
-      break;
-    case 7:
-      if (typeof raw === 'boolean') return raw;
-      break;
-    case 15: {
-      const data = object(raw);
-      const link = webLink(data?.link);
-      if (link && typeof data?.text === 'string' && data.text.length <= 2_048) return { text: data.text || link, link };
-      break;
-    }
-  }
-  throw invalid();
+  return readEditableFilePublicationField(field, raw);
 }
 
 function parseValues(values: unknown, schema: FilePublicationRecordSchema): Values {
@@ -228,7 +150,9 @@ function parseValues(values: unknown, schema: FilePublicationRecordSchema): Valu
   return Object.fromEntries(entries.map(([key, raw]) => {
     const field = columns.get(key);
     if (!field || !isEditable(field)) throw new BadRequestException('部分字段已变化或为只读，请刷新后重试');
-    return [field.name, writeValue(field, raw)];
+    const value = normalizeFilePublicationField(field, raw, maxTextLength);
+    if (value === undefined) throw new BadRequestException(`字段「${field.name}」的值不符合类型或选项要求`);
+    return [field.name, value];
   }));
 }
 

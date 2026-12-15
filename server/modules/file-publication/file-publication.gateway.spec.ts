@@ -1,5 +1,6 @@
 import type { HttpService } from '@nestjs/axios';
 import { ForbiddenException } from '@nestjs/common';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
@@ -95,7 +96,9 @@ describe('file publication Feishu adapter', () => {
       { key: 'fldName', name: '资料名称', value: '高压配电手册', maxLength: 180, required: true },
       { key: 'fldCode', name: '文件编号', value: 'GL-2026-038', maxLength: 180 },
       { key: 'fldNote', name: '备注', value: expect.stringContaining('巡检表.xlsx'), maxLength: 2000 },
-      { key: 'fldCustom', name: '专业分类', value: '', maxLength: 2000 },
+      { key: 'fldNature', name: '发布文件性质', value: '', maxLength: 2000, notice: 'nature' },
+      { key: 'fldVersion', name: '版本号', value: '', maxLength: 2000, notice: 'version' },
+      { key: 'fldCustom', name: '专业分类', value: '', maxLength: 2000, manual: { type: 1 } },
     ]);
     expect(http.get).toHaveBeenCalledWith(FIELD_URL, expect.objectContaining({ maxRedirects: 0 }));
     expect(http.post).not.toHaveBeenCalled();
@@ -115,17 +118,19 @@ describe('file publication Feishu adapter', () => {
   });
 
   it('shows numbered versions with one row of actions and no repeated attachment list', () => {
-    const card = buildFilePublicationCard({ title: '开机规程', code: 'OPS-010', sourceUrl: LINK,
+    const batch = { title: '开机规程', code: 'OPS-010', sourceUrl: LINK,
       documents: [
-        { title: '开机规程', code: 'OPS-010', notice: { nature: 'new', version: 'V1.0' } },
-        { title: '巡检表', code: 'OPS-011', notice: { nature: 'update', version: 'V2.1' } },
+        { title: '开机规程', code: 'OPS-010', notice: { nature: 'new' as const, version: 'V1.0' }, metadata: { fldScope: '仅归档的机房一' } },
+        { title: '巡检表', code: 'OPS-011', notice: { nature: 'update' as const, version: 'V2.1' }, metadata: { fldScope: '仅归档的机房二' } },
       ],
-    }, 'https://example.invalid/file-publication') as { body: { elements: Array<{ content?: string; text?: { content: string } }> } };
+    };
+    const card = buildFilePublicationCard(batch, 'https://example.invalid/file-publication') as { body: { elements: Array<{ content?: string; text?: { content: string } }> } };
     const text = card.body.elements.flatMap(item => item.content ?? item.text?.content ?? []);
     expect(text).toEqual([
       "1.发布文件性质：<font color='red'>新增</font>", '文件名称：开机规程', '文件编号：OPS-010', '更新的版本号：V1.0',
       "2.发布文件性质：<font color='green'>更新</font>", '文件名称：巡检表', '文件编号：OPS-011', '更新的版本号：V2.1',
     ]);
+    expect(JSON.stringify(card)).not.toContain('仅归档的机房');
     expect(card.body.elements.at(-1)).toMatchObject({ tag: 'column_set', flex_mode: 'flow', columns: [
       { elements: [{ tag: 'button', text: { content: '查看并下载文件' },
         behaviors: [{ type: 'open_url', default_url: 'https://example.invalid/file-publication' }] }] },
@@ -141,10 +146,10 @@ describe('file publication Feishu adapter', () => {
       { name: 'GL-2026-039 巡检记录.xlsx', size: 256 },
     ]);
     expect(preview.fileDefaults).toEqual([
-      { name: '21V-JSNTFOC-SOP-RD-310-开机规程.pdf', size: 128, code: '21V-JSNTFOC-SOP-RD-310', values: {
+      { name: '21V-JSNTFOC-SOP-RD-310-开机规程.pdf', size: 128, code: '21V-JSNTFOC-SOP-RD-310', recognizedCode: true, values: {
         fldName: '开机规程', fldCode: '21V-JSNTFOC-SOP-RD-310', fldNote: '附件 1 个：21V-JSNTFOC-SOP-RD-310-开机规程.pdf',
       } },
-      { name: 'GL-2026-039 巡检记录.xlsx', size: 256, code: 'GL-2026-039', values: {
+      { name: 'GL-2026-039 巡检记录.xlsx', size: 256, code: 'GL-2026-039', recognizedCode: true, values: {
         fldName: '巡检记录', fldCode: 'GL-2026-039', fldNote: '附件 1 个：GL-2026-039 巡检记录.xlsx',
       } },
     ]);
@@ -159,18 +164,26 @@ describe('file publication Feishu adapter', () => {
         await writeFile(path, Buffer.alloc(file.size));
         return { ...file, path };
       }));
-      http.get.mockResolvedValue(ok({ items: COLUMNS, has_more: false }));
+      const items = [...COLUMNS,
+        { field_id: 'fldFlags', field_name: '适用范围', type: 4, property: { options: [{ id: 'opt1', name: '室内' }] } },
+        { field_id: 'fldCheck', field_name: '是否有历史版本', type: 7 },
+        { field_id: 'fldDays', field_name: '保留天数', type: 2 },
+        { field_id: 'fldUrl', field_name: '关联网页', type: 15 },
+        { field_id: 'fldDate', field_name: '修订日期', type: 5 },
+      ];
+      http.get.mockResolvedValue(ok({ items, has_more: false }));
       const preview = await gateway.parse(LINK, files);
+      expect(preview.fields.find(field => field.key === 'fldFlags')?.manual).toEqual({ type: 4, options: [{ id: 'opt1', name: '室内' }] });
       http.get.mockResolvedValueOnce(ok({ items: COLUMNS.filter(column => !['fldVersion', 'fldNature'].includes(column.field_id)), has_more: false }));
       const oldPreview = await gateway.parse(LINK, files);
       await expect(gateway.prepareBatch({
-        batchId: UUID, link: LINK, files, metadata: { fldBatch: 'forged' }, schemaVersion: oldPreview.schemaVersion,
+        batchId: UUID, link: LINK, files, metadata: { fldBatch: 'forged' }, schemaVersion: preview.schemaVersion,
       })).rejects.toThrow('资料字段');
       await expect(gateway.prepareBatch({
         batchId: UUID, link: LINK, files, metadata: {}, schemaVersion: oldPreview.schemaVersion,
         notice: { nature: 'new' },
       })).rejects.toThrow('多维表写入字段已变化');
-      http.get.mockResolvedValueOnce(ok({ items: COLUMNS.map(column =>
+      http.get.mockResolvedValueOnce(ok({ items: items.map(column =>
         column.field_id === 'fldFiles' ? { ...column, field_name: '上传文件' } : column), has_more: false }));
       await expect(gateway.prepareBatch({
         batchId: UUID, link: LINK, files, metadata: {}, schemaVersion: preview.schemaVersion,
@@ -180,12 +193,16 @@ describe('file publication Feishu adapter', () => {
       http.post.mockResolvedValueOnce(ok({ file_token: 'box_first' }));
       http.post.mockResolvedValueOnce(ok({ file_token: 'box_second' }));
       const prepared = await gateway.prepareBatch({
-        batchId: UUID, link: LINK, files, metadata: { fldName: '编辑后的标题', fldCustom: '电气' }, schemaVersion: preview.schemaVersion,
+        batchId: UUID, link: LINK, files, metadata: { fldName: '编辑后的标题', fldCustom: '电气',
+          fldDays: '0', fldFlags: ['室内'], fldCheck: false, fldUrl: { text: '', link: 'https://example.test/archive' }, fldDate: 1797292800000,
+        }, schemaVersion: preview.schemaVersion,
         notice: { nature: 'update', version: 'V2.1' },
       });
       expect(prepared.fields).toMatchObject({
         资料名称: '编辑后的标题', 文件编号: 'GL-2026-038', 专业分类: '电气', 发布批次ID: UUID,
         发布文件性质: '更新', 版本号: 'V2.1',
+        保留天数: 0, 适用范围: ['室内'], 是否有历史版本: false, 关联网页: { text: 'https://example.test/archive', link: 'https://example.test/archive' },
+        修订日期: 1797292800000,
         附件: [{ file_token: 'box_first' }, { file_token: 'box_second' }],
       });
       expect(http.post.mock.calls.map(([url]) => url)).toEqual([
@@ -194,7 +211,7 @@ describe('file publication Feishu adapter', () => {
       http.post.mockRejectedValueOnce(new Error('lost acknowledgment fixture'));
       http.post.mockResolvedValueOnce(ok({ items: [{
         record_id: 'recFixture',
-        fields: { ...prepared.fields, 发布批次ID: [{ text: UUID }] },
+        fields: { ...prepared.fields, 发布批次ID: [{ text: UUID }], 适用范围: [{ id: 'opt1' }] },
       }], has_more: false }));
       await expect(gateway.commitBatch(prepared, UUID)).resolves.toBe('recFixture');
       expect(http.post.mock.calls.filter(([url]) => url === RECORD_URL)).toEqual([[
@@ -206,6 +223,20 @@ describe('file publication Feishu adapter', () => {
       if (!resolve(root).startsWith(resolve(tmpdir()) + sep) || !root.includes('file-publication-gateway-owned-')) throw Error('Unsafe test cleanup');
       await rm(root, { recursive: true, force: true });
     }
+  });
+
+  it('can finish a submission admitted before editable columns were discovered', async () => {
+    http.get.mockResolvedValue(ok({ items: COLUMNS, has_more: false }));
+    const legacySchema = createHash('sha256').update(JSON.stringify([
+      'appFileFixture', 'tblFileFixture', { key: 'fldName', name: '资料名称' }, { key: 'fldCode', name: '文件编号' },
+      { key: 'fldFiles', name: '附件' }, { key: 'fldBatch', name: '发布批次ID' },
+      [['fldName', '资料名称'], ['fldCode', '文件编号'], ['fldNote', '备注'], ['fldCustom', '专业分类']],
+      [{ key: 'fldNature', name: '发布文件性质' }, { key: 'fldVersion', name: '版本号' }],
+    ])).digest('hex');
+    // Validation reaches the preexisting attachment step without requiring new manual fields.
+    await expect(gateway.prepareBatch({ batchId: UUID, link: LINK, metadata: {}, schemaVersion: legacySchema,
+      files: [{ ...FILES[0], path: join(tmpdir(), `missing-${UUID}.pdf`) }], notice: { nature: 'new', version: 'V1.0' },
+    })).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it.each([

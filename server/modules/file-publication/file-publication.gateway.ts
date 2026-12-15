@@ -6,6 +6,11 @@ import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import FormData = require('form-data');
 import { parseFilePublicationTableLink, type FilePublicationTableLink } from '../../../shared/file-publication-link';
+import {
+  completedFilePublicationField, FILE_PUBLICATION_BATCH_FIELDS, isEditableFilePublicationField,
+  readEditableFilePublicationField, type FilePublicationFieldType, type FilePublicationFieldValue,
+  type FilePublicationMetadata, type FilePublicationPreviewField,
+} from '../../../shared/file-publication-fields';
 import { FILE_PUBLICATION_NATURE, type FilePublicationNotice } from '../../../shared/file-publication-notice';
 import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { withPersonnelDirectoryDeadline } from '../../common/access/personnel-directory-deadline';
@@ -67,7 +72,7 @@ export interface FilePublicationGroup {
 export interface FilePublicationPreview {
   tableName: string;
   sourceUrl: string;
-  fields: Array<{ key: string; name: string; value: string; maxLength: number; required?: true }>;
+  fields: FilePublicationPreviewField[];
   title: string;
   code: string;
   attachmentField: { key: string; name: string };
@@ -76,7 +81,7 @@ export interface FilePublicationPreview {
   noticeVersionFieldKey?: string;
   noticeNatureFieldKey?: string;
   schemaVersion: string;
-  fileDefaults?: Array<FilePublicationFile & { code: string; values: Record<string, string> }>;
+  fileDefaults?: Array<FilePublicationFile & { code: string; recognizedCode?: boolean; values: Record<string, string> }>;
 }
 
 export interface PreparedFilePublication {
@@ -87,7 +92,31 @@ export interface PreparedFilePublication {
   appToken: string;
   tableId: string;
   batchField?: string;
-  fields: Record<string, string | Array<{ file_token: string }>>;
+  fields: Record<string, FilePublicationFieldValue | Array<{ file_token: string }>>;
+  manualFields?: Record<string, FilePublicationFieldType>;
+}
+
+export function publicationMetadataValues(fields: FilePublicationPreviewField[], metadata: FilePublicationMetadata): FilePublicationMetadata {
+  const known = new Set(fields.map(field => field.key));
+  if (Object.keys(metadata).some(key => !known.has(key))) {
+    throw new BadRequestException('多维表资料字段已变化，请重新解析后提交');
+  }
+  const values: FilePublicationMetadata = {};
+  for (const field of fields) {
+    const raw = metadata[field.key];
+    if (field.manual) {
+      const value = completedFilePublicationField(field, raw);
+      if (value === undefined) throw new BadRequestException(`请补填台账字段「${field.name}」，并核对填写格式`);
+      values[field.key] = value;
+    } else if (raw !== undefined) {
+      if (typeof raw !== 'string' || (field.required && !raw.trim()) ||
+          Array.from(raw).length > (field.maxLength ?? 2_000) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(raw)) {
+        throw new BadRequestException(`请检查「${field.name}」的内容和字数`);
+      }
+      values[field.key] = raw.trim();
+    }
+  }
+  return values;
 }
 
 export interface FilePublicationRecordTarget {
@@ -132,7 +161,7 @@ const METADATA_NAMES = {
   nature: ['发布文件性质', '发布性质', '文件性质'],
   version: ['发布版本号', '更新的版本号', '更新版本号', '文件版本号', '版本号'],
   notes: ['备注', '文件备注', '发布说明', '备注说明', '说明', '摘要'],
-  batch: ['文件发布批次ID', '发布批次ID', '发布批次编号'],
+  batch: FILE_PUBLICATION_BATCH_FIELDS,
   attachment: ['发布文件', '文件附件', '附件', '上传文件', '文件', '资料'],
 } as const;
 
@@ -210,13 +239,13 @@ function checkFiles(files: readonly FilePublicationFile[], allowEmpty: boolean):
 }
 
 function inferMetadata(files: readonly FilePublicationFile[]) {
-  if (!files.length) return { title: '', code: '', notes: '' };
+  if (!files.length) return { title: '', code: '', notes: '', recognizedCode: false };
   const stem = files[0].name.trim().replace(/\.[^.]+$/u, '');
   const prefix = /^(?<code>(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*[-_]\d{2,})(?=$|[\s_\-—·：:]|[\u3400-\u9fff])/u.exec(stem);
   const code = prefix?.groups?.code || `FP-${createHash('sha256').update(JSON.stringify(files.map(file => [file.name, file.size]))).digest('hex').slice(0, 10).toUpperCase()}`;
   const title = stem.slice(prefix?.[0].length || 0).replace(/^[\s_\-—·：:]+/u, '') || stem || files[0].name;
   const notes = `附件 ${files.length} 个：${files.map(file => file.name).join('、')}`;
-  return { title, code, notes: Array.from(notes).slice(0, 2000).join('') };
+  return { title, code, notes: Array.from(notes).slice(0, 2000).join(''), recognizedCode: !!prefix?.groups?.code };
 }
 
 function namedField(fields: TableField[], names: readonly string[], type: number): TableField | undefined {
@@ -528,7 +557,7 @@ export class FilePublicationGateway {
     const { preview, title, code, notes } = await this.inspect(link, files);
     return { ...preview, fileDefaults: files.map(file => {
       const inferred = inferMetadata([file]);
-      return { name: file.name, size: file.size, code: inferred.code, values: {
+      return { name: file.name, size: file.size, code: inferred.code, recognizedCode: inferred.recognizedCode, values: {
         [title.id]: inferred.title,
         ...(code ? { [code.id]: inferred.code } : {}),
         ...(notes ? { [notes.id]: inferred.notes } : {}),
@@ -537,29 +566,25 @@ export class FilePublicationGateway {
   }
 
   async prepareBatch(input: {
-    batchId: string; link: string; metadata: Record<string, string>;
+    batchId: string; link: string; metadata: FilePublicationMetadata;
     files: readonly (FilePublicationFile & { path: string })[];
     schemaVersion?: string;
     notice?: FilePublicationNotice;
   }): Promise<PreparedFilePublication> {
     this.assertBatchId(input.batchId);
     checkFiles(input.files, false);
-    const { target, preview, attachment, title, code, batch, nature, version, legacySchemaVersion } = await this.inspect(input.link, input.files);
-    if (input.schemaVersion && input.schemaVersion !== preview.schemaVersion &&
-        (input.notice || input.schemaVersion !== legacySchemaVersion)) {
+    const { target, preview, attachment, title, code, batch, nature, version, legacy } = await this.inspect(input.link, input.files);
+    const currentSchema = input.schemaVersion === preview.schemaVersion;
+    if (input.schemaVersion && !currentSchema && input.schemaVersion !== legacy.version &&
+        (input.notice || input.schemaVersion !== legacy.versionWithoutNotice)) {
       throw new BadRequestException('多维表写入字段已变化，请重新解析后提交');
     }
-    const metadata = object(input.metadata);
-    const edits = Object.entries(metadata);
-    const fieldLimits = new Map(preview.fields.map(field => [field.key, field.maxLength]));
-    if (edits.some(([key, value]) => typeof value !== 'string' ||
-      Array.from(value).length > (fieldLimits.get(key) ?? -1) ||
-      /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(value))) {
-      throw new BadRequestException('资料字段或内容无效，请重新解析后编辑');
-    }
-    const fields: PreparedFilePublication['fields'] = Object.fromEntries(preview.fields.map(field => [
-      field.name, Object.hasOwn(metadata, field.key) ? String(metadata[field.key]).trim() : field.value,
+    const writeFields = currentSchema ? preview.fields : legacy.fields;
+    const metadata = publicationMetadataValues(writeFields, input.metadata);
+    const fields: PreparedFilePublication['fields'] = Object.fromEntries(writeFields.map(field => [
+      field.name, metadata[field.key] ?? field.value,
     ]));
+    const manualFields = Object.fromEntries(writeFields.flatMap(field => field.manual ? [[field.name, field.manual]] : []));
     const selectedTitle = String(fields[title.name] || '');
     if (!selectedTitle) throw new BadRequestException('请填写资料名称');
     const selectedCode = code ? String(fields[code.name] || '') : input.notice?.code || preview.code;
@@ -585,6 +610,7 @@ export class FilePublicationGateway {
       code: selectedCode,
       appToken: target.appToken, tableId: target.tableId,
       ...(batch ? { batchField: batch.name } : {}),
+      ...(Object.keys(manualFields).length ? { manualFields } : {}),
       fields,
     };
   }
@@ -627,9 +653,11 @@ export class FilePublicationGateway {
     const stored = object(row.fields);
     const matches = Object.entries(prepared.fields).every(([name, expected]) => {
       const actual = stored[name];
+      const manualField = prepared.manualFields && Object.hasOwn(prepared.manualFields, name) ? prepared.manualFields[name] : undefined;
+      if (manualField) return JSON.stringify(readEditableFilePublicationField(manualField, actual)) === JSON.stringify(expected);
       if (typeof expected === 'string') return recordText(actual) === expected;
-      return Array.isArray(actual) && actual.length === expected.length &&
-        expected.every((file, index) => file.file_token === object(actual[index]).file_token);
+      return Array.isArray(expected) && Array.isArray(actual) && actual.length === expected.length &&
+        expected.every((file, index) => typeof file === 'object' && file.file_token === object(actual[index]).file_token);
     });
     if (!matches || recordText(stored[prepared.batchField]) !== batchId ||
       typeof row.record_id !== 'string' || !/^rec[\w-]{1,120}$/u.test(row.record_id)) {
@@ -870,26 +898,40 @@ export class FilePublicationGateway {
       key: field.id, name: field.name, value, maxLength: field === title || field === code ? 180 : 2000,
       ...(field === title ? { required: true } : {}),
     });
-    const previewFields = [displayField(title, inferred.title)];
-    if (code) previewFields.push(displayField(code, inferred.code));
-    if (notes) previewFields.push(displayField(notes, inferred.notes));
+    const baseFields = [displayField(title, inferred.title)];
+    if (code) baseFields.push(displayField(code, inferred.code));
+    if (notes) baseFields.push(displayField(notes, inferred.notes));
+    const legacyFields = [...baseFields];
     for (const name of new Set(target.extraFields)) {
       const field = fields.find(row => row.name === name && row.type === 1);
-      if (field && field !== batch && !previewFields.some(row => row.key === field.id)) {
-        previewFields.push(displayField(field, ''));
+      if (field && field !== batch && !legacyFields.some(row => row.key === field.id)) {
+        legacyFields.push(displayField(field, ''));
       }
     }
+    const manualFields = fields.filter(field => ![title, code, notes, nature, version].includes(field) && isEditableFilePublicationField(field))
+      .map(field => ({ ...displayField(field, ''), manual: { type: field.type, ...(field.options ? { options: field.options } : {}) } }));
+    const previewFields: FilePublicationPreviewField[] = [
+      ...baseFields,
+      ...(nature ? [{ ...displayField(nature, ''), notice: 'nature' as const }] : []),
+      ...(version ? [{ ...displayField(version, ''), notice: 'version' as const }] : []),
+      ...manualFields,
+    ];
     const mapping = (field: TableField) => ({ key: field.id, name: field.name });
-    const schemaIdentity = [
+    const commonIdentity = [
       target.appToken, target.tableId, mapping(title), code && mapping(code),
-      mapping(attachment), batch && mapping(batch), previewFields.map(({ key, name }) => [key, name]),
+      mapping(attachment), batch && mapping(batch),
     ];
     const hashSchema = (identity: unknown[]) => createHash('sha256').update(JSON.stringify(identity)).digest('hex');
-    const legacySchemaVersion = hashSchema(schemaIdentity);
-    const schemaVersion = nature || version
-      ? hashSchema([...schemaIdentity, [nature && mapping(nature), version && mapping(version)]])
-      : legacySchemaVersion;
-    return { target, attachment, title, code, batch, nature, version, notes, legacySchemaVersion, preview: {
+    const legacyIdentity = [...commonIdentity, legacyFields.map(({ key, name }) => [key, name])];
+    const noticeIdentity = [nature && mapping(nature), version && mapping(version)];
+    const versionWithoutNotice = hashSchema(legacyIdentity);
+    const legacy = { fields: legacyFields, versionWithoutNotice,
+      version: nature || version ? hashSchema([...legacyIdentity, noticeIdentity]) : versionWithoutNotice };
+    const schemaVersion = hashSchema([...commonIdentity, noticeIdentity, 'manual-fields',
+      [...previewFields].sort((left, right) => left.key.localeCompare(right.key)).map(({ key, name, manual }) =>
+        [key, name, manual?.type, manual?.options && [...manual.options].sort((left, right) => left.id.localeCompare(right.id))]),
+    ]);
+    return { target, attachment, title, code, batch, nature, version, notes, legacy, preview: {
       tableName: target.label, sourceUrl: target.url,
       title: inferred.title, code: inferred.code, fields: previewFields,
       attachmentField: mapping(attachment), schemaVersion,
@@ -957,7 +999,7 @@ export class FilePublicationGateway {
         if (typeof row.field_id === 'string' && /^fld[\w-]{1,100}$/u.test(row.field_id) && validName && typeof row.type === 'number' &&
           (!recordSchema || (Number.isSafeInteger(row.type) && row.type > 0))) {
           const field: TableField = { id: row.field_id, name, type: row.type, primary: row.is_primary === true };
-          if (recordSchema && (row.type === 3 || row.type === 4)) field.options = selectOptions(object(row.property).options);
+          if (row.type === 3 || row.type === 4) field.options = selectOptions(object(row.property).options);
           fields.push(field);
         } else if (recordSchema) {
           throw new BadGatewayException('台账字段回执无效');
