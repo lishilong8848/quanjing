@@ -20,6 +20,91 @@
   animation: route-loading-sweep 1.2s ease-in-out infinite;
 }
 
+.route-loading-screen {
+  display: grid;
+  align-content: start;
+  justify-items: center;
+  min-height: calc(100dvh - var(--global-navigation-height, 0px));
+  padding: clamp(2.5rem, 27dvh, 14rem) 1rem 2rem;
+  background: #f5f7fb;
+}
+
+.route-loading-card {
+  box-sizing: border-box;
+  width: min(100%, clamp(25rem, 35.5vw, 42.25rem));
+  padding: clamp(1rem, 2vw, 2.25rem);
+  border: 1px solid #bdd2fb;
+  border-radius: clamp(0.75rem, 1vw, 1.25rem);
+  background: #fbfcfe;
+  box-shadow: 0 0.45rem 1.5rem rgb(37 99 235 / 0.09);
+  opacity: 0;
+  animation: route-loading-reveal 0s 120ms forwards;
+}
+
+.route-loading-card-body {
+  display: flex;
+  align-items: center;
+  gap: clamp(0.75rem, 1.65vw, 2rem);
+  min-width: 0;
+}
+
+.route-loading-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: clamp(2.75rem, 4.6vw, 5.5rem);
+  aspect-ratio: 1;
+  border-radius: 20%;
+  color: #2563eb;
+  background: #eaf1ff;
+}
+
+.route-loading-icon svg {
+  width: 49%;
+  height: 49%;
+  stroke-width: 2.4;
+  animation: route-loading-spin 1s linear infinite;
+}
+
+.route-loading-title,
+.route-loading-hint {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.route-loading-title {
+  color: #0f1d38;
+  font-size: clamp(1.08rem, 1.75vw, 2.05rem);
+  line-height: 1.35;
+  font-weight: 700;
+}
+
+.route-loading-hint {
+  margin-top: 0.4em;
+  color: #405982;
+  font-size: clamp(0.875rem, 1.3vw, 1.5rem);
+  line-height: 1.5;
+}
+
+.route-loading-track {
+  height: clamp(0.45rem, 0.82vw, 1rem);
+  margin-top: clamp(0.9rem, 1.6vw, 1.9rem);
+  margin-inline-start: clamp(0.6rem, 2.65vw, 3.15rem);
+  overflow: hidden;
+  border-radius: 999px;
+  background: #dce7ff;
+}
+
+.route-loading-track::after {
+  display: block;
+  width: 55%;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #dce7ff 0%, #3b82f6 54%, #065bf9 100%);
+  content: '';
+  animation: route-loading-card-sweep 1.6s ease-in-out infinite;
+}
+
 @keyframes route-loading-reveal {
   to {
     opacity: 1;
@@ -36,8 +121,19 @@
   }
 }
 
+@keyframes route-loading-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes route-loading-card-sweep {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(182%); }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .route-loading-bar::after {
+  .route-loading-bar::after,
+  .route-loading-icon svg,
+  .route-loading-track::after {
     animation: none;
   }
 }

@@ -58,6 +58,8 @@ function transformGlb(input, unpack) {
 
 const modelSource = /(<script id="assembly-glb"[^>]+>)([A-Za-z0-9+/=]+)(<\/script>)/;
 const decoderSource = /  const bytes = typeof Uint8Array\.fromBase64 === 'function' \? Uint8Array\.fromBase64\(asset\)\s*:\s*Uint8Array\.from\(atob\(asset\), character => character\.charCodeAt\(0\)\);/;
+// The public scene name is content-addressed and must be stable across checkouts.
+const transformSource = transformGlb.toString().replace(/\r\n/g, '\n');
 
 function createPackedUpsHtml(originalHtml) {
   const html = originalHtml.toString();
@@ -73,7 +75,7 @@ function createPackedUpsHtml(originalHtml) {
     for (let i = 0; i < binary.length; i++) decoded[i] = binary.charCodeAt(i);
     return decoded;
   })();
-  const bytes = (${transformGlb.toString()})(packed, true);`));
+  const bytes = (${transformSource})(packed, true);`));
 }
 
 function createPrivateUpsPlayback(originalHtml, prefix) {
@@ -95,7 +97,7 @@ function createPrivateUpsPlayback(originalHtml, prefix) {
     channel.port1.close();
     try {
       if (!(data instanceof ArrayBuffer)) throw Error('Invalid UPS model response');
-      const bytes = (${transformGlb.toString()})(new Uint8Array(data), true);
+      const bytes = (${transformSource})(new Uint8Array(data), true);
       new THREE.GLTFLoader(manager).parse(bytes.buffer, '', gltf => {
         try { attach(gltf); } catch (error) { fail(error); }
       }, fail);
