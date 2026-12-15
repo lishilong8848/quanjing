@@ -252,10 +252,11 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   ].includes(field.key)) ?? [];
   const missingTitle = fileRows.some(row => !row.title.trim());
   const missingNotice = fileRows.some(row => !row.nature || !row.code.trim() || !row.version.trim());
-  const missingLedgerInfo = fileRows.some(row => row.missingLedgerFields.length || (codeFieldKey && row.codeNeedsInput && !row.code.trim()));
+  const invalidLedgerInfo = fileRows.some(row => row.invalidLedgerFields.length);
+  const missingRecognizedCode = fileRows.some(row => codeFieldKey && row.codeNeedsInput && !row.code.trim());
   const missingFileDefaults = fileRows.length > 1 && fileRows.some(row => !row.hasDefaults);
   const submitDisabled = submitting || draftResetting || !draftReady || original.isFetching || !!original.data ||
-    parsing || (!submitUncertain && (!!linkError || schemaStale || missingTitle || missingFileDefaults || missingLedgerInfo)) ||
+    parsing || (!submitUncertain && (!!linkError || schemaStale || missingTitle || missingFileDefaults || invalidLedgerInfo || missingRecognizedCode)) ||
     sourceUnavailable || !preview || !files.length;
   const visible = historyAuthorized && !rangeInvalid && !searchPending ? history.data?.batches ?? [] : [];
   const total = history.data?.total ?? 0;
@@ -829,15 +830,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             </div>
                           </div>
                           {extraFields.length > 0 && <>
-                            <p className="file-publication__label file-publication__archive-label">台账资料 <span>仅写入当前文件的多维表记录</span></p>
+                            <p className="file-publication__label file-publication__archive-label">台账资料 <span>选填，仅写入当前文件的多维表记录</span></p>
                             <div className="file-publication__metadata">
                               {extraFields.map(field => <RecordField key={field.key}
-                                field={{ name: field.name, type: 1, ...field.manual }} required={!!field.manual}
+                                field={{ name: field.name, type: 1, ...field.manual }}
                                 value={row.metadata[field.key]} maxLength={field.maxLength}
                                 onChange={raw => editPublicationField(row.key, field.key, field.name, field.manual ? raw : raw ?? '')} />)}
                             </div>
-                            {row.missingLedgerFields.length > 0 && <p className="file-publication__state">
-                              待补填 {row.missingLedgerFields.map(field => field.name).join('、')}
+                            {row.invalidLedgerFields.length > 0 && <p className="file-publication__state">
+                              请检查填写格式 {row.invalidLedgerFields.map(field => field.name).join('、')}
                             </p>}
                           </>}
                           {row.oldEdits.length > 0 && <div className="file-publication__alert" role="status">
@@ -942,7 +943,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
               <div className="file-publication__footer">
                  <span>
                    <ShieldCheck aria-hidden="true" />{!archiveUrl ? '请先解析存档多维链接'
-                     : missingLedgerInfo ? '请补齐每份文件的台账资料'
+                     : invalidLedgerInfo ? '请检查台账资料的填写格式'
                        : missingTitle || missingNotice ? '请填齐每个文件的性质、名称、编号和发布版本号' : !hasRecipients ? '请选择通知人员或群后发布'
                        : '先发送发布通知，存档完成后再向发布人发送回执'}
                  </span>

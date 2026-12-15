@@ -3,10 +3,12 @@ import type {
   MonthlySchedule,
 } from '@shared/api.interface';
 import type { AttendanceAutomationTask } from './attendance-automation.scheduler';
-import type {
-  AttendanceDirection,
-  AttendanceExpectation,
-  DingTalkAttendanceResult,
+import {
+  isOnDutyLate,
+  normalizeOnDutyTimeResult,
+  type AttendanceDirection,
+  type AttendanceExpectation,
+  type DingTalkAttendanceResult,
 } from './attendance-automation.rules';
 import type {
   DingTalkAttendanceRawDetail,
@@ -349,21 +351,22 @@ export function matchDingTalkResultsToExpectations(
         !candidate.procInstId && !/APPROVE/iu.test(candidate.sourceType || '') &&
         toEpochMillis(candidate.baseCheckTime) === expectedMillis &&
         toEpochMillis(candidate.userCheckTime) === expectedMillis;
+      const invalidRecordMsg = String(candidate.original?.invalidRecordMsg || '') ||
+        (candidate.original?.isLegal === false ? '无效打卡' : '');
+      const timeResult = onTime ? 'Normal' : expectation.status === 'overtime' && candidate.userCheckTime
+        ? inferTimeResultFromPunch(expectation.direction, candidate.userCheckTime, expectedMillis)
+        : candidate.timeResult || null;
       matched.push({
         expectationKey: expectation.key,
-        timeResult:
-          onTime ? 'Normal' : expectation.status === 'overtime' && candidate.userCheckTime
-            ? inferTimeResultFromPunch(
-                expectation.direction,
-                candidate.userCheckTime,
-                expectedMillis,
-              )
-            : candidate.timeResult || null,
+        timeResult: invalidRecordMsg ? timeResult : normalizeOnDutyTimeResult(
+          expectation.direction, timeResult, toEpochMillis(candidate.userCheckTime), expectedMillis,
+        ),
         userCheckTime: formatRecordTime(candidate.userCheckTime),
         userId: candidate.userId,
         baseCheckTime: candidate.baseCheckTime,
         sourceType: candidate.sourceType,
         correctionEvidenceStatus: candidate.correctionEvidenceStatus,
+        ...(invalidRecordMsg ? { invalidRecordMsg } : {}),
       });
       return;
     }
@@ -372,17 +375,17 @@ export function matchDingTalkResultsToExpectations(
         !detail.invalidRecordMsg && !/APPROVE/iu.test(detail.sourceType || '') &&
         toEpochMillis(detail.baseCheckTime ?? detail.userCheckTime) === expectedMillis &&
         toEpochMillis(detail.userCheckTime) === expectedMillis;
-      matched.push({
-        expectationKey: expectation.key,
-        timeResult:
-          (onTime ? 'Normal' : expectation.status !== 'overtime' &&
+      const timeResult = (onTime ? 'Normal' : expectation.status !== 'overtime' &&
             (!/^(USER|ATM)$/iu.test(detail.sourceType||'') || !['Normal','Late','SeriousLate','Early','EarlyLeave'].includes(detail.timeResult||''))
             ? detail.timeResult : null) ||
           inferTimeResultFromPunch(
             expectation.direction,
             detail.userCheckTime,
             expectedMillis,
-          ),
+          );
+      matched.push({
+        expectationKey: expectation.key,
+        timeResult: normalizeOnDutyTimeResult(expectation.direction, timeResult, toEpochMillis(detail.userCheckTime), expectedMillis),
         userCheckTime: formatRecordTime(detail.userCheckTime),
         userId: detail.userId,
         baseCheckTime: detail.baseCheckTime,
@@ -399,7 +402,7 @@ function inferTimeResultFromPunch(
   expectedMillis: number,
 ): 'Normal' | 'Late' | 'EarlyLeave' {
   const actualMillis = toEpochMillis(userCheckTime);
-  if (direction === 'OnDuty' && actualMillis > expectedMillis) return 'Late';
+  if (direction === 'OnDuty' && isOnDutyLate(actualMillis, expectedMillis)) return 'Late';
   if (direction === 'OffDuty' && actualMillis < expectedMillis) {
     return 'EarlyLeave';
   }

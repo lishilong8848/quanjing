@@ -43,6 +43,9 @@ describe('shared publication presets', () => {
     { field_id: 'fldTitle', field_name: '资料名称', type: 1, is_primary: true },
     { field_id: 'fldExtra', field_name: '适用范围', type: 1 },
     { field_id: 'fldFile', field_name: '附件', type: 17 },
+    { field_id: 'fldSpecialty', field_name: '专业', type: 3, property: { options: [
+      { id: 'optElectrical', name: '电气' }, { id: 'optEmpty', name: '' },
+    ] } },
   ];
   const ok = (data: unknown) => ({ data: { code: 0, data } });
   const http = { get: jest.fn(), post: jest.fn(), put: jest.fn(), delete: jest.fn() };
@@ -84,7 +87,11 @@ describe('shared publication presets', () => {
       groups: [{ name: '演示通知群', id: 'oc_demo' }], recordSources: [] });
     expect(service.getOptions(publisher)).not.toHaveProperty('presetRevision');
     expect(() => service.getOptions(guest)).toThrow('无权');
-    await expect(service.parse(publisher, { link: secondary + '&view=paste' })).resolves.toMatchObject({ tableName: '共享发布台账', sourceUrl: secondary });
+    await expect(service.parse(publisher, { link: secondary + '&view=paste' })).resolves.toMatchObject({
+      tableName: '共享发布台账', sourceUrl: secondary, fields: expect.arrayContaining([
+        expect.objectContaining({ key: 'fldSpecialty', manual: { type: 3, options: [{ id: 'optElectrical', name: '电气' }] } }),
+      ]),
+    });
     await expect(gateway.getRecordSchema(secondary)).rejects.toThrow('尚未配置');
     expect(new FilePublicationGateway(fakeApp).presetOptions()).toEqual(added);
     expect(gateway.recordSources()).toEqual([{ label: '原台账', url: original }]);

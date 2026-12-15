@@ -21,6 +21,22 @@ const row = (status: string, actual?: number, id = 'u1') => ({
 });
 
 describe('attendance archive business identity', () => {
+  it('rewrites a kept same-minute late check as normal without changing its seconds', () => {
+    const actual = '2026-09-07 09:00:51';
+    const expected = '2026-09-07 09:00:00';
+    const key = '2026-09-07:building_h:white:OnDuty:测试';
+    const punch = row('迟到', Date.parse(actual.replace(' ', 'T') + '+08:00'));
+    punch.fields.打卡类型 = '上班';
+    punch.fields.应打卡时间 = Date.parse(expected.replace(' ', 'T') + '+08:00');
+    const storedCheck = { expectation: { key, direction: 'OnDuty', expectedAt: expected }, timeResult: 'Late', userCheckTime: actual };
+    punch.fields.原始记录JSON = JSON.stringify({ expectationKey: key, attendanceChecks: [storedCheck] });
+    const existing = { record_id: 'recExisting', fields: { ...punch.fields } };
+    const [saved] = reconcileAttendanceRows([punch], [existing]).rows;
+    expect(saved.recordId).toBe('recExisting');
+    expect(saved.fields).toMatchObject({ 时间状态: '正常', 上班状态: '正常', 实际打卡时间: Date.parse(actual.replace(' ', 'T') + '+08:00') });
+    expect(JSON.parse(String(saved.fields.原始记录JSON)).attendanceChecks).toEqual([{ ...storedCheck, timeResult: 'Normal' }]);
+  });
+
   it('keeps one row per person/date/shift and retains every raw punch', () => {
     const onDuty = row('正常', Date.parse('2026-09-07T08:51:00+08:00'));
     onDuty.fields.打卡类型 = '上班';

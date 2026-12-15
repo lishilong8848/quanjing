@@ -28,6 +28,7 @@ import {
 } from './attendance-automation.expectations';
 import {
   classifyAttendanceExpectations,
+  isOnDutyLate,
   type AttendanceClassification,
   type AttendanceExpectation,
   type DingTalkAttendanceResult,
@@ -3034,9 +3035,9 @@ function resolveMorningRecheck(
 
 function morningPunchResult(expectation: AttendanceExpectation, userId: string, actual: number, sourceType: string | null): DingTalkAttendanceResult {
   const expected = parseShanghaiDateTime(expectation.expectedAt);
-  const timeResult = expectation.direction === 'OnDuty' && actual > expected ? 'Late'
+  const timeResult = expectation.direction === 'OnDuty' && isOnDutyLate(actual, expected) ? 'Late'
     : expectation.direction === 'OffDuty' && actual < expected ? 'EarlyLeave' : 'Normal';
-  return { expectationKey: expectation.key, userId, timeResult, userCheckTime: formatShanghaiMinute(new Date(actual)), sourceType };
+  return { expectationKey: expectation.key, userId, timeResult, userCheckTime: localTime(actual), sourceType };
 }
 
 function matchMorningRecheckTarget(
@@ -3366,6 +3367,7 @@ export function deriveAttendanceResults(
               userCheckTime: correctedAt || matched?.userCheckTime || null,
               sourceType: relatedCorrection ? 'APPROVE' : matched?.sourceType,
               correctionEvidenceStatus,
+              ...(matched?.invalidRecordMsg ? { invalidRecordMsg: matched.invalidRecordMsg } : {}),
               ...(processInstanceId ? { processInstanceId } : {}),
             },
           ],

@@ -2,9 +2,11 @@ import {
   punchSubject,
   type AttendancePunchJournal,
 } from '../attendance-correction/attendance-punch-journal';
-import type {
-  AttendanceAnomaly,
-  AttendanceExpectation,
+import {
+  attendanceTimestamp as time,
+  isOnDutyLate,
+  type AttendanceAnomaly,
+  type AttendanceExpectation,
 } from './attendance-automation.rules';
 import type {
   DingTalkAttendanceRawDetail as Detail,
@@ -41,18 +43,7 @@ export interface AttendanceDelivery {
     followUp?: boolean;
   };
 }
-export const time = (value: string | number | null) =>
-  typeof value === 'number'
-    ? value
-    : !value
-      ? NaN
-      : /^\d+$/.test(value)
-        ? Number(value)
-        : Date.parse(
-            /(Z|[+-]\d\d:?\d\d)$/i.test(value)
-              ? value
-              : value.replace(' ', 'T') + '+08:00',
-          );
+export { time };
 export const localTime = (ms: number) =>
   new Date(ms + 28800000).toISOString().slice(0, 19).replace('T', ' ');
 const HOUR = 3600_000;
@@ -181,7 +172,7 @@ export function verifyPoint(
   const actual = time(chosen.userCheckTime);
   const result =
     item.direction === 'OnDuty'
-      ? actual > base
+      ? isOnDutyLate(actual, base)
         ? 'Late'
         : 'Normal'
       : actual < base

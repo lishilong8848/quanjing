@@ -105,8 +105,10 @@ export function readEditableFilePublicationField(field: FilePublicationFieldType
 }
 
 export function completedFilePublicationField(field: FilePublicationPreviewField, value: unknown): FilePublicationFieldValue | undefined {
-  if (!field.manual || value == null || (typeof value === 'string' && !value.trim()) ||
-      (Array.isArray(value) && !value.length)) return undefined;
+  if (!field.manual) return undefined;
+  // A blank optional field is omitted from the archive; undefined indicates an invalid value.
+  if (value == null || (typeof value === 'string' && !value.trim()) ||
+      (Array.isArray(value) && !value.length)) return null;
   const raw = typeof value === 'string' && field.manual.type !== 3 ? value.trim() : value;
   const candidate = field.manual.type === 2 && typeof raw === 'string' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/iu.test(raw)
     ? Number(raw) : raw;

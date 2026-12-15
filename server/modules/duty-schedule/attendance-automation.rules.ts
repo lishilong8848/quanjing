@@ -25,6 +25,7 @@ export interface DingTalkAttendanceResult {
   userId?: string;
   baseCheckTime?: number | string | null;
   sourceType?: string | null;
+  invalidRecordMsg?: string;
   correctionEvidenceStatus?:
     | 'present'
     | 'missing'
@@ -58,6 +59,29 @@ const EXCLUDED_STATUSES = new Set<AttendanceScheduleStatus>([
   'travel',
 ]);
 
+export function attendanceTimestamp(value: string | number | null): number {
+  if (typeof value === 'number') return value;
+  if (!value) return NaN;
+  if (/^\d+$/.test(value)) return Number(value);
+  return Date.parse(/(?:Z|[+-]\d{2}:?\d{2})$/iu.test(value) ? value : value.replace(' ', 'T') + '+08:00');
+}
+
+const minute = (timestamp: number) => Math.floor(timestamp / 60_000);
+
+export function isOnDutyLate(actual: number, expected: number): boolean {
+  return minute(actual) > minute(expected);
+}
+
+export function normalizeOnDutyTimeResult<T extends string | null>(
+  direction: AttendanceDirection | undefined, status: T, actual: number, expected: number,
+): T | 'Normal' {
+  const late = status === 'Late' || status === 'SeriousLate' || status === '迟到' || status === '严重迟到';
+  if (direction !== 'OnDuty' || !late || !Number.isFinite(actual) || !Number.isFinite(expected) || actual <= 0 || expected <= 0) {
+    return status;
+  }
+  return minute(actual) === minute(expected) ? 'Normal' : status;
+}
+
 export function classifyAttendanceExpectations(
   expectations: readonly AttendanceExpectation[],
   results: readonly DingTalkAttendanceResult[],
@@ -88,7 +112,10 @@ export function classifyAttendanceExpectations(
       });
       return;
     }
-    const normal = matched.find((result) => result.timeResult === 'Normal');
+    const expected = attendanceTimestamp(expectation.expectedAt);
+    const normal = matched.find((result) => (result.invalidRecordMsg ? result.timeResult : normalizeOnDutyTimeResult(
+      expectation.direction, result.timeResult, attendanceTimestamp(result.userCheckTime), expected,
+    )) === 'Normal');
     if (normal) {
       const correctionAnomaly = correctionAnomalyReason(normal);
       if (correctionAnomaly) {

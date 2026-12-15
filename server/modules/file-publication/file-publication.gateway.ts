@@ -106,8 +106,8 @@ export function publicationMetadataValues(fields: FilePublicationPreviewField[],
     const raw = metadata[field.key];
     if (field.manual) {
       const value = completedFilePublicationField(field, raw);
-      if (value === undefined) throw new BadRequestException(`请补填台账字段「${field.name}」，并核对填写格式`);
-      values[field.key] = value;
+      if (value === undefined) throw new BadRequestException(`请检查台账字段「${field.name}」的填写格式`);
+      if (value !== null) values[field.key] = value;
     } else if (raw !== undefined) {
       if (typeof raw !== 'string' || (field.required && !raw.trim()) ||
           Array.from(raw).length > (field.maxLength ?? 2_000) || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(raw)) {
@@ -293,12 +293,13 @@ function tableRecord(value: unknown, expectedId?: string): FilePublicationTableR
 function selectOptions(value: unknown): NonNullable<TableField['options']> {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new BadGatewayException('台账选项回执无效');
-  const options = value.map(item => {
+  const options = value.flatMap(item => {
     const { id, name } = object(item);
-    if (typeof id !== 'string' || !TOKEN.test(id) || typeof name !== 'string' || !name.trim() || CONTROL.test(name)) {
+    if (typeof id !== 'string' || !TOKEN.test(id) || typeof name !== 'string' || CONTROL.test(name)) {
       throw new BadGatewayException('台账选项回执无效');
     }
-    return { id, name };
+    // A Feishu select field may contain an empty label. Do not offer it as a choice.
+    return name.trim() ? [{ id, name }] : [];
   });
   if (new Set(options.map(option => option.id)).size !== options.length ||
       new Set(options.map(option => option.name)).size !== options.length) {
@@ -581,10 +582,11 @@ export class FilePublicationGateway {
     }
     const writeFields = currentSchema ? preview.fields : legacy.fields;
     const metadata = publicationMetadataValues(writeFields, input.metadata);
-    const fields: PreparedFilePublication['fields'] = Object.fromEntries(writeFields.map(field => [
+    const populatedFields = writeFields.filter(field => !field.manual || Object.hasOwn(metadata, field.key));
+    const fields: PreparedFilePublication['fields'] = Object.fromEntries(populatedFields.map(field => [
       field.name, metadata[field.key] ?? field.value,
     ]));
-    const manualFields = Object.fromEntries(writeFields.flatMap(field => field.manual ? [[field.name, field.manual]] : []));
+    const manualFields = Object.fromEntries(populatedFields.flatMap(field => field.manual ? [[field.name, field.manual]] : []));
     const selectedTitle = String(fields[title.name] || '');
     if (!selectedTitle) throw new BadRequestException('请填写资料名称');
     const selectedCode = code ? String(fields[code.name] || '') : input.notice?.code || preview.code;

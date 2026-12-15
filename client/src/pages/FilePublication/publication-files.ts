@@ -27,7 +27,7 @@ export function publicationFileRow(file: File, preview: PublicationPreview | nul
   const version = notice.version ?? (preview?.noticeVersionFieldKey ? String(metadata[preview.noticeVersionFieldKey] ?? '') : '');
   return {
     key, file, metadata, title, code, version, notice, nature, hasDefaults: !!defaults, codeNeedsInput,
-    missingLedgerFields: fields.filter(field => field.manual && completedFilePublicationField(field, metadata[field.key]) === undefined),
+    invalidLedgerFields: fields.filter(field => field.manual && completedFilePublicationField(field, metadata[field.key]) === undefined),
     oldEdits: Object.entries(edits.fields ?? {}).filter(([field]) => !Object.prototype.hasOwnProperty.call(metadata, field)),
     publicationNotice: notice.nature ? {
       nature: notice.nature,

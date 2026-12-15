@@ -4,6 +4,7 @@ import {
   getRecordId,
   type BitableRecordItem,
 } from '@server/common/feishu/bitable-direct-read';
+import { isOnDutyLate, normalizeOnDutyTimeResult } from './attendance-automation.rules';
 
 export interface ReconciledAttendanceRow {
   key: string;
@@ -141,20 +142,8 @@ export function reconcileAttendanceRows(
       ...candidates.map((item) => parseOriginal(item.原始记录JSON)),
       parseOriginal(selected.原始记录JSON),
     );
-    const checks = new Map<string, Record<string, any>>();
-    for (const candidate of candidates) {
-      const values = parseOriginal(candidate.原始记录JSON).attendanceChecks;
-      if (!Array.isArray(values)) continue;
-      for (const value of values) {
-        const eventKey = value?.expectation?.key;
-        if (typeof eventKey !== 'string')
-          throw new Error('考勤核验明细缺少事件标识');
-        const previous = checks.get(eventKey);
-        if (shouldReplaceAttendanceCheck(previous, value))
-          checks.set(eventKey, value);
-      }
-    }
-    if (checks.size) original.attendanceChecks = [...checks.values()];
+    const checks = collectAttendanceChecks(candidates);
+    if (checks.length) original.attendanceChecks = checks;
     const rawPunches = collectRawPunches(candidates);
     if (rawPunches.length) {
       original.rawPunches = rawPunches.map((punch) => ({
@@ -333,10 +322,15 @@ function collectAttendanceChecks(
     if (!Array.isArray(values)) continue;
     for (const value of values) {
       const eventKey = value?.expectation?.key;
-      if (typeof eventKey !== 'string') continue;
+      if (typeof eventKey !== 'string') throw new Error('考勤核验明细缺少事件标识');
       const previous = checks.get(eventKey);
       if (shouldReplaceAttendanceCheck(previous, value)) {
-        checks.set(eventKey, value);
+        const invalid = text(value.invalidReason ?? value.invalidRecordMsg ?? value.invalid_reason);
+        const status = !invalid && typeof value.timeResult === 'string' ? normalizeOnDutyTimeResult(
+          normalizeDirection(value.expectation.direction), value.timeResult,
+          timestamp(value.userCheckTime), timestamp(value.expectation.expectedAt),
+        ) : value.timeResult;
+        checks.set(eventKey, status === value.timeResult ? value : { ...value, timeResult: status });
       }
     }
   }
@@ -511,7 +505,9 @@ function reconcileDirectionStatus(input: {
   invalidReason: string;
   status: string;
 }): string {
-  const status = statusLabel(input.status);
+  const status = statusLabel(input.invalidReason ? input.status : normalizeOnDutyTimeResult(
+    input.direction, input.status, input.actual, input.expected,
+  ));
   if (
     input.actual <= 0 ||
     input.invalidReason ||
@@ -521,7 +517,7 @@ function reconcileDirectionStatus(input: {
   }
   if (input.expected <= 0) return '正常';
   if (input.direction === 'OnDuty') {
-    return input.actual <= input.expected ? '正常' : '迟到';
+    return isOnDutyLate(input.actual, input.expected) ? '迟到' : '正常';
   }
   return input.actual >= input.expected ? '正常' : '早退';
 }

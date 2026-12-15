@@ -37,7 +37,7 @@ import type {
   AttendanceAnomaly,
   AttendanceExpectation,
 } from './attendance-automation.rules';
-import { classifyAttendanceExpectations } from './attendance-automation.rules';
+import { attendanceTimestamp, classifyAttendanceExpectations, normalizeOnDutyTimeResult } from './attendance-automation.rules';
 import type { AttendanceAutomationTask } from './attendance-automation.scheduler';
 import type {
   DingTalkAttendanceRawDetail,
@@ -1950,6 +1950,11 @@ function buildLatestArchivedResultRecords(
       pickField(fields, ['时间状态']),
     ).trim();
     const legality = extractDisplayText(pickField(fields, ['是否合法'])).trim();
+    const normalizedStatus = legality === '否' ? timeStatus : normalizeOnDutyTimeResult(
+      expectation.direction, timeStatus,
+      timestampFromValue(pickField(fields, ['实际打卡时间'])) ?? NaN,
+      attendanceTimestamp(expectation.expectedAt),
+    );
     const correctionIssue = extractDisplayText(
       pickField(fields, ['补卡异常说明']),
     ).trim();
@@ -1958,7 +1963,7 @@ function buildLatestArchivedResultRecords(
       businessDate,
       userId: extractDisplayText(pickField(fields, ['钉钉员工ID'])).trim(),
       expectation,
-      reason: archivedAnomalyReason(timeStatus, legality, correctionIssue),
+      reason: archivedAnomalyReason(normalizedStatus, legality, correctionIssue),
       syncTime,
       archived: original.automationTask === 'archive-yesterday',
       corrected: isApprovedCorrectionCheck(original),

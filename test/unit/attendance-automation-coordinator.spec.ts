@@ -1204,10 +1204,10 @@ describe('AttendanceAutomationCoordinatorService', () => {
     const invalidDetail = event('invalid-detail', '无效明细甲');
     const early = event('early', '提前下班甲');
     const lateOnDuty = event('late-on-duty', '稍晚上班甲', '白班', 'OnDuty');
-    const exactDespiteLabel = event('wrong-status', '标签错误实际准点甲', '白班', 'OnDuty');
+    const sameMinuteWithLateLabel = event('wrong-status', '同一分钟打卡甲', '白班', 'OnDuty');
     const target = (expectation: ReturnType<typeof event>) => ({ businessDate, userId: 'u-' + expectation.key, expectation });
     const targets = [late, wrongDirection, wrongDay, duplicate, correction, notSigned, noResult, onTime, contradictory, oppositeSlot,
-      staleMissing, invalidDetail, early, lateOnDuty, exactDespiteLabel].map(target);
+      staleMissing, invalidDetail, early, lateOnDuty, sameMinuteWithLateLabel].map(target);
     const at = (time: string, date = businessDate) => Date.parse(`${date}T${time}+08:00`);
     const raw = (expectation: ReturnType<typeof event>, overrides: Record<string, unknown> = {}) => ({
       userId: target(expectation).userId, checkType: expectation.direction,
@@ -1221,8 +1221,8 @@ describe('AttendanceAutomationCoordinatorService', () => {
     raw(onTime, { timeResult: 'NotSigned', baseCheckTime: `${businessDate} 18:00:00.000`, userCheckTime: `${businessDate} 18:00:00.000` }),
     raw(contradictory, { timeResult: 'NotSigned', userCheckTime: at('18:01:00') }),
     raw(staleMissing, { timeResult: 'NotSigned', userCheckTime: null }),
-    raw(lateOnDuty, { userCheckTime: at('18:00:01'), timeResult: 'Normal' }),
-    raw(exactDespiteLabel, { userCheckTime: at('18:00:00'), timeResult: 'Late' }),
+    raw(lateOnDuty, { userCheckTime: at('18:01:00'), timeResult: 'Normal' }),
+    raw(sameMinuteWithLateLabel, { userCheckTime: at('18:00:59'), timeResult: 'Late' }),
     raw(oppositeSlot, { baseCheckTime: at('09:00:00'), userCheckTime: at('08:37:09') }),
     raw(oppositeSlot, { checkType: 'OffDuty', userCheckTime: at('22:12:21') })];
     const rawDetails = [
@@ -1270,7 +1270,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(ding.listAttendanceDetails).toHaveBeenCalledTimes(1);
     expect(ding.listAttendanceDetails).toHaveBeenCalledWith({ start: `${businessDate} 00:00:00`, end: `${businessDate} 23:59:59`,
       userIds: targets.filter(item => item.expectation.key !== duplicate.key &&
-        (failure !== 'none' || ![late.key, onTime.key, contradictory.key, lateOnDuty.key, exactDespiteLabel.key].includes(item.expectation.key))).map(item => item.userId) });
+        (failure !== 'none' || ![late.key, onTime.key, contradictory.key, lateOnDuty.key, sameMinuteWithLateLabel.key].includes(item.expectation.key))).map(item => item.userId) });
     expect(patrol.sendMorningBriefCard).toHaveBeenCalledTimes(1);
     const [card, date, identity] = patrol.sendMorningBriefCard.mock.calls[0];
     expect([date, identity]).toEqual([reportDate, 'unified-full-v4']);
@@ -1284,7 +1284,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(text).not.toContain(contradictory.name);
     expect(text).not.toContain(noResult.name);
     expect(text).not.toContain(staleMissing.name);
-    expect(text).not.toContain(exactDespiteLabel.name);
+    expect(text).not.toContain(sameMinuteWithLateLabel.name);
     const sections = patrol.prepareMorningFollowUps.mock.calls[0][0].sections;
     expect(sections[0].anomalies).toEqual([liveToday]);
     expect(sections[2].normalCount).toBe(1);

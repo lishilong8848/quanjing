@@ -242,7 +242,8 @@ it('ignores unrelated, invalid, ambiguous and approval-only punches', () => {
 it.each([
   ['OnDuty', 0, 'Normal'],
   ['OffDuty', 0, 'Normal'],
-  ['OnDuty', 1000, 'Late'],
+  ['OnDuty', 59000, 'Normal'],
+  ['OnDuty', 60000, 'Late'],
   ['OffDuty', -1000, 'EarlyLeave'],
 ])('applies %s at %i ms', (direction, delay, status) => {
   const item = { ...point.item, direction } as typeof point.item;

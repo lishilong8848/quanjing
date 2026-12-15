@@ -152,14 +152,14 @@ describe('file publication durable workflow', () => {
     const files = [await upload('开机规程.pdf', 'first'), await upload('巡检表.xlsx', 'second')];
     const documents = [
       { metadata: { fldTitle: '开机规程', fldScope: '机房一' }, notice: { nature: 'new', code: 'OPS-010', version: 'V1.0' } },
-      { metadata: { fldTitle: '巡检表', fldScope: '机房二' }, notice: { nature: 'update', code: 'OPS-011', version: 'V2.1' } },
+      { metadata: { fldTitle: '巡检表' }, notice: { nature: 'update', code: 'OPS-011', version: 'V2.1' } },
     ];
     const request = { ...input(['oc_a']), notice: undefined, documents };
     const app = service(gateway);
     await expect(app.submit(boundPublisher, { ...request, documents: [{ ...documents[0], notice: { nature: 'new' } }, documents[1]] }, files))
       .rejects.toThrow('第 1 个文件：请填写发布版本号');
-    await expect(app.submit(boundPublisher, { ...request, documents: [documents[0], { ...documents[1], metadata: { fldTitle: '巡检表' } }] }, files))
-      .rejects.toThrow('第 2 个文件：请补填台账字段「适用范围」');
+    await expect(app.submit(boundPublisher, { ...request, documents: [documents[0], { ...documents[1], metadata: { fldTitle: '巡检表', fldScope: 123 } }] }, files))
+      .rejects.toThrow('第 2 个文件：请检查台账字段「适用范围」的填写格式');
     gateway.prepareBatch.mockImplementation(async input => ({ ...records, title: input.metadata.fldTitle, code: input.notice.code }));
     gateway.commitBatch.mockImplementationOnce(createRecord).mockImplementationOnce(async (body, id) => {
       await createRecord(body, id);
@@ -173,7 +173,7 @@ describe('file publication durable workflow', () => {
     expect(gateway.notifyRecipient.mock.calls[0][0]).toMatchObject({ documents });
     expect(gateway.prepareBatch.mock.calls.map(([entry]) => entry.files.map(file => file.name)))
       .toEqual([['开机规程.pdf'], ['巡检表.xlsx']]);
-    expect(gateway.prepareBatch.mock.calls.map(([entry]) => entry.metadata.fldScope)).toEqual(['机房一', '机房二']);
+    expect(gateway.prepareBatch.mock.calls.map(([entry]) => entry.metadata.fldScope)).toEqual(['机房一', undefined]);
     expect(new Set(gateway.commitBatch.mock.calls.map(([, id]) => id)).size).toBe(2);
     expect(rows.size).toBe(2);
     const restarted = service(gateway);

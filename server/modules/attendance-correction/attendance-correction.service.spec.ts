@@ -541,6 +541,40 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
     expect(store.get(row.id)?.status).toBe('completed');
   });
+  it('rechecks a pending native correction, merges both DingTalk fields for one punch and approves the existing task', async () => {
+    enableNative();
+    const userCheckTime = Date.parse('2026-12-07T09:04:00+08:00');
+    const metadata = { planId: point.punchId, workDate: Date.parse('2026-12-06T00:00:00+08:00'), userCheckTime };
+    const display = { id: 'test-time', name: '补卡时间', value: '2026-12-07 09:04', extValue: JSON.stringify(metadata) };
+    const alias = { id: '', name: 'repairCheckTime', value: String(userCheckTime), extValue: JSON.stringify(metadata) };
+    const pending = { ...unbound, instanceId: 'native-duplicated-time-fields', originatorUserId: owner.dingId };
+    gateway.listNativeApprovalIds.mockResolvedValue([pending.instanceId]);
+    gateway.getNativeApproval.mockResolvedValue({ ...pending, formValues: [display, {
+      ...alias, extValue: JSON.stringify({ ...metadata, planId: '701235' }),
+    }] });
+    await tick();
+    const before = store.native(pending.instanceId)!;
+    expect(service.view(before, admin)).toMatchObject({ actualAt: '', canApprove: false });
+
+    const corrected = { ...pending, formValues: [display, alias] };
+    gateway.getNativeApproval.mockResolvedValue(corrected);
+    await tick(6 * 60 * 60_000 + 1);
+    const after = store.native(pending.instanceId)!;
+    expect(after).toMatchObject({ id: before.id, pointId: point.punchId, status: 'pending' });
+    expect(after.detail).toBeUndefined();
+    expect(service.view(after, admin)).toMatchObject({ workDate: point.workDate, actualAt: '2026-12-07T09:04:00+08:00', canApprove: true });
+    expect(service.view(after, second).canApprove).toBe(false);
+    gateway.executeNativeTask.mockResolvedValue({ ...corrected, status: 'COMPLETED', result: 'agree',
+      tasks: [{ ...pending.tasks[0], status: 'COMPLETED', result: 'agree' }] });
+    service.decide(admin, after.id, { clientMutationId: 'approve-merged-dingtalk-fields', revision: after.revision, decision: 'approve' });
+    await tick();
+    expect(gateway.executeNativeTask).toHaveBeenCalledTimes(1);
+    const action = gateway.executeNativeTask.mock.calls[0][0];
+    expect(action).toMatchObject({ instanceId: pending.instanceId, taskId: pending.tasks[0].taskId, actionerUserId: admin.dingId, decision: 'agree' });
+    expect(action.matchesForm({ ...pending, formValues: [alias, display] })).toBe(true);
+    expect(action.matchesForm({ ...pending, formValues: [{ ...alias, extValue: JSON.stringify({ ...metadata, userCheckTime: userCheckTime + 60_000 }) }, display] })).toBe(false);
+    expect(store.get(after.id)?.status).toBe('completed');
+  });
   it('mirrors a new unbound applicant only to its verified current original approver, then completes the exact native task', async () => {
     enableNative();
     process.env.ATTENDANCE_CORRECTION_FEISHU_CARDS = '1';

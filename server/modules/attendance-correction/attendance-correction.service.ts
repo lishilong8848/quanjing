@@ -1487,7 +1487,7 @@ function readNativeCardPoint(approval: DingTalkNativeApproval) {
       return normalizeWallTime(raw);
     } catch { return ''; }
   }
-  const set = approval.formValues.flatMap(field => {
+  const points = approval.formValues.flatMap(field => {
     if (!field.extValue || field.extValue.length > 4000) return [];
     try {
       const data = JSON.parse(field.extValue);
@@ -1498,8 +1498,15 @@ function readNativeCardPoint(approval: DingTalkNativeApproval) {
       return /^\d{1,16}$/u.test(pointId) && actualAt ? [{ pointId, workDate, actualAt }] : [];
     } catch { return []; }
   });
-  if (set.length === 1) return set[0];
-  const times = approval.formValues.filter(field => ['补卡时间', 'repairCheckTime', 'userCheckTime'].includes(field.name));
-  const actualAt = set.length === 0 && times.length === 1 ? clock(times[0].value) : '';
+  // DingTalk can return the same punch in both the visible field and the repairCheckTime alias.
+  const [point, ...otherPoints] = points;
+  if (point && otherPoints.every(other => other.pointId === point.pointId &&
+    other.workDate === point.workDate && other.actualAt === point.actualAt)) return point;
+
+  const times = approval.formValues
+    .filter(field => ['补卡时间', 'repairCheckTime', 'userCheckTime'].includes(field.name))
+    .map(field => clock(field.value));
+  const [time] = times;
+  const actualAt = !point && time && times.every(other => other === time) ? time : '';
   return { pointId: '', workDate: actualAt.slice(0, 10), actualAt };
 }

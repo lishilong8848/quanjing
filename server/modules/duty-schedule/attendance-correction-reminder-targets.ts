@@ -1,7 +1,8 @@
-import type {
-  AttendanceAnomaly,
-  AttendanceDirection,
-  DingTalkAttendanceResult,
+import {
+  isOnDutyLate,
+  type AttendanceAnomaly,
+  type AttendanceDirection,
+  type DingTalkAttendanceResult,
 } from './attendance-automation.rules';
 import type {
   DingTalkCorrectionApproval,
@@ -103,7 +104,7 @@ function isCorrectableResult(anomaly: AttendanceAnomaly, result: DingTalkAttenda
     case '未打卡': return code === 'NotSigned' && result.userCheckTime === null;
     case '旷工': return code === 'Absenteeism' && result.userCheckTime === null;
     case '迟到': return anomaly.direction === 'OnDuty' && (code === 'Late' || code === 'SeriousLate') &&
-      actual > expected && actual <= captured;
+      isOnDutyLate(actual, expected) && actual <= captured;
     case '早退': return anomaly.direction === 'OffDuty' && (code === 'Early' || code === 'EarlyLeave') &&
       Number.isFinite(actual) && actual < expected && actual <= captured;
     default: return false;

@@ -170,6 +170,8 @@ describe('file publication Feishu adapter', () => {
         { field_id: 'fldDays', field_name: '保留天数', type: 2 },
         { field_id: 'fldUrl', field_name: '关联网页', type: 15 },
         { field_id: 'fldDate', field_name: '修订日期', type: 5 },
+        { field_id: 'fldTime', field_name: '最新发布时间', type: 5 },
+        { field_id: 'fldGrade', field_name: '优先级', type: 3, property: { options: [{ id: 'opt2', name: 'P2-低' }] } },
       ];
       http.get.mockResolvedValue(ok({ items, has_more: false }));
       const preview = await gateway.parse(LINK, files);
@@ -195,6 +197,7 @@ describe('file publication Feishu adapter', () => {
       const prepared = await gateway.prepareBatch({
         batchId: UUID, link: LINK, files, metadata: { fldName: '编辑后的标题', fldCustom: '电气',
           fldDays: '0', fldFlags: ['室内'], fldCheck: false, fldUrl: { text: '', link: 'https://example.test/archive' }, fldDate: 1797292800000,
+          fldTime: null, fldGrade: '',
         }, schemaVersion: preview.schemaVersion,
         notice: { nature: 'update', version: 'V2.1' },
       });
@@ -205,6 +208,8 @@ describe('file publication Feishu adapter', () => {
         修订日期: 1797292800000,
         附件: [{ file_token: 'box_first' }, { file_token: 'box_second' }],
       });
+      expect(prepared.fields).not.toHaveProperty('最新发布时间');
+      expect(prepared.fields).not.toHaveProperty('优先级');
       expect(http.post.mock.calls.map(([url]) => url)).toEqual([
         `${API}/drive/v1/medias/upload_all`, `${API}/drive/v1/medias/upload_all`,
       ]);

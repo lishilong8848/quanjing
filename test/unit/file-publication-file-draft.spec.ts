@@ -41,7 +41,7 @@ it('keeps each filename, code and edit linked to its own attachment', () => {
   });
 });
 
-it('prompts for missing numbering and manual table fields without treating zero or false as blank', () => {
+it('keeps blank ledger fields optional while validating populated values', () => {
   const source: PublicationPreview = {
     ...preview,
     fields: [...preview.fields,
@@ -50,12 +50,13 @@ it('prompts for missing numbering and manual table fields without treating zero 
     ],
     fileDefaults: [{ ...preview.fileDefaults![0], recognizedCode: false }, preview.fileDefaults![1]],
   };
-  expect(publicationFileRow(first, source)).toMatchObject({ code: '', missingLedgerFields: [
-    { key: 'fldDays' }, { key: 'fldFlag' },
-  ] });
+  expect(publicationFileRow(first, source)).toMatchObject({ code: '', invalidLedgerFields: [] });
+  expect(publicationFileRow(first, source, { fields: {
+    fldDays: { name: '保留天数', value: 'invalid' },
+  } })).toMatchObject({ invalidLedgerFields: [{ key: 'fldDays' }] });
   expect(publicationFileRow(first, source, { fields: {
     fldCode: { name: '文件编号', value: 'OPS-010' }, fldDays: { name: '保留天数', value: '0' }, fldFlag: { name: '是否有历史版本', value: false },
-  } })).toMatchObject({ code: 'OPS-010', missingLedgerFields: [] });
+  } })).toMatchObject({ code: 'OPS-010', invalidLedgerFields: [] });
 });
 
 it('removes only the confirmed file and keeps the other attachment and edits after recovery', () => {

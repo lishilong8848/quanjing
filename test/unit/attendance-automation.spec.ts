@@ -571,6 +571,19 @@ describe('attendance automation expectation plan', () => {
     expect(status({ ...punch, original: { derived: true } })).toBe('NotSigned');
   });
 
+  it.each([['09:00:00', 'Normal'], ['09:00:14', 'Normal'], ['09:00:51', 'Normal'], ['09:00:59', 'Normal'], ['09:01:00', 'Late']])(
+    'uses the scheduled minute for a DingTalk late punch at %s and keeps the actual seconds', (punchTime, result) => {
+      const expectation: AttendanceExpectation = { key: 'fixture', name: '隔离测试', building: 'A楼', shiftLabel: '白班',
+        direction: 'OnDuty', expectedAt: '2026-12-15 09:00:00', status: 'on_duty' };
+      const raw = { userId: 'fixture', checkType: 'OnDuty', baseCheckTime: '2026-12-15 09:00:00',
+        userCheckTime: `2026-12-15 ${punchTime}`, timeResult: 'Late', sourceType: 'USER', workDate: '2026-12-15 00:00:00' };
+      const matched = matchDingTalkResultsToExpectations([expectation], [{ userId: 'fixture', name: expectation.name }], [raw]);
+      expect(matched[0]).toMatchObject({ timeResult: result, userCheckTime: raw.userCheckTime });
+      const historical = classifyAttendanceExpectations([expectation], [{ ...matched[0], timeResult: 'Late' }]);
+      expect(historical.anomalies.map(item => item.reason)).toEqual(result === 'Late' ? ['迟到'] : []);
+    },
+  );
+
   it('uses a valid punch detail when the summary result is still NotSigned', () => {
     const plan = buildAttendanceExpectationPlan({
       task: 'morning-on-duty-reminder',
