@@ -385,6 +385,65 @@ describe('attendance archive business identity', () => {
     ]);
   });
 
+  it('merges an exact duplicate raw punch across multiple shifts without merging the overtime shift or guessing by time', () => {
+    const date = '2026-12-14';
+    const workDate = Date.parse(date + 'T00:00:00+08:00');
+    const checkTime = Date.parse(date + 'T17:54:36+08:00');
+    const night = row('正常', checkTime);
+    const punch = { recordId: 'ding-punch-exact', direction: 'OnDuty', userCheckTime: checkTime, invalidReason: '需要二次确认' };
+    const makeShift = (key: string, rawPunch: typeof punch) => JSON.stringify({
+      expectationKey: key,
+      attendanceChecks: [{ expectation: { key, direction: 'OnDuty', expectedAt: date + ' 18:00:00' },
+        timeResult: 'Normal', userCheckTime: checkTime }],
+      rawPunches: [rawPunch],
+    });
+    night.fields.工作日期 = workDate;
+    night.fields.打卡类型 = '上班';
+    night.fields.原始记录JSON = makeShift(date + ':building_a:night:OnDuty:测试', punch);
+    const nightKey = attendanceBusinessKey(night.fields)!;
+    night.fields.记录唯一键 = nightKey;
+    const overtime = {
+      ...night, fields: { ...night.fields, 记录唯一键: 'overtime', 原始记录JSON: makeShift(
+        date + ':building_c:overtime_night:OnDuty:测试:recApprovedOvertime',
+        { ...punch, recordId: 'different-ding-punch', invalidReason: '' },
+      ) },
+    };
+    const detail = { key: 'detail-exact', fields: {
+      ...night.fields, 记录唯一键: 'detail-exact', 记录类型: '打卡明细', 钉钉记录ID: punch.recordId,
+      原始记录JSON: JSON.stringify({ rawPunches: [punch] }),
+    } };
+    const unresolved = { ...detail.fields, 记录唯一键: 'standalone-not-proven', 记录类型: '考勤结果',
+      钉钉记录ID: 'different-id', 原始记录JSON: JSON.stringify({ rawPunches: [{ ...punch, recordId: 'different-id' }] }),
+    };
+    const plan = reconcileAttendanceRows([night, overtime, detail], [
+      { record_id: 'rec-duplicate', fields: { ...detail.fields, 记录类型: '考勤结果' } },
+      { record_id: 'rec-night', fields: night.fields },
+      { record_id: 'rec-unresolved', fields: unresolved },
+    ]);
+    expect(plan.rows).toHaveLength(2);
+    const kept = plan.rows.find(candidate => candidate.key === nightKey)!;
+    expect(kept.recordId).toBe('rec-night');
+    expect(JSON.parse(String(kept.fields.原始记录JSON)).rawPunches).toEqual([punch]);
+    expect(plan.rows.find(candidate => candidate.key === attendanceBusinessKey(overtime.fields))?.fields).toMatchObject({
+      文本: expect.stringContaining('夜班加班'), 班次: '夜班',
+    });
+    expect(plan.duplicates.map(candidate => candidate.record_id)).toEqual(['rec-duplicate']);
+
+    const misclassified = { ...detail, fields: { ...detail.fields, 原始记录JSON: JSON.stringify({
+      attendanceShiftKey: date + ':building_c:overtime_night', rawPunches: [punch],
+    }) } };
+    const exactMatch = reconcileAttendanceRows([night, overtime, misclassified], []);
+    expect(exactMatch.rows).toHaveLength(2);
+    expect(JSON.parse(String(exactMatch.rows.find(candidate => candidate.key === nightKey)?.fields.原始记录JSON)).rawPunches)
+      .toEqual([punch]);
+
+    const conflict = reconcileAttendanceRows([night, {
+      ...overtime, fields: { ...overtime.fields, 原始记录JSON: makeShift(date + ':building_c:overtime_night:OnDuty:测试:recApprovedOvertime', punch) },
+    }, detail], []);
+    expect(conflict.rows).toHaveLength(3);
+    expect(conflict.duplicates).toEqual([]);
+  });
+
   it('does not expand a daily sync into unrelated historical duplicate cleanup', () => {
     const current = row(
       '正常',

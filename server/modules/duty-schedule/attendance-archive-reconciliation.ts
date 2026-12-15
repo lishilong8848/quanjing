@@ -16,6 +16,7 @@ export interface ReconciledAttendanceRow {
 
 export interface ReconcileAttendanceRowsOptions {
   includeExistingOnlyDuplicates?: boolean;
+  mergeRawPunchAliases?: boolean;
 }
 
 const text = (value: unknown): string => extractDisplayText(value, '').trim();
@@ -67,19 +68,33 @@ export function reconcileAttendanceRows(
     return groups.get(key)!;
   };
   const shiftKeysByPersonDate = new Map<string, Set<string>>();
-  const registerIdentity = (identity: AttendanceShiftIdentity | undefined) => {
+  const shiftKeysByPunch = new Map<string, Set<string>>();
+  const registerIdentity = (fields: Record<string, unknown>) => {
+    const identity = resolveAttendanceShiftIdentity(fields);
     if (!identity) return;
     const keys =
       shiftKeysByPersonDate.get(identity.personDateKey) || new Set<string>();
     keys.add(identity.businessKey);
     shiftKeysByPersonDate.set(identity.personDateKey, keys);
+    if (options.mergeRawPunchAliases === false || text(fields.记录类型) !== '考勤结果') return;
+    for (const id of rawPunchIds(fields)) {
+      const punchKey = JSON.stringify([identity.personDateKey, id]);
+      const owners = shiftKeysByPunch.get(punchKey) || new Set<string>();
+      owners.add(identity.businessKey);
+      shiftKeysByPunch.set(punchKey, owners);
+    }
   };
-  incoming.forEach((row) =>
-    registerIdentity(resolveAttendanceShiftIdentity(row.fields)),
-  );
-  existing.forEach((record) =>
-    registerIdentity(resolveAttendanceShiftIdentity(record.fields || {})),
-  );
+  const rawPunchOwner = (fields: Record<string, unknown>, personDateKey: string | undefined) => {
+    if (!personDateKey || !shiftKeysByPunch.size) return undefined;
+    const checks = parseOriginal(fields.原始记录JSON).attendanceChecks;
+    if (Array.isArray(checks) && checks.length) return undefined;
+    const ids = rawPunchIds(fields, true);
+    const owners = ids.map(id => shiftKeysByPunch.get(JSON.stringify([personDateKey, id])));
+    const owner = owners[0]?.size === 1 ? [...owners[0]][0] : undefined;
+    return owner && owners.every(keys => keys?.size === 1 && keys.has(owner)) ? owner : undefined;
+  };
+  incoming.forEach(row => registerIdentity(row.fields));
+  existing.forEach(record => registerIdentity(record.fields || {}));
   for (const row of incoming) {
     if (!isAttendanceArchiveRow(row.fields)) {
       rows.push(row);
@@ -90,7 +105,11 @@ export function reconcileAttendanceRows(
     const candidates = personDateKey
       ? shiftKeysByPersonDate.get(personDateKey)
       : undefined;
+    const owner = !identity || text(row.fields.记录类型) === '打卡明细'
+      ? rawPunchOwner(row.fields, personDateKey)
+      : undefined;
     const key =
+      owner ||
       identity?.businessKey ||
       (candidates?.size === 1
         ? [...candidates][0]
@@ -104,9 +123,12 @@ export function reconcileAttendanceRows(
     const fields = record.fields || {};
     if (!isAttendanceArchiveRow(fields)) continue;
     const identity = resolveAttendanceShiftIdentity(fields);
-    let key = identity?.businessKey;
+    const personDateKey = attendancePersonDateKey(fields);
+    const owner = !identity || text(fields.记录类型) === '打卡明细'
+      ? rawPunchOwner(fields, personDateKey)
+      : undefined;
+    let key = owner || identity?.businessKey;
     if (!key) {
-      const personDateKey = attendancePersonDateKey(fields);
       const candidates = personDateKey
         ? shiftKeysByPersonDate.get(personDateKey)
         : undefined;
@@ -135,7 +157,7 @@ export function reconcileAttendanceRows(
     );
     const identity = candidates
       .map(resolveAttendanceShiftIdentity)
-      .find((value): value is AttendanceShiftIdentity => Boolean(value));
+      .find(value => value?.businessKey === key);
     const fields = buildAggregatedFields(candidates, selected, key, identity);
     const original = Object.assign(
       {},
@@ -191,7 +213,8 @@ export function reconcileAttendanceRows(
     const keeper =
       items.existing.find(
         (record) => text(record.fields?.记录唯一键) === key,
-      ) || items.existing[0];
+      ) || items.existing.find(record => attendanceBusinessKey(record.fields || {}) === key) ||
+      items.existing[0];
     const expectationKey = text(original.expectationKey);
     rows.push({
       key,
@@ -238,6 +261,8 @@ export function attendanceFieldsMatch(
       JSON.stringify(
         parseOriginal(actual.原始记录JSON).attendanceChecks || [],
       ) &&
+    JSON.stringify(parseOriginal(expected.原始记录JSON).rawPunches || []) ===
+      JSON.stringify(parseOriginal(actual.原始记录JSON).rawPunches || []) &&
     evidenceTokens(expected.补卡举证材料).every((token) =>
       evidenceTokens(actual.补卡举证材料).includes(token),
     )
@@ -281,12 +306,13 @@ function buildAggregatedFields(
   const date = workDate(selected.工作日期) || identity?.date || '';
   const name = text(selected.姓名);
   const shiftLabel = identity?.label || text(selected.班次);
+  const archiveShift = identity?.shiftCode.startsWith('overtime_') ? shiftLabel.replace(/加班$/u, '') : shiftLabel;
   return {
     ...selected,
     文本: [date, name, shiftLabel || '班次', status].filter(Boolean).join(' '),
     记录唯一键: key,
     记录类型: '考勤结果',
-    班次: shiftLabel,
+    班次: archiveShift,
     打卡类型: '班次汇总',
     应打卡时间:
       expectedTimes.length > 0
@@ -423,6 +449,14 @@ function collectRawPunches(
       left.userCheckTime - right.userCheckTime ||
       left.direction.localeCompare(right.direction),
   );
+}
+
+function rawPunchIds(fields: Record<string, unknown>, requireAll = false): string[] {
+  const rawPunches = parseOriginal(fields.原始记录JSON).rawPunches;
+  const ids = Array.isArray(rawPunches) ? rawPunches.map(punch => text(punch?.recordId ?? punch?.id)) : [];
+  if (requireAll && ids.some(id => !id || id === '0')) return [];
+  if (text(fields.记录类型) === '打卡明细') ids.push(text(fields.钉钉记录ID));
+  return [...new Set(ids.filter(id => id && id !== '0'))];
 }
 
 function directionStatus(
@@ -682,14 +716,10 @@ function resolveAttendanceShiftIdentity(
   }
   if (hints.size !== 1) return undefined;
   const [buildingCode, shiftCode] = [...hints][0].split(':');
-  const label =
-    shiftCode === 'night'
-      ? '夜班'
-      : shiftCode === 'long_white'
-        ? '长白班'
-        : shiftCode === 'white'
-          ? '白班'
-          : text(fields.班次);
+  const label = {
+    night: '夜班', long_white: '长白班', white: '白班',
+    overtime_night: '夜班加班', overtime_white: '白班加班',
+  }[shiftCode] || text(fields.班次);
   const businessKey = `attendance-v4-${createHash('sha256')
     .update(JSON.stringify([userId, date, buildingCode, shiftCode]))
     .digest('hex')}`;
@@ -708,11 +738,12 @@ function parseAttendanceExpectationKey(value: unknown): {
   buildingCode: string;
   shiftCode: string;
 } | null {
-  const match =
-    /^\d{4}-\d{2}-\d{2}:(building_[abcdeh]|station_110):(white|night|long_white):(OnDuty|OffDuty):.+$/u.exec(
-      String(value || '').trim(),
-    );
-  return match ? { buildingCode: match[1], shiftCode: match[2] } : null;
+  return parseAttendanceShiftHint(attendanceShiftKeyFromExpectationKey(String(value || '').trim()));
+}
+
+export function attendanceShiftKeyFromExpectationKey(value: string): string {
+  const match = /^(\d{4}-\d{2}-\d{2}:(?:building_[abcdeh]|station_110):(?:white|night|long_white|overtime_white|overtime_night)):(?:OnDuty|OffDuty):.+$/u.exec(value);
+  return match?.[1] || '';
 }
 
 function parseAttendanceShiftHint(value: unknown): {
@@ -720,7 +751,7 @@ function parseAttendanceShiftHint(value: unknown): {
   shiftCode: string;
 } | null {
   const match =
-    /^\d{4}-\d{2}-\d{2}:(building_[abcdeh]|station_110):(white|night|long_white)$/u.exec(
+    /^\d{4}-\d{2}-\d{2}:(building_[abcdeh]|station_110):(white|night|long_white|overtime_white|overtime_night)$/u.exec(
       String(value || '').trim(),
     );
   return match ? { buildingCode: match[1], shiftCode: match[2] } : null;

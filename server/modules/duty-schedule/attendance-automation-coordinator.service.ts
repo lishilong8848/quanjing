@@ -1035,14 +1035,25 @@ export class AttendanceAutomationCoordinatorService {
       snapshot.corrections,
       discoveredCorrections,
     );
-    let results = tagAttendanceResults(
+    const targetKeys = new Set(expectations.map(item => item.key));
+    let comparison = expectations;
+    if (corrections.length || snapshot.results.some(item => item.procInstId)) {
+      // A repair only writes its targets, but an approval may already belong to another shift.
+      const archived = await this.feishuGateway.readArchivedAttendanceSummary(businessDate);
+      const targetNames = new Set(expectations.map(item => normalizeName(item.name)));
+      const neighbors = [...archived.normal, ...archived.anomalies].filter(item =>
+        !targetKeys.has(item.key) && targetNames.has(normalizeName(item.name)),
+      );
+      comparison = [...expectations, ...neighbors];
+    }
+    const results = tagAttendanceResults(
       deriveAttendanceResults(
-        expectations,
+        comparison,
         snapshot.users,
         [],
         snapshot.results,
         corrections,
-      ),
+      ).filter(item => typeof item.original.expectationKey === 'string' && targetKeys.has(item.original.expectationKey)),
       'archive-yesterday',
     );
     const archived = await this.feishuGateway.archiveAttendance({
@@ -3289,9 +3300,10 @@ export function deriveAttendanceResults(
   rawResults: readonly DingTalkAttendanceRawResult[] = [],
   corrections: readonly DingTalkCorrectionApproval[] = [],
 ): DingTalkAttendanceRawResult[] {
+  const distinctExpectations = [...new Map(expectations.map(point => [point.key, point])).values()];
   const matchedByExpectation = new Map<string, DingTalkAttendanceResult>(
     matchDingTalkResultsToExpectations(
-      expectations,
+      distinctExpectations,
       users,
       rawResults,
       details,
@@ -3305,7 +3317,7 @@ export function deriveAttendanceResults(
     userIdsByName.set(key, current);
   });
 
-  return expectations.flatMap((expectation) => {
+  const points = distinctExpectations.flatMap((expectation) => {
     const matched = matchedByExpectation.get(expectation.key);
     const candidateIds =
       userIdsByName.get(normalizeName(expectation.name)) || [];
@@ -3323,62 +3335,95 @@ export function deriveAttendanceResults(
       expectation,
       relatedRaw,
     );
+    const rawProcessId = relatedRaw?.procInstId;
+    const processId = relatedCorrection?.processInstanceId ||
+      (rawProcessId && !corrections.some(item => item.processInstanceId === rawProcessId) ? rawProcessId : '');
+    const anchored = Boolean(processId && rawProcessId === processId);
+    const anchorTime = anchored ? toEpochMillis(relatedRaw?.baseCheckTime ?? null) : relatedCorrection?.correctionTime;
+    const namedRegularShift = /长白班|白班|夜班/u.test(relatedCorrection?.planText || '') &&
+      expectation.status !== 'overtime';
+    return [{
+      expectation, userId, matched, relatedRaw, relatedCorrection, processId, anchored, namedRegularShift,
+      distance: anchorTime
+        ? Math.abs(anchorTime - parseShanghaiDateTime(expectation.expectedAt))
+        : Number.POSITIVE_INFINITY,
+    }];
+  });
+
+  // A native approval may credit only one scheduled punch. Equal claims stay unresolved.
+  const claims = new Map<string, { point: typeof points[number]; tied: boolean }>();
+  for (const point of points) {
+    if (!point.processId) continue;
+    const current = claims.get(point.processId);
+    const priority = current ? Number(point.anchored) - Number(current.point.anchored) ||
+      (point.distance === current.point.distance ? 0 : current.point.distance - point.distance) ||
+      Number(point.namedRegularShift) - Number(current.point.namedRegularShift) : 0;
+    if (!current || priority > 0) {
+      claims.set(point.processId, { point, tied: false });
+    } else if (priority === 0 && point.expectation.key !== current.point.expectation.key) {
+      current.tied = true;
+    }
+  }
+
+  return points.map((point) => {
+    const { expectation, userId, relatedRaw, processId } = point;
+    const claim = claims.get(processId);
+    const ownsApproval = claim?.point === point && !claim.tied;
+    const relatedCorrection = ownsApproval ? point.relatedCorrection : undefined;
+    const rawBelongs = relatedRaw?.procInstId
+      ? ownsApproval && relatedRaw.procInstId === processId
+      : !processId || ownsApproval;
+    const rejectedApprovalPunch = !ownsApproval && (processId || relatedRaw?.procInstId) &&
+      /APPROVE/iu.test(point.matched?.sourceType || '');
+    const matched = rejectedApprovalPunch ? undefined : point.matched;
     const correctionEvidenceStatus = resolveCorrectionEvidenceStatus(
-      relatedRaw,
+      rawBelongs ? relatedRaw : undefined,
       relatedCorrection,
     );
     const correctionApproved = isApprovedCorrection(relatedCorrection);
     const correctedAt = correctionApproved
       ? relatedCorrection?.correctionTime
       : null;
-    const processInstanceId =
-      relatedRaw?.procInstId || relatedCorrection?.processInstanceId || null;
-    return [
-      {
-        id: `derived-${createHash('sha256')
-          .update(expectation.key)
-          .digest('hex')
-          .slice(0, 24)}`,
-        userId,
-        checkType: expectation.direction,
-        baseCheckTime: expectation.expectedAt,
-        userCheckTime: correctedAt || matched?.userCheckTime || null,
-        workDate: `${expectation.expectedAt.slice(0, 10)} 00:00:00`,
-        timeResult: correctionApproved
-          ? 'Normal'
-          : matched?.timeResult || 'NotSigned',
-        locationResult: null,
-        approveId: relatedRaw?.approveId || null,
-        procInstId: processInstanceId,
-        sourceType:
-          relatedCorrection || /APPROVE/iu.test(relatedRaw?.sourceType || '')
-            ? 'APPROVE'
-            : matched?.sourceType || 'SCHEDULE_COMPARISON',
-        ...(correctionEvidenceStatus ? { correctionEvidenceStatus } : {}),
-        original: {
-          derived: true,
-          expectationKey: expectation.key,
-          attendanceChecks: [
-            {
-              expectation,
-              timeResult: correctionApproved
-                ? 'Normal'
-                : matched?.timeResult || 'NotSigned',
-              userCheckTime: correctedAt || matched?.userCheckTime || null,
-              sourceType: relatedCorrection ? 'APPROVE' : matched?.sourceType,
-              correctionEvidenceStatus,
-              ...(matched?.invalidRecordMsg ? { invalidRecordMsg: matched.invalidRecordMsg } : {}),
-              ...(processInstanceId ? { processInstanceId } : {}),
-            },
-          ],
-          source:
-            rawResults.length > 0
-              ? 'schedule-and-attendance-list'
-              : 'schedule-and-listRecord',
-          ...(processInstanceId ? { processInstanceId } : {}),
-        },
+    const processInstanceId = ownsApproval ? processId : null;
+    const timeResult = correctionApproved ? 'Normal' : matched?.timeResult || 'NotSigned';
+    const userCheckTime = correctedAt || matched?.userCheckTime || null;
+    return {
+      id: `derived-${createHash('sha256')
+        .update(expectation.key)
+        .digest('hex')
+        .slice(0, 24)}`,
+      userId,
+      checkType: expectation.direction,
+      baseCheckTime: expectation.expectedAt,
+      userCheckTime,
+      workDate: `${expectation.expectedAt.slice(0, 10)} 00:00:00`,
+      timeResult,
+      locationResult: null,
+      approveId: rawBelongs ? relatedRaw?.approveId || null : null,
+      procInstId: processInstanceId,
+      sourceType:
+        processInstanceId || (rawBelongs && /APPROVE/iu.test(relatedRaw?.sourceType || ''))
+          ? 'APPROVE'
+          : matched?.sourceType || 'SCHEDULE_COMPARISON',
+      ...(correctionEvidenceStatus ? { correctionEvidenceStatus } : {}),
+      original: {
+        derived: true,
+        expectationKey: expectation.key,
+        attendanceChecks: [
+          {
+            expectation,
+            timeResult,
+            userCheckTime,
+            sourceType: relatedCorrection ? 'APPROVE' : matched?.sourceType,
+            correctionEvidenceStatus,
+            ...(matched?.invalidRecordMsg ? { invalidRecordMsg: matched.invalidRecordMsg } : {}),
+            ...(processInstanceId ? { processInstanceId } : {}),
+          },
+        ],
+        source: rawResults.length > 0 ? 'schedule-and-attendance-list' : 'schedule-and-listRecord',
+        ...(processInstanceId ? { processInstanceId } : {}),
       },
-    ];
+    };
   });
 }
 
@@ -3391,7 +3436,8 @@ function findClosestRawAttendanceResult(
   return records
     .filter(
       (record) =>
-        record.userId === userId && record.checkType === expectation.direction,
+        record.userId === userId && record.checkType === expectation.direction &&
+        Math.abs(toEpochMillis(record.baseCheckTime) - expectedMillis) <= 90 * 60 * 1000,
     )
     .sort(
       (left, right) =>
@@ -3428,7 +3474,8 @@ function findClosestCorrectionApproval(
 ): DingTalkCorrectionApproval | undefined {
   if (relatedRaw?.procInstId) {
     const exact = corrections.find(
-      (item) => item.processInstanceId === relatedRaw.procInstId,
+      (item) => item.processInstanceId === relatedRaw.procInstId && item.userId === userId &&
+        matchesCorrectionPlan(item, expectation),
     );
     if (exact) return exact;
   }
@@ -3436,9 +3483,7 @@ function findClosestCorrectionApproval(
   const expectedDate = expectation.expectedAt.slice(0, 10);
   const candidates = corrections
     .flatMap((correction) => {
-      if (correction.userId !== userId) return [];
-      const direction = inferCorrectionDirection(correction.planText);
-      if (direction && direction !== expectation.direction) return [];
+      if (correction.userId !== userId || !matchesCorrectionPlan(correction, expectation)) return [];
       const correctionDate = correctionBusinessDate(correction);
       if (correctionDate && correctionDate !== expectedDate) return [];
       const distance = correction.correctionTime
@@ -3456,6 +3501,16 @@ function findClosestCorrectionApproval(
     (candidate) => candidate.distance === bestDistance,
   );
   return closest.length === 1 ? closest[0].correction : undefined;
+}
+
+function matchesCorrectionPlan(correction: DingTalkCorrectionApproval, expectation: AttendanceExpectation): boolean {
+  const direction = inferCorrectionDirection(correction.planText);
+  const building = /([A-H][楼栋]|110站)/iu.exec(correction.planText)?.[1].toUpperCase().replace('栋', '楼');
+  const shift = /长白班|白班|夜班/u.exec(correction.planText)?.[0];
+  if (direction && direction !== expectation.direction) return false;
+  if (building && building !== expectation.building) return false;
+  if (shift && !expectation.shiftLabel.startsWith(shift)) return false;
+  return !/加班/u.test(correction.planText) || expectation.status === 'overtime';
 }
 
 function inferCorrectionDirection(

@@ -2154,6 +2154,67 @@ describe('AttendanceAutomationCoordinatorService', () => {
 });
 
 describe('deriveAttendanceResults correction reconciliation', () => {
+  it.each([
+    { planText: '夜班上班', assigned: true },
+    { planText: '上班卡', assigned: false },
+  ])('archives one approval only for the identifiable punch when DingTalk returns $planText', async ({ planText, assigned }) => {
+    const expectedAt = '2026-12-14 18:00:00';
+    const scheduled = {
+      key: '2026-12-14:building_c:night:OnDuty:测试甲', name: '测试甲', building: 'C楼',
+      shiftLabel: '夜班', direction: 'OnDuty' as const, status: 'on_duty' as const, expectedAt,
+    };
+    const overtime = {
+      ...scheduled, key: '2026-12-14:building_h:overtime_night:OnDuty:测试甲:recOvertime',
+      building: 'H楼', shiftLabel: '夜班加班', status: 'overtime' as const,
+    };
+    const previousNight = {
+      ...scheduled, key: '2026-12-14:building_h:night:OffDuty:测试甲', building: 'H楼',
+      direction: 'OffDuty' as const, expectedAt: '2026-12-14 09:00:00',
+    };
+    const processInstanceId = 'proc-same-on-duty-punch';
+    const correctionTime = Date.parse('2026-12-14T18:00:00+08:00');
+    const workDate = Date.parse('2026-12-14T00:00:00+08:00');
+    const correction = { processInstanceId, userId: 'ding-user', status: 'COMPLETED', result: 'agree',
+      correctionTime, workDate, planText, reason: '补卡', photoUrls: ['https://example.test/evidence'], original: {} };
+    const result = {
+      id: 'id-native-on-duty', userId: 'ding-user', checkType: 'OnDuty', baseCheckTime: correctionTime,
+      userCheckTime: correctionTime, workDate, timeResult: 'Normal', locationResult: null,
+      approveId: 'approve-on-duty', procInstId: processInstanceId, sourceType: 'APPROVE', original: {},
+    };
+    const actualOffDuty = Date.parse('2026-12-14T09:03:00+08:00');
+    const results = deriveAttendanceResults(
+      [overtime, previousNight, scheduled], [{ userId: 'ding-user', name: '测试甲' }], [],
+      [result, { ...result, id: 'id-previous-off-duty', checkType: 'OffDuty',
+        baseCheckTime: Date.parse('2026-12-14T09:00:00+08:00'), userCheckTime: actualOffDuty,
+        procInstId: null, approveId: null, sourceType: 'USER' }],
+      [correction],
+    );
+    expect(results[0]).toMatchObject({ procInstId: null, approveId: null, timeResult: 'NotSigned', userCheckTime: null });
+    expect(results[1]).toMatchObject({ procInstId: null, timeResult: 'Normal', userCheckTime: '2026-12-14 09:03:00' });
+    expect(results[2]).toMatchObject(assigned
+      ? { procInstId: processInstanceId, timeResult: 'Normal', userCheckTime: correctionTime }
+      : { procInstId: null, timeResult: 'NotSigned', userCheckTime: null });
+    if (assigned) {
+      const gateway = {
+        archiveAttendance: jest.fn().mockResolvedValue({ total: 1 }),
+        readArchivedAttendanceSummary: jest.fn().mockResolvedValue({ normal: [scheduled], anomalies: [] }),
+      };
+      const service = new AttendanceAutomationCoordinatorService(
+        {} as any, {} as any, gateway as any, { write: jest.fn() } as any,
+      );
+      jest.spyOn(service as any, 'loadOrCaptureRepairSnapshot').mockResolvedValue({
+        users: [{ userId: 'ding-user', name: '测试甲' }], corrections: [correction], results: [result],
+      });
+      await service['recheckArchivedAnomalies']('2026-12-15', '2026-12-14', [
+        { businessDate: '2026-12-14', userId: 'ding-user', expectation: overtime },
+      ]);
+      expect(gateway.archiveAttendance).toHaveBeenCalledWith(expect.objectContaining({
+        results: [expect.objectContaining({ timeResult: 'NotSigned', procInstId: null,
+          original: expect.objectContaining({ expectationKey: overtime.key }) })],
+      }));
+    }
+  });
+
   it('links an approved correction when the APPROVE attendance row has no process instance id', () => {
     const expectedAt = '2026-09-04 18:00:00';
     const correctedAt = Date.parse('2026-09-04T10:00:00.000Z');

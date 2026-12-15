@@ -20,6 +20,7 @@ import type { AttendanceAnomalyCard } from './attendance-automation.card';
 import {
   attendanceBusinessKey,
   attendanceFieldsMatch,
+  attendanceShiftKeyFromExpectationKey,
   reconcileAttendanceRows,
 } from './attendance-archive-reconciliation';
 import {
@@ -368,6 +369,7 @@ export class AttendanceAutomationFeishuGateway {
     const reconciliation = reconcileAttendanceRows(
       attendanceRows,
       existingRecords,
+      { mergeRawPunchAliases: !input.repairKeys },
     );
     const rows: ArchiveRow[] = [...reconciliation.rows, ...correctionRows];
     if (input.repairKeys) {
@@ -1729,14 +1731,6 @@ function resolveDetailCheckType(
   if (/上班时间以最早打卡时间为准/u.test(reason)) return 'OnDuty';
   if (/下班时间以最晚打卡时间为准/u.test(reason)) return 'OffDuty';
   return detail.checkType;
-}
-
-function attendanceShiftKeyFromExpectationKey(value: string): string {
-  const match =
-    /^(\d{4}-\d{2}-\d{2}):(building_[abcdeh]|station_110):(white|night|long_white):(OnDuty|OffDuty):.+$/u.exec(
-      value,
-    );
-  return match ? [match[1], match[2], match[3]].join(':') : '';
 }
 
 function buildArchivedAttendanceSummary(
