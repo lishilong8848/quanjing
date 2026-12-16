@@ -44,12 +44,13 @@ describe('file publication HTTP flow', () => {
         fields: { 文件名称: input.metadata.fldTitle, 附件: input.files.map(file => ({ file_token: file.name })) },
       }));
       const commitBatch = jest.fn(async (_body: unknown, id: string) => 'rec_' + id);
+      const deleteArchivedRecord = jest.fn(async (_target: unknown, _id: string) => {});
       const notifyRecipient = jest.fn(async (_batch: { id: string }, _group: { id: string; name: string }) => 'om_publication');
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
           tables: () => [{ link, label: preview.tableName }], groups: () => groups, parse: async () => preview,
           recordSources: () => [{ url: link, label: preview.tableName }],
-          prepareBatch, commitBatch, notifyRecipient, resolveManualRecipients, searchRecipientPeople,
+          prepareBatch, commitBatch, deleteArchivedRecord, notifyRecipient, resolveManualRecipients, searchRecipientPeople,
         }).compile();
       app = module.createNestApplication();
       app.use((request: Request, _response: Response, next: NextFunction) => {
@@ -83,6 +84,14 @@ describe('file publication HTTP flow', () => {
       expect(searchRecipientPeople).toHaveBeenCalledWith('测试');
       const parsed = await send('/parse', 'publisher', JSON.stringify({ link, files: [{ name: '巡检.pdf', size: 8 }] }));
       expect(await parsed.json()).toMatchObject({ fields });
+      const mb = 1024 * 1024;
+      const parseSizes = (...sizes: number[]) => send('/parse', 'publisher', JSON.stringify({
+        link, files: sizes.map((size, index) => ({ name: `test-${index}.pdf`, size })),
+      }));
+      expect((await parseSizes(50 * mb + 1)).status).toBe(400);
+      const overBatch = await parseSizes(50 * mb, 50 * mb, 1);
+      expect(overBatch.status).toBe(400);
+      expect(await overBatch.json()).toMatchObject({ message: expect.stringContaining('100 MB') });
 
       const requestId = randomUUID();
       const otherId = randomUUID();
@@ -170,7 +179,10 @@ describe('file publication HTTP flow', () => {
       numbered.set('requestId', randomUUID());
       numbered.delete('metadata');
       numbered.delete('notice');
-      numbered.append('files', new Blob(['second attachment']), '更新记录.xlsx');
+      numbered.delete('files');
+      const maximumFile = new Blob([new Uint8Array(50 * mb)]);
+      numbered.append('files', maximumFile, '巡检.pdf');
+      numbered.append('files', maximumFile, '更新记录.xlsx');
       numbered.set('documents', JSON.stringify([
         { metadata: { fldTitle: '首次发布', fldCode: 'FP-010' }, notice: { nature: 'new', version: 'V1.0' } },
         { metadata: { fldTitle: '更新记录', fldCode: 'FP-011' }, notice: { nature: 'update', version: 'V2.1' } },
@@ -187,13 +199,42 @@ describe('file publication HTTP flow', () => {
         { fields: { 附件: [{ file_token: '巡检.pdf' }] } },
         { fields: { 附件: [{ file_token: '更新记录.xlsx' }] } },
       ]);
+      const [firstFile, secondFile] = numberedBatch.files;
+      expect([firstFile.size, secondFile.size]).toEqual([50 * mb, 50 * mb]);
+      const route = `/batches/${numberedBatch.id}/delete`;
+      const removal = JSON.stringify({ documentId: firstFile.id });
+      expect((await send(route, 'publisher', removal)).status).toBe(403);
+      expect((await send(route, 'reviewer', '{}')).status).toBe(404);
+      expect(deleteArchivedRecord).not.toHaveBeenCalled();
+      deleteArchivedRecord.mockRejectedValueOnce(new BadGatewayException('存档删除待核对'));
+      expect((await send(route, 'reviewer', removal)).status).toBe(502);
+      expect(await (await send(`/batches/${numberedBatch.id}`, 'reviewer')).json()).toMatchObject({
+        batch: { files: [{ id: firstFile.id }, { id: secondFile.id }] },
+      });
+      const removed = await send(route, 'reviewer', removal);
+      expect(await removed.json()).toEqual({ deleted: true });
+      expect(deleteArchivedRecord).toHaveBeenLastCalledWith(expect.objectContaining({ sourceUrl: link }), 'rec_' + firstFile.id);
+      expect(await (await send(route, 'reviewer', removal)).json()).toEqual({ deleted: true });
+      expect(deleteArchivedRecord).toHaveBeenCalledTimes(2);
+      expect((await send(`/batches/${numberedBatch.id}/files/${firstFile.id}`, 'publisher')).status).toBe(404);
+      expect(await (await send(`/batches/${numberedBatch.id}`, 'reviewer')).json()).toMatchObject({
+        batch: { files: [{ id: secondFile.id }], documents: [{ fileId: secondFile.id }] },
+      });
+      const history = await (await send('/batches', 'reviewer')).json();
+      expect(history.batches.filter((row: { id: string }) => row.id === numberedBatch.id))
+        .toEqual([expect.objectContaining({ documentId: secondFile.id, canDelete: true })]);
+      expect(await (await send(route, 'reviewer', JSON.stringify({ documentId: secondFile.id }))).json()).toEqual({ deleted: true });
+      expect((await send(`/batches/${numberedBatch.id}`, 'reviewer')).status).toBe(404);
+      expect(await (await send(`/submissions/${numbered.get('requestId')}`, 'publisher')).json()).toEqual({ batch: null });
+      expect(await (await send(`/batches/${batch.id}/delete`, 'reviewer', '{}')).json()).toEqual({ deleted: true });
+      expect((await send(`/batches/${batch.id}`, 'reviewer')).status).toBe(404);
     } finally {
       await app?.close();
       if (previousRoot === undefined) delete process.env.FILE_PUBLICATION_STATE_DIR;
       else process.env.FILE_PUBLICATION_STATE_DIR = previousRoot;
       await rm(stateRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   it('archives one multipart batch without approval or notification and keeps retries pinned to that mode', async () => {
     const stateRoot = await mkdtemp(join(tmpdir(), 'file-publication-archive-http-'));

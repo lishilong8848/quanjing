@@ -1555,20 +1555,28 @@ export class AttendanceAutomationCoordinatorService {
       '昨日考勤汇总读取失败',
       () => this.feishuGateway.readArchivedAttendanceSummary(archiveDate, true),
     );
-    const currentOvertime = new Map(
-      buildApprovedOvertimeExpectations(overtimeRecords, archiveDate).map(
-        (event) => [event.key, event.expectedAt],
+    const isStillScheduled = (item: AttendanceExpectation) => !excludesApprovedLeave(item, approvedLeave);
+    const archivedNormal = (summary.normal || []).filter(isStillScheduled);
+    const archivedAnomalies = summary.anomalies.filter(isStillScheduled);
+    const substituteShifts = dedupeAttendanceItems(
+      [...archivedNormal, ...archivedAnomalies].filter(
+        (item) => item.status === 'substitute' && !excludesInactiveSubstitute(item, approvedLeave),
       ),
     );
+    const approvedOvertime = buildApprovedOvertimeExpectations(overtimeRecords, archiveDate);
+    const currentOvertime = new Map([
+      ...approvedOvertime.filter((event) => !event.fromLeaveSubstitution),
+      ...mergeOvertimeExpectations(substituteShifts, approvedOvertime.filter((event) => event.fromLeaveSubstitution))
+        .filter((event) => event.status === 'overtime'),
+    ].map((event) => [event.key, event.expectedAt]));
     const isCurrent = (item: AttendanceExpectation) =>
-      !excludesApprovedLeave(item, approvedLeave) &&
-      (item.status !== 'overtime' ||
-        currentOvertime.get(item.key) === item.expectedAt);
+      item.status !== 'overtime' || currentOvertime.get(item.key) === item.expectedAt;
+    const confirmed = new Set(archivedNormal.filter(isCurrent).map(morningPunchKey));
     // Re-evaluate approvals at send time instead of treating old missing-punch rows as current truth.
     const rechecked = await this.recheckMorningArchive(run, {
       ...summary,
-      anomalies: summary.anomalies.filter(isCurrent),
-      normal: (summary.normal || []).filter(isCurrent),
+      anomalies: archivedAnomalies.filter((item) => isCurrent(item) && !confirmed.has(morningPunchKey(item))),
+      normal: archivedNormal.filter(isCurrent),
     });
     const sections = buildMorningSummarySectionData(run.date, live, rechecked);
     if (!this.patrolService) {
@@ -2937,7 +2945,7 @@ function buildMorningSummarySectionData(
 ): MorningAttendanceSummarySectionData[] {
   const archiveDate = shiftDate(reportDate, -1);
   const archivedNormal = archived.normal || [];
-  return [
+  const sections: MorningAttendanceSummarySectionData[] = [
     {
       title: '今日白班',
       date: reportDate,
@@ -2959,7 +2967,7 @@ function buildMorningSummarySectionData(
     {
       title: '昨日夜班',
       date: archiveDate,
-      anomalies: dedupeAttendanceItems([
+      anomalies: [
         ...archived.anomalies.filter(
           (item) =>
             isNightShift(item.shiftLabel) && item.direction === 'OnDuty',
@@ -2968,8 +2976,8 @@ function buildMorningSummarySectionData(
           (item) =>
             isNightShift(item.shiftLabel) && item.direction === 'OffDuty',
         ),
-      ]),
-      normal: dedupeAttendanceItems([
+      ],
+      normal: [
         ...archivedNormal.filter(
           (item) =>
             isNightShift(item.shiftLabel) && item.direction === 'OnDuty',
@@ -2978,9 +2986,18 @@ function buildMorningSummarySectionData(
           (item) =>
             isNightShift(item.shiftLabel) && item.direction === 'OffDuty',
         ),
-      ]),
+      ],
     },
   ];
+  return sections.map((section) => {
+    const normal = dedupeAttendanceItems(section.normal);
+    const confirmed = new Set(normal.map(morningPunchKey));
+    return {
+      ...section,
+      normal,
+      anomalies: dedupeAttendanceItems(section.anomalies).filter((item) => !confirmed.has(morningPunchKey(item))),
+    };
+  });
 }
 
 function toMorningPunchDetail(detail: DingTalkAttendanceRawDetail): MorningPunchDetail {
@@ -3110,7 +3127,11 @@ function isNightShift(shiftLabel: string): boolean {
 function dedupeAttendanceItems<T extends AttendanceExpectation>(
   items: readonly T[],
 ): T[] {
-  return [...new Map(items.map((item) => [item.key, item])).values()];
+  return [...new Map(items.map((item) => [morningPunchKey(item), item])).values()];
+}
+
+function morningPunchKey(item: AttendanceExpectation): string {
+  return JSON.stringify([item.key, item.expectedAt, item.direction]);
 }
 
 const DEFAULT_ATTENDANCE_RETRY_DELAY_MS = 5 * 60_000;

@@ -10,10 +10,11 @@ import { unlink } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { FILE_PUBLICATION_LIMITS } from '../../../shared/file-publication-limits';
 import { AdminOnly } from '../../common/access/unified-access.decorators';
 import { readAccessCookie } from '../../common/access/unified-access.guard';
 import { UnifiedAccessService } from '../../common/access/unified-access.service';
-import { canManagePublicationPresets, FILE_PUBLICATION_LIMITS, FilePublicationService, publicationFilename, type PublicationHistoryQuery } from './file-publication.service';
+import { canManagePublicationPresets, FilePublicationService, publicationFilename, type PublicationHistoryQuery } from './file-publication.service';
 
 type AccessRequest = Request & { accessPrincipal?: AccessPrincipal };
 const uploadPrefix = 'vnet-file-publication-';
@@ -92,6 +93,16 @@ export class FilePublicationController {
     return this.service.detail(request.accessPrincipal, batchId);
   }
 
+  @Post('batches/:id/delete')
+  @Header('Cache-Control', 'private, no-store')
+  deleteHistoryEntry(
+    @Req() request: AccessRequest,
+    @Param('id') batchId: string,
+    @Body() body: { documentId?: unknown },
+  ) {
+    return this.service.deleteHistoryEntry(request.accessPrincipal, batchId, body?.documentId);
+  }
+
   @Post('batches')
   @UseInterceptors(FilesInterceptor('files', FILE_PUBLICATION_LIMITS.maxFiles, {
     storage: diskStorage({
@@ -99,7 +110,8 @@ export class FilePublicationController {
       filename: (_request, _file, callback) => callback(null, uploadPrefix + randomUUID()),
     }),
     limits: {
-      fileSize: FILE_PUBLICATION_LIMITS.maxFileBytes,
+      // Busboy emits its limit event at the boundary. Validation enforces the inclusive cap.
+      fileSize: FILE_PUBLICATION_LIMITS.maxFileBytes + 1,
       files: FILE_PUBLICATION_LIMITS.maxFiles,
       fields: 8,
       parts: FILE_PUBLICATION_LIMITS.maxFiles + 9,

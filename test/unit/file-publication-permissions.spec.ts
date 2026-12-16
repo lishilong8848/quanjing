@@ -71,6 +71,7 @@ describe('file publication access', () => {
   it('authorizes the record query and each mutation independently', () => {
     const routes = PERMISSION_ROUTE_CLASSIFICATIONS.filter(route => route.permission?.module === 'file_publication_table');
     expect(routes.map(route => [route.method, route.path, route.permission?.action])).toEqual([
+      ['POST', '/api/file-publication/batches/:id/delete', 'delete'],
       ['GET', '/api/file-publication/records/assistant', 'read'],
       ['POST', '/api/file-publication/records/query', 'read'],
       ['POST', '/api/file-publication/records', 'create'],

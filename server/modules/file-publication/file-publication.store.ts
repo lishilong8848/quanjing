@@ -40,6 +40,7 @@ export interface PublicationArchiveRow {
   prepared?: PreparedFilePublication;
   recordId?: string;
   commitStartedAt?: number;
+  deletedAt?: string;
 }
 
 export interface PublicationBatch extends PublicationArchiveRow {

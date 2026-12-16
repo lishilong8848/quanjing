@@ -1,5 +1,6 @@
-import { buildApprovedOvertimeExpectations } from '../../server/modules/duty-schedule/attendance-overtime';
+import { buildApprovedOvertimeExpectations, mergeOvertimeExpectations } from '../../server/modules/duty-schedule/attendance-overtime';
 import { matchDingTalkResultsToExpectations } from '../../server/modules/duty-schedule/attendance-automation.expectations';
+import type { AttendanceExpectation } from '../../server/modules/duty-schedule/attendance-automation.rules';
 
 const record = (fields: Record<string, unknown> = {}) => ({
   record_id: 'rec-overtime',
@@ -17,6 +18,52 @@ const record = (fields: Record<string, unknown> = {}) => ({
 });
 
 describe('approved independent overtime attendance', () => {
+  const substitute: AttendanceExpectation = {
+    key: '2026-12-15:building_a:night:OnDuty:测试甲',
+    name: '测试甲',
+    building: 'A楼',
+    shiftLabel: '夜班',
+    direction: 'OnDuty',
+    expectedAt: '2026-12-15 18:00:00',
+    status: 'substitute',
+  };
+  const overnightFields = {
+    加班开始时间: Date.parse('2026-12-15T18:00:00+08:00'),
+    加班结束时间: Date.parse('2026-12-16T09:00:00+08:00'),
+  };
+  const automaticOvertime = record({
+    ...overnightFields,
+    请求唯一ID: 'overtime-request-leave-example',
+  });
+
+  it.each([
+    ['2026-12-15', 'OnDuty', '18:00:00', '17:19:45'],
+    ['2026-12-16', 'OffDuty', '09:00:00', '09:05:58'],
+  ] as const)('uses the substitute building for the single %s %s punch', (date, direction, planned, actual) => {
+    const duty = { ...substitute, key: `${date}:building_a:night:${direction}:测试甲`,
+      direction, expectedAt: date + ' ' + planned };
+    const overtime = buildApprovedOvertimeExpectations([automaticOvertime], date);
+    expect(overtime).toHaveLength(1);
+    const merged = mergeOvertimeExpectations([duty], overtime);
+    expect(merged).toEqual([duty]);
+    expect(matchDingTalkResultsToExpectations(merged, [{ userId: 'u1', name: duty.name }], [], [{
+      userId: 'u1', checkType: direction, baseCheckTime: duty.expectedAt,
+      userCheckTime: date + ' ' + actual, sourceType: 'USER',
+    }] as never)).toEqual([expect.objectContaining({
+      expectationKey: duty.key, timeResult: 'Normal', userCheckTime: date + ' ' + actual,
+    })]);
+  });
+
+  it('retains overtime when the substitute shift does not match uniquely', () => {
+    const overtime = buildApprovedOvertimeExpectations([automaticOvertime], '2026-12-15');
+    expect(mergeOvertimeExpectations([], overtime)).toEqual(overtime);
+    expect(mergeOvertimeExpectations([{ ...substitute, status: 'on_duty' }], overtime)).toHaveLength(2);
+    expect(mergeOvertimeExpectations([{ ...substitute, expectedAt: '2026-12-15 19:00:00' }], overtime)).toHaveLength(2);
+    expect(mergeOvertimeExpectations([substitute, { ...substitute, key: 'other', building: 'B楼' }], overtime)).toHaveLength(3);
+    const independent = buildApprovedOvertimeExpectations([record(overnightFields)], '2026-12-15');
+    expect(mergeOvertimeExpectations([substitute], independent)).toHaveLength(2);
+  });
+
   it('compares an overtime punch with its approved time, not DingTalk normal-shift status', () => {
     const expectations = buildApprovedOvertimeExpectations(
       [record()],

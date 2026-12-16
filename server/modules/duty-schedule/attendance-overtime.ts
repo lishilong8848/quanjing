@@ -7,6 +7,7 @@ import {
 import type { AttendanceExpectation } from './attendance-automation.rules';
 
 export const ATTENDANCE_OVERTIME_FIELDS = [
+  '请求唯一ID',
   '加班审批',
   '加班流程进展',
   '加班工作流状态',
@@ -21,12 +22,16 @@ export const ATTENDANCE_OVERTIME_FIELDS = [
   '实际加班时长',
 ];
 
+type OvertimeAttendanceExpectation = AttendanceExpectation & {
+  fromLeaveSubstitution?: true;
+};
+
 /** Only completed approvals create obligations; confirmation replaces, rather than adds to, the planned window. */
 export function buildApprovedOvertimeExpectations(
   records: readonly BitableRecordItem[],
   date: string,
   cutoff = '23:59:59',
-): AttendanceExpectation[] {
+): OvertimeAttendanceExpectation[] {
   return records.flatMap((record) => {
     const fields = record.fields || {};
     if (
@@ -60,6 +65,7 @@ export function buildApprovedOvertimeExpectations(
       throw new Error(`已审批加班人员或楼栋无法核验：${getRecordId(record)}`);
     const hour = Number(startAt.slice(11, 13));
     const night = hour >= 18 || hour < 8;
+    const fromLeaveSubstitution = text(fields.请求唯一ID).startsWith('overtime-request-leave-');
     return (['OnDuty', 'OffDuty'] as const).flatMap((direction, index) => {
       const expectedAt = index === 0 ? startAt : endAt;
       if (expectedAt.slice(0, 10) !== date || expectedAt > `${date} ${cutoff}`)
@@ -76,6 +82,7 @@ export function buildApprovedOvertimeExpectations(
           direction,
           expectedAt,
           status: 'overtime' as const,
+          ...(fromLeaveSubstitution ? { fromLeaveSubstitution: true as const } : {}),
         },
       ];
     });
@@ -84,17 +91,26 @@ export function buildApprovedOvertimeExpectations(
 
 export function mergeOvertimeExpectations(
   regular: readonly AttendanceExpectation[],
-  overtime: readonly AttendanceExpectation[],
+  overtime: readonly OvertimeAttendanceExpectation[],
 ): AttendanceExpectation[] {
-  const key = (event: AttendanceExpectation) =>
+  const punch = (event: AttendanceExpectation) =>
     JSON.stringify([
       event.name.replace(/\s/g, ''),
-      event.building,
       event.direction,
       event.expectedAt,
     ]);
+  const key = (event: AttendanceExpectation) => JSON.stringify([punch(event), event.building]);
+  const substituteCounts = new Map<string, number>();
+  for (const event of regular) {
+    if (event.status !== 'substitute') continue;
+    const identity = punch(event);
+    substituteCounts.set(identity, (substituteCounts.get(identity) ?? 0) + 1);
+  }
   const merged = new Map(regular.map((event) => [key(event), event]));
   overtime.forEach((event) => {
+    // A leave-generated application may use the employee's home building.
+    // Its matching substitute shift already supplies the attendance requirement.
+    if (event.fromLeaveSubstitution && substituteCounts.get(punch(event)) === 1) return;
     if (!merged.has(key(event))) merged.set(key(event), event);
   });
   return [...merged.values()];

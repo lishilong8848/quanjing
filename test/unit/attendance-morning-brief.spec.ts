@@ -119,6 +119,24 @@ it('groups by building and person, distinguishes directions, dates and capacity 
   expect(findButton(card, '查看实际排班')?.behaviors).toEqual([{ type: 'open_url', default_url: input.scheduleUrl }]);
 });
 
+it('counts late and early punches without listing their names or hiding a different missing direction', () => {
+  const [section] = input.sections;
+  const [onDuty, offDuty] = section.anomalies;
+  const late = { ...onDuty, reason: '迟到' as const };
+  const early = { ...offDuty, key: 'early', name: '已打下班卡甲', reason: '早退' as const };
+  const card = buildAttendanceMorningBrief({
+    ...input,
+    sections: [{ ...section, anomalies: [late, offDuty, early, offDuty] }],
+  });
+  const text = JSON.stringify(card);
+  expect(text).toContain('考勤异常 3 项');
+  expect(text).toContain('已打卡 · 迟到 1 项 · 早退 1 项');
+  expect(text).not.toContain('已打下班卡甲');
+  expect(text).not.toContain('>上班</text_tag>');
+  expect(text.match(/测试甲/g)).toHaveLength(1);
+  expect(text).toContain('>下班</text_tag> 未打卡');
+});
+
 it('does not warn below capacity threshold and never labels uncollected data normal', () => {
   const text = JSON.stringify(
     buildAttendanceMorningBrief({

@@ -1,22 +1,23 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown, Bookmark, CheckCircle2, ChevronDown, Clock3, CloudUpload, Download, FileText, History, Link2,
-  Loader2, Megaphone, Search, Send, ShieldCheck, Table2, Upload, X,
+  Loader2, Megaphone, Search, Send, ShieldCheck, Table2, Trash2, Upload, X,
 } from 'lucide-react';
 import { useAccess } from '@/access/AccessProvider';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { findFilePublicationTableLinks, parseFilePublicationTableLink } from '@shared/file-publication-link';
+import { FILE_PUBLICATION_LIMITS } from '@shared/file-publication-limits';
 import {
   FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_NATURE, FILE_PUBLICATION_VERSION_LIMIT, type FilePublicationNotice,
 } from '@shared/file-publication-notice';
 import {
-  createPublicationRequestId, downloadPublicationFile, loadPublicationBatch, loadPublicationHistory, loadPublicationOptions,
+  createPublicationRequestId, deletePublicationHistoryEntry, downloadPublicationFile, loadPublicationBatch, loadPublicationHistory, loadPublicationOptions,
   lookupPublicationSubmission, parsePublication, publicationError, publicationNeedsFileDetails, publicationResultUncertain, publicationSchemaChanged,
   publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
   type PublicationBatch, type PublicationDelivery, type PublicationFile, type PublicationGroup, type PublicationPreview,
@@ -36,7 +37,6 @@ import { publicationFileRow } from './publication-files';
 import './styles.css';
 import './delivery-layout.css';
 
-const DEFAULT_LIMITS = { maxFiles: 10, maxFileBytes: 20 * 1024 ** 2, maxTotalBytes: 50 * 1024 ** 2 };
 const MAX_RECIPIENTS = 20;
 const TABLE_LINK_REQUIRED = '请复制飞书具体数据表的链接，链接中需包含 table=tbl…';
 const SINGLE_TABLE_LINK_REQUIRED = '检测到多个飞书数据表链接，请一次粘贴一个。';
@@ -175,6 +175,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const [dates, setDates] = useState({ from: '', to: '' });
   const [historyPage, setHistoryPage] = useState<number | null>(null);
   const [detail, setDetail] = useState<{ batch: PublicationBatch; mode: BatchMode } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<PublicationBatch | null>(null);
   const [tab, setTab] = useState('publication');
   const visibleTab = !canUsePublication ? 'records' : canManageRecords ? tab : 'publication';
   const rangeInvalid = !!dates.from && !!dates.to && dates.from > dates.to;
@@ -224,7 +225,23 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const selectedPresetUrl = sources.find(source => source.url === link)?.url ?? selectedSource?.url ?? '';
   const sourceUnavailable = options.isSuccess && !!preview?.sourceUrl &&
     !sources.some(source => source.url === preview.sourceUrl);
-  const limits = options.data?.limits || DEFAULT_LIMITS;
+  const deleteEntry = useMutation({
+    mutationFn: (row: PublicationBatch) => deletePublicationHistoryEntry(row.id, row.documentId),
+    onSuccess: async (_, row) => {
+      await queryClient.cancelQueries({ queryKey: historyKey });
+      queryClient.setQueriesData<PublicationHistoryPage>({ queryKey: historyKey }, current => {
+        if (!current) return current;
+        const batches = current.batches.filter(item => item.id !== row.id || item.documentId !== row.documentId);
+        return { ...current, batches, total: current.total - (current.batches.length - batches.length) };
+      });
+      setDeleteTarget(null);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: historyKey }),
+        queryClient.invalidateQueries({ queryKey: ['file-publication', 'batch-detail', scope, row.id] }),
+      ]);
+    },
+  });
+  const limits = options.data?.limits || FILE_PUBLICATION_LIMITS;
   const totalSize = files.reduce((sum, file) => sum + file.size, 0);
   const manualGroupIds = publicationRecipientLines(recipientText);
   const recipientInputs = [...new Set([...recipientPeople.map(person => person.openId), ...legacyRecipientInputs, ...manualGroupIds])];
@@ -1044,6 +1061,11 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                             </Button>}
                           {!canReview && (!canDownload || archived || batch.groups.length > 0) &&
                             <Button type="button" variant="ghost" size="sm" onClick={() => setDetail({ batch, mode: 'details' })}>查看详情</Button>}
+                          {batch.canDelete &&
+                            <Button type="button" variant="ghost" size="sm" className="text-destructive"
+                              disabled={deleteEntry.isPending} onClick={() => { deleteEntry.reset(); setDeleteTarget(batch); }}>
+                              <Trash2 aria-hidden="true" />删除
+                            </Button>}
                         </div>
                       </td>
                     </tr>
@@ -1062,6 +1084,29 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
           )}
         </section>}
       </div>
+      {historyAuthorized && deleteTarget && (
+        <Dialog open onOpenChange={open => { if (!open && !deleteEntry.isPending) setDeleteTarget(null); }}>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>删除发布记录</DialogTitle>
+              <DialogDescription>
+                确认删除「{deleteTarget.title || '未命名批次'}」？飞书多维表中的对应存档也会删除。
+              </DialogDescription>
+            </DialogHeader>
+            {deleteEntry.isError && <p role="alert" className="text-destructive">
+              {publicationError(deleteEntry.error, '删除结果待核对，请重试。')}
+            </p>}
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={deleteEntry.isPending}
+                onClick={() => setDeleteTarget(null)}>取消</Button>
+              <Button type="button" variant="destructive" disabled={deleteEntry.isPending}
+                onClick={() => deleteEntry.mutate(deleteTarget)}>
+                {deleteEntry.isPending ? '正在删除…' : '确认删除'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
       {historyAuthorized && detail && (
         <BatchDialog key={`${detail.batch.id}:${detail.mode}`} initialBatch={detail.batch} mode={detail.mode} scope={scope}
           close={() => setDetail(null)} reload={reviewed => {

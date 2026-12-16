@@ -1066,14 +1066,23 @@ describe('AttendanceAutomationCoordinatorService', () => {
       expectedAt: '2026-09-04 09:00:00',
       status: 'on_duty',
     }));
+    const substitute = {
+      key: '2026-09-04:building_a:night:OnDuty:已打卡替班甲',
+      name: '已打卡替班甲', building: 'A楼', shiftLabel: '夜班', direction: 'OnDuty',
+      expectedAt: '2026-09-04 18:00:00', status: 'substitute',
+    };
+    const duplicateOvertime = {
+      ...substitute, key: '2026-09-04:building_b:overtime_night:OnDuty:已打卡替班甲:recAutoOvertime',
+      building: 'B楼', shiftLabel: '夜班加班', status: 'overtime', reason: '未打卡',
+    };
     const feishuGateway = {
       readApprovedAttendanceLeave: jest.fn().mockResolvedValue([]),
       readAttendanceOvertimeRecords: jest.fn().mockResolvedValue([]),
       readArchivedAttendanceSummary: jest.fn().mockResolvedValue({
         businessDate: '2026-09-04',
         fetchedAt: '2026-09-05 00:31',
-        anomalies: [],
-        normal: archivedNormal,
+        anomalies: [{ ...archivedNormal[0], reason: '未打卡' }, duplicateOvertime],
+        normal: [...archivedNormal, substitute],
         normalByBuilding: { C楼: 2, H楼: 3, '110站': 1 },
         checkedTasks: [],
       }),
@@ -1122,6 +1131,16 @@ describe('AttendanceAutomationCoordinatorService', () => {
           scheduledAt: new Date('2026-09-05T01:30:00.000Z'),
         },
         live,
+        [],
+        [{
+          record_id: 'recAutoOvertime',
+          fields: {
+            请求唯一ID: 'overtime-request-leave-fixture', 加班审批: '同意',
+            加班流程进展: '已审批', 加班工作流状态: '已审批',
+            加班人员姓名: substitute.name, 机楼: 'B楼',
+            加班开始时间: '2026-09-04 18:00:00', 加班结束时间: '2026-09-05 09:00:00',
+          },
+        }],
       ),
     ).resolves.toEqual({
       reportDate: '2026-09-05',
@@ -1139,6 +1158,8 @@ describe('AttendanceAutomationCoordinatorService', () => {
     expect(serialized).toContain('昨日白班');
     expect(serialized).toContain('昨日夜班');
     expect(serialized).toContain('考勤异常 0 项');
+    expect(serialized).not.toContain(substitute.name);
+    expect(serialized).not.toContain('未核齐');
   });
 
   it('adds monthly progress to the original group delivery and deduplicates after restart', async () => {
@@ -1507,7 +1528,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
       JSON.stringify(card),
     );
     expect(cards.every((card) => !card.includes('施小东'))).toBe(true);
-    expect(cards.every((card) => card.includes('测试乙'))).toBe(true);
+    expect(cards.every((card) => !card.includes('测试乙') && card.includes('已打卡 · 迟到 1 项'))).toBe(true);
     expect(cards.every((card) => card.includes('40,000'))).toBe(true);
   });
 

@@ -87,6 +87,7 @@ export interface PublicationBatch {
   files: PublicationFile[];
   canReview: boolean;
   canDownload: boolean;
+  canDelete?: boolean;
   deliveries?: PublicationDelivery[];
   error?: string;
   reason?: string;
@@ -200,6 +201,14 @@ export async function loadPublicationBatch(id: string, signal?: AbortSignal) {
   return 'batch' in data ? data.batch : data;
 }
 
+export async function deletePublicationHistoryEntry(id: string, documentId?: string) {
+  const { data } = await axiosForBackend<{ deleted: boolean }>({
+    url: `${ROOT}/batches/${encodeURIComponent(id)}/delete`,
+    method: 'POST', headers: csrfHeaders(), data: documentId ? { documentId } : {}, timeout: 65_000,
+  });
+  if (!data?.deleted) throw new Error('删除结果待核对，请重试');
+}
+
 export async function retryPublicationDeliveries(id: string, recipientIds: string[], requestId: string) {
   await axiosForBackend({
     url: `${ROOT}/batches/${encodeURIComponent(id)}/deliveries/retry`, method: 'POST',
@@ -266,7 +275,7 @@ export async function submitPublication(
   if (schemaVersion) body.set('schemaVersion', schemaVersion);
   if (mode === 'release' && notice && !documents) body.set('notice', JSON.stringify(notice));
   for (const file of files) body.append('files', file);
-  await axiosForBackend({ url: `${ROOT}/batches`, method: 'POST', headers: csrfHeaders(), data: body, timeout: 120_000 });
+  await axiosForBackend({ url: `${ROOT}/batches`, method: 'POST', headers: csrfHeaders(), data: body, timeout: 300_000 });
 }
 
 export async function reviewPublication(id: string, decision: 'approve' | 'reject', reason?: string) {

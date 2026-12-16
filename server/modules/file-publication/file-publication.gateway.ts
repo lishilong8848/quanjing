@@ -4,7 +4,9 @@ import { createHash } from 'node:crypto';
 import { createReadStream, readFileSync } from 'node:fs';
 import { lstat, mkdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import FormData = require('form-data');
+import { FILE_PUBLICATION_LIMITS } from '../../../shared/file-publication-limits';
 import { parseFilePublicationTableLink, type FilePublicationTableLink } from '../../../shared/file-publication-link';
 import {
   completedFilePublicationField, FILE_PUBLICATION_BATCH_FIELDS, isEditableFilePublicationField,
@@ -23,9 +25,8 @@ import { readEmployeeOnboardingConfig } from '../bitable-sync/employee-onboardin
 import { filePublicationStateRoot, writeFilePublicationJson } from './file-publication.store';
 
 const FEISHU = 'https://open.feishu.cn/open-apis';
-const MAX_FILE_BYTES = 20 * 1024 * 1024;
-const MAX_FILES = 10;
-const MAX_BATCH_BYTES = 50 * 1024 * 1024;
+const FEISHU_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024;
+const UPLOAD_PART_INTERVAL_MS = 210;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const TOKEN = /^[\w-]{1,160}$/u;
 const RECORD_ID = /^rec[\w-]{1,120}$/u;
@@ -223,19 +224,19 @@ interface PublicationPresetChange {
 }
 
 function checkFiles(files: readonly FilePublicationFile[], allowEmpty: boolean): void {
-  if (!Array.isArray(files) || (!allowEmpty && files.length === 0) || files.length > MAX_FILES) {
+  if (!Array.isArray(files) || (!allowEmpty && files.length === 0) || files.length > FILE_PUBLICATION_LIMITS.maxFiles) {
     throw new BadRequestException('请选择 1 至 10 个文件');
   }
   let bytes = 0;
   for (const file of files) {
     if (typeof file?.name !== 'string' || !file.name.trim() || Array.from(file.name).length > 180 ||
       CONTROL.test(file.name) || /[\\/]/u.test(file.name) ||
-      !Number.isSafeInteger(file.size) || file.size < 1 || file.size > MAX_FILE_BYTES) {
-      throw new BadRequestException('文件名或文件大小无效，每个文件最多 20 MB');
+      !Number.isSafeInteger(file.size) || file.size < 1 || file.size > FILE_PUBLICATION_LIMITS.maxFileBytes) {
+      throw new BadRequestException('文件名或文件大小无效，每个文件最多 50 MB');
     }
     bytes += file.size;
   }
-  if (bytes > MAX_BATCH_BYTES) throw new BadRequestException('每批文件合计最多 50 MB');
+  if (bytes > FILE_PUBLICATION_LIMITS.maxTotalBytes) throw new BadRequestException('每批文件合计最多 100 MB');
 }
 
 function inferMetadata(files: readonly FilePublicationFile[]) {
@@ -545,11 +546,23 @@ export class FilePublicationGateway {
 
   async deleteTableRecord(link: string, id: string, expectedTarget?: FilePublicationRecordTarget): Promise<void> {
     const target = await this.recordTarget(link, expectedTarget);
+    await this.deleteRecordAtTarget(target, id);
+  }
+
+  async deleteArchivedRecord(target: FilePublicationRecordTarget, id: string): Promise<void> {
+    if (!TOKEN.test(target.appToken) || !/^tbl[\w-]{1,120}$/u.test(target.tableId)) {
+      throw new ServiceUnavailableException('文件发布记录缺少有效的存档位置');
+    }
+    await this.deleteRecordAtTarget(target, id);
+  }
+
+  private async deleteRecordAtTarget(target: FilePublicationRecordTarget, id: string): Promise<void> {
     const url = recordUrl(target, id);
     const auth = await this.tenantToken();
     const data = await this.api('删除台账记录', () => this.http.axiosRef.delete(url, {
       ...this.request(auth), params: { ignore_consistency_check: false },
-    }), 'table');
+    }), 'table-or-missing');
+    if (data === null) return; // A previous attempt may have already removed this exact record.
     if (data.deleted !== true || data.record_id !== id) throw new BadGatewayException('删除台账记录结果待核对');
   }
 
@@ -1024,22 +1037,61 @@ export class FilePublicationGateway {
   private async uploadAttachment(appToken: string, file: FilePublicationFile & { path: string }, auth: string): Promise<string> {
     const stat = await lstat(file.path);
     if (!stat.isFile() || stat.size !== file.size) throw new BadRequestException('批次附件已变化，请重新上传');
-    const form = new FormData();
-    form.append('file_name', file.name);
-    form.append('parent_type', 'bitable_file');
-    form.append('parent_node', appToken);
-    form.append('size', String(file.size));
-    const stream = createReadStream(file.path);
-    form.append('file', stream, { filename: file.name, contentType: 'application/octet-stream', knownLength: file.size });
+    const fields = { file_name: file.name, parent_type: 'bitable_file', parent_node: appToken, size: file.size };
+    let data: Record<string, unknown>;
+    if (file.size > FEISHU_DIRECT_UPLOAD_BYTES) {
+      data = await this.uploadAttachmentInParts(file, fields, auth);
+    } else {
+      const form = new FormData();
+      for (const [name, value] of Object.entries(fields)) form.append(name, String(value));
+      data = await this.uploadAttachmentRange('upload_all', form, file, auth, 0, file.size);
+    }
+    if (typeof data.file_token !== 'string' || !/^[\w-]{1,256}$/u.test(data.file_token)) {
+      throw new BadGatewayException('上传附件回执无效');
+    }
+    return data.file_token;
+  }
+
+  private async uploadAttachmentInParts(
+    file: FilePublicationFile & { path: string },
+    fields: { file_name: string; parent_type: string; parent_node: string; size: number },
+    auth: string,
+  ) {
+    const url = `${FEISHU}/drive/v1/medias`;
+    const request = { ...this.request(auth), timeout: 60_000 };
+    const prepared = await this.api('准备分片上传发布附件', () =>
+      this.http.axiosRef.post(`${url}/upload_prepare`, fields, request));
+    const { upload_id: uploadId, block_size: size, block_num: count } = prepared;
+    if (typeof uploadId !== 'string' || !TOKEN.test(uploadId) ||
+      typeof size !== 'number' || !Number.isSafeInteger(size) || size < 1 || size > FEISHU_DIRECT_UPLOAD_BYTES ||
+      typeof count !== 'number' || count < 1 || count > 1_000 || count !== Math.ceil(file.size / size)) {
+      throw new BadGatewayException('飞书返回的附件分片信息无效');
+    }
+    for (let index = 0; index < count; index += 1) {
+      if (index > 0) await delay(UPLOAD_PART_INTERVAL_MS);
+      const start = index * size;
+      const length = Math.min(size, file.size - start);
+      const form = new FormData();
+      form.append('upload_id', uploadId);
+      form.append('seq', String(index));
+      form.append('size', String(length));
+      await this.uploadAttachmentRange('upload_part', form, file, auth, start, length);
+    }
+    return this.api('完成发布附件分片上传', () =>
+      this.http.axiosRef.post(`${url}/upload_finish`, { upload_id: uploadId, block_num: count }, request));
+  }
+
+  private async uploadAttachmentRange(
+    endpoint: 'upload_all' | 'upload_part', form: FormData,
+    file: FilePublicationFile & { path: string }, auth: string, start: number, length: number,
+  ) {
+    const stream = createReadStream(file.path, { start, end: start + length - 1 });
     try {
-      const data = await this.api('上传文件发布附件', () => this.http.axiosRef.post(`${FEISHU}/drive/v1/medias/upload_all`, form, {
-        ...this.request(auth), timeout: 60_000, maxBodyLength: MAX_FILE_BYTES + 1024 * 1024,
+      form.append('file', stream, { filename: file.name, contentType: 'application/octet-stream', knownLength: length });
+      return await this.api('上传文件发布附件', () => this.http.axiosRef.post(`${FEISHU}/drive/v1/medias/${endpoint}`, form, {
+        ...this.request(auth), timeout: 60_000, maxBodyLength: length + 1024 * 1024,
         headers: { ...form.getHeaders(), Authorization: `Bearer ${auth}` },
       }));
-      if (typeof data.file_token !== 'string' || !/^[\w-]{1,256}$/u.test(data.file_token)) {
-        throw new BadGatewayException('上传附件回执无效');
-      }
-      return data.file_token;
     } finally {
       stream.destroy();
     }

@@ -8,6 +8,7 @@ import { createReadStream } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { extname } from 'node:path';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
+import { FILE_PUBLICATION_LIMITS } from '../../../shared/file-publication-limits';
 import { FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_VERSION_LIMIT, type FilePublicationNotice } from '../../../shared/file-publication-notice';
 import type { FilePublicationMetadata } from '../../../shared/file-publication-fields';
 import { canPerformBusinessAction, isSignedInBusinessPrincipal, type BusinessAction } from '../../../shared/business-permissions';
@@ -19,9 +20,6 @@ import {
   FilePublicationStore, publicationIdPattern, type PublicationArchiveRow, type PublicationBatch, type PublicationStatus, type PublicationUpload,
 } from './file-publication.store';
 
-export const FILE_PUBLICATION_LIMITS = {
-  maxFiles: 10, maxFileBytes: 20 * 1024 * 1024, maxTotalBytes: 50 * 1024 * 1024,
-};
 const extensions = new Set([
   '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.ppt', '.pptx', '.txt', '.md',
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.zip', '.rar', '.7z',
@@ -120,12 +118,12 @@ function validateFileList(value: unknown, required: boolean): FilePublicationFil
   const files = value.map(file => {
     const name = publicationFilename(file?.name);
     if (!Number.isSafeInteger(file.size) || file.size < 1 || file.size > FILE_PUBLICATION_LIMITS.maxFileBytes) {
-      throw new BadRequestException('附件必须非空，单个文件最多 20 MB');
+      throw new BadRequestException('附件必须非空，单个文件最多 50 MB');
     }
     return { name, size: file.size as number };
   });
   if (files.reduce((total, file) => total + file.size, 0) > FILE_PUBLICATION_LIMITS.maxTotalBytes) {
-    throw new BadRequestException('一批附件总大小最多 50 MB');
+    throw new BadRequestException('一批附件总大小最多 100 MB');
   }
   return files;
 }
@@ -320,7 +318,8 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
   }
 
   private historyEntries(batch: PublicationBatch, viewer: AccessPrincipal) {
-    return batch.documents?.map(document => this.present(batch, viewer, document)) ?? [this.present(batch, viewer)];
+    return batch.documents?.filter(document => !document.deletedAt)
+      .map(document => this.present(batch, viewer, document)) ?? [this.present(batch, viewer)];
   }
 
   async detail(principal: AccessPrincipal | undefined, batchId: string) {
@@ -330,12 +329,42 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     return { batch: this.present(batch, viewer) };
   }
 
+  async deleteHistoryEntry(principal: AccessPrincipal | undefined, batchId: string, documentId?: unknown) {
+    const actor = requirePermission(principal, 'read');
+    if (!canPerformBusinessAction(actor, { module: 'file_publication_table', action: 'delete' })) {
+      throw new ForbiddenException('当前账号无权删除文件发布存档');
+    }
+    if (!publicationIdPattern.test(batchId) || (documentId !== undefined &&
+      (typeof documentId !== 'string' || !publicationIdPattern.test(documentId)))) {
+      throw new BadRequestException('发布记录编号无效');
+    }
+
+    return this.serialDelivery(batchId, async () => {
+      const batch = await this.store.read(batchId);
+      const row = batch?.documents
+        ? batch.documents.find(document => document.id === documentId)
+        : documentId === undefined ? batch : undefined;
+      if (!batch || !row) throw new NotFoundException('文件发布记录不存在');
+      if (row.deletedAt) return { deleted: true };
+      if (!this.visible(batch, actor)) throw new NotFoundException('文件发布记录不存在');
+      if (!this.isDeletable(batch, row)) {
+        throw new ConflictException('当前记录未完成存档或通知，请刷新后重试');
+      }
+
+      await this.gateway.deleteArchivedRecord(row.prepared!, row.recordId!);
+      row.deletedAt = new Date().toISOString();
+      await this.store.save(batch);
+      return { deleted: true };
+    });
+  }
+
   async submission(principal: AccessPrincipal | undefined, requestId: string) {
     const publisher = requirePermission(principal, 'create');
     if (!publicationIdPattern.test(requestId)) throw new BadRequestException('发布申请标识无效');
     const publisherId = identify(publisher);
     const batch = await this.store.read(batchIdFor(publisherId, requestId));
-    return { batch: batch?.publisherId === publisherId && batch.requestId === requestId ? this.present(batch, publisher) : null };
+    return { batch: batch?.publisherId === publisherId && batch.requestId === requestId && !this.isDeleted(batch)
+      ? this.present(batch, publisher) : null };
   }
 
   async retryDeliveries(principal: AccessPrincipal | undefined, batchId: string, input: {
@@ -545,7 +574,8 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const viewer = requirePermission(principal, 'export');
     const batch = await this.getBatch(batchId);
     const file = batch.files.find(item => item.id === fileId);
-    if (!file || !this.visible(batch, viewer)) throw new NotFoundException('附件不存在或无权下载');
+    if (!file || batch.documents?.some(document => document.id === fileId && document.deletedAt) ||
+      !this.visible(batch, viewer)) throw new NotFoundException('附件不存在或无权下载');
     const path = this.store.filePath(batch.id, file.id);
     const stat = await lstat(path).catch(() => null);
     if (!stat?.isFile() || stat.size !== file.size) throw new ServiceUnavailableException('附件暂不可读取');
@@ -563,7 +593,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       const batchTime = now + Math.max(0, Date.now() - started);
       await this.serialDelivery(batch.id, async () => {
         const current = await this.store.read(batch.id);
-        if (!current || current.nextAttemptAt > batchTime) return;
+        if (!current || this.isDeleted(current) || current.nextAttemptAt > batchTime) return;
         if (current.status === 'publishing') await this.publish(current, batchTime);
         else if (current.status === 'syncing') await this.register(current, batchTime);
         if (this.receiptPending(current) && current.nextAttemptAt <= batchTime) await this.sendPublisherReceipt(current, batchTime);
@@ -779,29 +809,40 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
 
   private async getBatch(id: string): Promise<PublicationBatch> {
     const batch = publicationIdPattern.test(id) ? await this.store.read(id) : null;
-    if (!batch) throw new NotFoundException('文件发布记录不存在');
+    if (!batch || this.isDeleted(batch)) throw new NotFoundException('文件发布记录不存在');
     return batch;
   }
 
+  private isDeleted(batch: PublicationBatch): boolean {
+    return !!batch.deletedAt || !!batch.documents?.every(document => !!document.deletedAt);
+  }
+
+  private isDeletable(batch: PublicationBatch, row: PublicationArchiveRow): boolean {
+    return !!row.recordId && !!row.prepared && !row.deletedAt && !this.receiptPending(batch) &&
+      (batch.status === 'published' || batch.status === 'archived' || batch.status === 'rejected');
+  }
+
   private visible(batch: PublicationBatch, principal: AccessPrincipal): boolean {
-    return batch.status === 'published' || (batch.mode === 'publish'
+    return !this.isDeleted(batch) && (batch.status === 'published' || (batch.mode === 'publish'
       ? batch.deliveries.some(delivery => !!delivery.firstAttemptAt)
       : batch.status === 'publishing') ||
       this.isPublisher(batch, principal) ||
-      allowed(principal, 'approve');
+      allowed(principal, 'approve'));
   }
 
   private present(batch: PublicationBatch, principal: AccessPrincipal, document?: PublicationArchiveRow) {
     const { id, groups, publisher, submittedAt, status, mode, publishedAt, error, reviewed } = batch;
-    const { title, code, notice } = document ?? batch;
-    const files = document ? batch.files.filter(file => file.id === document.id) : batch.files;
+    const documents = batch.documents?.filter(item => !item.deletedAt);
+    const { title, code, notice } = document ?? documents?.[0] ?? batch;
+    const files = batch.files.filter(file => document ? file.id === document.id :
+      !documents || documents.some(item => item.id === file.id));
     const canApprove = allowed(principal, 'approve');
     const canRetry = this.canRetry(batch, principal);
     const receipt = batch.publisherReceipt;
     return {
       id, title, code, groups, publisher, submittedAt, status, mode, notice, files, publishedAt, error,
       ...(document ? { documentId: document.id } : {}),
-      ...(batch.documents && !document ? { documents: batch.documents.map(({ id: fileId, title, code, notice, recordId }) =>
+      ...(documents && !document ? { documents: documents.map(({ id: fileId, title, code, notice, recordId }) =>
         ({ fileId, title, code, notice, archived: !!recordId })) } : {}),
       ...(mode === 'publish' && status === 'published' && this.isPublisher(batch, principal) ? {
         receiptStatus: receipt?.messageId ? 'sent' : receipt?.needsCheck ? 'uncertain' :
@@ -819,6 +860,8 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       reason: reviewed?.reason,
       canReview: !mode && status === 'pending' && canApprove,
       canDownload: allowed(principal, 'export') && this.visible(batch, principal),
+      canDelete: canPerformBusinessAction(principal, { module: 'file_publication_table', action: 'delete' }) &&
+        (document ? this.isDeletable(batch, document) : !documents && this.isDeletable(batch, batch)),
     };
   }
 
@@ -841,6 +884,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     if (batch && batch.fingerprint !== fingerprint) {
       throw new ConflictException('该申请已受理，变更文件或资料时请使用新申请标识');
     }
+    if (batch && this.isDeleted(batch)) throw new ConflictException('该发布记录已删除，请使用新申请标识');
     return batch;
   }
 

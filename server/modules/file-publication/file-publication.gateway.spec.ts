@@ -1,9 +1,10 @@
 import type { HttpService } from '@nestjs/axios';
 import { ForbiddenException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { buildFilePublicationCard, FilePublicationDeliveryRejected, FilePublicationGateway } from './file-publication.gateway';
 import { fetchBitableRecords, resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
 import { readCachedActivePersonnel } from '../bitable-sync/active-personnel-directory';
@@ -154,6 +155,52 @@ describe('file publication Feishu adapter', () => {
       } },
     ]);
     expect(http.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('streams a large attachment as ordered parts and stores the finalized attachment token', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'file-publication-multipart-'));
+    try {
+      const mb = 1024 * 1024;
+      const file = { name: '设备手册.pdf', size: 50 * mb, path: join(root, 'fixture') };
+      await writeFile(file.path, '');
+      await truncate(file.path, file.size);
+      http.get.mockResolvedValue(ok({ items: COLUMNS, has_more: false }));
+      const parts: Array<{ seq: string; size: number; payload: number }> = [];
+      http.post.mockImplementation(async (url, data) => {
+        if (url.endsWith('/upload_prepare')) {
+          expect(data).toEqual({ file_name: file.name, parent_type: 'bitable_file', parent_node: 'appFileFixture', size: file.size });
+          return ok({ upload_id: 'fixture-upload', block_size: 20 * mb, block_num: 3 });
+        }
+        if (url.endsWith('/upload_part')) {
+          const expectedLength = data.getLengthSync();
+          const stream = data.pipe(new PassThrough());
+          let received = 0;
+          let header = '';
+          for await (const chunk of stream) {
+            if (received < 2_048) header += chunk.subarray(0, 2_048 - received).toString();
+            received += chunk.length;
+          }
+          expect(header).toContain('fixture-upload');
+          parts.push({
+            seq: /name="seq"\r\n\r\n(\d+)/u.exec(header)?.[1] ?? '',
+            size: Number(/name="size"\r\n\r\n(\d+)/u.exec(header)?.[1]),
+            payload: received - expectedLength,
+          });
+          return ok({});
+        }
+        expect(url).toBe(`${API}/drive/v1/medias/upload_finish`);
+        expect(data).toEqual({ upload_id: 'fixture-upload', block_num: 3 });
+        return ok({ file_token: 'large_fixture_token' });
+      });
+      const prepared = await gateway.prepareBatch({ batchId: UUID, link: LINK, metadata: {}, files: [file] });
+      expect(prepared.fields.附件).toEqual([{ file_token: 'large_fixture_token' }]);
+      expect(parts).toEqual([20, 20, 10].map((size, seq) => ({ seq: String(seq), size: size * mb, payload: 0 })));
+      expect(http.post.mock.calls.map(([url]) => url.split('/').at(-1))).toEqual([
+        'upload_prepare', 'upload_part', 'upload_part', 'upload_part', 'upload_finish',
+      ]);
+    } finally {
+      if (resolve(root).startsWith(resolve(tmpdir()) + sep)) await rm(root, { recursive: true, force: true });
+    }
   });
 
   it('prepares both attachments, writes one record and reads back a lost acknowledgment by the original UUID', async () => {

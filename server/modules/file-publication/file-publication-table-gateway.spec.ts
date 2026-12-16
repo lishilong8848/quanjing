@@ -40,6 +40,16 @@ describe('file publication Bitable record management gateway', () => {
     else process.env.FILE_PUBLICATION_TABLES_JSON = oldTables;
   });
 
+  it('retries an already deleted publication using only its saved archive coordinates', async () => {
+    const savedTarget = { appToken: 'appSavedArchive', tableId: 'tblSavedArchive' };
+    http.delete.mockResolvedValueOnce({ data: { code: 1254043 } });
+    await expect(gateway.deleteArchivedRecord(savedTarget, 'recSaved')).resolves.toBeUndefined();
+    expect(http.delete).toHaveBeenCalledWith(expect.stringContaining('/apps/appSavedArchive/tables/tblSavedArchive/records/recSaved'),
+      expect.objectContaining({ maxRedirects: 0 }));
+    http.delete.mockResolvedValueOnce({ data: { code: 1254041 } });
+    await expect(gateway.deleteArchivedRecord(savedTarget, 'recSaved')).rejects.toThrow('删除台账记录失败');
+  });
+
   it('uses the Nantong ledger when unset and honors an explicit empty allowlist', async () => {
     const link = 'https://vnet.feishu.cn/base/MliKbC3fXa8PXrsndKscmxjdn1g?table=tblzKmM9oQrtJwIw';
     expect(gateway.tables().map(table => table.link)).toEqual([LINK, WIKI]);

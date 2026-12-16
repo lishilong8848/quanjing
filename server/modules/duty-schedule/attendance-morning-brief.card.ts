@@ -27,7 +27,11 @@ export interface AttendanceMorningBriefInput {
 export function buildAttendanceMorningBrief(
   input: AttendanceMorningBriefInput,
 ): AttendanceAnomalyCard {
-  const anomalyCount = input.sections.reduce(
+  const sections = input.sections.map((section) => ({
+    ...section,
+    anomalies: [...new Map(section.anomalies.map((item) => [item.key, item])).values()],
+  }));
+  const anomalyCount = sections.reduce(
     (total, section) => total + section.anomalies.length,
     0,
   );
@@ -77,8 +81,12 @@ export function buildAttendanceMorningBrief(
   }
   for (const section of input.attendanceUnavailableReason
     ? []
-    : input.sections) {
-    const displayed = section.anomalies;
+    : sections) {
+    const displayed = section.anomalies.filter((item) => item.reason !== '迟到' && item.reason !== '早退');
+    const signedCounts = (['迟到', '早退'] as const).flatMap((reason) => {
+      const count = section.anomalies.filter((item) => item.reason === reason).length;
+      return count ? [`${reason} ${count} 项`] : [];
+    });
     const groups = new Map<string, Map<string, string[]>>();
     for (const item of displayed.slice(0, 60)) {
       if (!groups.has(item.building)) groups.set(item.building, new Map());
@@ -90,13 +98,14 @@ export function buildAttendanceMorningBrief(
           `${/加班/.test(item.shiftLabel) ? `加班 ${plain(item.expectedAt.slice(11, 16))} ` : ''}<text_tag color="${item.direction === 'OnDuty' ? 'blue' : 'neutral'}">${item.direction === 'OnDuty' ? '上班' : '下班'}</text_tag> ${plain(item.reason)}`,
         );
     }
-    const status = displayed.length ? `<font color="orange">异常 ${displayed.length} 项</font>` : section.normalCount
+    const status = section.anomalies.length ? `<font color="orange">异常 ${section.anomalies.length} 项</font>` : section.normalCount
       ? `<font color="green">${input.archiveRecheckUnresolved && section.title !== '今日白班' ? '已确认正常' : '无异常 · 正常'} ${section.normalCount} 项</font>`
       : '<font color="grey">暂无核验记录</font>';
     attendance.push({
       tag: 'markdown',
       content: [
         `**${section.title} · ${plain(section.date)}**　${status}`,
+        ...(signedCounts.length ? [`<font color="grey">已打卡 · ${signedCounts.join(' · ')}</font>`] : []),
         ...[...groups]
           .sort(([a], [b]) => a.localeCompare(b, 'zh-CN'))
           .map(
