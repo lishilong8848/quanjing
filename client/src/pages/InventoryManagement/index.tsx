@@ -4,6 +4,8 @@ import { InventoryRecordEditButton, InventoryRecordEditDialog, InventoryRecordMa
 import { InventoryItemPhotoPreview, InventoryItemPhotoThumbnail, type InventoryItemPhotoGallery } from './InventoryItemPhotos';
 import { hasBusinessPermissionSomewhere, isProfessionalBusinessPrincipal } from '@shared/business-permissions';
 import { accessBuildings } from '@shared/building-access';
+import { RepairPartsEntry } from '@/repair-parts/RepairPartsEntry';
+import { onNativeRefresh } from '@/repair-parts/native-refresh';
 import { canEditInventoryLedger, isInventoryEditableRecordId } from '@shared/inventory-record-edit-access';
 import { canUsePageAction } from '../business-action-access';
 import {
@@ -297,6 +299,15 @@ export default function InventoryManagementPage() {
   }, [activeSection, loadItems]);
 
   useEffect(() => {
+    if (!dashboardKey || (!needsDashboard && activeSection !== 'ledger')) return;
+    return onNativeRefresh(views => {
+      if (!views.has('ledger')) return;
+      if (activeSection === 'ledger') void loadItems(false, true);
+      else void loadDashboard(false, true);
+    });
+  }, [dashboardKey, needsDashboard, activeSection, loadItems, loadDashboard]);
+
+  useEffect(() => {
     if (activeSection === 'ledger') {
       const timer = window.setInterval(() => {
         if (document.visibilityState !== 'hidden') void loadItems();
@@ -390,7 +401,9 @@ export default function InventoryManagementPage() {
         }}
         onRefresh={showHeaderRefresh && canForceRefresh ? () => void refreshAll() : undefined}
         actions={
-          canEdit ? (
+          <>
+          <RepairPartsEntry header />
+          {canEdit ? (
             <Button
               type="button"
               onClick={handleOpenInboundCreate}
@@ -399,7 +412,8 @@ export default function InventoryManagementPage() {
               <PackagePlus className="h-4 w-4" />
               新增入库
             </Button>
-          ) : null
+          ) : null}
+          </>
         }
       />
 

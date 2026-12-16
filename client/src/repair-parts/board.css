@@ -1,0 +1,83 @@
+.repair-parts-dialog, .rp-board {
+  --rp-ink: var(--v2-palette-text, #1f2937);
+  --rp-muted: var(--v2-palette-muted, #526071);
+  --rp-line: var(--v2-palette-border, #d8e2ec);
+  --rp-paper: var(--v2-palette-surface, #fff);
+  --rp-subtle: var(--v2-palette-soft, #f3f6fa);
+  --rp-accent: var(--v2-palette-accent, #155cbb);
+  --rp-on-accent: var(--v2-palette-on-accent, #fff);
+  --rp-link: var(--v2-palette-accent-text, #155cbb);
+}
+.rp-board {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  color: var(--rp-ink);
+  font-size: 14px;
+  line-height: 1.55;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.rp-board *, .rp-board *::before, .rp-board *::after { box-sizing: border-box; min-width: 0; }
+.rp-board[hidden], .rp-board [hidden], .rp-board div:empty, .rp-board p:empty { display: none !important; }
+.rp-board .rp-row, .rp-board .rp-grid, .rp-board .rp-stack, .rp-board .rp-field { display: grid; gap: 10px; }
+.rp-board .rp-stack { grid-template-columns: minmax(0, 1fr); }
+.rp-board .rp-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); }
+.rp-board .rp-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rp-board .rp-row > input { flex: 1 1 150px; }
+.rp-board .rp-row > input[type=checkbox] { flex: none; width: 18px; height: 18px; min-height: 0; padding: 0; accent-color: var(--rp-accent); }
+.rp-board .rp-row > select { width: auto; flex: 0 1 auto; }
+.rp-board .rp-field { font-size: 13px; font-weight: 500; gap: 4px; align-content: start; }
+.rp-board :is(input, textarea, select), .rp-board button.rp-button {
+  appearance: auto;
+  display: block;
+  margin: 0;
+  padding: 7px 10px;
+  max-width: 100%;
+  min-height: 38px;
+  height: auto;
+  color: var(--rp-ink);
+  border: 1px solid var(--rp-line);
+  background: var(--rp-paper);
+  border-radius: 8px;
+  font: inherit;
+  line-height: 1.45;
+  box-shadow: none;
+}
+.rp-board :is(input, textarea, select) { width: 100%; }
+.rp-board :is(input,textarea)::placeholder {color:var(--rp-muted)}
+.rp-board :is(input, select):read-only:disabled, .rp-board input[readonly] { background: var(--rp-subtle); }
+.rp-board :focus-visible { outline: 2px solid #478ae5; outline-offset: 2px; }
+.rp-board textarea { min-height: 90px; resize: vertical; }
+.rp-board button.rp-button { cursor: pointer; color: var(--rp-ink); font-weight: 550; white-space: normal; }
+.rp-board button.rp-button.danger { color: var(--cf-danger,#ae2930); }
+.rp-board button.rp-button:hover { background: var(--rp-subtle); border-color:var(--rp-link); }
+.rp-board button.rp-button.primary { background: var(--rp-accent); color: var(--rp-on-accent); border-color: transparent; }
+.rp-board button.rp-button.primary:hover { background: var(--v2-palette-hover, #12488e); }
+.rp-board :disabled { opacity: .65; cursor: default; }
+.rp-board .rp-card, .rp-board .rp-edit, .rp-board .rp-split {
+  padding: 14px;
+  border: 1px solid var(--rp-line);
+  border-radius: 12px;
+  background: var(--rp-paper);
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.rp-board .rp-edit { margin: 0; background: var(--rp-subtle); }
+.rp-board .rp-edit fieldset { margin: 0; padding: 0; border: 0; }
+.rp-board .rp-edit .rp-row:has(> strong) { justify-content: space-between; }
+.rp-board .rp-line { display: grid; gap: 8px; padding-top: 10px; border-top: 1px solid var(--rp-line); }
+.rp-board .rp-hint { font-size: 13px; margin: 0; color: var(--rp-muted); }
+.rp-board .rp-warning { color: var(--cf-warning,#93460e); font-size: 13px; margin: 0; }
+.rp-board .rp-tag { font-size: 12px; border-radius: 6px; padding: 2px 7px; background: var(--v2-palette-selection,#e8f3ff); color: var(--rp-link); }
+.rp-board .rp-count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.rp-board .rp-options { max-height: 220px; overflow-y: auto; }
+.rp-board .rp-options button.rp-button { text-align: left; width: 100%; margin-top: 4px; }
+.rp-board .rp-lookup .rp-hint { margin-top: 6px; }
+@media (max-width: 600px) {
+  .rp-board :is(input, textarea, select) { font-size: 16px; min-height: 42px; }
+  .rp-board .rp-card, .rp-board .rp-edit, .rp-board .rp-split { padding: 10px; }
+  .rp-board .rp-row > input[type=search] { flex-basis: 100%; }
+  .rp-board .rp-grid { grid-template-columns: minmax(0, 1fr); }
+}

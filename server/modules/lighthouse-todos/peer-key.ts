@@ -24,13 +24,13 @@ export class PeerKey {
   private inFlight?: Promise<Buffer>;
   private nextAttempt = 0;
 
-  async get(refresh = false): Promise<Buffer> {
+  async get(refresh = false, localOnly = false): Promise<Buffer> {
     const manual = configured();
     if (manual) return manual;
     const now = Date.now();
     if (this.cached && this.cached.expires > now && (!refresh || this.nextAttempt > now)) return this.cached.key;
     if (this.inFlight) return this.inFlight;
-    if (now < this.nextAttempt) throw new ServiceUnavailableException('灯塔身份待核实');
+    if (localOnly || now < this.nextAttempt) throw new ServiceUnavailableException('灯塔身份待核实');
     this.nextAttempt = now + 5000;
     this.inFlight = this.load().then(key => {
       // A successful initial exchange does not block one immediate peer restart.
@@ -56,3 +56,6 @@ export class PeerKey {
     }
   }
 }
+
+// Both signatures derive from the same authenticated peer. Polling must not start another exchange.
+export const lighthousePeerKey = new PeerKey();

@@ -39,6 +39,7 @@ export function removeDeletedInventoryItem(page: InventoryItemsResponse, recordI
 interface ReadEntry<T> {
   value?: T;
   savedAt: number;
+  expired?: boolean;
   pending?: { forced: boolean; request: Promise<T> };
 }
 
@@ -50,10 +51,10 @@ export function createInventoryReadCache<T>(isCacheable: (value: T) => boolean =
     if (!key) return load();
     const existing = entries.get(key);
     if (existing?.pending && (!forced || existing.pending.forced)) return existing.pending.request;
-    if (!bypass && existing?.value !== undefined && Date.now() - existing.savedAt < FRESH_MS) {
+    if (!bypass && !existing?.expired && existing?.value !== undefined && Date.now() - existing.savedAt < FRESH_MS) {
       return Promise.resolve(existing.value);
     }
-    const entry: ReadEntry<T> = { value: existing?.value, savedAt: existing?.savedAt ?? 0 };
+    const entry: ReadEntry<T> = { value: existing?.value, savedAt: existing?.savedAt ?? 0, expired:existing?.expired };
     const preceding = existing?.pending?.request;
     const queued = preceding
       ? preceding.then(() => undefined, () => undefined).then(() => {
@@ -67,6 +68,7 @@ export function createInventoryReadCache<T>(isCacheable: (value: T) => boolean =
           if (isCacheable(value)) {
             entry.value = value;
             entry.savedAt = Date.now();
+            entry.expired = false;
             entry.pending = undefined;
           } else if (entry.value !== undefined) {
             entry.pending = undefined;
@@ -97,6 +99,13 @@ export function createInventoryReadCache<T>(isCacheable: (value: T) => boolean =
     peek(key: string | null) {
       const entry = key ? entries.get(key) : undefined;
       return entry && Date.now() - entry.savedAt < RETAIN_MS ? entry.value : undefined;
+    },
+    expire() {
+      // Keep the rendered snapshot while detaching any pre-mutation read.
+      for (const [key, entry] of entries) {
+        if (entry.value === undefined) entries.delete(key);
+        else entries.set(key, {value:entry.value, savedAt:entry.savedAt, expired:true});
+      }
     },
     invalidate(key?: string) {
       revision++;

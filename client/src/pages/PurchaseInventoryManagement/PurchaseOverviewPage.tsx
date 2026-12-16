@@ -29,6 +29,8 @@ import { Cell, Pie, PieChart, ResponsiveContainer } from 'recharts';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useAccess } from '@/access/AccessProvider';
+import { RepairPartsEntry } from '@/repair-parts/RepairPartsEntry';
+import { onNativeRefresh } from '@/repair-parts/native-refresh';
 import { hasBusinessPermissionSomewhere } from '@shared/business-permissions';
 import { purchaseUiPrincipal, purchaseUiPrincipalKey } from './purchase-ui-principal';
 import {
@@ -873,13 +875,20 @@ export default function PurchaseOverviewPage() {
     void loadDashboard(canForceRefresh ? true : 'active');
   }
 
-  function refreshDashboardAfterMutation(mode: DashboardRefreshMode = true, keepSnapshot = false): Promise<boolean> {
+  const refreshDashboardAfterMutation = useCallback((mode: DashboardRefreshMode = true, keepSnapshot = false): Promise<boolean> => {
     if (activePrincipalKeyRef.current !== principalKey) return Promise.resolve(false);
     readScopeRef.current?.invalidate(keepSnapshot);
     dashboardRequestSequenceRef.current += 1;
     dashboardRequestInFlightRef.current = null;
     return loadDashboard(mode === true && !canForceRefresh ? 'active' : mode);
-  }
+  }, [principalKey,canForceRefresh,loadDashboard]);
+
+  useEffect(() => {
+    if (!readScopeKey) return;
+    return onNativeRefresh(views => {
+      if (views.has('purchase')) void refreshDashboardAfterMutation('active',true);
+    });
+  }, [readScopeKey, refreshDashboardAfterMutation]);
 
   function applyOptimisticApproval(
     item: PurchaseInventoryRequestItem,
@@ -999,6 +1008,7 @@ export default function PurchaseOverviewPage() {
         actions={
           <>
           {principal.role === 'admin' && <ComparisonNoticeRecovery key={principalKey} />}
+          <RepairPartsEntry header />
           {canCreateApplication ? (
             <Button
               type="button"

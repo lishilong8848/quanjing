@@ -1,7 +1,7 @@
 import {
   Controller, ForbiddenException, Get, Header, Headers,
 } from '@nestjs/common';
-import { PeerKey, publicPeerKey } from './peer-key';
+import { lighthousePeerKey, publicPeerKey } from './peer-key';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { PublicAccess } from '../../common/access/unified-access.decorators';
 import { AccessConfigurationDirectory } from '../../common/access/access-configuration.directory';
@@ -48,7 +48,7 @@ export class LighthouseTodosController {
     private readonly batches: PurchaseWorkflowStore,
   ) {}
 
-  private readonly keys = new PeerKey();
+  private readonly keys = lighthousePeerKey;
 
   @Get('peer-key')
   @PublicAccess()

@@ -74,5 +74,12 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     InventoryWorkflowService,
     InventoryWorkflowScheduler,
   ],
+  exports: [
+    InventoryManagementService, InventoryMovementCommandService, InventoryBorrowService, InventoryBorrowStore,
+    InventoryBorrowReturnService, InventoryBorrowCancellationService, InventoryInboundPhotoService,
+    InventoryInboundTaskService, InventoryInboundTaskLedgerStore, InventoryOutboundWorkflowService,
+    InventoryOutboundTaskLedgerStore, PurchaseInboundConfirmationService, PurchaseInboundCategoryTaskService,
+    PurchaseInboundCategoryTaskLedgerStore, InventoryStorageLocationService,
+  ],
 })
 export class InventoryManagementModule {}

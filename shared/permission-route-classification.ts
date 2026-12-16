@@ -24,6 +24,8 @@ export interface PermissionRouteDefinition {
 /** Reviewed literal controller routes. No runtime prefix inference or implicit write permission. */
 export const PERMISSION_ROUTE_CLASSIFICATIONS: readonly PermissionRouteDefinition[] = [
   {method:'GET',path:'/api/lighthouse/peer-key',kind:'protocol',protection:'public-ephemeral-pairing-key-only',source:'server/modules/lighthouse-todos/lighthouse-todos.controller.ts#peerKey'},
+  {method:'POST',path:'/api/lighthouse/repair-parts',kind:'protocol',protection:'signed-lighthouse-repair-parts',source:'server/modules/lighthouse-todos/repair-parts.controller.ts#relay'},
+  {method:'POST',path:'/api/inventory-management/repair-parts',kind:'auxiliary',protection:'repair-parts-verified-participant',source:'server/modules/lighthouse-todos/repair-parts.controller.ts#browser'},
   {method:'GET',path:'/api/lighthouse/personal-todos',kind:'protocol',protection:'signed-lighthouse-personal-todos-read-only',source:'server/modules/lighthouse-todos/lighthouse-todos.controller.ts#read'},
   {method:'GET',path:'/api/immersive-sandbox/scenes',kind:'auxiliary',protection:'immersive-sandbox-page-read',source:'server/modules/immersive-sandbox/immersive-sandbox.controller.ts#list'},
   {method:'GET',path:'/api/risk-inspection/ali-drill-review',kind:'auxiliary',protection:'ali-drill-review-member-read',source:'server/modules/ali-drill-review/ali-drill-review.module.ts#read'},

@@ -10,6 +10,7 @@ import { cachedHistory, historyCacheKey, invalidateCachedHistory } from './histo
 import type { LedgerCache } from './use-ledger-query';
 import { RepairAssetBindingDialog } from './RepairAssetBindingDialog';
 import { RepairInspectionDialog } from './RepairInspectionDialog';
+import { RepairPartsEntry } from '@/repair-parts/RepairPartsEntry';
 import './history.css';
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -29,6 +30,7 @@ function time(value: string | null): string {
 
 export function EquipmentHistoryCard({
   assetId,
+  building,
   assetLabel,
   cache,
   snapshotId = '',
@@ -36,6 +38,7 @@ export function EquipmentHistoryCard({
   onInspectionLinked,
 }: {
   assetId: string;
+  building?: string;
   assetLabel?: string;
   cache?: LedgerCache;
   snapshotId?: string;
@@ -288,6 +291,7 @@ export function EquipmentHistoryCard({
                         </div>
                       ))}
                     </dl>
+                    {building && <RepairPartsEntry buildingName={building} repairId={item.id} title={item.repairNumber || item.fault} />}
                   </details>
                   {item.inspections?.length ? (
                     <ul className="equipment-history-inspections" aria-label="已关联检修通告">

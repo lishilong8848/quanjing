@@ -276,6 +276,13 @@ export class UnifiedAccessGuard implements CanActivate {
       }
     }
     const classification = classifyBusinessRequest(permissionPath, request.method, hasForcedRefresh(request) || hasPageReadSideEffect(request));
+    if (path === '/api/inventory-management/repair-parts') {
+      // A repair owner may delegate without inventory access. The service checks each action and material.
+      return classification.route?.protection === 'repair-parts-verified-participant' &&
+        !!renewed?.principalFingerprint && !cookie.diagnostic && !!principal.accountId && !principal.impersonation &&
+        !principal.requiresPasswordChange &&
+        (!principal.effectiveAuthorization || validEffectiveAuthorization(principal.effectiveAuthorization, principal.role === 'admin'));
+    }
     if (correctionRequest) {
       // The correction service verifies a personal binding and restricts records to the applicant and assigned approvers.
       // General attendance and its data permissions do not decide access to these exact personal routes.

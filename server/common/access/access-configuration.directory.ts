@@ -95,16 +95,18 @@ export class AccessConfigurationDirectory implements OnModuleInit, OnModuleDestr
     if (!snapshot.personnelComplete) throw new ServiceUnavailableException('人员资料尚未完整同步，现有配置保留，请稍后重试');
     return { ...snapshot, displayCache: { snapshotAt: snapshot.snapshotAt, stale: !snapshot.personnelComplete, refreshing: false, displayOnly: true } };
   }
-  async read(force = false) {
+  async read(force = false, localOnly = false) {
     const appId = process.env.FEISHU_APP_ID?.trim() || '';
     const sourceKey = this.displaySourceKey();
     if (!force && this.generationsCurrent() && this.cachedSourceKey === sourceKey && this.cached?.appId === appId && this.cached.snapshotAt > Date.now() - 5 * 60_000) return this.cached;
     if (this.pending) {
       if (this.pendingSourceKey === sourceKey && (!force || this.pendingForced)) return this.pending;
       // A normal read may use caches. Wait for it, then coalesce a genuinely forced read.
+      if (localOnly) throw new ServiceUnavailableException('人员目录正在更新，请稍后重试');
       await this.pending.catch(() => undefined);
       return this.read(true);
     }
+    if (localOnly) throw new ServiceUnavailableException('人员授权目录尚未就绪，请稍后重试');
     this.pendingForced = force;
     this.pendingSourceKey = sourceKey;
     const startedAt = Date.now();

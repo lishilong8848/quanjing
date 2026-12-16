@@ -1,4 +1,5 @@
 import { ProfileChanges } from './ProfileChanges';
+import { RepairPartsEntry } from '@/repair-parts/RepairPartsEntry';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { KeyRound, Loader2, RefreshCw, UserRound } from 'lucide-react';
 import { useAccess } from '@/access/AccessProvider';
@@ -58,7 +59,9 @@ function PersonalCenter() {
   const profileUnavailable = <section className="rounded-lg border bg-card p-6 text-center text-sm text-muted-foreground">{profile.loading ? '正在加载权限资料…' : '权限资料暂不可用，请重试。'}{!profile.loading && <Button variant="link" onClick={() => void profile.refresh()}>重试权限资料</Button>}</section>;
   const pendingCount = requests.items.filter(row => row.status === 'pending').length + corrections.items.filter(row => row.status === 'pending').length;
   return <main className="configuration-page mx-auto w-full max-w-6xl space-y-4 px-3 py-4 sm:space-y-6 sm:px-4 md:px-6 md:py-8">
-    <header className="flex flex-wrap items-center justify-between gap-3"><h1 className="flex items-center gap-2 text-xl font-semibold sm:text-2xl"><UserRound className="size-6 text-primary" />个人主页</h1><Button variant="outline" disabled={anyLoading} onClick={refreshAll}>{anyLoading ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}刷新</Button></header>
+    <header className="flex flex-wrap items-center justify-between gap-3"><h1 className="flex items-center gap-2 text-xl font-semibold sm:text-2xl"><UserRound className="size-6 text-primary" />个人主页</h1>
+      <div className="flex flex-wrap gap-2"><RepairPartsEntry /><Button variant="outline" disabled={anyLoading} onClick={refreshAll}>{anyLoading ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}刷新</Button></div>
+    </header>
     {readOnly && <p role="status" className="rounded-lg border bg-muted/40 p-3 text-sm">当前为管理员代登录，仅可查看此人的资料和权限，不能修改密码或提交申请。</p>}
     <PersonalArchiveSummary archive={archive} displayName={profile.value?.displayName || access.displayName || '当前账号'} />
     {notice && <div role="status" className="flex items-start justify-between gap-3 rounded-lg border bg-primary/5 p-3 text-sm text-primary"><p>{notice}</p><button className="shrink-0 underline" aria-label="关闭操作提示" onClick={() => setNotice('')}>知道了</button></div>}

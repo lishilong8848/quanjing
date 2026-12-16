@@ -76,6 +76,10 @@ export function buildPurchaseAutomationAction(
   return buildPurchaseAutomationActions(code, record)[0] || null;
 }
 
+export function purchaseInboundImmediateOutbound(building: string, requested: boolean): boolean {
+  return building !== 'A楼' && requested;
+}
+
 export function buildPurchaseAutomationActions(
   code: PurchaseWorkflowCode,
   record: BitableRecordItem,
@@ -104,11 +108,7 @@ export function buildPurchaseAutomationActions(
         入库数量: fieldNumber(fields['实际采购数量']),
         入库日期: fields['签收时间'],
         '采购入库后是否需要即可领用出库（勿点）':
-          building === 'A楼'
-            ? false
-            : fieldChecked(
-                fields['采购到货入库后是否需要立即领用出库'],
-              ),
+          purchaseInboundImmediateOutbound(building, fieldChecked(fields['采购到货入库后是否需要立即领用出库'])),
       },
       recipients: [...PURCHASE_RECIPIENTS[building]],
       detailButton: code === 'purchase_abcde',

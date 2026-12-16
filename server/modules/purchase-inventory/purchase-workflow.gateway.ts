@@ -199,8 +199,13 @@ export class PurchaseWorkflowGateway {
 
   async getExecutionRecordAsApp(
     recordId: string,
-  ): Promise<PurchaseWorkflowRecord> {
-    return mapExecutionRecord(await this.readExecutionRecordAsApp(recordId));
+    includeOutboundChoice = false,
+  ): Promise<PurchaseWorkflowRecord & { immediateOutbound?: boolean }> {
+    const row = await this.readExecutionRecordAsApp(recordId);
+    const record = mapExecutionRecord(row);
+    if (!includeOutboundChoice) return record;
+    const choice = purchaseOutboundChoice(row.fields?.['采购到货入库后是否需要立即领用出库']);
+    return choice === undefined ? record : { ...record, immediateOutbound: choice };
   }
 
   /** One app-authenticated raw record supplies both the business record and its
@@ -2141,6 +2146,20 @@ function number(
     if (value !== null) return value;
   }
   return null;
+}
+
+// A missing or ambiguous original checkbox must never authorize a second outbound.
+export function purchaseOutboundChoice(value: unknown): boolean | undefined {
+  if (Array.isArray(value)) return value.length === 1 ? purchaseOutboundChoice(value[0]) : undefined;
+  if (value && typeof value === 'object') {
+    const cell = value as Record<string, unknown>;
+    return purchaseOutboundChoice(cell.value ?? cell.text ?? cell.name);
+  }
+  if (typeof value === 'boolean') return value;
+  const raw = typeof value === 'number' || typeof value === 'string' ? String(value).trim().toLowerCase() : '';
+  if (['true','1','是','checked'].includes(raw)) return true;
+  if (['false','0','否','unchecked'].includes(raw)) return false;
+  return undefined;
 }
 
 function checked(value: unknown): boolean {

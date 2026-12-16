@@ -155,6 +155,8 @@ function purchasePlatformRecoveryOptions(): { enabled: boolean } {
     },
   ],
   exports: [
+    PurchaseAccessPolicyService, PurchaseOnlineApprovalService, PurchaseWorkflowGateway,
+    PurchaseWorkflowReceiptTaskService, PurchaseApplicationTaskLedgerStore,
     PurchaseInventoryService,
     PurchaseWorkflowService,
     PurchaseApplicationService,

@@ -1,4 +1,5 @@
 import { inventoryTaskPollDelay } from '../../api/inventory-task-poll';
+import { onNativeRefresh } from '@/repair-parts/native-refresh';
 import { describePendingPurchaseReadFailure, pendingPurchaseReadDisplay, readPendingPurchaseWithRetry } from './pending-purchase-read-state';
 import { createInventoryInboundQueryPool } from './inventory-inbound-query-pool';
 import {
@@ -1207,6 +1208,14 @@ export function InventoryMovementPage({
   useEffect(() => {
     void loadMovements();
   }, [loadMovements]);
+
+  useEffect(() => {
+    if (accessLoading || !readScope) return;
+    return onNativeRefresh(views => {
+      if (views.has(type)) void loadMovements(false, true);
+      if (type === 'inbound' && views.has('pending')) void loadPendingPurchases(false, true);
+    });
+  }, [accessLoading, readScope, type, loadMovements, loadPendingPurchases]);
 
   useEffect(() => {
     if (!shouldRefreshOutboundApprovals) return;

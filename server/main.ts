@@ -1,4 +1,5 @@
 import './runtime-env';
+import { repairPartsBodyOptions } from './modules/lighthouse-todos/repair-parts.body';
 
 import { NestFactory } from '@nestjs/core';
 import { ConsoleLogger, Logger, RequestMethod } from '@nestjs/common';
@@ -208,6 +209,17 @@ function readRequestCsrfCookie(req: CsrfSeedRequest): StrictCookieResult {
 
 export function createApiCsrfValidationMiddleware() {
   return (req: CsrfSeedRequest, res: Response, next: NextFunction) => {
+    // Cookie-free relay only. The controller authenticates the raw body and claims the nonce.
+    const partsSignature = req.headers?.['x-lighthouse-signature'];
+    if (req.method === 'POST' && req.path === '/lighthouse/repair-parts' && !req.headers.cookie &&
+        typeof partsSignature === 'string' && /^[a-f0-9]{64}$/i.test(partsSignature)) {
+      // PlatformModule also compares this pair. Keep it request-local, never issue a browser cookie.
+      const token = randomBytes(32).toString('base64url');
+      req.cookies = { [STANDALONE_CSRF_COOKIE]: token };
+      req.headers[STANDALONE_CSRF_HEADER] = token;
+      next();
+      return;
+    }
     if (
       req.method?.toUpperCase() === 'GET' &&
       FEISHU_OAUTH_CSRF_EXEMPT_PATHS.has(req.path)
@@ -313,6 +325,8 @@ export async function bootstrap() {
     cookie, method, path, app.get(UnifiedAccessService), app.get(AccessConfigurationService), app.get(AccessConfigurationDirectory),
   )));
   app.disable('x-powered-by');
+  // Keep ordinary JSON limits unchanged. Repair parts carry Base64 attachments.
+  app.useBodyParser('json', repairPartsBodyOptions(apiMountPath));
   if (environmentFlag('ATTENDANCE_CORRECTION_ENABLED')) {
     // Enlarge the parser only for the single base64 image upload route.
     app.useBodyParser('json', {

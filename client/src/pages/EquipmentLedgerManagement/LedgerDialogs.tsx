@@ -306,6 +306,7 @@ export function AssetDetail({
                 <EquipmentHistoryCard
                   key={`${historySnapshotId}:${asset.id}`}
                   assetId={asset.id}
+                  building={asset.building}
                   assetLabel={[asset.building, asset.name, asset.code].filter(Boolean).join(' · ')}
                   cache={historyCache}
                   snapshotId={historySnapshotId}
