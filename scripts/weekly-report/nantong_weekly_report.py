@@ -1197,17 +1197,17 @@ def render_h_building_section(data: NantongWeeklyData) -> str:
         return format_percent_ratio(done, planned) if planned else "不适用（无计划）"
 
     unavailable = "未取得可核对的源数据。"
-    training_lines: list[str] = []
-    maintenance_lines: list[str] = []
+    training_sections: list[str] = []
+    maintenance_sections: list[str] = []
     for label, month in months:
         summary = data.h_monthly.get(month, {})
-        prefix = f"{label}（{month}）"
+        month_heading = f"<h5>{label}（{month}）</h5>"
         drills = summary.get("drills")
-        surprise = [f"{prefix}突袭演练{unavailable}"]
-        planned = f"{prefix}计划演练{unavailable}"
+        surprise = [unavailable]
+        planned = unavailable
         if drills is not None:
             total, done = drills["surprise_total"], drills["surprise_done"]
-            surprise = [f"完成情况：{prefix} A–E 楼计划突袭演练{total}场，已完成{done}场，完成率{rate(done, total)}。"]
+            surprise = [f"完成情况：A–E 楼计划突袭演练{total}场，已完成{done}场，完成率{rate(done, total)}。"]
             if label == "上月":
                 surprise.extend([
                     "演练场景：" + ("；".join(drills["scenes"]) if drills["scenes"] else "暂无已完成场次记录"),
@@ -1218,32 +1218,30 @@ def render_h_building_section(data: NantongWeeklyData) -> str:
             split = drills.get("company_ali")
             program = f"计划演练{count}个" if count is not None else "计划数量待核对"
             split_text = f"（公司{split[0]}个、阿里{split[1]}个）" if split else ("（来源未区分公司和阿里）" if total else "")
-            planned = (f"完成情况：{prefix}{program}{split_text}，覆盖 A–E 楼共{total}场，"
+            planned = (f"完成情况：{program}{split_text}，覆盖 A–E 楼共{total}场，"
                        f"已完成{done}场，完成率{rate(done, total)}。")
         elif label == "上月":
             surprise.extend(["演练场景：暂无可核对记录", "演练问题项：暂无可核对记录"])
-        parts.extend([f"<h5>{label}突袭演练</h5>", render_numbered_items(surprise),
-                      f"<h5>{label}计划演练</h5>", render_numbered_items([planned])])
+        parts.extend([month_heading, "<h6>突袭演练</h6>", render_numbered_items(surprise),
+                      "<h6>计划演练</h6>", f"<p>{escape_text(planned)}</p>"])
         training = summary.get("training")
-        if training is None:
-            training_lines.append(f"{prefix}培训汇总{unavailable}")
-        else:
+        training_text = unavailable
+        if training is not None:
             total, done, completion = training
             done_text = "" if done is None else f"，已完成{done}个"
-            training_lines.append(f"{prefix}计划培训课程{total}个{done_text}，培训完成率{completion}。")
+            training_text = f"计划培训课程{total}个{done_text}，培训完成率{completion}。"
+        training_sections.extend([month_heading, f"<p>{escape_text(training_text)}</p>"])
         maintenance = summary.get("maintenance")
-        if maintenance is None:
-            maintenance_lines.append(f"{prefix}维护{unavailable}")
-        else:
+        maintenance_text = unavailable
+        if maintenance is not None:
             total, done = maintenance
-            maintenance_lines.append(f"{prefix}计划维护{total}项，已完成{done}项，完成率{rate(done, total)}。")
+            maintenance_text = f"计划维护{total}项，已完成{done}项，完成率{rate(done, total)}。"
+        maintenance_sections.extend([month_heading, f"<p>{escape_text(maintenance_text)}</p>"])
     parts.extend([
         "<h4>二、培训</h4>",
-        "<h5>培训完成情况</h5>",
-        render_numbered_items(training_lines),
+        *training_sections,
         "<h4>三、维护</h4>",
-        "<h5>维护完成情况</h5>",
-        render_numbered_items(maintenance_lines),
+        *maintenance_sections,
     ])
     for heading in ("四、其他", "五、本周交接的值班注意事项", "六、下周工作安排"):
         parts.extend([f"<h4>{heading}</h4>", "<p>＿＿</p>"])

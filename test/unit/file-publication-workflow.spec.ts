@@ -68,6 +68,56 @@ describe('file publication durable workflow', () => {
   const service = (gateway: ReturnType<typeof prepareGateway>['gateway']) =>
     new FilePublicationService(new FilePublicationStore(), gateway as unknown as FilePublicationGateway);
 
+  it('rechecks manual releases, deduplicates submissions, and only delivers notifications', async () => {
+    const { gateway } = prepareGateway();
+    const files = [{ name: '巡检手册.pdf', size: 9 }, { name: '操作说明.docx', size: 10 }];
+    const verifyArchivedFiles = jest.fn().mockResolvedValue({ files, revision: 'first' });
+    const resolveManualRecipients = jest.fn().mockResolvedValue([groups[0], { id: 'ou_person', name: '收件人', kind: 'person' }]);
+    const deleteArchivedRecord = jest.fn();
+    const manualGateway = { ...gateway, verifyArchivedFiles, resolveManualRecipients, deleteArchivedRecord };
+    const app = service(manualGateway);
+    const draft = {
+      link: url, message: '请使用新版本', documents: files.map((file, index) => ({
+        record: `${url}&record=recManual${index}`, fileName: file.name, title: `文件 ${index + 1}`,
+        notice: { nature: index ? 'new' : 'update', code: `DOC-${index}`, version: 'V2.0' },
+      })),
+    };
+    await expect(app.verifyManualPublication(publisher, draft)).rejects.toThrow('多维表记录读取权限');
+    expect(verifyArchivedFiles).not.toHaveBeenCalled();
+    const { verification } = await app.verifyManualPublication(manager, draft);
+    const request = { ...draft, requestId: randomUUID(), verification, recipientInputs: ['oc_a', 'ou_person'] };
+    await expect(app.submitManualPublication(manager, { ...request, verification: undefined })).rejects.toThrow('请先校验');
+    verifyArchivedFiles.mockResolvedValueOnce({ files, revision: 'replaced' });
+    await expect(app.submitManualPublication(manager, request)).rejects.toThrow('已变化');
+    expect(await app.submission(manager, request.requestId)).toEqual({ batch: null });
+    expect(gateway.notifyRecipient).not.toHaveBeenCalled();
+
+    const [first, second] = await Promise.all([
+      app.submitManualPublication(manager, request), app.submitManualPublication(manager, request),
+    ]);
+    expect(first.id).toBe(second.id);
+    expect(first).toMatchObject({ mode: 'manual', status: 'publishing', canDownload: false, canDelete: false });
+    gateway.notifyRecipient.mockRejectedValueOnce(new FilePublicationDeliveryRejected('已确认发送失败'));
+    await app.processPending();
+    const failed = await app.detail(manager, first.id);
+    expect(failed.batch).toMatchObject({ status: 'failed', deliveries: [
+      { recipientId: 'oc_a', status: 'failed', canRetry: true }, { recipientId: 'ou_person', status: 'sent' },
+    ] });
+    await app.retryDeliveries(manager, first.id, { requestId: randomUUID(), recipientIds: ['oc_a'] });
+    await app.processPending();
+    const { batch } = await app.detail(manager, first.id);
+    expect(batch).toMatchObject({ status: 'published', manualMessage: draft.message, documents: [
+      { title: '文件 1', archived: true, archiveUrl: `${url}&record=recManual0` },
+      { title: '文件 2', archived: true, archiveUrl: `${url}&record=recManual1` },
+    ] });
+    await expect(app.deleteHistoryEntry(manager, first.id, batch.documents?.[0].fileId)).rejects.toThrow('当前记录');
+    await expect(app.download(manager, first.id, batch.files[0].id)).rejects.toThrow('附件不存在');
+    expect(gateway.notifyRecipient.mock.calls.map(([, group]) => group.id)).toEqual(['oc_a', 'ou_person', 'oc_a']);
+    expect(gateway.prepareBatch).not.toHaveBeenCalled();
+    expect(gateway.commitBatch).not.toHaveBeenCalled();
+    expect(deleteArchivedRecord).not.toHaveBeenCalled();
+  });
+
   it('validates the notice fields before admitting a new release', async () => {
     const { gateway } = prepareGateway();
     const app = service(gateway);

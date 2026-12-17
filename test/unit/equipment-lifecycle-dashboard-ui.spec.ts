@@ -151,7 +151,7 @@ describe('equipment lifecycle dashboard UI', () => {
     const page = readSource('client/src/pages/EquipmentLifecycleDashboard/index.tsx');
     const overview = readSource('client/src/pages/EquipmentLifecycleDashboard/LifecycleOverview.tsx');
     const hierarchy = ['已过保 / 超期合同', '三月内临期预警', '设备到期数', '待评估设备',
-      'title="生命周期阶段分布"', 'title="资产概览"', 'title="按楼栋 · 合同状态分布"', 'name="关键器件预警"',
+      'title="按楼栋 · 合同状态分布"', 'title="生命周期阶段分布"', '<h3>资产概览</h3>', 'name="关键器件预警"',
       'name="长期维护项"', 'title="设备到期时间分布"', 'title="设备数量 TOP5"'];
     const positions = hierarchy.map(label => overview.indexOf(label, overview.indexOf('aria-label="生命周期风险"')));
     expect(positions.every((value, index) => value >= 0 && (index === 0 || value > positions[index - 1]))).toBe(true);

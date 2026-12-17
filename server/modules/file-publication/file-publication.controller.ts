@@ -14,7 +14,8 @@ import { FILE_PUBLICATION_LIMITS } from '../../../shared/file-publication-limits
 import { AdminOnly } from '../../common/access/unified-access.decorators';
 import { readAccessCookie } from '../../common/access/unified-access.guard';
 import { UnifiedAccessService } from '../../common/access/unified-access.service';
-import { canManagePublicationPresets, FilePublicationService, publicationFilename, type PublicationHistoryQuery } from './file-publication.service';
+import { canManagePublicationPresets, FilePublicationService, publicationFilename,
+  type ManualPublicationInput, type PublicationHistoryQuery } from './file-publication.service';
 
 type AccessRequest = Request & { accessPrincipal?: AccessPrincipal };
 const uploadPrefix = 'vnet-file-publication-';
@@ -73,6 +74,18 @@ export class FilePublicationController {
   @Header('Cache-Control', 'private, no-store')
   parse(@Req() request: AccessRequest, @Body() body: { link?: unknown; files?: unknown }) {
     return this.service.parse(request.accessPrincipal, body);
+  }
+
+  @Post('manual/verify')
+  @Header('Cache-Control', 'private, no-store')
+  verifyManual(@Req() request: AccessRequest, @Body() body: ManualPublicationInput) {
+    return this.service.verifyManualPublication(request.accessPrincipal, body);
+  }
+
+  @Post('manual/send')
+  @Header('Cache-Control', 'private, no-store')
+  sendManual(@Req() request: AccessRequest, @Body() body: ManualPublicationInput) {
+    return this.service.submitManualPublication(request.accessPrincipal, body);
   }
 
   @Get('batches')

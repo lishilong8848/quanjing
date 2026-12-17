@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react';
-import { CalendarClock, ClipboardCheck, Clock4, Cog, Package, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
+import { CalendarClock, ClipboardCheck, Clock4, Cog, ShieldAlert, ShieldCheck, Wrench } from 'lucide-react';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { LedgerMetricCard } from '../EquipmentLedgerManagement/LedgerPanels';
 
@@ -34,7 +34,9 @@ function SegmentBar({ segments, large, select }: { segments: Segment[]; large?: 
       {segments.filter(segment => segment.count > 0).map(segment => (
         <button key={segment.status} type="button" data-tone={segment.tone} style={{ flexGrow: segment.count }}
           aria-haspopup="dialog" aria-label={`${segment.label} ${fmt(segment.count)}，查看清单`} onClick={() => select(segment)}>
-          {large && segment.count / total >= .1 ? `${segment.label} ${fmt(segment.count)}` : null}
+          {large && segment.count / total >= .035
+            ? segment.count / total >= .18 ? `${segment.label} ${fmt(segment.count)}` : fmt(segment.count)
+            : null}
         </button>
       ))}
     </div>
@@ -55,24 +57,36 @@ function BuildingBars({ rows, onClick }: {
   onClick: (building: string, status?: string) => void;
 }) {
   if (!rows.length) return <p className="lifecycle-overview-empty">暂无楼栋记录</p>;
+  const columns = contractSegments(rows[0]);
   return (
-    <ul className="lifecycle-building-bars">
-      {rows.map(row => {
-        const segments = contractSegments(row);
-        return (
-          <li key={row.building}>
-            <button type="button" className="lifecycle-building-name" aria-haspopup="dialog"
-              onClick={() => onClick(row.building)}>{row.building}</button>
-            <SegmentBar segments={segments} select={segment => onClick(row.building, segment.status)} />
-            <div className="lifecycle-building-counts">
-              {segments.map(segment => <button key={segment.status} type="button" data-tone={segment.tone} aria-haspopup="dialog"
-                aria-label={`${row.building} ${segment.label} ${segment.count}，查看清单`}
-                onClick={() => onClick(row.building, segment.status)}>{segment.label} <strong>{fmt(segment.count)}</strong></button>)}
-            </div>
-          </li>
-        );
-      })}
-    </ul>
+    <table className="lifecycle-building-bars">
+      <thead><tr>
+        <th scope="col">楼栋</th>
+        <th scope="col">状态占比</th>
+        {columns.map(segment => <th key={segment.status} scope="col" data-tone={segment.tone}>
+          <i aria-hidden="true" />{segment.label}
+        </th>)}
+      </tr></thead>
+      <tbody>
+        {rows.map(row => {
+          const segments = contractSegments(row);
+          return (
+            <tr key={row.building}>
+              <th scope="row">
+                <button type="button" className="lifecycle-building-name" aria-haspopup="dialog"
+                  onClick={() => onClick(row.building)}>{row.building}</button>
+              </th>
+              <td><SegmentBar segments={segments} select={segment => onClick(row.building, segment.status)} /></td>
+              {segments.map(segment => <td key={segment.status} data-tone={segment.tone}>
+                <button type="button" aria-haspopup="dialog" className="lifecycle-building-count"
+                  aria-label={`${row.building} ${segment.label} ${segment.count}，查看清单`}
+                  onClick={() => onClick(row.building, segment.status)}>{fmt(segment.count)}</button>
+              </td>)}
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 
@@ -130,17 +144,24 @@ export default function LifecycleOverview({ view, open }: { view: EquipmentLifec
     <div className="lifecycle-overview">
       <section className="equipment-ledger-metrics lifecycle-risk-grid" aria-label="生命周期风险">
         <LedgerMetricCard title="已过保 / 超期合同" icon={ShieldAlert} value={summary.expiredContracts} unit="份" tone="error"
-          note="优先复核续保或更换计划" onClick={() => contractDetails('过保')} />
+          onClick={() => contractDetails('过保')} />
         <LedgerMetricCard title="三月内临期预警" icon={CalendarClock} value={warning} unit="份" tone="warning"
-          note="合同状态为三月预警" onClick={() => contractDetails('三月预警')} />
+          onClick={() => contractDetails('三月预警')} />
         <LedgerMetricCard title="设备到期数" icon={Clock4} value={summary.expiringEquipment} unit="台" tone="blue"
-          note="按台账待评估状态统计" onClick={() => equipmentDetails('设备到期', '待评估')} />
+          onClick={() => equipmentDetails('设备到期', '待评估')} />
         <LedgerMetricCard title="待评估设备" icon={ClipboardCheck} value={summary.equipmentTotal === null ? null : equipmentStatuses.get('待评估') ?? 0}
-          unit="台" tone="muted" note="需要人工复核状态" onClick={() => equipmentDetails('待评估设备', '待评估')} />
+          unit="台" tone="muted" onClick={() => equipmentDetails('待评估设备', '待评估')} />
       </section>
 
-      <section className="lifecycle-overview-grid lifecycle-overview-inventory" aria-label="设备现状">
-        <Panel title="生命周期阶段分布" note={summary.equipmentTotal === null ? '设备数据暂不可用' : `合计 ${fmt(summary.equipmentTotal)} 台`}
+      <section className="lifecycle-overview-grid lifecycle-overview-main" aria-label="合同状态与设备现状">
+        <Panel title="按楼栋 · 合同状态分布" note={summary.maintenanceContracts === null ? '合同数据暂不可用' : `共 ${fmt(summary.maintenanceContracts)} 份合同`}
+          onClick={() => contractDetails()}>
+          <BuildingBars rows={view.maintenanceContracts} onClick={(building, status) => contractDetails(status, building)} />
+        </Panel>
+        <Panel title="生命周期阶段分布" note={summary.equipmentTotal === null ? '设备数据暂不可用' : (
+          <button type="button" aria-haspopup="dialog" aria-label={`合计 ${fmt(summary.equipmentTotal)} 台，查看全部设备`}
+            onClick={() => equipmentDetails('全部设备')}>合计 {fmt(summary.equipmentTotal)} 台</button>
+        )}
           onClick={() => equipmentDetails('设备状态')}>
           <SegmentBar segments={equipmentSegments} large select={segment => equipmentDetails(segment.label + '设备', segment.status)} />
           <div className="lifecycle-stage-legend">
@@ -152,6 +173,15 @@ export default function LifecycleOverview({ view, open }: { view: EquipmentLifec
                   <small>占比 {(segment.count * 100 / summary.equipmentTotal).toFixed(1)}%</small>}
               </button>
             ))}
+          </div>
+          <div className="lifecycle-inventory">
+            <h3>资产概览</h3>
+            <div className="lifecycle-inventory-grid">
+              <LedgerMetricCard title="关键零件" icon={Cog} tone="blue" value={summary.keyPartTotal} unit="件" onClick={() => open({ source: 'keyParts', title: '关键器件清单' })} />
+              <LedgerMetricCard title="长期维护" icon={Wrench} tone="blue" value={summary.longTermMaintenance} unit="项"
+                onClick={() => open({ source: 'longTermMaintenance', title: '长期维护项清单' })} />
+              <LedgerMetricCard title="合同在保率" icon={ShieldCheck} tone="success" value={view.maintenanceContractInWarrantyRate} unit="%" onClick={() => contractDetails()} />
+            </div>
           </div>
           <details className="lifecycle-overview-detail">
             <summary>按楼栋查看设备状态</summary>
@@ -165,25 +195,11 @@ export default function LifecycleOverview({ view, open }: { view: EquipmentLifec
             </ul>
           </details>
         </Panel>
-        <Panel title="资产概览">
-          <div className="lifecycle-inventory-grid">
-            <LedgerMetricCard title="设备总数" icon={Package} tone="blue" value={summary.equipmentTotal} unit="台" onClick={() => equipmentDetails('全部设备')} />
-            <LedgerMetricCard title="关键零件总数" icon={Cog} tone="blue" value={summary.keyPartTotal} unit="件" onClick={() => open({ source: 'keyParts', title: '关键器件清单' })} />
-            <LedgerMetricCard title="长期维护项" icon={Wrench} tone="blue" value={summary.longTermMaintenance} unit="项"
-              onClick={() => open({ source: 'longTermMaintenance', title: '长期维护项清单' })} />
-            <LedgerMetricCard title="合同在保率" icon={ShieldCheck} tone="success" value={view.maintenanceContractInWarrantyRate} unit="%" onClick={() => contractDetails()} />
-          </div>
-        </Panel>
       </section>
 
-      <section className="lifecycle-overview-grid" aria-label="合同与维护风险">
-        <Panel title="按楼栋 · 合同状态分布" note={`共 ${fmt(summary.maintenanceContracts)} 份合同`} onClick={() => contractDetails()}>
-          <BuildingBars rows={view.maintenanceContracts} onClick={(building, status) => contractDetails(status, building)} />
-        </Panel>
-        <div className="lifecycle-overview-stack">
-          <SummaryStatus rows={view.keyPartWarnings} total={summary.keyPartTotal} name="关键器件预警" source="keyParts" open={open} />
-          <SummaryStatus rows={view.longTermMaintenance} total={summary.longTermMaintenance} name="长期维护项" source="longTermMaintenance" open={open} showTotal />
-        </div>
+      <section className="lifecycle-overview-grid lifecycle-overview-status" aria-label="器件预警与长期维护">
+        <SummaryStatus rows={view.keyPartWarnings} total={summary.keyPartTotal} name="关键器件预警" source="keyParts" open={open} />
+        <SummaryStatus rows={view.longTermMaintenance} total={summary.longTermMaintenance} name="长期维护项" source="longTermMaintenance" open={open} showTotal />
       </section>
 
       <section className="lifecycle-overview-grid" aria-label="到期时间和设备排名">

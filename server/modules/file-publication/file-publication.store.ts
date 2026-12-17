@@ -50,7 +50,8 @@ export interface PublicationBatch extends PublicationArchiveRow {
   publisher: string;
   sourceUrl: string;
   status: PublicationStatus;
-  mode?: 'archive' | 'publish';
+  mode?: 'archive' | 'publish' | 'manual';
+  manualMessage?: string;
   publisherFeishuAccountId?: string;
   publisherReceipt?: Delivery;
   submittedAt: string;

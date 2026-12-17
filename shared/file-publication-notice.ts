@@ -5,6 +5,7 @@ export const FILE_PUBLICATION_NATURE = {
 
 export const FILE_PUBLICATION_CODE_LIMIT = 180;
 export const FILE_PUBLICATION_VERSION_LIMIT = 80;
+export const MANUAL_PUBLICATION_MESSAGE_LIMIT = 1000;
 
 export interface FilePublicationNotice {
   nature: keyof typeof FILE_PUBLICATION_NATURE;

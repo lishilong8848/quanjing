@@ -11,6 +11,44 @@ export const trainingAttendance = (row: MeetingSummary) =>
 export const completedTraining = (row: MeetingSummary) =>
   ['会议已结束', '会议评分中'].includes(row.status || '');
 
+const scheduleDate = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+});
+const scheduleTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+const scheduleWeekday = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', weekday: 'short',
+});
+const dayMs = 24 * 60 * 60 * 1000;
+
+export function upcomingTraining(rows: MeetingSummary[], now: number) {
+  const today = scheduleDate.format(now);
+  return rows.flatMap((meeting) => {
+    const status = meeting.status?.trim();
+    if (meeting.source !== 'training' || (status && status !== '会议未开始' && status !== '未开始')) return [];
+
+    const start = meeting.startAt ? Date.parse(meeting.startAt) : null;
+    if (start !== null && (!Number.isFinite(start) || start <= now)) return [];
+
+    const date = start !== null ? scheduleDate.format(start) : meeting.date;
+    if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date < today) return [];
+    const midnight = Date.parse(`${date}T00:00:00+08:00`);
+    if (!Number.isFinite(midnight) || scheduleDate.format(midnight) !== date) return [];
+
+    const end = Date.parse(meeting.endAt || '');
+    const endDate = Number.isFinite(end) ? scheduleDate.format(end) : null;
+    const time = start === null ? null : scheduleTime.format(start) +
+      (endDate && end > start ? `–${endDate === date ? '' : `${endDate.slice(5)} `}${scheduleTime.format(end)}` : '');
+    return [{
+      meeting, date, time,
+      weekday: scheduleWeekday.format(midnight),
+      daysUntil: (Date.parse(date) - Date.parse(today)) / dayMs,
+      sortAt: start ?? midnight + dayMs - 1,
+    }];
+  }).sort((a, b) => a.sortAt - b.sortAt || a.meeting.id.localeCompare(b.meeting.id));
+}
+
 export interface TrainingFilters {
   query?: string;
   year?: string;

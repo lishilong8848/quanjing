@@ -7,6 +7,7 @@ import {
   rankTrainingPeople,
   trainingAttendance,
   trainingInsights,
+  upcomingTraining,
 } from '../../client/src/pages/MeetingManagement/training-model';
 
 const row = (
@@ -30,6 +31,40 @@ const row = (
   ...patch,
 });
 const person = (id: string, name = id) => ({ id, name });
+describe('分享会排期预告', () => {
+  const now = Date.parse('2026-12-17T16:30:00Z'); // 上海时间 12 月 18 日凌晨
+  const session = (id: string, startAt: string, status = '会议未开始') => row(id, { startAt, status });
+
+  it('按开讲时间排序，排除已开讲、已结束、终止及非培训记录', () => {
+    const sessions = upcomingTraining([
+      session('later', '2026-12-19T01:00:00Z'),
+      session('next', '2026-12-17T17:00:00Z'),
+      session('stale', '2026-12-17T16:00:00Z'),
+      session('exact', '2026-12-17T16:30:00Z'),
+      session('live', '2026-12-18T02:00:00Z', '会议进行中'),
+      session('closed', '2026-12-18T02:00:00Z', '会议已结束'),
+      session('stopped', '2026-12-18T02:00:00Z', '会议已终止'),
+      row('ali', { ...session('ali', '2026-12-18T02:00:00Z'), source: 'ali-meeting' }),
+    ], now);
+    expect(sessions.map(entry => entry.meeting.id)).toEqual(['next', 'later']);
+    expect(sessions[0]).toMatchObject({ date: '2026-12-18', time: '01:00', weekday: '周五', daysUntil: 0 });
+    expect(sessions[1].daysUntil).toBe(1);
+  });
+
+  it('处理仅有日期及跨天排期，忽略无效日期和倒置的结束时间', () => {
+    const sessions = upcomingTraining([
+      row('date-only', { date: '2026-12-18', status: '' }),
+      row('overnight', { ...session('overnight', '2026-12-18T15:00:00Z'), endAt: '2026-12-18T17:00:00Z' }),
+      row('invalid-date', { date: '2026-12-32', status: '会议未开始' }),
+      session('invalid-time', 'invalid'),
+      row('inverted', { ...session('inverted', '2026-12-19T02:00:00Z'), endAt: '2026-12-19T01:00:00Z' }),
+    ], now);
+    expect(sessions.map(({ meeting, time }) => [meeting.id, time])).toEqual([
+      ['overnight', '23:00–12-19 01:00'], ['date-only', null], ['inverted', '10:00'],
+    ]);
+  });
+});
+
 describe('培训分享统计', () => {
   it('楼栋不计专业，多专业分别归组，未填写记录不丢失', () => {
     const rows = [

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Check, Search, X } from 'lucide-react';
 import { useDebounce } from '@/components/business-ui/entity-combobox/hooks';
@@ -10,13 +10,15 @@ function details(person: PublicationRecipientPerson) {
   return [person.building, person.position].filter(Boolean).join(' · ');
 }
 
-export default function RecipientPeoplePicker({ scope, enabled, selected, atLimit, onToggle }: {
+export default function RecipientPeoplePicker({ scope, enabled, selected, atLimit, onToggle, closeOnSelect = false }: {
   scope: string;
   enabled: boolean;
   selected: PublicationRecipientPerson[];
   atLimit: boolean;
   onToggle: (person: PublicationRecipientPerson) => void;
+  closeOnSelect?: boolean;
 }) {
+  const inputId = useId();
   const [search, setSearch] = useState('');
   const [focused, setFocused] = useState(false);
   const keyword = search.trim();
@@ -34,10 +36,10 @@ export default function RecipientPeoplePicker({ scope, enabled, selected, atLimi
     <div className="file-publication__recipient-input file-publication__person-picker"
       onFocus={() => setFocused(true)}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}>
-      <label htmlFor="publication-recipient-person">选择人员</label>
+      <label htmlFor={inputId}>选择人员</label>
       <div className="file-publication__search">
         <Search aria-hidden="true" />
-        <Input id="publication-recipient-person" type="search" value={search} maxLength={64} autoComplete="off"
+        <Input id={inputId} type="search" value={search} maxLength={64} autoComplete="off"
           placeholder="输入姓名搜索在职人员" onChange={event => setSearch(event.target.value)}
           onKeyDown={event => {
             if (!event.nativeEvent.isComposing && event.key === 'Enter') event.preventDefault();
@@ -53,7 +55,13 @@ export default function RecipientPeoplePicker({ scope, enabled, selected, atLimi
           : people.data.map(person => {
             const checked = selected.some(entry => entry.openId === person.openId);
             return <button type="button" key={person.openId} aria-pressed={checked} disabled={atLimit && !checked}
-              onClick={() => onToggle(person)}>
+              onClick={() => {
+                onToggle(person);
+                if (closeOnSelect) {
+                  setSearch('');
+                  setFocused(false);
+                }
+              }}>
               <span><strong>{person.name}</strong>{details(person) && <small>{details(person)}</small>}</span>
               {checked && <Check aria-hidden="true" />}
             </button>;

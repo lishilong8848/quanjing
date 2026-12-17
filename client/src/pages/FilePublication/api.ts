@@ -41,6 +41,7 @@ export interface PublicationOptions {
   presetRevision?: string;
   recordSources?: PublicationSource[];
   canPublish: boolean;
+  canPublishManually?: boolean;
   canArchive?: boolean;
   canReview: boolean;
   canReadPublication?: boolean;
@@ -73,14 +74,15 @@ export interface PublicationFile {
 export interface PublicationBatch {
   id: string;
   documentId?: string;
-  documents?: Array<{ fileId: string; title: string; code: string; notice?: FilePublicationNotice; archived: boolean }>;
+  documents?: Array<{ fileId: string; title: string; code: string; notice?: FilePublicationNotice; archived: boolean; archiveUrl?: string }>;
   title: string;
   code: string;
   groups: PublicationGroup[];
   publisher: string;
   submittedAt: string;
   status: 'syncing' | 'pending' | 'publishing' | 'published' | 'archived' | 'rejected' | 'failed';
-  mode?: 'archive' | 'publish';
+  mode?: 'archive' | 'publish' | 'manual';
+  manualMessage?: string;
   notice?: FilePublicationNotice;
   receiptStatus?: 'pending' | 'sent' | 'uncertain' | 'unavailable';
   receiptMessage?: string;
@@ -220,6 +222,28 @@ export async function parsePublication(link: string, files: File[], signal?: Abo
   const { data } = await axiosForBackend<PublicationPreview>({
     url: `${ROOT}/parse`, method: 'POST', headers: csrfHeaders(), timeout: 25_000, signal,
     data: { link, files: files.map(({ name, size }) => ({ name, size })) },
+  });
+  return data;
+}
+
+export interface ManualPublicationDraft {
+  link: string;
+  documents: Array<{ record: string; fileName: string; title: string; notice: FilePublicationNotice }>;
+  message: string;
+}
+
+export async function verifyManualPublication(draft: ManualPublicationDraft, signal?: AbortSignal) {
+  const { data } = await axiosForBackend<{ files: Array<{ name: string; size: number }>; verification: string }>({
+    url: `${ROOT}/manual/verify`, method: 'POST', headers: csrfHeaders(), data: draft, timeout: 45_000, signal,
+  });
+  return data;
+}
+
+export async function submitManualPublication(input: ManualPublicationDraft & {
+  verification: string; recipientInputs: string[]; requestId: string;
+}) {
+  const { data } = await axiosForBackend<PublicationBatch>({
+    url: `${ROOT}/manual/send`, method: 'POST', headers: csrfHeaders(), data: input, timeout: 60_000,
   });
   return data;
 }

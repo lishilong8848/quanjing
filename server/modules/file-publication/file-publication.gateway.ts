@@ -7,7 +7,8 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import FormData = require('form-data');
 import { FILE_PUBLICATION_LIMITS } from '../../../shared/file-publication-limits';
-import { parseFilePublicationTableLink, type FilePublicationTableLink } from '../../../shared/file-publication-link';
+import { FILE_PUBLICATION_RECORD_ID, filePublicationRecordUrl, parseFilePublicationTableLink,
+  type FilePublicationTableLink } from '../../../shared/file-publication-link';
 import {
   completedFilePublicationField, FILE_PUBLICATION_BATCH_FIELDS, isEditableFilePublicationField,
   readEditableFilePublicationField, type FilePublicationFieldType, type FilePublicationFieldValue,
@@ -29,7 +30,7 @@ const FEISHU_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024;
 const UPLOAD_PART_INTERVAL_MS = 210;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const TOKEN = /^[\w-]{1,160}$/u;
-const RECORD_ID = /^rec[\w-]{1,120}$/u;
+const RECORD_ID = FILE_PUBLICATION_RECORD_ID;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const CHAT_ID = /^oc_[A-Za-z0-9_-]{1,125}$/u;
 const OPEN_ID = /^ou_[A-Za-z0-9_-]{1,125}$/u;
@@ -253,6 +254,12 @@ function namedField(fields: TableField[], names: readonly string[], type: number
   return names.map(name => fields.find(field => field.type === type && field.name === name)).find(Boolean);
 }
 
+function publicationAttachmentField(fields: TableField[]): TableField | undefined {
+  const attachments = fields.filter(field => field.type === 17);
+  return namedField(attachments, METADATA_NAMES.attachment, 17) ??
+    (attachments.length === 1 ? attachments[0] : undefined);
+}
+
 function recordText(value: unknown): string {
   if (typeof value === 'string') return value;
   return Array.isArray(value) ? value.map(item => object(item).text ?? '').join('') : '';
@@ -313,7 +320,9 @@ type FilePublicationCardData = {
   title: string; code: string; files: readonly FilePublicationFile[];
   notice?: FilePublicationNotice;
   sourceUrl?: string;
-  documents?: readonly { title: string; code: string; notice?: FilePublicationNotice }[];
+  mode?: 'archive' | 'publish' | 'manual';
+  manualMessage?: string;
+  documents?: readonly { title: string; code: string; notice?: FilePublicationNotice; recordId?: string }[];
 };
 
 export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'files'>, pageUrl: string): Record<string, unknown> {
@@ -324,7 +333,7 @@ export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'f
   });
   const archiveLink = parseFilePublicationTableLink(batch.sourceUrl);
   const downloadButton = button('查看并下载文件', pageUrl, 'primary');
-  const actions = archiveLink ? {
+  const actions = batch.mode === 'manual' && archiveLink ? button('存档多维链接', archiveLink.url, 'primary') : archiveLink ? {
     tag: 'column_set', flex_mode: 'flow', horizontal_spacing: '8px',
     columns: [downloadButton, button('存档多维链接', archiveLink.url, 'default')]
       .map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
@@ -340,12 +349,14 @@ export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'f
       line(notice ? `文件名称：${document.title}` : document.title),
       ...(document.code ? [line(`文件编号：${document.code}`)] : []),
       ...(notice ? [line(`更新的版本号：${document.notice?.version || '—'}`)] : []),
+      ...(batch.mode === 'manual' && archiveLink && 'recordId' in document && document.recordId && RECORD_ID.test(document.recordId)
+        ? [button('查看台账附件', filePublicationRecordUrl(archiveLink, document.recordId), 'default')] : []),
     ];
   });
   return {
     schema: '2.0',
     header: { template: 'blue', title: { tag: 'plain_text', content: '文件发布通知' } },
-    body: { elements: [...entries, actions] },
+    body: { elements: [...(batch.manualMessage ? [line(batch.manualMessage)] : []), ...entries, actions] },
   };
 }
 
@@ -512,12 +523,41 @@ export class FilePublicationGateway {
 
   async getTableRecord(link: string, id: string, expectedTarget?: FilePublicationRecordTarget): Promise<FilePublicationTableRecord | null> {
     const target = await this.recordTarget(link, expectedTarget);
+    return this.getRecordAtTarget(target, id, await this.tenantToken());
+  }
+
+  private async getRecordAtTarget(target: FilePublicationRecordTarget, id: string, auth: string) {
     const url = recordUrl(target, id);
-    const auth = await this.tenantToken();
     const data = await this.api('核对台账记录', () => this.http.axiosRef.get(url, {
       ...this.request(auth), params: { text_field_as_array: true },
     }), 'table-or-missing');
     return data === null ? null : tableRecord(data.record, id);
+  }
+
+  async verifyArchivedFiles(link: string, references: ReadonlyArray<{ recordId: string; fileName: string }>) {
+    const target = await this.target(link);
+    const auth = await this.tenantToken();
+    const attachment = publicationAttachmentField(await this.listFields(target, auth));
+    if (!attachment) throw new BadRequestException('台账没有可唯一识别的附件列');
+    const records = new Map(await Promise.all([...new Set(references.map(file => file.recordId))].map(async id =>
+      [id, await this.getRecordAtTarget(target, id, auth)] as const)));
+    const files = references.map(({ recordId, fileName }, index) => {
+      const record = records.get(recordId);
+      if (!record) throw new BadRequestException(`第 ${index + 1} 个文件的台账记录不存在，请核对记录链接`);
+      const raw = record.fields[attachment.name];
+      const matches = (Array.isArray(raw) ? raw : []).map(object).filter(item =>
+        typeof item.name === 'string' && item.name.trim().normalize('NFC') === fileName);
+      const match = matches[0];
+      if (matches.length !== 1 || typeof match.file_token !== 'string' || !TOKEN.test(match.file_token) ||
+          typeof match.size !== 'number' || !Number.isSafeInteger(match.size) || match.size <= 0) {
+        throw new BadRequestException(`第 ${index + 1} 个文件未找到唯一有效的附件，请核对附件原名（含扩展名）`);
+      }
+      return { name: fileName, size: match.size, token: match.file_token };
+    });
+    const revision = createHash('sha256').update(JSON.stringify([
+      target.appToken, target.tableId, attachment.id, references, files,
+    ])).digest('hex');
+    return { files: files.map(({ name, size }) => ({ name, size })), revision };
   }
 
   async createTableRecord(
@@ -840,7 +880,7 @@ export class FilePublicationGateway {
 
   async notifyRecipient(batch: FilePublicationCardData & { id: string }, group: FilePublicationGroup, receipt = false): Promise<string> {
     this.assertBatchId(batch.id);
-    checkFiles(batch.files, false);
+    if (batch.mode !== 'manual') checkFiles(batch.files, false);
     const idType = group.kind === 'person' ? 'open_id' : 'chat_id';
     if (idType === 'open_id' ? !OPEN_ID.test(group.id) : !CHAT_ID.test(group.id)) {
       throw new FilePublicationDeliveryRejected('文件发布通知对象编号无效');
@@ -848,16 +888,23 @@ export class FilePublicationGateway {
     if (!group.kind && !this.groups().some(configured => configured.id === group.id)) {
       throw new FilePublicationDeliveryRejected('文件发布接收群组未在允许名单中');
     }
-    let page: URL;
+    let pageUrl = '';
     try {
-      page = new URL(readPublicApplicationUrl(['FEISHU_PUBLIC_BASE_URL', 'APP_PUBLIC_URL']));
-      if (page.protocol !== 'https:' || page.username || page.password || page.search || page.hash) throw new Error();
-      page.pathname = `${page.pathname.replace(/\/+$/u, '')}/file-publication`;
-      page.searchParams.set('batch', batch.id);
+      if (batch.mode === 'manual') {
+        const table = parseFilePublicationTableLink(batch.sourceUrl);
+        if (!table) throw new Error();
+        pageUrl = table.url;
+      } else {
+        const page = new URL(readPublicApplicationUrl(['FEISHU_PUBLIC_BASE_URL', 'APP_PUBLIC_URL']));
+        if (page.protocol !== 'https:' || page.username || page.password || page.search || page.hash) throw new Error();
+        page.pathname = `${page.pathname.replace(/\/+$/u, '')}/file-publication`;
+        page.searchParams.set('batch', batch.id);
+        pageUrl = page.toString();
+      }
     } catch {
       throw new FilePublicationDeliveryRejected('文件发布通知链接未配置');
     }
-    const card = buildFilePublicationCard(batch, page.toString());
+    const card = buildFilePublicationCard(batch, pageUrl);
     const content = JSON.stringify(receipt ? {
       ...card,
       header: { template: 'green', title: { tag: 'plain_text', content: '文件已发布并存档' } },
@@ -903,9 +950,7 @@ export class FilePublicationGateway {
     const title = namedField(fields, METADATA_NAMES.title, 1) ??
       fields.find(field => field.primary && field.type === 1 &&
         field !== batch && field !== code && field !== notes && field !== nature && field !== version);
-    const attachments = fields.filter(field => field.type === 17);
-    const attachment = namedField(attachments, METADATA_NAMES.attachment, 17) ??
-      (attachments.length === 1 ? attachments[0] : undefined);
+    const attachment = publicationAttachmentField(fields);
     if (!title || !attachment) throw new BadRequestException('台账需要资料名称文本列和可唯一识别的附件列');
 
     const inferred = inferMetadata(files);

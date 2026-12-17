@@ -36,8 +36,12 @@ export class RepairPartsStore implements OnModuleDestroy {
 
   private open() {
     if (this.db) return this.db;
-    const sqlite = process.getBuiltinModule('node:sqlite');
-    if (!sqlite) throw new ServiceUnavailableException('当前运行环境不支持备件账本');
+    let sqlite: typeof import('node:sqlite');
+    try {
+      sqlite = require('node:sqlite') as typeof import('node:sqlite');
+    } catch {
+      throw new ServiceUnavailableException('当前运行环境不支持备件账本');
+    }
     if (this.file !== ':memory:') mkdirSync(dirname(this.file), { recursive: true });
     const db = new sqlite.DatabaseSync(this.file);
     db.exec(`

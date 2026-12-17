@@ -1,5 +1,5 @@
 import type { HttpService } from '@nestjs/axios';
-import { FilePublicationGateway } from './file-publication.gateway';
+import { buildFilePublicationCard, FilePublicationGateway } from './file-publication.gateway';
 
 jest.mock('../../common/feishu/bitable-direct-read', () => ({
   getTenantAccessToken: jest.fn().mockResolvedValue('test-tenant-token'),
@@ -105,6 +105,46 @@ describe('file publication Bitable record management gateway', () => {
     await expect(gateway.listTableRecords(LINK, undefined, TARGET)).resolves.toEqual({ records: [], total: 0 });
     http.get.mockResolvedValueOnce(ok({ has_more: false }));
     await expect(gateway.listTableRecords(LINK, undefined, TARGET)).rejects.toThrow('分页回执无效');
+  });
+
+  it('verifies exact archived attachments without leaking tokens or altering the ledger', async () => {
+    const original = { name: '巡检手册.pdf', size: 40, file_token: 'tokenOriginal' };
+    const second = { name: '操作说明.docx', size: 60, file_token: 'tokenSecond' };
+    let attachments = [original, second];
+    http.get.mockImplementation(async url => {
+      if (url === `${TABLE_URL}/fields`) return ok({ items: [...COLUMNS,
+        { field_id: 'fldAttachments', field_name: '附件', type: 17 }], has_more: false });
+      expect(url).toBe(`${RECORD_URL}/${RECORD.record_id}`);
+      return ok({ record: { ...RECORD, fields: { ...RECORD.fields, 附件: attachments } } });
+    });
+    const references = [original, second].map(file => ({ recordId: RECORD.record_id, fileName: file.name }));
+    const verification = await gateway.verifyArchivedFiles(LINK, references);
+    expect(verification).toEqual({ files: [{ name: original.name, size: 40 }, { name: second.name, size: 60 }],
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/u) });
+    expect(http.get).toHaveBeenCalledTimes(2);
+    attachments = [{ ...original, file_token: 'tokenReplacement' }, second];
+    expect((await gateway.verifyArchivedFiles(LINK, references)).revision).not.toBe(verification.revision);
+    attachments = [original, { ...original, file_token: 'tokenDuplicate' }, second];
+    await expect(gateway.verifyArchivedFiles(LINK, references)).rejects.toThrow('唯一有效的附件');
+    attachments = [];
+    await expect(gateway.verifyArchivedFiles(LINK, references)).rejects.toThrow('唯一有效的附件');
+    expect(http.post).not.toHaveBeenCalled();
+    expect(http.put).not.toHaveBeenCalled();
+    expect(http.delete).not.toHaveBeenCalled();
+  });
+
+  it('uses the existing record links and escaped plain text in manual notification cards', () => {
+    const title = '巡检手册';
+    const card = buildFilePublicationCard({ title, code: 'DOC-01', mode: 'manual', sourceUrl: LINK,
+      manualMessage: '注意 <font>更新</font>', documents: [{ title, code: 'DOC-01', recordId: RECORD.record_id,
+        notice: { nature: 'update', version: 'V2.0' } }] }, 'https://unused.example.com');
+    expect(card.body).toEqual({ elements: expect.arrayContaining([
+      { tag: 'div', text: { tag: 'plain_text', content: '注意 <font>更新</font>' } },
+      { tag: 'div', text: { tag: 'plain_text', content: '更新的版本号：V2.0' } },
+      expect.objectContaining({ behaviors: [{ type: 'open_url', default_url: `${LINK}&record=${RECORD.record_id}` }] }),
+      expect.objectContaining({ behaviors: [{ type: 'open_url', default_url: LINK }] }),
+    ]) });
+    expect(JSON.stringify(card)).not.toContain('unused.example.com');
   });
 
   it('searches by text on the source before reading successive 50-row pages', async () => {

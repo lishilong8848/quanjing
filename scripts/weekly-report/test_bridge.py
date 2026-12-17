@@ -101,14 +101,16 @@ class DocumentConfirmationTests(unittest.TestCase):
         headings = [(block['block_type'], ''.join(
             element['text_run']['content']
             for element in block[f"heading{block['block_type'] - 2}"]['elements']
-        )) for block in blocks if block['block_type'] in (5, 6, 7)]
+        )) for block in blocks if block['block_type'] in (5, 6, 7, 8)]
         self.assertEqual(headings, [
-            (5, 'H楼:'), (6, '一、演练'), (7, '上月突袭演练'), (7, '上月计划演练'),
-            (7, '本月突袭演练'), (7, '本月计划演练'), (6, '二、培训'), (7, '培训完成情况'),
-            (6, '三、维护'), (7, '维护完成情况'), (6, '四、其他'),
+            (5, 'H楼:'), (6, '一、演练'),
+            (7, '上月（2026-11）'), (8, '突袭演练'), (8, '计划演练'),
+            (7, '本月（2026-12）'), (8, '突袭演练'), (8, '计划演练'),
+            (6, '二、培训'), (7, '上月（2026-11）'), (7, '本月（2026-12）'),
+            (6, '三、维护'), (7, '上月（2026-11）'), (7, '本月（2026-12）'), (6, '四、其他'),
             (6, '五、本周交接的值班注意事项'), (6, '六、下周工作安排'),
         ])
-        self.assertEqual(sum(block['block_type'] == 13 for block in blocks), 10)
+        self.assertEqual(sum(block['block_type'] == 13 for block in blocks), 4)
         for text in ['演练场景：失电演练', '演练问题项：通告待完善', '覆盖 A–E 楼共8场',
                      '公司1个、阿里1个', '计划培训课程9个，培训完成率25%', '计划维护4项，已完成3项，完成率75%']:
             self.assertIn(text, section)
@@ -155,8 +157,9 @@ class DocumentConfirmationTests(unittest.TestCase):
             h_monthly={'2026-12': {'maintenance': (0, 0)}},
         )
         xml = bridge.report.render_h_building_section(data)
-        self.assertIn('上月（2026-11）维护未取得可核对的源数据', xml)
-        self.assertIn('本月（2026-12）计划维护0项，已完成0项，完成率不适用（无计划）', xml)
+        maintenance = xml.split('<h4>三、维护</h4>', 1)[1].split('<h4>四、其他</h4>', 1)[0]
+        self.assertIn('<h5>上月（2026-11）</h5><p>未取得可核对的源数据。</p>', maintenance)
+        self.assertIn('<h5>本月（2026-12）</h5><p>计划维护0项，已完成0项，完成率不适用（无计划）', maintenance)
 
     def test_previous_report_h_building_is_not_inherited_as_110_tasks(self):
         from native_feishu import blocks_content, document_graph

@@ -7,11 +7,11 @@
   --lifecycle-divider: color-mix(in srgb, var(--lifecycle-border) 70%, white);
   --lifecycle-surface: var(--el-surface, hsl(216 38% 99%));
   --lifecycle-radius: var(--el-radius, 0.5rem);
-  --lifecycle-space: var(--el-space, 1rem);
-  --lifecycle-blue: var(--el-blue, hsl(211 52% 48%));
-  --lifecycle-green: var(--el-success, hsl(162 43% 42%));
-  --lifecycle-red: var(--el-error, hsl(354 50% 43%));
-  --lifecycle-amber: var(--el-warning, hsl(35 65% 35%));
+  --lifecycle-space: 0.875rem;
+  --lifecycle-blue: #3878df;
+  --lifecycle-green: #2e9a83;
+  --lifecycle-red: #de6976;
+  --lifecycle-amber: #eda847;
 }
 .equipment-lifecycle-dashboard.lifecycle-embedded {
   font-family: inherit;
@@ -84,43 +84,72 @@
 }
 
 .lifecycle-overview,
-.lifecycle-overview-stack { display: grid; gap: var(--lifecycle-space); min-width: 0; }
-.lifecycle-overview-stack { grid-template-rows: auto auto; }
 .lifecycle-overview-grid,
 .lifecycle-inventory-grid { display: grid; gap: var(--lifecycle-space); min-width: 0; }
-.lifecycle-overview-grid { grid-template-columns: minmax(0, 1.43fr) minmax(0, 1fr); align-items: stretch; }
-.lifecycle-overview-inventory { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-.lifecycle-inventory-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }
+.lifecycle-overview-grid { grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); align-items: stretch; }
+.lifecycle-overview-grid:has(details[open]) { align-items: start; }
+.lifecycle-overview-status { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.lifecycle-risk-grid .tone-error { --lifecycle-risk-color: hsl(351 60% 45%); }
+.lifecycle-risk-grid .tone-warning { --lifecycle-risk-color: hsl(32 88% 34%); }
+.lifecycle-risk-grid .tone-blue { --lifecycle-risk-color: hsl(217 74% 44%); }
+.lifecycle-risk-grid .tone-muted { --lifecycle-risk-color: hsl(215 18% 44%); }
+.lifecycle-risk-grid .equipment-ledger-metric {
+  background: color-mix(in srgb, var(--lifecycle-risk-color) 7%, var(--lifecycle-surface));
+  border-color: color-mix(in srgb, var(--lifecycle-risk-color) 16%, var(--lifecycle-border));
+}
+.equipment-lifecycle-dashboard .lifecycle-risk-grid .equipment-ledger-metric button {
+  min-height: 4.75rem;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.2rem;
+  padding: 0.625rem 0.85rem;
+}
+.lifecycle-risk-grid .equipment-ledger-metric-label { display: flex; align-items: center; gap: 0.4rem; }
+.equipment-lifecycle-dashboard .lifecycle-risk-grid .equipment-ledger-metric-icon { flex: none; width: 1.2rem; height: 1.2rem; background: transparent; }
+.equipment-lifecycle-dashboard .lifecycle-risk-grid .equipment-ledger-metric-icon svg { width: 1.1rem; height: 1.1rem; }
+.lifecycle-risk-grid .equipment-ledger-metric strong { grid-column: 1; }
+.lifecycle-risk-grid .equipment-ledger-metric :is(strong, .equipment-ledger-metric-icon) { color: var(--lifecycle-risk-color); }
+.lifecycle-inventory {
+  margin-top: 0.625rem;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--lifecycle-divider);
+}
+.lifecycle-inventory h3 { margin: 0 0 0.35rem; color: var(--lifecycle-ink); font-size: 0.875rem; font-weight: 650; }
+.lifecycle-inventory-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.4rem; }
 .lifecycle-inventory-grid .equipment-ledger-metric {
   background: var(--el-bg);
   box-shadow: none;
 }
-.equipment-ledger-page .lifecycle-inventory-grid .equipment-ledger-metric button {
-  min-height: 4.5rem;
-  grid-template-columns: minmax(0, 1fr) 1.75rem;
-  padding: 0.6rem;
-  gap: 0.25rem;
+.equipment-lifecycle-dashboard .lifecycle-inventory-grid .equipment-ledger-metric button {
+  min-height: 3.15rem;
+  grid-template-columns: minmax(0, 1fr);
+  padding: 0.35rem 0.5rem;
+  gap: 0.1rem;
 }
-.equipment-ledger-page .lifecycle-inventory-grid :is(.equipment-ledger-metric-icon, .equipment-ledger-metric-icon svg) {
-  width: 1.5rem;
-  height: 1.5rem;
-}
-.equipment-ledger-page .lifecycle-inventory-grid .equipment-ledger-metric-icon svg { padding: 0.23rem; }
-.lifecycle-inventory-grid .equipment-ledger-metric strong { font-size: 1.25rem; }
+.equipment-lifecycle-dashboard .lifecycle-inventory-grid .equipment-ledger-metric-icon { display: none; }
+.lifecycle-inventory-grid .equipment-ledger-metric-label { font-size: .75rem; }
+.lifecycle-inventory-grid .equipment-ledger-metric strong { font-size: 1.16rem; line-height: 1.2; }
 .lifecycle-overview [data-tone="green"] { --status: var(--lifecycle-green); --status-ink: hsl(162 51% 28%); }
-.lifecycle-overview [data-tone="amber"] { --status: var(--lifecycle-amber); --status-ink: var(--lifecycle-amber); }
-.lifecycle-overview [data-tone="red"] { --status: var(--lifecycle-red); --status-ink: var(--lifecycle-red); }
-.lifecycle-overview [data-tone="blue"] { --status: var(--lifecycle-blue); --status-ink: var(--lifecycle-blue); }
+.lifecycle-overview [data-tone="amber"] { --status: var(--lifecycle-amber); --status-ink: hsl(32 88% 33%); }
+.lifecycle-overview [data-tone="red"] { --status: var(--lifecycle-red); --status-ink: hsl(350 59% 43%); }
+.lifecycle-overview [data-tone="blue"] { --status: var(--lifecycle-blue); --status-ink: hsl(217 74% 44%); }
 .lifecycle-overview [data-tone="slate"] { --status: hsl(211 21% 64%); --status-ink: hsl(211 25% 38%); }
 .lifecycle-overview [data-tone="gray"] { --status: var(--lifecycle-border); --status-ink: var(--lifecycle-muted); }
 
 .lifecycle-overview-panel {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   padding: 0;
+  gap: 0;
 }
-.lifecycle-overview-content { min-width: 0; }
-.lifecycle-overview-heading {
+.equipment-lifecycle-dashboard .lifecycle-overview-content[data-slot='card-content'] { min-width: 0; padding: 0 0.95rem 0.8rem; }
+.equipment-lifecycle-dashboard .lifecycle-overview-heading[data-slot='card-header'] {
   flex-wrap: wrap;
+  padding: 0.75rem 0.95rem 0.55rem;
+}
+.lifecycle-overview-main:not(:has(details[open])) .lifecycle-overview-content:has(.lifecycle-building-bars tbody tr:nth-child(4)) {
+  display: flex;
+  flex: 1;
 }
 .lifecycle-overview-heading > span { color: var(--lifecycle-muted); font-size: .8rem; }
 .lifecycle-overview-heading button, .lifecycle-usage-details button {
@@ -137,7 +166,7 @@
   border-radius: 7px;
   background: var(--lifecycle-divider);
 }
-.lifecycle-segment-bar[data-large] { min-height: 45px; margin: 3px 0 14px; }
+.lifecycle-segment-bar[data-large] { min-height: 32px; margin: 0 0 7px; }
 .lifecycle-segment-bar button {
   display: grid;
   place-items: center;
@@ -153,6 +182,7 @@
   font-weight: 680;
   cursor: pointer;
 }
+.lifecycle-segment-bar button[data-tone="green"],
 .lifecycle-segment-bar button[data-tone="slate"],
 .lifecycle-segment-bar button[data-tone="gray"] { color: #10233c; }
 .lifecycle-segment-bar button + button { box-shadow: inset 1px 0 #ffffffb3; }
@@ -160,7 +190,7 @@
 .lifecycle-segment-bar button:focus-visible { outline: 2px solid #112641; outline-offset: -2px; }
 
 .lifecycle-stage-legend,
-.lifecycle-status-summary { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 9px 17px; min-width: 0; }
+.lifecycle-status-summary { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px; min-width: 0; }
 .lifecycle-stage-legend button, .lifecycle-status-summary button {
   display: grid;
   gap: 2px;
@@ -175,59 +205,69 @@
   cursor: pointer;
 }
 .lifecycle-stage-legend button:hover, .lifecycle-status-summary button:hover { background: #f3f6fb; }
-.lifecycle-stage-legend button > span { display: flex; align-items: center; gap: 6px; font-size: .85rem; }
+.lifecycle-stage-legend button > span { display: flex; align-items: center; gap: 4px; font-size: .75rem; }
 .lifecycle-stage-legend i { background: var(--status); flex: none; width: 9px; height: 9px; border-radius: 3px; }
 .lifecycle-stage-legend strong, .lifecycle-status-summary strong { color: var(--lifecycle-ink); font-size: 1.25rem; font-variant-numeric: tabular-nums; }
 .lifecycle-stage-legend small, .lifecycle-status-summary span { font-size: .78rem; color: var(--lifecycle-muted); }
-.lifecycle-status-summary { margin-bottom: 11px; }
+.lifecycle-status-summary { margin-bottom: 7px; }
+.lifecycle-status-summary button { display: flex; align-items: baseline; gap: 0.35rem; }
 .lifecycle-status-summary strong { color: var(--status-ink, var(--lifecycle-ink)); }
 
-.lifecycle-overview-detail { margin-top: 13px; padding-top: 9px; border-top: 1px solid var(--lifecycle-divider); }
+.lifecycle-overview-detail { margin-top: 8px; padding-top: 5px; border-top: 1px solid var(--lifecycle-divider); }
 .lifecycle-overview-detail > summary { color: var(--lifecycle-muted); cursor: pointer; font-size: .8rem; }
 .lifecycle-overview-detail[open] > summary { margin-bottom: 8px; }
-.lifecycle-usage-details, .lifecycle-building-bars { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.lifecycle-usage-details { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
 .lifecycle-usage-details li { display: flex; flex-wrap: wrap; gap: 4px 15px; font-size: .8rem; }
-.lifecycle-building-bars li { display: grid; grid-template-columns: minmax(3rem, auto) minmax(0, 1fr) minmax(5.5rem, auto); gap: 6px 9px; align-items: center; }
-.lifecycle-building-bars .lifecycle-segment-bar { min-height: 22px; }
-.lifecycle-building-name, .lifecycle-building-counts button {
+.lifecycle-building-bars { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; }
+.lifecycle-building-bars :is(th, td) { padding: 0.28rem 0.3rem; text-align: start; vertical-align: middle; }
+.lifecycle-building-bars thead th { background: var(--lifecycle-divider); color: var(--lifecycle-muted); font-size: .75rem; font-weight: 600; }
+.lifecycle-building-bars thead th:first-child { width: 3.4rem; border-start-start-radius: 4px; border-end-start-radius: 4px; }
+.lifecycle-building-bars thead th:last-child { border-start-end-radius: 4px; border-end-end-radius: 4px; }
+.lifecycle-building-bars thead th:nth-child(n+3) { width: 4.6rem; white-space: nowrap; }
+.lifecycle-building-bars :is(th, td):nth-child(n+3) { text-align: center; }
+.lifecycle-building-bars thead i { display: inline-block; width: 0.42rem; height: 0.42rem; margin-inline-end: 0.23rem; border-radius: 50%; background: var(--status); vertical-align: 0.06rem; }
+.lifecycle-building-bars .lifecycle-segment-bar { min-height: 18px; border-radius: 5px; }
+.lifecycle-building-name, .lifecycle-building-count {
   padding: 2px 0; background: transparent; border: 0; cursor: pointer; text-align: start; color: var(--lifecycle-ink); font-size: .82rem;
 }
 .lifecycle-building-name { font-weight: 650; overflow-wrap: anywhere; }
-.lifecycle-building-name:hover, .lifecycle-building-counts button:hover { text-decoration: underline; }
-.lifecycle-building-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
-.lifecycle-building-counts button { color: var(--status-ink); white-space: nowrap; font-size: .75rem; }
-.lifecycle-building-counts strong { font-variant-numeric: tabular-nums; }
+.lifecycle-building-name:hover, .lifecycle-building-count:hover { text-decoration: underline; }
+.lifecycle-building-count { color: var(--status-ink); font-variant-numeric: tabular-nums; font-weight: 650; }
 .lifecycle-overview-empty { margin: 0; padding: 12px 0; color: var(--lifecycle-muted); font-size: .85rem; }
 
 .lifecycle-overview .lifecycle-heatmap { min-width: 0; height: auto; grid-template-rows: auto auto; gap: 9px; margin: 0; }
-.lifecycle-overview .lifecycle-heatmap-grid { grid-template-rows: auto; grid-auto-rows: 28px; gap: 5px; }
+.lifecycle-overview .lifecycle-heatmap-grid { grid-template-rows: auto; grid-auto-rows: 24px; gap: 4px; }
 .lifecycle-overview .lifecycle-heatmap-cell { border: none; border-radius: 6px; }
 .lifecycle-overview .lifecycle-heatmap-level-0 { background: var(--lifecycle-divider); }
 .lifecycle-overview .lifecycle-heatmap-level-5 { background: var(--lifecycle-blue); }
 .lifecycle-overview .lifecycle-heatmap-legend { justify-content: end; }
 .lifecycle-overview .lifecycle-heatmap-legend i { border-radius: 30px; width: 13px; }
-.lifecycle-overview .lifecycle-top-list { height: auto; gap: 9px; border: 0; }
+.lifecycle-overview .lifecycle-top-list { height: auto; gap: 5px; border: 0; }
 .lifecycle-overview .lifecycle-top-device-item { border: 0; }
 .lifecycle-overview .lifecycle-top-device-trigger {
   display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 5px 8px; padding: 3px 2px; text-align: start; height: auto;
 }
 .lifecycle-overview .lifecycle-top-device-name { white-space: normal; overflow-wrap: anywhere; color: var(--lifecycle-ink); }
-.lifecycle-overview .lifecycle-top-rank {
+.lifecycle-overview .lifecycle-top-list li .lifecycle-top-rank {
   border-radius: var(--lifecycle-radius);
-  background: var(--lifecycle-divider);
-  color: var(--lifecycle-muted);
+  background: color-mix(in srgb, var(--lifecycle-blue) 12%, var(--lifecycle-surface));
+  color: var(--lifecycle-primary-deep);
 }
-.lifecycle-overview .lifecycle-top-device-rank-1,
-.lifecycle-overview .lifecycle-top-device-rank-2 { background: var(--lifecycle-primary-soft); color: var(--lifecycle-blue); }
 .lifecycle-top-device-track { grid-column: 2 / -1; display: block; height: 7px; border-radius: 5px; background: var(--lifecycle-divider); overflow: hidden; }
 .lifecycle-top-device-track > i { display: block; height: 100%; border-radius: inherit; background: var(--lifecycle-blue); }
 
 .equipment-lifecycle-dashboard .lifecycle-ledger-card {
+  display: flex;
+  flex-direction: column;
   height: auto;
   padding: 0;
 }
-.equipment-lifecycle-dashboard .lifecycle-ledger-content { grid-template-rows: auto auto auto; gap: 0.75rem; }
-.equipment-ledger-page .lifecycle-ledger-card .lifecycle-ledger-header { flex-wrap: wrap; gap: .25rem .75rem; }
+.equipment-lifecycle-dashboard .lifecycle-ledger-content { height: auto; grid-template-rows: auto auto auto; gap: 0.75rem; }
+.equipment-lifecycle-dashboard .lifecycle-ledger-card .lifecycle-ledger-header {
+  flex-wrap: wrap;
+  gap: .25rem .75rem;
+  padding: 0.75rem 0.95rem 0.55rem;
+}
 .equipment-lifecycle-dashboard .lifecycle-ledger-header > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
 .equipment-lifecycle-dashboard .lifecycle-filter-grid {
   display: flex;
@@ -246,9 +286,9 @@
 .lifecycle-pagination > span:first-child { margin-inline-end: auto; }
 .lifecycle-pagination > [data-slot="button"] { width: 2rem; height: 2rem; }
 .lifecycle-page-buttons button.is-active {
-  color: var(--lifecycle-primary-deep);
-  background: var(--lifecycle-primary-soft);
-  border-color: var(--lifecycle-border);
+  color: #fff;
+  background: var(--lifecycle-primary-deep);
+  border-color: var(--lifecycle-primary-deep);
   box-shadow: none;
 }
 .lifecycle-page-size { width: 7rem; }
@@ -257,6 +297,7 @@
 .equipment-lifecycle-dashboard .lifecycle-ledger-table { min-width: 1080px; }
 .equipment-lifecycle-dashboard .lifecycle-ledger-table { width: 100%; table-layout: auto; }
 .equipment-lifecycle-dashboard .lifecycle-ledger-table :is(th, td) { height: 2.4rem; padding: 0.6rem 0.5rem; }
+.equipment-lifecycle-dashboard .lifecycle-ledger-table tr { border-bottom-color: var(--lifecycle-divider); }
 .equipment-lifecycle-dashboard .lifecycle-ledger-table th {
   color: var(--lifecycle-muted);
   font-weight: 600;
@@ -264,18 +305,20 @@
 }
 
 @media (max-width: 1100px) {
-  .lifecycle-overview-grid, .lifecycle-overview-inventory { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lifecycle-building-counts { grid-column: 2 / -1; }
-  .lifecycle-building-bars li { grid-template-columns: minmax(3rem, auto) minmax(0, 1fr); }
+  .lifecycle-building-bars thead th:nth-child(n+3) { width: 3.7rem; }
+  .lifecycle-building-bars thead i { display: none; }
 }
 @media (max-width: 760px) {
   .equipment-lifecycle-dashboard .lifecycle-risk-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .lifecycle-overview-grid, .lifecycle-overview-inventory { grid-template-columns: minmax(0, 1fr); }
+  .lifecycle-overview-grid { grid-template-columns: minmax(0, 1fr); }
   .equipment-lifecycle-dashboard .lifecycle-header-actions { justify-content: flex-start; }
   .equipment-lifecycle-dashboard .lifecycle-dashboard-header { flex-basis: 100%; }
   .lifecycle-segment-bar[data-large] { min-height: 30px; }
   .lifecycle-segment-bar[data-large] button { font-size: .72rem; }
   .lifecycle-overview .lifecycle-heatmap-grid { grid-template-columns: minmax(25px, auto) repeat(12, minmax(0, 1fr)); gap: 3px; }
   .lifecycle-overview .lifecycle-heatmap-month { font-size: .57rem; }
+  .lifecycle-building-bars :is(th, td) { padding-inline: 0.15rem; }
+  .lifecycle-building-bars thead th:first-child { width: 2.4rem; }
+  .lifecycle-building-bars thead th:nth-child(n+3) { width: 3.15rem; }
 }
 

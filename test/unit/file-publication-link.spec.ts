@@ -1,4 +1,5 @@
-import { findFilePublicationTableLinks, parseFilePublicationTableLink } from '../../shared/file-publication-link';
+import { filePublicationRecordId, filePublicationRecordUrl, findFilePublicationTableLinks,
+  parseFilePublicationTableLink } from '../../shared/file-publication-link';
 
 const link = 'https://example.feishu.cn/base/Publishing?table=tblDocs';
 
@@ -16,6 +17,15 @@ describe('file publication table link', () => {
   it('extracts copied anchors and deduplicates different views of the same table', () => {
     expect(findFilePublicationTableLinks('存档多维链接', [link, `${link}&view=vewDaily`])).toEqual([link]);
     expect(findFilePublicationTableLinks(`${link}\n${link.replace('tblDocs', 'tblOther')}`)).toHaveLength(2);
+  });
+
+  it('accepts a record ID or a record link within the selected ledger', () => {
+    const table = parseFilePublicationTableLink(link)!;
+    expect(filePublicationRecordId(' recManual ', table)).toBe('recManual');
+    expect(filePublicationRecordId(`${link}&view=vewDaily&record=recManual`, table)).toBe('recManual');
+    expect(filePublicationRecordId(`${link}&record=recManual&record=recOther`, table)).toBeNull();
+    expect(filePublicationRecordId(`${link.replace('tblDocs', 'tblOther')}&record=recManual`, table)).toBeNull();
+    expect(filePublicationRecordUrl(table, 'recManual')).toBe(`${link}&record=recManual`);
   });
 
   it.each([

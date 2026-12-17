@@ -6,6 +6,22 @@ export interface FilePublicationTableLink {
   tableId: string;
 }
 
+export const FILE_PUBLICATION_RECORD_ID = /^rec[\w-]{1,120}$/u;
+
+export function filePublicationRecordId(value: string, table: FilePublicationTableLink): string | null {
+  const input = value.trim();
+  if (FILE_PUBLICATION_RECORD_ID.test(input)) return input;
+  if (parseFilePublicationTableLink(input)?.key !== table.key) return null;
+  const ids = new URL(input).searchParams.getAll('record');
+  return ids.length === 1 && FILE_PUBLICATION_RECORD_ID.test(ids[0]) ? ids[0] : null;
+}
+
+export function filePublicationRecordUrl(table: FilePublicationTableLink, recordId: string): string {
+  const url = new URL(table.url);
+  url.searchParams.set('record', recordId);
+  return url.toString();
+}
+
 export function parseFilePublicationTableLink(raw: unknown): FilePublicationTableLink | null {
   if (typeof raw !== 'string' || raw.length > 1000 || /[\\\u0000-\u001f\u007f]/u.test(raw)) return null;
   try {

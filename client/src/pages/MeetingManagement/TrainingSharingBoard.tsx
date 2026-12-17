@@ -48,6 +48,7 @@ import {
   TrainingRanking,
   TrainingResources,
 } from './TrainingSharingPanels';
+import { TrainingSchedule } from './TrainingSchedule';
 import './training-sharing.css';
 
 const unique = (values: (string | undefined)[]) =>
@@ -68,6 +69,7 @@ export function TrainingSharingBoard({
   ResourceLinks: ComponentType<{ item: MeetingSummary }>;
 }) {
   const [filters, setFilters] = useState<TrainingFilters>({});
+  const [schedulePage, setSchedulePage] = useState(1);
   const [drill, setDrill] = useState<Drill | null>(null);
   const [drillPage, setDrillPage] = useState(1);
   const all = useMemo(
@@ -91,9 +93,11 @@ export function TrainingSharingBoard({
   const busy = !snapshot && loading;
   const change = (key: keyof TrainingFilters, value: string) => {
     setFilters((old) => ({ ...old, [key]: value }));
+    setSchedulePage(1);
   };
   const reset = () => {
     setFilters({});
+    setSchedulePage(1);
   };
   const open = (value: Drill) => {
     drillTrigger.current =
@@ -333,6 +337,15 @@ export function TrainingSharingBoard({
           </Card>
         ))}
       </section>
+      <TrainingSchedule
+        rows={shown}
+        busy={busy}
+        unavailable={unavailable}
+        activeFilters={activeFilters}
+        page={schedulePage}
+        onPageChange={setSchedulePage}
+        onOpenRecord={onOpenRecord}
+      />
       <div className="training-insight-grid">
         <TrainingTimeline
           key={`timeline-${JSON.stringify(filters)}`}

@@ -60,6 +60,131 @@
   color: var(--meeting-muted);
   font-size: 0.75rem;
 }
+.training-schedule-panel {
+  border-radius: var(--meeting-radius);
+  box-shadow: var(--meeting-shadow);
+}
+.training-schedule-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.625rem;
+}
+.training-schedule-count,
+.training-schedule-countdown {
+  color: hsl(28 82% 33%);
+  background: hsl(34 100% 95%);
+  border-color: hsl(34 81% 84%);
+}
+.training-schedule-body {
+  display: grid;
+  gap: 0.75rem;
+  padding: 0 1.5rem 1.25rem;
+}
+.training-schedule-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+.training-schedule-card {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.875rem 1rem;
+  background: var(--meeting-surface);
+  border: 1px solid var(--meeting-border);
+  border-radius: var(--meeting-radius);
+}
+.training-schedule-featured {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 1.125rem;
+  background: color-mix(in srgb, var(--meeting-primary) 6%, var(--meeting-surface));
+  border-color: color-mix(in srgb, var(--meeting-primary) 28%, var(--meeting-border));
+}
+.training-schedule-date {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  color: var(--meeting-primary);
+  font-size: 0.875rem;
+}
+.training-schedule-date span {
+  color: var(--meeting-muted);
+  font-size: 0.75rem;
+}
+.training-schedule-featured .training-schedule-date {
+  display: grid;
+  justify-items: center;
+  gap: 0.125rem;
+  min-width: 5.25rem;
+  padding: 0.5rem;
+  background: color-mix(in srgb, var(--meeting-primary) 9%, var(--meeting-surface));
+  border-radius: var(--meeting-radius);
+}
+.training-schedule-featured .training-schedule-date strong {
+  font-size: 2rem;
+  line-height: 1;
+}
+.training-schedule-content {
+  display: grid;
+  gap: 0.375rem;
+  min-width: 0;
+}
+.training-schedule-content h3 {
+  font-size: 0.9375rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.training-schedule-featured h3 {
+  font-size: 1.125rem;
+}
+.training-schedule-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem 0.875rem;
+  color: var(--meeting-muted);
+  font-size: 0.8125rem;
+}
+.training-schedule-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.training-schedule-meta svg {
+  flex: none;
+  width: 0.875rem;
+  height: 0.875rem;
+}
+.training-schedule-action {
+  display: grid;
+  justify-items: end;
+  gap: 0.375rem;
+  align-self: end;
+  margin-top: auto;
+}
+.training-schedule-grid button {
+  color: var(--meeting-primary);
+}
+.training-schedule-countdown {
+  padding: 0.2rem 0.5rem;
+  border-width: 1px;
+  border-radius: var(--meeting-radius);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.training-schedule-panel .training-schedule-empty {
+  padding: 1rem 1.5rem 1.5rem;
+}
+.training-schedule-body .meeting-pagination {
+  padding: 0;
+}
 .training-insight-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
@@ -356,6 +481,9 @@
   }
 }
 @media (width <= 960px) {
+  .training-schedule-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
   .training-insight-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -374,6 +502,25 @@
   }
 }
 @media (width <= 640px) {
+  .training-schedule-body {
+    padding-inline: 1rem;
+  }
+  .training-schedule-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .training-schedule-featured {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 0.75rem;
+  }
+  .training-schedule-featured .training-schedule-date {
+    min-width: 3.75rem;
+  }
+  .training-schedule-featured .training-schedule-action {
+    grid-column: 1 / -1;
+    grid-auto-flow: column;
+    justify-content: end;
+    align-items: center;
+  }
   .training-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     padding: 0 1rem 1rem;

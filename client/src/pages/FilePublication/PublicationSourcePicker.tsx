@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
 import { Search, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -13,6 +13,8 @@ export default function PublicationSourcePicker({ sources, favoriteUrls, selecte
   onSelect: (url: string) => void;
   children?: ReactNode;
 }) {
+  const selectId = useId();
+  const matchesId = useId();
   const [query, setQuery] = useState('');
   const search = useRef<HTMLInputElement>(null);
   const keywords = searchText(query).trim().split(/\s+/u).filter(Boolean);
@@ -29,7 +31,7 @@ export default function PublicationSourcePicker({ sources, favoriteUrls, selecte
     <div className="file-publication__source-search">
       <Search aria-hidden="true" />
       <Input ref={search} type="search" value={query} onChange={event => setQuery(event.target.value)}
-        maxLength={120} aria-label="搜索多维表" aria-controls="publication-source-select"
+        maxLength={120} aria-label="搜索多维表" aria-controls={selectId}
         placeholder="搜索预存多维表名称或链接"
         onKeyDown={event => {
           if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
@@ -39,13 +41,13 @@ export default function PublicationSourcePicker({ sources, favoriteUrls, selecte
       {query && <Button type="button" size="icon-sm" variant="ghost" aria-label="清空多维表搜索"
         onClick={() => { setQuery(''); search.current?.focus(); }}><X aria-hidden="true" /></Button>}
     </div>
-    {keywords.length > 0 && <p id="publication-source-matches" className="file-publication__source-matches" role="status">
+    {keywords.length > 0 && <p id={matchesId} className="file-publication__source-matches" role="status">
       {matches.length === 0 ? '没有匹配的预存台账，可更换关键词或粘贴已获准的链接。'
         : matches.length === 1 ? `找到「${matches[0].label}」，按回车选择。` : `找到 ${matches.length} 张预存台账。`}
     </p>}
     <div className="file-publication__source-presets">
-      <select id="publication-source-select" className="file-publication__select" aria-label="选择预存台账"
-        aria-describedby={keywords.length ? 'publication-source-matches' : undefined}
+      <select id={selectId} className="file-publication__select" aria-label="选择预存台账"
+        aria-describedby={keywords.length ? matchesId : undefined}
         value={selectedUrl} disabled={matches.length === 0}
         onChange={event => { if (event.currentTarget.value) onSelect(event.currentTarget.value); }}>
         <option value="" disabled>选择预存台账</option>

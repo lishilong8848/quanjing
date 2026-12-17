@@ -24,6 +24,7 @@ import {
   type PublicationOptions, type PublicationHistoryPage, type PublicationRecipientPerson, type PublicationSubmissionMode,
 } from './api';
 import { canStartPublicationHistory, projectReview } from './history-load';
+import ManualPublication from './ManualPublication';
 import PresetManager from './PresetManager';
 import PublicationSourcePicker from './PublicationSourcePicker';
 import RecipientPeoplePicker from './RecipientPeoplePicker';
@@ -139,6 +140,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const canPublish = options.data?.canPublish === true;
   const canUsePublication = canReadPublication || canPublish;
   const canManageRecords = options.data?.canManageRecords === true;
+  const canPublishManually = options.data?.canPublishManually === true;
   const picker = useRef<HTMLInputElement>(null);
   const noticePreview = useRef<HTMLDetailsElement>(null);
   const parseRequest = useRef<AbortController>(null);
@@ -177,7 +179,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const [detail, setDetail] = useState<{ batch: PublicationBatch; mode: BatchMode } | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<PublicationBatch | null>(null);
   const [tab, setTab] = useState('publication');
-  const visibleTab = !canUsePublication ? 'records' : canManageRecords ? tab : 'publication';
+  const visibleTab = !canUsePublication ? 'records' :
+    (tab === 'manual' && canPublishManually || tab === 'records' && canManageRecords) ? tab : 'publication';
   const rangeInvalid = !!dates.from && !!dates.to && dates.from > dates.to;
   const hasHistoryFilters = !!(search.trim() || statusFilter || dates.from || dates.to);
   const searchPending = search.trim() !== searchQuery;
@@ -662,10 +665,11 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
       <Tabs value={visibleTab} onValueChange={setTab}>
       <header className="file-publication__command">
         <h1><Upload aria-hidden="true" />文件发布</h1>
-        {canManageRecords && canUsePublication && (
+        {canUsePublication && (canManageRecords || canPublishManually) && (
           <TabsList className="file-publication__tablist" aria-label="文件发布操作">
             <TabsTrigger value="publication">{canReadPublication ? '提交与历史' : '新建发布'}</TabsTrigger>
-            <TabsTrigger value="records"><Table2 aria-hidden="true" />多维表记录</TabsTrigger>
+            {canPublishManually && <TabsTrigger value="manual"><Send aria-hidden="true" />手动发布</TabsTrigger>}
+            {canManageRecords && <TabsTrigger value="records"><Table2 aria-hidden="true" />多维表记录</TabsTrigger>}
           </TabsList>
         )}
         {(options.data?.presetRevision !== undefined || canReadPublication && visibleTab === 'publication' && options.isSuccess) && (
@@ -1036,7 +1040,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                       data-focused={batch.id === focusBatchId}>
                       <td data-label="资料名称">
                         <strong>{batch.title || '未命名批次'}</strong>
-                        <small>{batch.files.length} 个文件{batch.files[0] && ` · ${batch.files[0].name}`}{batch.files.length > 1 && ' 等'}</small>
+                        <small>{batch.mode === 'manual' && '手动发布 · '}{batch.files.length} 个文件{batch.files[0] && ` · ${batch.files[0].name}`}{batch.files.length > 1 && ' 等'}</small>
                       </td>
                       <td data-label="文件编号">{batch.code || '—'}</td>
                       <td data-label="通知对象"><div className="file-publication__group-tags">
@@ -1118,6 +1122,10 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
             return queryClient.invalidateQueries({ queryKey: historyKey });
           }} />
       )}
+      </TabsContent>}
+      {canPublishManually && <TabsContent value="manual" forceMount className="file-publication__tab-content">
+        <ManualPublication enabled={visibleTab === 'manual'} scope={scope} sources={sources} favoriteUrls={favoriteUrls}
+          groups={groups} onSubmitted={() => void queryClient.invalidateQueries({ queryKey: historyKey })} />
       </TabsContent>}
       {canManageRecords && <TabsContent value="records" forceMount className="file-publication__tab-content">
         <RecordManager defaultLink={!preview || recordSources.some(source => source.url === preview.sourceUrl) ? link : ''}
@@ -1273,8 +1281,10 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
           {batch.receiptStatus && <div><dt>发布人回执</dt><dd>{{
             pending: '待发送', sent: '已发送', uncertain: '发送结果待核对', unavailable: batch.receiptMessage || '飞书未送达，可在此查看存档结果',
           }[batch.receiptStatus]}</dd></div>}
-          {batch.status === 'archived' ? <div><dt>保存方式</dt><dd>仅保存到多维表</dd></div> :
+          {batch.mode === 'manual' ? <div><dt>发布方式</dt><dd>手动发布</dd></div> :
+            batch.status === 'archived' ? <div><dt>保存方式</dt><dd>仅保存到多维表</dd></div> :
             !batch.groups.length && <div><dt>通知对象</dt><dd>未选择</dd></div>}
+          {batch.manualMessage && <div><dt>通知说明</dt><dd className="whitespace-pre-wrap">{batch.manualMessage}</dd></div>}
         </dl>
         {batch.documents && <ol className="file-publication__notice-entries" aria-label="批次文件和存档进度">
           {batch.documents.map((document, index) => (
@@ -1284,7 +1294,9 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
                 <div><dt>文件编号</dt><dd>{document.code || '—'}</dd></div>
                 <div><dt>发布性质</dt><dd data-nature={document.notice?.nature}>{document.notice ? FILE_PUBLICATION_NATURE[document.notice.nature].label : '—'}</dd></div>
                 <div><dt>发布版本号</dt><dd>{document.notice?.version || '—'}</dd></div>
-                <div><dt>多维表存档</dt><dd>{document.archived ? '已存档' : '待存档'}</dd></div>
+                <div><dt>多维表存档</dt><dd>{document.archiveUrl
+                  ? <a href={document.archiveUrl} target="_blank" rel="noreferrer">查看台账附件</a>
+                  : document.archived ? '已存档' : '待存档'}</dd></div>
               </dl>
             </li>
           ))}

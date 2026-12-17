@@ -1090,14 +1090,14 @@ export class DutyScreenshotService {
   }
 
   private buildScreenshotPageUrl(screenshotDate: string): string {
-    const configuredUrl = readEnv('DUTY_SCREENSHOT_PAGE_URL', ['SCREENSHOT_PAGE_URL']);
+    const configuredUrl = this.readScreenshotPageOverride('DUTY_SCREENSHOT_PAGE_URL', ['SCREENSHOT_PAGE_URL']);
     const host = this.getScreenshotServerHost();
     const port = process.env.SERVER_PORT || '3000';
     const hasHttpsConfig = Boolean(process.env.HTTPS_KEY_PATH?.trim() && process.env.HTTPS_CERT_PATH?.trim());
     const protocol = hasHttpsConfig ? 'https' : 'http';
     const serverBaseUrl = `${protocol}://${host}:${port}`;
     const baseUrl = configuredUrl
-      || process.env.PUBLIC_BASE_URL
+      || readEnv('PUBLIC_BASE_URL')
       || (process.env.NODE_ENV === 'production' ? serverBaseUrl : process.env.FORCE_FRAMEWORK_DOMAIN_MAIN)
       || serverBaseUrl;
     const url = new URL(baseUrl);
@@ -1121,10 +1121,10 @@ export class DutyScreenshotService {
     screenshotDate: string,
     shift: DutyDailyReportShift = 'white',
   ): string {
-    const configuredUrl = readEnv('DUTY_CAMPUS_OPERATIONS_SCREENSHOT_PAGE_URL', [
+    const configuredUrl = this.readScreenshotPageOverride('DUTY_CAMPUS_OPERATIONS_SCREENSHOT_PAGE_URL', [
       'CAMPUS_OPERATIONS_SCREENSHOT_PAGE_URL',
     ]);
-    const sharedScreenshotUrl = readEnv('DUTY_SCREENSHOT_PAGE_URL', [
+    const sharedScreenshotUrl = this.readScreenshotPageOverride('DUTY_SCREENSHOT_PAGE_URL', [
       'SCREENSHOT_PAGE_URL',
     ]);
     const host = this.getScreenshotServerHost();
@@ -1136,7 +1136,7 @@ export class DutyScreenshotService {
     const protocol = hasHttpsConfig ? 'https' : 'http';
     const localServerUrl = `${protocol}://${host}:${port}`;
     const url = new URL(
-      configuredUrl || sharedScreenshotUrl || localServerUrl,
+      configuredUrl || sharedScreenshotUrl || readEnv('PUBLIC_BASE_URL') || localServerUrl,
     );
     this.normalizeScreenshotUrlHost(url);
 
@@ -1165,6 +1165,21 @@ export class DutyScreenshotService {
     );
 
     return url.toString();
+  }
+
+  private readScreenshotPageOverride(name: string, aliases: string[]): string {
+    const configuredUrl = readEnv(name, aliases);
+    if (!configuredUrl || !readEnv('PUBLIC_BASE_URL')) return configuredUrl;
+
+    const hostname = new URL(configuredUrl).hostname.toLowerCase().replace(/\.$/u, '');
+    const isLocal = hostname === 'localhost'
+      || hostname.endsWith('.localhost')
+      || /^127(?:\.\d{1,3}){3}$/u.test(hostname)
+      || hostname === '0.0.0.0'
+      || hostname === '[::]'
+      || hostname === '[::1]'
+      || hostname.startsWith('[::ffff:7f');
+    return isLocal ? '' : configuredUrl;
   }
 
   private getScreenshotServerHost(): string {

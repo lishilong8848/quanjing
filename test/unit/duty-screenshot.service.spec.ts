@@ -224,6 +224,42 @@ describe('DutyScreenshotService', () => {
     ).toBe(false);
   });
 
+  it.each([
+    ['https://localhost:3001', undefined],
+    ['http://127.0.0.1:8888', 'https://[::1]:3001/campus-operations-dashboard'],
+    ['https://0.0.0.0:3001', 'https://capture.example.com/campus-operations-dashboard'],
+    [undefined, undefined],
+  ])('keeps both screenshot routes on a reachable origin with overrides %s and %s', (duty, campus) => {
+    const values = {
+      PUBLIC_BASE_URL: 'https://platform.example.com:3001',
+      DUTY_SCREENSHOT_PAGE_URL: duty,
+      SCREENSHOT_PAGE_URL: undefined,
+      DUTY_CAMPUS_OPERATIONS_SCREENSHOT_PAGE_URL: campus,
+      CAMPUS_OPERATIONS_SCREENSHOT_PAGE_URL: undefined,
+      CLIENT_BASE_PATH: undefined,
+    };
+    const previous = Object.keys(values).map(key => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(values)) restoreEnvironment(key, value);
+
+    try {
+      const service = new DutyScreenshotService({} as never, {} as never) as unknown as {
+        buildScreenshotPageUrl: (date: string) => string;
+        buildCampusOperationsScreenshotPageUrl: (date: string) => string;
+      };
+      const dutyUrl = new URL(service.buildScreenshotPageUrl('2026-12-17'));
+      const campusUrl = new URL(service.buildCampusOperationsScreenshotPageUrl('2026-12-17'));
+
+      expect(dutyUrl.origin).toBe(values.PUBLIC_BASE_URL);
+      expect(dutyUrl.pathname).toBe('/monthly-schedule');
+      expect(campusUrl.origin).toBe(campus?.includes('capture.example.com')
+        ? 'https://capture.example.com'
+        : values.PUBLIC_BASE_URL);
+      expect(campusUrl.pathname).toBe('/campus-operations-dashboard');
+    } finally {
+      for (const [key, value] of previous) restoreEnvironment(key, value);
+    }
+  });
+
   it('uses the configured local screenshot server for the campus dashboard by default', () => {
     const originalDutyUrl = process.env.DUTY_SCREENSHOT_PAGE_URL;
     const originalCampusUrl =
