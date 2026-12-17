@@ -14,6 +14,7 @@ import {
 import { dispatchAccessInvalidated } from '../access/access-events';
 import { getCurrentCsrfToken } from './csrf-token';
 import { canCacheSceneOnDevice, forgetEncryptedScene, readEncryptedScene, storeEncryptedScene, unlockEncryptedScene } from './immersive-sandbox-device-cache';
+import { UPS_COMPATIBILITY_SCRIPT, UPS_COMPATIBILITY_STYLE } from './ups-compatibility-panel';
 
 const base = (process.env.CLIENT_BASE_PATH || '').trim().replace(/^\/+|\/+$/g, '');
 const collection = (base ? '/' + base : '') + IMMERSIVE_SANDBOX_API;
@@ -182,6 +183,7 @@ const UPS_STAGE_OBSERVER = `<style>
     .workbench>.session-status{padding:4px 8px}
     .workbench>.stage{flex-basis:140px;min-height:140px}
   }
+  ${UPS_COMPATIBILITY_STYLE}
 </style><script>(()=>{
   // Safari without fromBase64 must not allocate a 15M-element JS array to decode the GLB.
   if(typeof Uint8Array.fromBase64!=='function')Object.defineProperty(Uint8Array,'fromBase64',{
@@ -192,13 +194,21 @@ const UPS_STAGE_OBSERVER = `<style>
       return bytes;
     }
   });
-  let finished=false, scheduled=false;
+  if(typeof Object.hasOwn!=='function')Object.defineProperty(Object,'hasOwn',{
+    value:(object,key)=>Object.prototype.hasOwnProperty.call(object,key),configurable:true,writable:true
+  });
+  ${UPS_COMPATIBILITY_SCRIPT}
+  let finished=false, scheduled=false, compatible=false, initializationError=false, lastState;
   // Pause the trusted model's animation loop while the catalog is on screen.
   // Never inject this handler into arbitrary uploaded HTML.
   let paused=false,shown=false;
   const waiting=[];
   const raf=window.requestAnimationFrame?.bind(window);
-  if(raf)window.requestAnimationFrame=callback=>raf(t=>paused?waiting.push(callback):callback(t));
+  if(raf)window.requestAnimationFrame=callback=>raf(t=>{
+    if(compatible)return;
+    if(paused)waiting.push(callback);
+    else callback(t);
+  });
   window.addEventListener('message',event=>{
     if(event.source!==parent||event.data?.type!=='vnet-ups-visible'||!event.data.nonce||
         event.data.nonce!==location.hash.slice(1)||!finished)return;
@@ -227,19 +237,61 @@ const UPS_STAGE_OBSERVER = `<style>
     finished=true;
     parent.postMessage({type:'vnet-ups-stage',state,nonce:location.hash.slice(1)},'*');
   };
-  window.addEventListener('error',e=>{if(e instanceof ErrorEvent)report('error')});
-  window.addEventListener('unhandledrejection',()=>report('error'));
+  let recover;
+  const onInitializationError=()=>{
+    if(finished)return;
+    initializationError=true;
+    recover?.();
+  };
+  window.addEventListener('error',e=>{if(e instanceof ErrorEvent)onInitializationError()});
+  window.addEventListener('unhandledrejection',onInitializationError);
   document.addEventListener('DOMContentLoaded',()=>{
-    const viewport=document.getElementById('ups-canvas')?.parentElement;
+    const canvas=document.getElementById('ups-canvas');
+    const viewport=canvas?.parentElement;
     if(!viewport){report('error');return}
-    const observe=()=>{
-      if(viewport.dataset.ready==='error'){report('error');return}
+    const stage=window.upsStage;
+    if(stage?.syncPower){
+      const sync=stage.syncPower;
+      stage.syncPower=function(state,restarted){
+        lastState=state;
+        sync.call(this,state,restarted);
+      };
+    }
+    const switchMode=document.createElement('button');
+    switchMode.type='button';
+    switchMode.textContent='切换兼容模式';
+    document.querySelector('.scene-controls')?.appendChild(switchMode);
+    const timeout=window.setTimeout(()=>{if(!finished)recover()},12_000);
+    const observer=new MutationObserver(observe);
+    recover=()=>{
+      if(compatible)return;
+      try {
+        compatible=openCompatibilityPanel(viewport,canvas,lastState);
+        if(compatible){
+          waiting.length=0;
+          observer.disconnect();
+          switchMode.hidden=true;
+          window.clearTimeout(timeout);
+          report('ready');
+          return;
+        }
+      } catch(error) { console.error(error); }
+      report('error');
+    };
+    switchMode.addEventListener('click',recover);
+    canvas.addEventListener('webglcontextlost',recover);
+    function observe(){
+      if(viewport.dataset.ready==='error'){recover();return}
       if(viewport.dataset.ready!=='1'||scheduled)return;
       scheduled=true;
-      requestAnimationFrame(()=>requestAnimationFrame(()=>report('ready')));
-    };
-    new MutationObserver(observe).observe(viewport,{attributes:true,attributeFilter:['data-ready']});
-    observe();
+      requestAnimationFrame(()=>requestAnimationFrame(()=>{
+        window.clearTimeout(timeout);
+        report('ready');
+      }));
+    }
+    observer.observe(viewport,{attributes:true,attributeFilter:['data-ready']});
+    if(initializationError)recover();
+    else observe();
   },{once:true});
 })()</script>\n`;
 

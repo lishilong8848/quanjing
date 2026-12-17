@@ -118,11 +118,11 @@ function ScenePlayback({ scene, builtIn, cache, storageScope, preload = false, o
         void model.arrayBuffer().then(bytes => {
           if (!controller.signal.aborted) port.postMessage(bytes, [bytes]);
         }).catch(() => {
-          if (!controller.signal.aborted) setError('UPS 3D 模型数据读取失败，请重试。');
+          if (!controller.signal.aborted) port.postMessage(null);
         }).finally(() => port.close());
       } else if (event.data?.type === 'vnet-ups-stage') {
         if (event.data.state === 'ready') setPhase('ready');
-        if (event.data.state === 'error') setError('UPS 3D 模型初始化失败，请重试或换用启用了 WebGL 的浏览器。');
+        if (event.data.state === 'error') setError('UPS 仿真页面未能启动，请重新加载场景。');
       }
     };
     window.addEventListener('message', listen);
@@ -388,7 +388,9 @@ function SandboxContent({ canManageAccount, storageScope }: { canManageAccount: 
     const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
       for (const entry of entries) {
         const id = (entry.target as HTMLElement).dataset.scene;
-        if (id) entry.isIntersecting ? visible.add(id) : visible.delete(id);
+        if (!id) continue;
+        if (entry.isIntersecting) visible.add(id);
+        else visible.delete(id);
       }
       if (!visible.has(builtIn.id)) setUpsPrepared(false);
       pump();
