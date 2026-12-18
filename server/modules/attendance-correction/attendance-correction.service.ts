@@ -315,6 +315,7 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         (record.status === 'completed' && record.effect === 'applied' && flag(prefix + 'WRITE_ATTENDANCE'))),
       originalUrl: record.source === 'dingtalk' || record.dingTalkNative ? safeDingUrl(record.originalUrl) : undefined,
       evidenceCount: record.evidenceIds.length,
+      ...(record.source === 'dingtalk' && { nativeEvidenceCount: record.nativeEvidenceCount ?? null }),
     };
   }
   async points(member: CorrectionMember, workDate: unknown, fresh = false, includeIneligible = false): Promise<CorrectionPoint[]> {
@@ -744,7 +745,8 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
     };
     const detail = view.detail;
     const summary = { applicantName: row.owner.name, date: row.workDate, pointLabel: row.pointLabel, expectedAt: row.expectedAt,
-      actualAt: row.actualAt, reason: row.reason, evidenceCount: row.evidenceIds.length };
+      actualAt: row.actualAt, reason: row.reason, ...(row.source === 'dingtalk'
+        ? { nativeEvidenceCount: row.nativeEvidenceCount ?? null } : { evidenceCount: row.evidenceIds.length }) };
     if (!forceLocked && view.canApprove) return buildAttendanceCorrectionApprovalCard({
       ...summary, draftId: row.id, version: row.revision,
       evidenceUrl: row.evidenceIds.length && this.portalBase() ? this.webUrl(row.id) : undefined,
@@ -1147,7 +1149,8 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         : existing?.nativeCardCapability;
       if (existing && result === 'pending' && JSON.stringify(existing.nativeTasks) === JSON.stringify(pendingTasks) &&
         existing.status === 'pending' && JSON.stringify(existing.nativeCurrentApprovers) === JSON.stringify(currentApprovers) &&
-        existing.nativeCardCapability === cardCapability && sameNativeForm(existing, form)) {
+        existing.nativeCardCapability === cardCapability && sameNativeForm(existing, form) &&
+        existing.nativeEvidenceCount === approval.nativeEvidenceCount) {
         if ((approval.proof && JSON.stringify(approval.proof) !== JSON.stringify(existing.nativeProof)) || (scope && !existing.nativeScope)) {
           existing.nativeProof = approval.proof ?? existing.nativeProof;
           existing.nativeScope ??= scope;
@@ -1177,6 +1180,9 @@ export class AttendanceCorrectionService implements OnModuleInit, OnModuleDestro
         flowTasks: {}, cards: {}, createdAt: stamp, updatedAt: stamp,
       };
       if (result === 'pending') Object.assign(row, form);
+      if (result === 'pending' || approval.nativeEvidenceCount !== undefined) {
+        row.nativeEvidenceCount = approval.nativeEvidenceCount;
+      }
       const oldApprovers = row.approvers;
       row.approvers = [...oldApprovers, ...approvers.filter(person => !oldApprovers.some(old => this.sameMember(old, person)))];
       row.nativeTasks = pendingTasks;

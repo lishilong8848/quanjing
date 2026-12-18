@@ -57,6 +57,8 @@ export type DingTalkNativeApproval = {
   title: string;
   createTime: string;
   detailUrl: string;
+  /** Count the native photo components; absent when DingTalk did not return a readable photo field. */
+  nativeEvidenceCount?: number;
   tasks: Array<{
     taskId: string;
     userId: string;
@@ -363,6 +365,7 @@ export class DingTalkCorrectionGateway {
       (options.expectedProcessCode && options.expectedProcessCode !== candidate)
         ? ''
         : candidate;
+    const evidenceCount = nativePhotoCount(item.formComponentValues);
     return {
       instanceId,
       ...(processCode
@@ -381,6 +384,7 @@ export class DingTalkCorrectionGateway {
       title: str(item.title),
       createTime: localDateTime(item.createTime),
       detailUrl: nativeDetailUrl(item.url),
+      ...(evidenceCount !== undefined && { nativeEvidenceCount: evidenceCount }),
       tasks: Array.isArray(item.tasks)
         ? item.tasks
             .map((raw) => {
@@ -953,6 +957,26 @@ function str(value: unknown): string {
   return typeof value === 'string' || typeof value === 'number'
     ? String(value).trim()
     : '';
+}
+
+function nativePhotoCount(raw: unknown): number | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const fields = raw.map(obj).filter(field => field.componentType === 'DDPhotoField');
+  if (!fields.length) return undefined;
+  const photos = new Set<string>();
+  for (const field of fields) {
+    let value = field.value;
+    if (typeof value === 'string') {
+      if (!value.trim()) continue;
+      try { value = JSON.parse(value); } catch { return undefined; }
+    }
+    if (!Array.isArray(value)) return undefined;
+    for (const photo of value) {
+      if (typeof photo !== 'string' || !photo.trim()) return undefined;
+      photos.add(photo.trim());
+    }
+  }
+  return photos.size;
 }
 
 function upper(value: unknown): string {

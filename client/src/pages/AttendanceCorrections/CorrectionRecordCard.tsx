@@ -188,7 +188,12 @@ export function CorrectionRecordCard({ record, onSaved }: { record: CorrectionRe
         {record.reason && <div className="sm:col-span-2"><dt className="text-slate-500">补卡原因</dt><dd className="mt-0.5 whitespace-pre-wrap break-words text-slate-800">{record.reason}</dd></div>}
         {record.detail && <div className="sm:col-span-2"><dt className="text-slate-500">处理说明</dt><dd className="mt-0.5 whitespace-pre-wrap break-words text-slate-800">{record.detail}</dd></div>}
       </dl>
-      {evidenceCount > 0 && (
+      {record.source === 'dingtalk' && (
+        <p className="text-xs text-slate-600">
+          照片凭证 {record.nativeEvidenceCount == null ? '请打开钉钉原单查看' : `${record.nativeEvidenceCount} 张（打开钉钉原单查看）`}
+        </p>
+      )}
+      {record.source !== 'dingtalk' && evidenceCount > 0 && (
         <div className="flex flex-wrap gap-2">
           {Array.from({ length: evidenceCount }, (_, index) => (
             <Button key={index} type="button" size="sm" variant="outline" onClick={() => setEvidenceIndex(index)}>

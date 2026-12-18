@@ -41,6 +41,7 @@ export interface CorrectionRecord {
   reason: string;
   detail?: string;
   evidenceIds: string[];
+  nativeEvidenceCount?: number;
   claimKey?: string;
   originalUrl?: string;
   nativeId?: string;

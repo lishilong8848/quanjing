@@ -85,6 +85,29 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
+it.each([
+  [['https://photo.invalid/one'], 1],
+  [JSON.stringify(['https://photo.invalid/one', 'https://photo.invalid/two']), 2],
+  [[], 0],
+  ['', 0],
+  ['invalid photo value', undefined],
+])('counts only native photo components returned by the original approval', async (value, expected) => {
+  const { gateway } = mockGateway(() => nativeResponse({
+    formComponentValues: [
+      { componentType: 'TextareaField', name: '补卡理由', value: '["https://photo.invalid/unrelated"]' },
+      { componentType: 'DDPhotoField', name: '补卡举证（带时间水印的含本人的交接班等图片）', value },
+    ],
+  }));
+  expect((await gateway.getNativeApproval('native-1')).nativeEvidenceCount).toBe(expected);
+});
+
+it('leaves the original photo count unknown when DingTalk does not return the photo component', async () => {
+  const { gateway } = mockGateway(() => nativeResponse({
+    formComponentValues: [{ name: '补卡理由', value: '忘打卡' }],
+  }));
+  expect((await gateway.getNativeApproval('native-1')).nativeEvidenceCount).toBeUndefined();
+});
+
 it('charges one stream connection and one native OA submission with the selected authorized actors', async () => {
   const { gateway, request } = mockGateway(req=>req.url.endsWith('/connections/open') ?
     {endpoint:'wss://wss-open-connection.dingtalk.com/connect',ticket:'fixture'} : {instanceId:'oa_01'});

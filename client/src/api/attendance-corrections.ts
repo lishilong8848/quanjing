@@ -39,6 +39,7 @@ export interface CorrectionRecord {
   dingTalkNative?: boolean;
   detail?: string;
   evidenceCount: number;
+  nativeEvidenceCount?: number | null;
   canCancel?: boolean;
 }
 

@@ -51,6 +51,7 @@ type CorrectionSummary = {
   actualAt?: string;
   reason?: string;
   evidenceCount?: number;
+  nativeEvidenceCount?: number | null;
   applicantName?: string;
   building?: string;
 };
@@ -349,7 +350,10 @@ function summary(context: CorrectionSummary, includeReason = true): Card[] {
     context.pointLabel && `打卡点 ${clip(context.pointLabel, 120)}`,
     expectedAt && `计划打卡 ${expectedAt}（北京时间）`, actualAt && `实际打卡 ${actualAt}（北京时间）`,
     includeReason && context.reason && `补卡原因 ${clip(context.reason, REASON_LIMIT)}`,
-    context.evidenceCount !== undefined && `照片凭证 ${countEvidence(context.evidenceCount)} 张`,
+    context.nativeEvidenceCount !== undefined
+      ? context.nativeEvidenceCount === null ? '照片凭证 请打开钉钉原单查看'
+        : `照片凭证 ${countEvidence(context.nativeEvidenceCount)} 张（打开钉钉原单查看）`
+      : context.evidenceCount !== undefined && `照片凭证 ${countEvidence(context.evidenceCount)} 张`,
   ].filter(line => typeof line === 'string' && line.length > 0);
   return lines.length ? [text(lines.join('\n'))] : [];
 }

@@ -575,6 +575,36 @@ describe('isolated correction workflow with durable SQLite admission', () => {
     expect(action.matchesForm({ ...pending, formValues: [{ ...alias, extValue: JSON.stringify({ ...metadata, userCheckTime: userCheckTime + 60_000 }) }, display] })).toBe(false);
     expect(store.get(after.id)?.status).toBe('completed');
   });
+  it('refreshes the existing pending native card when its photo count is learned', async () => {
+    enableNative();
+    process.env.ATTENDANCE_CORRECTION_FEISHU_CARDS = '1';
+    feishu.send.mockImplementation(async (openId: string) => 'om_' + openId);
+    feishu.patch.mockResolvedValue(undefined);
+    const pending = { ...unbound, instanceId: 'native-photo-fixture', originatorUserId: owner.dingId };
+    gateway.listNativeApprovalIds.mockResolvedValue([pending.instanceId]);
+    gateway.getNativeApproval.mockResolvedValue(pending);
+    await tick();
+    await tick();
+    const before = store.native(pending.instanceId)!;
+    expect(service.view(before, admin)).toMatchObject({ nativeEvidenceCount: null, evidenceCount: 0, canApprove: true });
+    expect(JSON.stringify(service.cardFor(before, admin))).toContain('照片凭证 请打开钉钉原单查看');
+
+    const corrected = { ...pending, nativeEvidenceCount: 1 };
+    gateway.getNativeApproval.mockResolvedValue(corrected);
+    await tick(6 * 60 * 60_000 + 1);
+    await tick();
+    const after = store.native(pending.instanceId)!;
+    expect(after).toMatchObject({ id: before.id, status: 'pending', evidenceIds: [], nativeEvidenceCount: 1 });
+    expect(after.revision).toBe(before.revision + 1);
+    expect(service.view(after, admin)).toMatchObject({ nativeEvidenceCount: 1, evidenceCount: 0, canApprove: true });
+    expect(JSON.stringify(service.cardFor(after, admin))).toContain('照片凭证 1 张（打开钉钉原单查看）');
+    expect(feishu.patch.mock.calls.some(([,card]) => JSON.stringify(card).includes('照片凭证 1 张'))).toBe(true);
+    expect(gateway.executeNativeTask).not.toHaveBeenCalled();
+    expect(gateway.writeApprovedCorrection).not.toHaveBeenCalled();
+
+    await tick(6 * 60 * 60_000 + 1);
+    expect(store.native(pending.instanceId)?.revision).toBe(after.revision);
+  });
   it('mirrors a new unbound applicant only to its verified current original approver, then completes the exact native task', async () => {
     enableNative();
     process.env.ATTENDANCE_CORRECTION_FEISHU_CARDS = '1';
