@@ -17,6 +17,9 @@ import {
 import {
   type BitableRecordItem,
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  isBitableRecordReadStale,
   resolveBitableAppToken,
 } from '../../common/feishu/bitable-direct-read';
 import {
@@ -35,6 +38,7 @@ const SNAPSHOT_PATH = join(
 );
 const SNAPSHOT_WARNING =
   '飞书实时数据读取失败，当前展示本地快照，数据可能已过期。';
+const CACHE_WARNING = '执行数据暂未刷新，当前展示最近一次成功同步的数据。';
 
 export interface EquipmentPatrolExecutionQuery {
   month?: string;
@@ -67,7 +71,12 @@ export class EquipmentPatrolExecutionService {
         sourceUrl,
         query.refresh === '1' || query.refresh === 'true',
       );
-      return buildResponse(filterProfessionalRecords(principal, records, record => extractDisplayText(record.fields?.['专业'])), month, sourceUrl, 'live');
+      return buildResponse(
+        filterProfessionalRecords(principal, records, record => extractDisplayText(record.fields?.['专业'])),
+        month, sourceUrl, 'live',
+        getBitableSyncTime([getBitableRecordsFetchedAt(records)]),
+        isBitableRecordReadStale(records) ? [CACHE_WARNING] : [],
+      );
     } catch {
       try {
         const snapshot = await readSnapshot();
@@ -76,6 +85,7 @@ export class EquipmentPatrolExecutionService {
           month,
           sourceUrl || snapshot.sourceUrl,
           'snapshot',
+          getBitableSyncTime([Date.parse(snapshot.generatedAt)]),
           [SNAPSHOT_WARNING],
         );
       } catch {
@@ -119,6 +129,7 @@ function buildResponse(
   month: string,
   sourceUrl: string,
   sourceMode: EquipmentPatrolExecutionResponse['sourceMode'],
+  syncedAt: string | null,
   warnings: string[] = [],
 ): EquipmentPatrolExecutionResponse {
   const mappedRecords = mapEquipmentPatrolExecutionRecords(rawRecords);
@@ -133,10 +144,11 @@ function buildResponse(
   return {
     month,
     generatedAt: new Date().toISOString(),
+    syncedAt,
     sourceUpdatedAt,
     sourceUrl,
     sourceMode,
-    stale: sourceMode === 'snapshot',
+    stale: sourceMode === 'snapshot' || warnings.length > 0,
     totalSourceRecords: rawRecords.length,
     records: filterEquipmentPatrolExecutionRecordsByMonth(mappedRecords, month),
     warnings,

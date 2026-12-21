@@ -156,6 +156,7 @@ export class SystemMonthlyReportService implements OnModuleInit {
         ...this.cachedDashboard,
         generatedAt: new Date().toISOString(),
         stale: true,
+        syncState: 'stale',
         warnings: [
           ...this.cachedDashboard.warnings,
           '飞书数据暂时不可用，当前展示最近一次成功同步的数据。',

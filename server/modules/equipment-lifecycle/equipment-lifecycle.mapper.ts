@@ -99,7 +99,7 @@ export function mapEquipmentLifecycleDashboard(
   return {
     month: options.month,
     availableMonths: [options.month],
-    updatedAt: sourceUpdatedAt || options.syncedAt,
+    updatedAt: options.syncedAt,
     sourceUpdatedAt,
     syncedAt: options.syncedAt,
     sourceStatus,

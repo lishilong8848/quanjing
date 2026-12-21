@@ -21,6 +21,7 @@ import { Input } from '@/components/ui/input';
 import { useAccess } from '@/access/AccessProvider';
 import { canUsePageAction } from '../business-action-access';
 import { getGlobalNavigationViewportHeight } from '@/navigation/global-navigation-layout';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import {
   getCampusCertificateDashboard,
   getCampusCertificateExpiryNotificationPreview,
@@ -59,7 +60,6 @@ import type { CertificateFilter, CertificateMonth } from './model';
 import {
   calculateDashboardScale,
   filterNonCompliantPeople,
-  formatDashboardTimestamp,
   getDashboardStatusPresentation,
   paginateNonCompliantPeople,
   type DashboardStatusKind,
@@ -70,6 +70,13 @@ import './styles.css';
 
 const STAGE_WIDTH = 1920;
 const STAGE_HEIGHT = 600;
+const certificateMonthFormat = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit',
+});
+function certificateMonthAt(value?: string): string {
+  const date = value ? new Date(value) : new Date();
+  return certificateMonthFormat.format(Number.isNaN(date.getTime()) ? new Date() : date);
+}
 
 interface DashboardStatus {
   kind: DashboardStatusKind;
@@ -143,7 +150,7 @@ export default function CampusCertificateDashboard({
   const [certificateFilter, setCertificateFilter] =
     useState<CertificateFilter>('all');
   const [certificateMonth, setCertificateMonth] = useState<CertificateMonth>(
-    () => new Date().toISOString().slice(0, 7),
+    () => certificateMonthAt(),
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [peoplePage, setPeoplePage] = useState(1);
@@ -199,26 +206,15 @@ export default function CampusCertificateDashboard({
       dashboardData
         ? buildCertificateCalendarMonths(
             currentExpiryEvents,
-            (dashboardData.sourceUpdatedAt || dashboardData.syncedAt).slice(
-              0,
-              7,
-            ),
+            certificateMonthAt(dashboardData.syncedAt),
           )
         : [],
     [currentExpiryEvents, dashboardData],
   );
   const lastUpdated = useMemo(() => {
-    const timestamp = dashboardData?.sourceUpdatedAt || dashboardData?.syncedAt;
-
-    if (!timestamp) {
-      return isRefreshing ? '同步中' : '--';
-    }
-
-    const parsed = new Date(timestamp);
-
-    return Number.isNaN(parsed.getTime())
-      ? timestamp.replace('T', ' ').slice(0, 16)
-      : formatDashboardTimestamp(parsed);
+    return !dashboardData && isRefreshing
+      ? '同步中'
+      : formatSuccessfulSyncTime(dashboardData?.syncedAt);
   }, [dashboardData, isRefreshing]);
 
   const filteredPeople = useMemo(
@@ -289,9 +285,7 @@ export default function CampusCertificateDashboard({
         const nextData = await getCampusCertificateDashboard(forceRefresh);
         setDashboardData(nextData);
         hasDashboardDataRef.current = true;
-        const sourceMonth = (
-          nextData.sourceUpdatedAt || nextData.syncedAt
-        ).slice(0, 7);
+        const sourceMonth = certificateMonthAt(nextData.syncedAt);
         const nextMonths = buildCertificateCalendarMonths(
           nextData.expiryEvents,
           sourceMonth,
@@ -444,7 +438,7 @@ export default function CampusCertificateDashboard({
               <div className="certificate-dashboard-actions">
                 <p className="certificate-dashboard-updated-at">
                   <CalendarDays aria-hidden="true" />
-                  <span>数据更新：{lastUpdated}</span>
+                  <span>最近成功同步：{lastUpdated}</span>
                 </p>
                 <Button
                   type="button"
@@ -823,7 +817,7 @@ export default function CampusCertificateDashboard({
         buildings={currentBuildings}
         expiryEvents={currentExpiryEvents}
         referenceDate={
-          dashboardData?.sourceUpdatedAt || dashboardData?.syncedAt || ''
+          dashboardData?.syncedAt || ''
         }
         notificationState={notificationState}
         onNotifyExpiring={canNotifyCertificate ? () => void handleNotifyExpiring() : undefined}

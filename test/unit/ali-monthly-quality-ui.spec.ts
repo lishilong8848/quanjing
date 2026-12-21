@@ -6,6 +6,12 @@ function read(relativePath: string): string {
 }
 
 describe('Ali monthly quality rating UI', () => {
+  test('displays the last successful Feishu synchronization time in the quality footer', () => {
+    const source = read('client/src/pages/RiskInspectionDashboard/index.tsx');
+    expect(source).toContain('最近成功同步：{formatSuccessfulSyncTime(activeData.syncedAt)}');
+    expect(source).toContain('月份切换评级及问题，检查项目筛选问题统计');
+  });
+
   test('uses a small orchestrator with separate rating and evidence components', () => {
     const source = read(
       'client/src/pages/RiskInspectionDashboard/AliMonthlyQualityView.tsx',

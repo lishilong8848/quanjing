@@ -62,6 +62,10 @@ import {
   extractDisplayValues,
   extractNumberValue,
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  inheritBitableReadMetadata,
+  isBitableRecordReadStale,
   getRecordId,
   invalidateBitableRecordCache,
   normalizeBuildingForFrontend,
@@ -13862,7 +13866,7 @@ export class DutyScheduleService {
       }
     }
 
-    return merged;
+    return inheritBitableReadMetadata(merged, recordGroups);
   }
 
   private async fetchConstructionCrewLedgerRecordsForManagement(
@@ -13964,7 +13968,7 @@ export class DutyScheduleService {
       visibleRecordIds.add(recordId);
     }
 
-    return merged;
+    return inheritBitableReadMetadata(merged, [viewRecords]);
   }
 
   async getConstructionManagement(
@@ -14175,6 +14179,15 @@ export class DutyScheduleService {
       }
     }
 
+    const synchronizedBatches = [
+      overviewConfigured && overviewRead.status === 'fulfilled' ? overviewRecords : null,
+      followupConfigured && followupRead.status === 'fulfilled' ? followupRecords : null,
+      crewConfigured && crewRead.status === 'fulfilled' ? crewRecords : null,
+    ].filter((records): records is BitableRecordItem[] => records !== null);
+    const syncedAt = getBitableSyncTime(synchronizedBatches.map(getBitableRecordsFetchedAt));
+    const syncStale = synchronizedBatches.some(isBitableRecordReadStale) ||
+      [overviewRead, followupRead, crewRead].some((result) => result.status === 'rejected');
+
     if (isProfessionalBusinessPrincipal(principal)) {
       overviewRecords = scopeProfessionalBitableRecords(principal, overviewRecords);
       const owned = new Set(overviewRecords.map(record => record.record_id));
@@ -14195,6 +14208,8 @@ export class DutyScheduleService {
     });
     const responseWithStatus: ConstructionManagementResponse = {
       ...response,
+      syncedAt,
+      syncState: syncStale ? 'stale' : 'fresh',
       sectionStatus: {
         overview: overviewStatus,
         followups: followupStatus,

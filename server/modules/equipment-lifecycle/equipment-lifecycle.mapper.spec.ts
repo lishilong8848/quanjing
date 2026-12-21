@@ -262,6 +262,7 @@ describe('mapEquipmentLifecycleDashboard', () => {
     expect(dashboard.sourceStatus).toBe('fresh');
     expect(dashboard.availableMonths).toEqual(['2026-07']);
     expect(dashboard.sourceUpdatedAt).toBe('2026-07-10T16:00:00.000Z');
+    expect(dashboard.updatedAt).toBe(syncedAt);
     expect(dashboard.sourceTables).toEqual([
       {
         key: 'equipment',

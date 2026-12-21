@@ -61,7 +61,8 @@ describe('contract creation secondary page source contract', () => {
     expect(pageSource).toContain('ContractCreationDialog');
     expect(headerSource).toContain('actions?: ReactNode;');
     expect(headerSource).toContain('sourceLabel?: string;');
-    expect(headerSource).toContain('数据更新时间：{updatedAt}');
+    expect(headerSource).toContain("updatedAtLabel = '数据更新时间'");
+    expect(headerSource).toContain('{updatedAtLabel}：{updatedAt}');
     expect(headerSource).toMatch(
       /\{sourceLabel\s*\?\s*\([\s\S]*title=\{sourceLabel\}[\s\S]*\)\s*:\s*null\}/,
     );

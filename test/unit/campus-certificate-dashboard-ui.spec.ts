@@ -1093,7 +1093,8 @@ describe('campus certificate dashboard page', () => {
     );
     const heatmapUsage = source.match(/<ExpiryHeatmap\b[\s\S]*?\/>/)?.[0] ?? '';
 
-    expect(source).toContain('new Date().toISOString().slice(0, 7)');
+    expect(source).toContain('() => certificateMonthAt()');
+    expect(source).toContain('certificateMonthAt(dashboardData.syncedAt)');
     expect(heatmapUsage).toMatch(/\bmonth=\{certificateMonth\}/);
     expect(heatmapUsage).toMatch(/\bonMonthChange=\{setCertificateMonth\}/);
   });

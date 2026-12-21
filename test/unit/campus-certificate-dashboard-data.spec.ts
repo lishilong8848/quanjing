@@ -504,7 +504,7 @@ describe('campus certificate dashboard live data helpers', () => {
     expect(pageSource).toContain('<CertificateMetricDetailDialog');
     expect(pageSource).toContain('expiryEvents={currentExpiryEvents}');
     expect(pageSource).toMatch(
-      /referenceDate=\{\s*dashboardData\?\.sourceUpdatedAt\s*\|\|\s*dashboardData\?\.syncedAt\s*\|\|\s*''\s*\}/,
+      /referenceDate=\{\s*dashboardData\?\.syncedAt\s*\|\|\s*''\s*\}/,
     );
     expect(dialogSource).toMatch(
       /detailKey\s*===\s*'expiring'\s*\?\s*getExpiringCertificateLabel\(\s*person,\s*expiryEvents,\s*referenceDate,\s*\)\s*:\s*getCertificateName\(detailKey\)/,

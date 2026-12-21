@@ -124,7 +124,7 @@ export function LedgerPage({
         ...options,
         building: building || undefined,
       });
-      setLifecycleUpdated({ building, updatedAt: view.updatedAt });
+      setLifecycleUpdated({ building, updatedAt: view.syncedAt });
       return view;
     },
     [building],
@@ -260,6 +260,7 @@ export function LedgerPage({
               ? formatUpdatedAt(data.updatedAt)
               : '—'
         }
+        updatedAtLabel="最近成功同步"
         refreshing={!lifecycleActive && dashboard.refreshing}
         onRefresh={
           !lifecycleActive && canForceRefresh ? dashboard.retry : undefined

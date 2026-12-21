@@ -104,6 +104,7 @@ export interface PurchaseInventorySectionStatus {
 
 export interface PurchaseInventoryResponse {
   generatedAt: string;
+  syncedAt?: string | null;
   refreshState?: 'fresh' | 'partial' | 'stale';
   refreshPending?: true;
   refreshError?: string;

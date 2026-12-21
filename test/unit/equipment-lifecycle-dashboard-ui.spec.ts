@@ -240,7 +240,7 @@ describe('equipment lifecycle dashboard UI', () => {
     const page = readSource('client/src/pages/EquipmentLifecycleDashboard/index.tsx');
     const overview = readSource('client/src/pages/EquipmentLifecycleDashboard/LifecycleOverview.tsx');
     expect(page).toContain('catalogTotal={view.summary.equipmentTotal ?? view.assets.length}');
-    expect(page).toContain('formatUpdatedAt(view.updatedAt)');
+    expect(page).toContain('formatSuccessfulSyncTime(view.syncedAt)');
     expect(overview).toContain("status: warning !== undefined ? '过保' : '到期'");
     expect(overview).toContain('rows={view.longTermMaintenance}');
     expect(overview).toContain('rows={view.maintenanceContracts}');

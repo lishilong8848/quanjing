@@ -5,7 +5,7 @@ const root = path.resolve(__dirname, '../..');
 
 function readSource(relativePath: string): string {
   const filePath = path.join(root, relativePath);
-  return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8') : '';
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n') : '';
 }
 
 describe('framework contract relationship page source contract', () => {
@@ -54,8 +54,9 @@ describe('framework contract relationship page source contract', () => {
     );
     expect(headerUsage).toContain('activePage="contract"');
     expect(headerUsage).toContain(
-      'updatedAt={formatUpdatedAt(dashboard?.generatedAt)}',
+      'formatSuccessfulSyncTime(dashboard?.syncedAt)',
     );
+    expect(headerUsage).toContain('updatedAtLabel="最近成功同步"');
     expect(pageSource).not.toContain('<ManagementPageSwitcher');
     expect(mainSource).not.toContain('数据更新时间：');
     expect(pageSource).not.toContain('activeTab="contract"');
@@ -81,7 +82,7 @@ describe('framework contract relationship page source contract', () => {
   it('coordinates only the latest request and disables duplicate entry points', () => {
     const loadFailureSource =
       pageSource.match(
-        /function LoadFailure\([\s\S]*?\n}\n\nfunction formatUpdatedAt/,
+        /function LoadFailure\([\s\S]*?\n}\n\nfunction SummaryCards/,
       )?.[0] ?? '';
 
     expect(pageSource).toContain(
@@ -203,12 +204,13 @@ describe('framework contract relationship page source contract', () => {
     const componentScope = pageSource.slice(componentStart);
 
     expect(moduleScope.match(/new Intl\.NumberFormat/g)).toHaveLength(2);
-    expect(moduleScope.match(/new Intl\.DateTimeFormat/g)).toHaveLength(2);
+    expect(moduleScope.match(/new Intl\.DateTimeFormat/g)).toHaveLength(1);
+    expect(moduleScope).toContain('formatSuccessfulSyncTime');
     expect(componentScope).not.toMatch(/new Intl\.(?:Number|DateTime)Format/);
     expect(pageSource).toContain('numberFormatter.format(value)');
     expect(pageSource).toContain('currencyFormatter.format(value)');
     expect(pageSource).toContain('dateFormatter.format(date)');
-    expect(pageSource).toContain('updatedAtFormatter.format(date)');
+    expect(pageSource).toContain('formatSuccessfulSyncTime(dashboard?.syncedAt)');
   });
 
   it('stays outside attachment preview, payment difference, and OCR boundaries', () => {

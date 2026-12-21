@@ -20,6 +20,7 @@ interface ManagementHeaderProps {
   searchPlaceholder?: string;
   sourceLabel?: string;
   updatedAt: string;
+  updatedAtLabel?: string;
   refreshing: boolean;
   actions?: ReactNode;
   filterLabel?: string;
@@ -42,6 +43,7 @@ export function ManagementHeader({
   searchPlaceholder = '搜索',
   sourceLabel,
   updatedAt,
+  updatedAtLabel = '数据更新时间',
   refreshing,
   actions,
   filterLabel = '定位筛选条件',
@@ -102,7 +104,7 @@ export function ManagementHeader({
                   <span className="truncate">{sourceLabel}</span>
                 </span>
               ) : null}
-              <span className="shrink-0">数据更新时间：{updatedAt}</span>
+              <span className="shrink-0">{updatedAtLabel}：{updatedAt}</span>
             </div>
           </div>
         </div>

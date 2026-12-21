@@ -54,6 +54,7 @@ export interface EquipmentPatrolExecutionRecord {
 export interface EquipmentPatrolExecutionResponse {
   month: string;
   generatedAt: string;
+  syncedAt?: string | null;
   sourceUpdatedAt: string | null;
   sourceUrl: string;
   sourceMode: 'live' | 'snapshot';

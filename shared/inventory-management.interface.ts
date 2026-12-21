@@ -857,6 +857,8 @@ export interface InventoryStocktakeSummary {
 
 export interface InventoryManagementDashboard {
   generatedAt: string;
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   sourceUrl: string;
   summary: {
     inventoryLines: number;
@@ -888,6 +890,8 @@ export interface InventoryItemsQuery {
 }
 
 export interface InventoryItemsResponse {
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   items: InventoryManagementItem[];
   categories: string[];
   total: number;

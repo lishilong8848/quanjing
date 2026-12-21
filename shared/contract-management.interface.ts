@@ -480,6 +480,8 @@ export interface ContractBreakdownItem {
 
 export interface ContractManagementDashboard {
   generatedAt: string;
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   sourceUrl: string;
   summary: {
     totalContracts: number;

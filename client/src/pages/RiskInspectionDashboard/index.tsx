@@ -36,6 +36,7 @@ import {
   type PieLabelRenderProps,
 } from 'recharts';
 import { getGlobalNavigationViewportHeight } from '@/navigation/global-navigation-layout';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import type {
   AliMonthlyQualityDataset,
   AliRiskInspectionDashboard,
@@ -957,24 +958,6 @@ function SourceState({
   );
 }
 
-function formatSourceTime(data: {
-  sourceUpdatedAt: string | null;
-  syncedAt: string;
-}): string {
-  const raw = data.sourceUpdatedAt || data.syncedAt;
-  const date = new Date(raw);
-  if (Number.isNaN(date.getTime())) return raw;
-  return new Intl.DateTimeFormat('zh-CN', {
-    timeZone: 'Asia/Shanghai',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(date);
-}
-
 export default function RiskInspectionDashboard(props: RiskInspectionDashboardProps) {
   const access = useAccess();
   const canReadCross = !access.effectiveAuthorization?.overrides.denyPages.includes(CROSS_INSPECTION_PAGE) &&
@@ -1254,6 +1237,20 @@ function RiskDashboardContent({
   const crossSourceWarning = isCrossInspection && crossData
     ? crossError ? '刷新失败，当前展示最近一次成功同步的数据' : crossData.warnings.join(' · ')
     : '';
+  const showsCachedData = activeData?.sourceStatus === 'stale' || Boolean(activeData && activeError);
+  const sourceWarning = activeData?.sourceStatus === 'stale'
+    ? activeData.warnings[0] || '当前展示最近一次成功同步的数据。'
+    : '';
+  let footerMessage = aliError || sourceWarning || '筛选同步影响图表与问题清单';
+  if (isCrossInspection) {
+    footerMessage = crossRefreshing
+      ? '正在更新互查数据'
+      : crossSourceWarning || sourceWarning || '图表月份与台账筛选相互独立';
+  } else if (isMonthlyQuality) {
+    footerMessage = qualityRefreshing
+      ? '正在同步最新数据'
+      : qualityError || sourceWarning || '月份切换评级及问题，检查项目筛选问题统计';
+  }
   const crossRows = isCrossInspection ? crossData?.issues : undefined;
   const crossClosure = useMemo(() => crossRows ? summarizeCrossClosure(crossRows) : null, [crossRows]);
   const activeMetricDefinition = METRICS.find(
@@ -1818,24 +1815,16 @@ function RiskDashboardContent({
 
           <div
             className={`risk-dashboard-footer${
-              activeData?.sourceStatus === 'stale' || crossSourceWarning ? ' risk-source-warning' : ''
+              showsCachedData || crossSourceWarning ? ' risk-source-warning' : ''
             }`}
             aria-live="polite"
           >
             <Clock3 aria-hidden="true" />
             {activeData ? (
               <>
-                {activeData.sourceStatus === 'stale'
-                  ? '缓存数据 · '
-                  : '飞书数据 · '}
-                更新于 {formatSourceTime(activeData)} ·
-                {isCrossInspection && crossRefreshing ? '正在更新互查数据' : crossSourceWarning || (isMonthlyQuality && qualityRefreshing
-                  ? '正在同步最新数据'
-                  : isMonthlyQuality && qualityError
-                    ? qualityError
-                    : activeData.sourceStatus === 'stale'
-                      ? activeData.warnings[0]
-                      : isCrossInspection ? '图表月份与台账筛选相互独立' : '筛选同步影响图表与问题清单')}
+                {showsCachedData ? '缓存数据 · ' : '飞书数据 · '}
+                最近成功同步：{formatSuccessfulSyncTime(activeData.syncedAt)} ·
+                {footerMessage}
               </>
             ) : (
               activeError || '正在连接飞书多维表'

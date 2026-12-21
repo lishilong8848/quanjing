@@ -1371,6 +1371,8 @@ export interface ConstructionImageAuditStatus {
 }
 export interface ConstructionManagementResponse {
   generatedAt: string;
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   summary: ConstructionManagementSummary;
   items: ConstructionOverviewItem[];
   followups: ConstructionFollowupItem[];

@@ -71,6 +71,8 @@ export interface SystemMonthlyReportSourceInput {
   currentFields: RawBitableField[];
   scheduleFields: RawBitableField[];
   sourceUpdatedAt?: string;
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   stale?: boolean;
 }
 
@@ -265,6 +267,8 @@ export function mapSystemMonthlyReportSources(
   const nowDate = formatDate(input.now);
   return {
     generatedAt: input.now.toISOString(),
+    syncedAt: input.syncedAt ?? null,
+    syncState: input.stale ? 'stale' : input.syncState || 'fresh',
     sourceUpdatedAt: input.sourceUpdatedAt || input.now.toISOString(),
     stale: Boolean(input.stale),
     period: {

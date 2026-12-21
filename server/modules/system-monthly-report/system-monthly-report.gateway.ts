@@ -6,6 +6,9 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import {
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  isBitableRecordReadStale,
   getTenantAccessToken,
   invalidateBitableRecordCache,
   resolveBitableAppToken,
@@ -209,6 +212,7 @@ export class SystemMonthlyReportGateway {
       .map((record) => Number(record.last_modified_time || 0))
       .filter(Number.isFinite)
       .sort((left, right) => right - left)[0];
+    const recordSources = [currentRecords, collectionRecords, scheduleRecords, personnelRecords, standardRecords];
 
     return {
       currentRecords: currentRecords as RawBitableRecord[],
@@ -221,6 +225,8 @@ export class SystemMonthlyReportGateway {
       sourceUpdatedAt: sourceTimestamp
         ? new Date(normalizeTimestamp(sourceTimestamp)).toISOString()
         : new Date().toISOString(),
+      syncedAt: getBitableSyncTime(recordSources.map(getBitableRecordsFetchedAt)),
+      syncState: recordSources.some(isBitableRecordReadStale) ? 'stale' : 'fresh',
       stale: false,
     };
   }

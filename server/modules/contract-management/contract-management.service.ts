@@ -18,6 +18,9 @@ import {
 import {
   createBitableBackgroundRefresh,
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  isBitableRecordReadStale,
   resolveBitableAppToken,
   type BitableRecordItem,
 } from '../../common/feishu/bitable-direct-read';
@@ -178,6 +181,10 @@ export class ContractManagementService
       ).map(([key, section]) => [key, section.status]),
     ) as ContractManagementDashboard['sectionStatus'];
 
+    const syncedSources = entries.filter(([, section]) => section.status.configured && !section.status.message)
+      .map(([, section]) => section.records);
+    const syncStale = entries.some(([, section]) => section.status.configured &&
+      (section.status.message || isBitableRecordReadStale(section.records)));
     const dashboard = buildContractManagementDashboard({
       generatedAt: new Date().toISOString(),
       sourceUrl,
@@ -188,7 +195,11 @@ export class ContractManagementService
       sectionStatus,
     });
     return this.attachmentStorage.enrichAndSchedule(
-      dashboard,
+      {
+        ...dashboard,
+        syncedAt: getBitableSyncTime(syncedSources.map(getBitableRecordsFetchedAt)),
+        syncState: syncStale ? 'stale' : 'fresh',
+      },
       sections.contracts.records,
     );
   }

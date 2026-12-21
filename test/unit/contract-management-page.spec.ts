@@ -50,7 +50,7 @@ const root = path.resolve(__dirname, '../..');
 function read(relativePath: string): string {
   const absolutePath = path.join(root, relativePath);
   expect(fs.existsSync(absolutePath)).toBe(true);
-  return fs.readFileSync(absolutePath, 'utf8');
+  return fs.readFileSync(absolutePath, 'utf8').replace(/\r\n/g, '\n');
 }
 
 function createContractItem(

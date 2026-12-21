@@ -74,7 +74,7 @@ export interface AliMonthlyQualityDataset {
     ratings: AliMonthlyQualitySourceState;
   };
   sourceUpdatedAt: string | null;
-  syncedAt: string;
+  syncedAt: string | null;
   sourceStatus: RiskSourceStatus;
   warnings: string[];
 }
@@ -99,6 +99,7 @@ export interface AliRiskIssue {
 
 export interface AliRiskInspectionDashboard {
   month: string;
+  trendMonth?: string;
   summary: {
     historyTotal: number;
     unrecorded: number;
@@ -123,7 +124,7 @@ export interface AliRiskInspectionDashboard {
     statuses: AliRiskStatus[];
   };
   sourceUpdatedAt: string | null;
-  syncedAt: string;
+  syncedAt: string | null;
   sourceStatus: RiskSourceStatus;
   warnings: string[];
 }
@@ -182,7 +183,7 @@ export interface CrossInspectionDashboard {
     types: string[];
   };
   sourceUpdatedAt: string | null;
-  syncedAt: string;
+  syncedAt: string | null;
   sourceStatus: RiskSourceStatus;
   warnings: string[];
 }

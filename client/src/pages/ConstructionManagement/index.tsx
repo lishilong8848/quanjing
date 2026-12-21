@@ -87,6 +87,7 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import {
   CONSTRUCTION_COMPLETION_CHECKLIST_ITEMS,
   CONSTRUCTION_DAILY_COMPLETION_CHECKLIST_ITEMS,
@@ -5485,9 +5486,7 @@ export default function ConstructionManagementPage() {
   }
 
   const summary = data?.summary;
-  const latestUpdatedLabel =
-    formatDateTime(summary?.latestUpdatedAt || data?.generatedAt) ||
-    '暂无同步时间';
+  const latestUpdatedLabel = formatSuccessfulSyncTime(data?.syncedAt);
 
   return (
     <main className="min-h-full overflow-hidden bg-[linear-gradient(180deg,#eef4ff_0%,#f8fbff_48%,#eef5ff_100%)] text-foreground">
@@ -5562,7 +5561,8 @@ export default function ConstructionManagementPage() {
                   </button>
                 )}
                 <span className="text-xs font-medium text-blue-100/80">
-                  更新 {latestUpdatedLabel}
+                  最近成功同步：{latestUpdatedLabel}
+                  {data?.syncState === 'stale' || (error && data) ? ' · 当前数据待刷新' : ''}
                 </span>
               </div>
             </div>

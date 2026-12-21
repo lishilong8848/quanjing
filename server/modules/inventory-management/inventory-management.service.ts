@@ -32,6 +32,9 @@ import {
 import {
   createBitableBackgroundRefresh,
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  isBitableRecordReadStale,
   getRecordId,
   getBitableRecordCacheGeneration,
   resolveBitableAppToken,
@@ -198,6 +201,7 @@ export class InventoryManagementService
       if (hasConfiguredSectionFailure(dashboard)) {
         if (state.value && !scoped) {
           this.logger.warn('库存数据刷新不完整，继续使用最近一次成功看板并等待下次刷新');
+          state.value.syncState = 'stale';
           return state.value;
         }
         return dashboard;
@@ -212,6 +216,7 @@ export class InventoryManagementService
     }).catch((error) => {
       if (!state.value || scoped) throw error;
       this.logger.warn(`库存数据刷新失败，继续使用最近一次成功看板：${safeErrorMessage(error)}`);
+      state.value.syncState = 'stale';
       return state.value;
     });
     state.request = request;
@@ -248,7 +253,11 @@ export class InventoryManagementService
       ).map(([key, section]) => [key, section.status]),
     ) as InventoryManagementDashboard['sectionStatus'];
 
-    return buildInventoryManagementSnapshot({
+    const syncedSources = entries.filter(([, section]) => section.status.configured && !section.status.message)
+      .map(([, section]) => section.records);
+    const syncStale = entries.some(([, section]) => section.status.configured &&
+      (section.status.message || isBitableRecordReadStale(section.records)));
+    const dashboard = buildInventoryManagementSnapshot({
       principal,
       generatedAt: new Date().toISOString(),
       sourceUrl,
@@ -261,6 +270,11 @@ export class InventoryManagementService
       managers: sections.managers.records,
       sectionStatus,
     }).dashboard;
+    return {
+      ...dashboard,
+      syncedAt: getBitableSyncTime(syncedSources.map(getBitableRecordsFetchedAt)),
+      syncState: syncStale ? 'stale' : 'fresh',
+    };
   }
 
   private readonly sourceReads = new Map<string, Promise<BitableRecordItem[]>>();
@@ -321,7 +335,11 @@ export class InventoryManagementService
         forceRefresh,
       },
     ]).catch(mapLedgerSourceError);
-    const page = queryInventoryItems(projectInventoryItems(records, undefined, principal), query, range);
+    const page: InventoryItemsResponse = {
+      ...queryInventoryItems(projectInventoryItems(records, undefined, principal), query, range),
+      syncedAt: getBitableSyncTime([getBitableRecordsFetchedAt(records)]),
+      syncState: isBitableRecordReadStale(records) ? 'stale' : 'fresh',
+    };
     const photos = await photosRead;
     if (!photos || photoGeneration !== getBitableRecordCacheGeneration(appToken, inventoryTableId)) return page;
     return {

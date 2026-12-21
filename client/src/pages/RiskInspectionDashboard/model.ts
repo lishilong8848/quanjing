@@ -65,6 +65,8 @@ const trendMonthFormat = new Intl.DateTimeFormat('en-CA', {
 });
 
 function trendMonthFor(dashboard: AliRiskInspectionDashboard) {
+  if (dashboard.trendMonth) return dashboard.trendMonth;
+  if (!dashboard.syncedAt) return dashboard.month;
   const syncedAt = new Date(dashboard.syncedAt);
   return Number.isNaN(syncedAt.getTime()) ? dashboard.month : trendMonthFormat.format(syncedAt);
 }

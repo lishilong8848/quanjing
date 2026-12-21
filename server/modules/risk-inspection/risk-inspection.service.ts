@@ -37,6 +37,9 @@ import {
   type BitableRecordItem,
   type FeishuBitableAuthConfig,
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  isBitableRecordReadStale,
   extractDisplayText,
   getRecordId,
   getTenantAccessToken,
@@ -132,8 +135,12 @@ export interface AliMonthlyQualityEvidenceFile {
   fileName: string;
 }
 
-type MonthlyQualitySourceResult = {
+type MonthlyQualitySnapshot = {
   records: BitableRecordItem[];
+  fetchedAt: number | null;
+};
+
+type MonthlyQualitySourceResult = MonthlyQualitySnapshot & {
   status: 'fresh' | 'stale' | 'error';
   warning: string;
 };
@@ -177,11 +184,12 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
   private readonly processingQualityTaskIds = new Set<string>();
   private qualityTaskTimer: NodeJS.Timeout | null = null;
   private lastGoodAliRecords: BitableRecordItem[] | null = null;
-  private lastGoodAliMonthlyQualityIssueRecords: BitableRecordItem[] | null =
+  private lastGoodAliSyncedAt: string | null = null;
+  private lastGoodAliMonthlyQualityIssues: MonthlyQualitySnapshot | null =
     null;
-  private lastGoodAliMonthlyQualityRatingRecords: BitableRecordItem[] | null =
+  private lastGoodAliMonthlyQualityRatings: MonthlyQualitySnapshot | null =
     null;
-  private lastGoodCross: { source: string; records: BitableRecordItem[]; syncedAt: string } | null = null;
+  private lastGoodCross: { source: string; records: BitableRecordItem[]; fetchedAt: number | null } | null = null;
   private readonly crossReads = new Map<string, Promise<BitableRecordItem[]>>();
   private readonly lastGoodCrossGuides = new Map<CrossInspectionGuideSource, {
     records: BitableRecordItem[]; guides: CrossInspectionGuide[]; syncedAt: string;
@@ -462,8 +470,6 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     principal?: AccessPrincipal,
   ): Promise<AliRiskInspectionDashboard> {
     const month = normalizeAliMonth(query.month);
-    const syncedAt = new Date().toISOString();
-
     try {
       const records = await this.fetchRecords(
         readEnv('FEISHU_RISK_INSPECTION_ALI_SOURCE_URL') ||
@@ -472,11 +478,15 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         isForceRefresh(query.refresh),
       );
       this.lastGoodAliRecords = records;
-      return this.mapAliDashboard(records, month, syncedAt, principal);
+      this.lastGoodAliSyncedAt = getBitableSyncTime([getBitableRecordsFetchedAt(records)]);
+      const dashboard = this.mapAliDashboard(records, month, this.lastGoodAliSyncedAt, principal);
+      return isBitableRecordReadStale(records)
+        ? { ...dashboard, sourceStatus: 'stale', warnings: [STALE_WARNING] }
+        : dashboard;
     } catch {
       if (this.lastGoodAliRecords) {
         return {
-          ...this.mapAliDashboard(this.lastGoodAliRecords, month, syncedAt, principal),
+          ...this.mapAliDashboard(this.lastGoodAliRecords, month, this.lastGoodAliSyncedAt, principal),
           sourceStatus: 'stale',
           warnings: [STALE_WARNING],
         };
@@ -487,7 +497,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private mapAliDashboard(records: BitableRecordItem[], month: string, syncedAt: string, principal?: AccessPrincipal) {
+  private mapAliDashboard(records: BitableRecordItem[], month: string, syncedAt: string | null, principal?: AccessPrincipal) {
     const scoped = filterProfessionalRecords(principal, records, record => aliRiskRecordAuthority(record).specialty,
       record => aliRiskRecordAuthority(record).building);
     const dashboard = mapAliRiskInspectionDashboard(scoped, { month, syncedAt });
@@ -512,7 +522,6 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     query: RiskInspectionAliMonthlyQualityQuery,
     principal?: AccessPrincipal,
   ): Promise<AliMonthlyQualityDataset> {
-    const syncedAt = new Date().toISOString();
     const forceRefresh = isForceRefresh(query.refresh);
     const [issues, ratings, personnelDirectory] = await Promise.all([
       this.loadMonthlyQualitySource({
@@ -521,12 +530,12 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
           ALI_MONTHLY_QUALITY_DEFAULT_SOURCE_URL,
         tableName: ALI_MONTHLY_QUALITY_TABLE_NAME,
         forceRefresh,
-        lastGood: this.lastGoodAliMonthlyQualityIssueRecords,
+        lastGood: this.lastGoodAliMonthlyQualityIssues,
         staleWarning:
           '问题清单实时数据暂时不可用，当前展示最近一次成功同步的数据。',
         errorWarning: '问题清单数据暂时不可用。',
-        onSuccess: (records) => {
-          this.lastGoodAliMonthlyQualityIssueRecords = records;
+        onSuccess: (snapshot) => {
+          this.lastGoodAliMonthlyQualityIssues = snapshot;
         },
       }),
       this.loadMonthlyQualitySource({
@@ -536,12 +545,12 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
           ) || ALI_MONTHLY_QUALITY_RATING_DEFAULT_SOURCE_URL,
         tableName: ALI_MONTHLY_QUALITY_RATING_TABLE_NAME,
         forceRefresh,
-        lastGood: this.lastGoodAliMonthlyQualityRatingRecords,
+        lastGood: this.lastGoodAliMonthlyQualityRatings,
         staleWarning:
           '评级表实时数据暂时不可用，当前展示最近一次成功同步的数据。',
         errorWarning: '评级表数据暂时不可用。',
-        onSuccess: (records) => {
-          this.lastGoodAliMonthlyQualityRatingRecords = records;
+        onSuccess: (snapshot) => {
+          this.lastGoodAliMonthlyQualityRatings = snapshot;
         },
       }),
       this.loadActivePersonnelDirectory(),
@@ -553,6 +562,11 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       );
     }
 
+    // The complete view is only as recent as its oldest available source.
+    const fetchedTimes = [issues, ratings]
+      .filter((source) => source.status !== 'error')
+      .map((source) => source.fetchedAt);
+    const syncedAt = getBitableSyncTime(fetchedTimes);
     const allowed = qualityScope(principal, 'read');
     return mapAliMonthlyQualityDataset(allowed ? issues.records.filter(allowed) : issues.records,
       allowed ? ratings.records.filter(allowed) : ratings.records, {
@@ -670,12 +684,16 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
       if (confirmedText !== supplemental) {
         throw new ServiceUnavailableException('问题跟进回读未确认，请稍后重试');
       }
-      this.lastGoodAliMonthlyQualityIssueRecords =
-        this.lastGoodAliMonthlyQualityIssueRecords?.map((item) =>
-          item.record_id === recordId
-            ? { ...item, fields: { ...item.fields, 问题补充描述: supplemental } }
-            : item,
-        ) || null;
+      if (this.lastGoodAliMonthlyQualityIssues) {
+        this.lastGoodAliMonthlyQualityIssues = {
+          ...this.lastGoodAliMonthlyQualityIssues,
+          records: this.lastGoodAliMonthlyQualityIssues.records.map((item) =>
+            item.record_id === recordId
+              ? { ...item, fields: { ...item.fields, 问题补充描述: supplemental } }
+              : item,
+          ),
+        };
+      }
       invalidateBitableRecordCache({ appToken, tableId: source.tableId, deletePersisted: true });
       return { recordId, supplemental: confirmedText, clientMutationId, syncStatus: 'success' };
     } catch (error) {
@@ -706,14 +724,17 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }
 
     const records =
-      this.lastGoodAliMonthlyQualityIssueRecords ||
+      this.lastGoodAliMonthlyQualityIssues?.records ||
       (await this.fetchRecords(
         readEnv('FEISHU_RISK_INSPECTION_ALI_MONTHLY_QUALITY_SOURCE_URL') ||
           ALI_MONTHLY_QUALITY_DEFAULT_SOURCE_URL,
         ALI_MONTHLY_QUALITY_TABLE_NAME,
         false,
       ));
-    this.lastGoodAliMonthlyQualityIssueRecords = records;
+    this.lastGoodAliMonthlyQualityIssues ??= {
+      records,
+      fetchedAt: getBitableRecordsFetchedAt(records) ?? null,
+    };
     const listed = records.find(
       (candidate) => getRecordId(candidate) === normalizedRecordId,
     );
@@ -812,7 +833,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         const previous = byId.get(id);
         if (!previous || (previous.last_modified_time || 0) <= (record.last_modified_time || 0)) byId.set(id, record);
       }
-      snapshot = { source, records: [...byId.values()], syncedAt: new Date().toISOString() };
+      snapshot = { source, records: [...byId.values()], fetchedAt: getBitableRecordsFetchedAt(records) ?? null };
       this.lastGoodCross = snapshot;
     } catch {
       if (this.lastGoodCross?.source !== source) {
@@ -848,7 +869,7 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     if (rectification?.failedKinds?.length) warnings.push(`${rectification.failedKinds.join('、')}整改明细读取失败，请刷新重试。`);
     return {
       ...dashboard,
-      syncedAt: snapshot.syncedAt,
+      syncedAt: getBitableSyncTime([snapshot.fetchedAt, ...(rectification?.sourceRecords || []).map(getBitableRecordsFetchedAt)]),
       sourceStatus: stale || rectification?.failedKinds?.length ? 'stale' : 'fresh',
       canManageIssues: enabled && canManageCrossIssues(actor),
       warnings: [...warnings, ...dashboard.warnings],
@@ -902,12 +923,16 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     }));
     const details = new Map<string, BitableRecordItem>();
     const failedKinds: string[] = [];
+    const sourceRecords: BitableRecordItem[][] = [];
     groups.forEach((result, i) => {
       const kind = used[i];
       if (result.status === 'rejected') failedKinds.push(CROSS_ISSUE_SOURCES[kind].label);
-      else for (const row of result.value) details.set(kind + ':' + getRecordId(row), row);
+      else {
+        sourceRecords.push(result.value);
+        for (const row of result.value) details.set(kind + ':' + getRecordId(row), row);
+      }
     });
-    return { details, failedKinds };
+    return { details, failedKinds, sourceRecords };
   }
 
   async getCrossGuides(
@@ -984,10 +1009,10 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
     sourceUrl: string;
     tableName: string;
     forceRefresh: boolean;
-    lastGood: BitableRecordItem[] | null;
+    lastGood: MonthlyQualitySnapshot | null;
     staleWarning: string;
     errorWarning: string;
-    onSuccess: (records: BitableRecordItem[]) => void;
+    onSuccess: (snapshot: MonthlyQualitySnapshot) => void;
   }): Promise<MonthlyQualitySourceResult> {
     try {
       const records = await this.fetchRecords(
@@ -995,17 +1020,26 @@ export class RiskInspectionService implements OnModuleInit, OnModuleDestroy {
         options.tableName,
         options.forceRefresh,
       );
-      options.onSuccess(records);
-      return { records, status: 'fresh', warning: '' };
+      const fetchedAt = getBitableRecordsFetchedAt(records) ?? null;
+      const snapshot = { records, fetchedAt };
+      options.onSuccess(snapshot);
+      if (isBitableRecordReadStale(records) || (fetchedAt !== null && Date.now() - fetchedAt >= CACHE_TTL_MS)) {
+        return {
+          ...snapshot,
+          status: 'stale',
+          warning: `${options.tableName}缓存已到期，当前展示最近一次成功同步的数据。`,
+        };
+      }
+      return { ...snapshot, status: 'fresh', warning: '' };
     } catch {
       if (options.lastGood) {
         return {
-          records: options.lastGood,
+          ...options.lastGood,
           status: 'stale',
           warning: options.staleWarning,
         };
       }
-      return { records: [], status: 'error', warning: options.errorWarning };
+      return { records: [], fetchedAt: null, status: 'error', warning: options.errorWarning };
     }
   }
 

@@ -240,6 +240,8 @@ export interface SystemMonthlyReportMonthlySnapshot {
 
 export interface SystemMonthlyReportDashboard {
   generatedAt: string;
+  syncedAt?: string | null;
+  syncState?: 'fresh' | 'stale';
   sourceUpdatedAt: string;
   stale: boolean;
   period: {

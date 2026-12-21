@@ -19,6 +19,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { Skeleton } from '@/components/ui/skeleton';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import type {
   ContractFrameworkRelationItem,
   ContractManagementDashboard,
@@ -81,11 +82,6 @@ const dateFormatter = new Intl.DateTimeFormat('zh-CN', {
   year: 'numeric',
   month: '2-digit',
   day: '2-digit',
-});
-const updatedAtFormatter = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-  hour12: false,
 });
 
 export default function FrameworkContractsPage() {
@@ -215,7 +211,8 @@ export default function FrameworkContractsPage() {
         searchValue={query}
         searchPlaceholder="搜索框架合同名称或编号"
         sourceLabel="飞书多维表 · 框架合同与执行合同真实关联"
-        updatedAt={formatUpdatedAt(dashboard?.generatedAt)}
+        updatedAtLabel="最近成功同步"
+        updatedAt={`${formatSuccessfulSyncTime(dashboard?.syncedAt)}${dashboard && (dashboard.syncState === 'stale' || refreshError) ? ' · 当前数据待刷新' : ''}`}
         refreshing={loading || refreshing}
         filterLabel="定位框架合同筛选"
         onFilter={() =>
@@ -404,13 +401,6 @@ function LoadFailure({
       </CardContent>
     </Card>
   );
-}
-
-function formatUpdatedAt(value: string | undefined) {
-  if (!value) return '等待首次同步';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return updatedAtFormatter.format(date);
 }
 
 function SummaryCards({

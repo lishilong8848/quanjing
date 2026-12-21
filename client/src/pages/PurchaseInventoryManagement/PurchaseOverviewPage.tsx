@@ -47,6 +47,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import {
   PURCHASE_INVENTORY_MANAGEMENT_PATH,
   isPurchaseApplicationDirectPath,
@@ -226,15 +227,6 @@ const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
   day: '2-digit',
 });
-const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-
 function formatCurrency(value: number): string {
   return currencyFormat.format(value);
 }
@@ -244,12 +236,6 @@ function formatDate(value: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '未填写';
   return dateFormat.format(date);
-}
-
-function formatUpdatedAt(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '时间待同步';
-  return updatedAtFormat.format(date);
 }
 
 function formatQuantity(item: PurchaseInventoryRequestItem): string {
@@ -993,12 +979,13 @@ export default function PurchaseOverviewPage() {
         searchValue={searchQuery}
         searchPlaceholder="搜索单号、物品、申请人、供应商"
         sourceLabel="飞书多维表 · 采购申请与采购执行实时数据"
+        updatedAtLabel="最近成功同步"
         updatedAt={
-          renderedDashboardNotice
-            ? '基础数据同步中'
-            : dashboard
-              ? `${formatUpdatedAt(dashboard.generatedAt)}${renderedDashboardSyncPending ? ' · 后台同步中' : ''}`
-              : '同步中'
+          dashboard
+            ? `${formatSuccessfulSyncTime(dashboard.syncedAt)}${renderedDashboardSyncPending || renderedDashboardNotice
+                ? ' · 后台同步中'
+                : dashboard.refreshState === 'stale' || dashboard.refreshState === 'partial' || renderedLoadError ? ' · 当前数据待刷新' : ''}`
+            : renderedDashboardNotice ? '基础数据同步中' : '同步中'
         }
         refreshing={refreshing}
         filterLabel="定位采购筛选"

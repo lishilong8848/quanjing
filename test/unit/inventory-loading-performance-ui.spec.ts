@@ -261,9 +261,10 @@ describe('inventory loading performance UI', () => {
     expect(page).toMatch(
       /const showHeaderRefresh\s*=\s*needsDashboard\s*\|\|\s*activeSection\s*===\s*['"]ledger['"]\s*;/,
     );
-    expect(header).toMatch(
-      /updatedAt=\{\s*needsDashboard\s*\?\s*dashboard\s*\?\s*formatUpdatedAt\(dashboard\.generatedAt\)\s*:\s*['"]同步中['"]\s*:\s*['"]按需加载['"]\s*\}/,
-    );
+    expect(page).toContain("const syncData = needsDashboard ? dashboard : activeSection === 'ledger' && items !== EMPTY_ITEMS ? items : null;");
+    expect(page).toContain('formatSuccessfulSyncTime(syncData.syncedAt)');
+    expect(header).toContain("updatedAtLabel={showHeaderRefresh ? '最近成功同步' : undefined}");
+    expect(header).toContain("updatedAt={showHeaderRefresh ? syncLabel : '按需加载'}");
     expect(header).toMatch(
       /onRefresh=\{\s*showHeaderRefresh\s*&&\s*canForceRefresh\s*\?\s*\(\)\s*=>\s*void\s+refreshAll\(\)\s*:\s*undefined\s*\}/,
     );
@@ -291,7 +292,7 @@ describe('inventory loading performance UI', () => {
     const initialDashboardEffects = effects.filter(
       (effect) =>
         countInvocations(effect, 'loadDashboard') > 0 &&
-        !effect.includes('setInterval'),
+        !effect.includes('setInterval') && !effect.includes('onNativeRefresh'),
     );
     const dashboardTimerEffects = effects.filter(
       (effect) =>
@@ -314,6 +315,8 @@ describe('inventory loading performance UI', () => {
     expect(page).not.toMatch(
       /useEffect\s*\(\s*\(\s*\)\s*=>\s*\{\s*void\s+loadDashboard\(\)/,
     );
+    const nativeRefresh = effects.find((effect) => effect.includes('onNativeRefresh')) ?? '';
+    expect(nativeRefresh).toContain("if (!dashboardKey || (!needsDashboard && activeSection !== 'ledger')) return;");
 
     expect(dashboardTimerEffects).toHaveLength(1);
     expect(countInvocations(dashboardTimerEffect, 'loadDashboard')).toBe(1);

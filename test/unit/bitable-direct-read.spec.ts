@@ -31,6 +31,10 @@ const {
   fetchBitableRecords,
   fetchBitableRecordsByIds,
   getBitableRecordCacheGeneration,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  inheritBitableReadMetadata,
+  isBitableRecordReadStale,
   invalidateFeishuTenantAccessTokenCache,
   invalidateBitableRecordCache,
   readBitableCacheScopeRevision,
@@ -878,6 +882,8 @@ describe('fetchBitableRecords local cache', () => {
     });
 
     expect(freshRecords).toEqual(cachedRecords);
+    expect(getBitableRecordsFetchedAt(freshRecords)).toEqual(expect.any(Number));
+    expect(getBitableRecordsFetchedAt(cachedRecords)).toBe(getBitableRecordsFetchedAt(freshRecords));
     expect(cachedRecords).toEqual([
       { record_id: 'recFresh', fields: { 状态: '新值' } },
     ]);
@@ -1670,7 +1676,7 @@ describe('fetchBitableRecords local cache', () => {
     };
 
     try {
-      await fetchBitableRecords(successfulHttpService as never, {
+      const first = await fetchBitableRecords(successfulHttpService as never, {
         appToken: staleApp,
         tableId: staleTable,
         tableName: 'stale-fallback',
@@ -1686,6 +1692,7 @@ describe('fetchBitableRecords local cache', () => {
       });
 
       expect(records).toEqual(staleRecords);
+      expect(getBitableRecordsFetchedAt(records)).toBe(getBitableRecordsFetchedAt(first));
     } finally {
       invalidateBitableRecordCache({
         appToken: staleApp,
@@ -1810,7 +1817,7 @@ describe('fetchBitableRecords local cache', () => {
     };
 
     try {
-      await fetchBitableRecords(httpService as never, {
+      const first = await fetchBitableRecords(httpService as never, {
         appToken: staleApp,
         tableId: staleTable,
         tableName: 'default-stale-memory',
@@ -1818,23 +1825,29 @@ describe('fetchBitableRecords local cache', () => {
       });
       jest.setSystemTime(new Date('2026-08-03T00:00:00.101Z'));
 
-      await expect(
-        fetchBitableRecords(httpService as never, {
-          appToken: staleApp,
-          tableId: staleTable,
-          tableName: 'default-stale-memory',
-          cacheTtlMs: 100,
-        }),
-      ).resolves.toEqual(staleRecords);
-      await expect(
-        fetchBitableRecords(httpService as never, {
-          appToken: staleApp,
-          tableId: staleTable,
-          tableName: 'default-stale-memory',
-          cacheTtlMs: 100,
-          forceRefresh: true,
-        }),
-      ).resolves.toEqual(freshRecords);
+      const cached = await fetchBitableRecords(httpService as never, {
+        appToken: staleApp,
+        tableId: staleTable,
+        tableName: 'default-stale-memory',
+        cacheTtlMs: 100,
+      });
+      expect(cached).toEqual(staleRecords);
+      expect(getBitableRecordsFetchedAt(cached)).toBe(getBitableRecordsFetchedAt(first));
+      expect(isBitableRecordReadStale(cached)).toBe(true);
+
+      const refreshed = await fetchBitableRecords(httpService as never, {
+        appToken: staleApp,
+        tableId: staleTable,
+        tableName: 'default-stale-memory',
+        cacheTtlMs: 100,
+        forceRefresh: true,
+      });
+      expect(refreshed).toEqual(freshRecords);
+      expect(getBitableRecordsFetchedAt(refreshed)).toBe(new Date('2026-08-03T00:00:00.101Z').getTime());
+      expect(isBitableRecordReadStale(refreshed)).toBe(false);
+      const merged = inheritBitableReadMetadata([...cached, ...refreshed], [cached, refreshed]);
+      expect(getBitableSyncTime([getBitableRecordsFetchedAt(merged)])).toBe('2026-08-03T00:00:00.000Z');
+      expect(isBitableRecordReadStale(merged)).toBe(true);
     } finally {
       jest.useRealTimers();
       invalidateBitableRecordCache({

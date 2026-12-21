@@ -22,6 +22,7 @@ import {
 import { getEquipmentPatrolExecutions } from '@/api';
 
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import {
   EQUIPMENT_PATROL_BUILDINGS,
   type EquipmentPatrolBuilding,
@@ -521,18 +522,19 @@ function ExecutionSourceBadge({
   }
 
   const isSnapshot = view.sourceStatus.mode === 'snapshot';
+  const isCached = isSnapshot || view.sourceStatus.stale;
   return (
     <span
       className={cn(
         'inline-flex items-center gap-1.5 text-[12px] font-medium',
-        isSnapshot ? 'text-amber-700' : 'text-emerald-700',
+        isCached ? 'text-amber-700' : 'text-emerald-700',
       )}
       title={view.sourceStatus.warnings.join('\n') || undefined}
     >
       <Database className="h-3.5 w-3.5" />
-      {isSnapshot ? '飞书快照数据' : '飞书实时数据'}
-      {view.sourceStatus.sourceUpdatedAt
-        ? ` · ${view.sourceStatus.sourceUpdatedAt.slice(0, 10)}`
+      {isSnapshot ? '飞书快照数据' : isCached ? '飞书缓存数据' : '飞书实时数据'}
+      {view.sourceStatus.syncedAt
+        ? ` · ${formatSuccessfulSyncTime(view.sourceStatus.syncedAt)}`
         : ''}
     </span>
   );
@@ -802,10 +804,8 @@ export default function EquipmentPatrolDashboardPage() {
   const kpis = executionView?.kpis;
   const overallCoverageRate =
     kpis && kpis.due > 0 ? (kpis.covered / kpis.due) * 100 : null;
-  const dataUpdatedAt =
-    executionView?.sourceStatus.sourceUpdatedAt ??
-    dashboard.planSourceUpdatedAt.replace(' ', 'T');
-  const dataUpdatedLabel = dataUpdatedAt.replace('T', ' ').slice(0, 19);
+  const dataUpdatedAt = executionView?.sourceStatus.syncedAt;
+  const dataUpdatedLabel = formatSuccessfulSyncTime(dataUpdatedAt);
 
   return (
     <div
@@ -863,8 +863,8 @@ export default function EquipmentPatrolDashboardPage() {
 
             <span className="inline-flex items-center gap-2 whitespace-nowrap tabular-nums">
               <Clock3 className="h-[18px] w-[18px]" />
-              <span>数据版本时间</span>
-              <time dateTime={dataUpdatedAt}>{dataUpdatedLabel}</time>
+              <span>最近成功同步</span>
+              <time dateTime={dataUpdatedAt ?? undefined}>{dataUpdatedLabel}</time>
             </span>
 
             <button
@@ -1103,7 +1103,7 @@ export default function EquipmentPatrolDashboardPage() {
           <span>
             执行数据：
             {executionView
-              ? `${executionView.sourceStatus.mode === 'live' ? '飞书实时' : '本地快照'} · ${executionView.sourceStatus.sourceUpdatedAt?.replace('T', ' ').slice(0, 19) ?? '暂无更新时间'}`
+              ? `${executionView.sourceStatus.mode === 'snapshot' ? '本地快照' : executionView.sourceStatus.stale ? '飞书缓存' : '飞书实时'} · 最近成功同步 ${formatSuccessfulSyncTime(executionView.sourceStatus.syncedAt)}`
               : executionLoading
                 ? '加载中'
                 : '读取失败'}

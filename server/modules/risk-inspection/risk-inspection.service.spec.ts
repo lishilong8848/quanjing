@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import {
   fetchBitableRecords,
+  getBitableRecordsFetchedAt,
   getTenantAccessToken,
   readLatestPersistedBitableRecordSnapshot,
   resolveBitableAppToken,
@@ -26,6 +27,7 @@ jest.mock('../../common/feishu/bitable-direct-read', () => {
   return {
     ...actual,
     fetchBitableRecords: jest.fn(),
+    getBitableRecordsFetchedAt: jest.fn(),
     getTenantAccessToken: jest.fn(),
     readLatestPersistedBitableRecordSnapshot: jest.fn(),
     resolveBitableAppToken: jest.fn(),
@@ -33,6 +35,7 @@ jest.mock('../../common/feishu/bitable-direct-read', () => {
 });
 
 const mockedFetch = jest.mocked(fetchBitableRecords);
+const mockedFetchedAt = jest.mocked(getBitableRecordsFetchedAt);
 const mockedGetTenantAccessToken = jest.mocked(getTenantAccessToken);
 const mockedReadSnapshot = jest.mocked(
   readLatestPersistedBitableRecordSnapshot,
@@ -116,6 +119,7 @@ describe('RiskInspectionService', () => {
       options.appToken ? options.appToken : 'resolved-ali-app-token',
     );
     mockedGetTenantAccessToken.mockResolvedValue('tenant-token');
+    mockedFetchedAt.mockImplementation(() => Date.now());
     mockedReadSnapshot.mockResolvedValue(null);
   });
 
@@ -911,6 +915,7 @@ describe('RiskInspectionService', () => {
   });
 
   test('serves the last successful Ali result as stale after a refresh failure', async () => {
+    mockedFetchedAt.mockReturnValueOnce(Date.parse('2026-07-18T02:00:00.000Z'));
     mockedFetch
       .mockResolvedValueOnce([riskRecord('ali-last-good')])
       .mockRejectedValueOnce(
@@ -918,13 +923,15 @@ describe('RiskInspectionService', () => {
       );
     const service = new RiskInspectionService(httpService);
 
-    await service.getAliDashboard({ month: '2026-07' });
+    const first = await service.getAliDashboard({ month: '2026-07' });
     const stale = await service.getAliDashboard({
       month: '2026-07',
       refresh: '1',
     });
 
     expect(stale.sourceStatus).toBe('stale');
+    expect(first.syncedAt).toBe('2026-07-18T02:00:00.000Z');
+    expect(stale.syncedAt).toBe(first.syncedAt);
     expect(stale.summary.historyTotal).toBe(1);
     expect(stale.warnings).toEqual([
       '飞书实时数据暂时不可用，当前展示最近一次成功同步的数据。',
@@ -940,10 +947,11 @@ describe('RiskInspectionService', () => {
       .mockRejectedValueOnce(new Error('tenant_token=must-not-be-exposed'));
     const service = new RiskInspectionService(httpService);
 
-    await service.getAliMonthlyQuality({});
+    const first = await service.getAliMonthlyQuality({});
     const stale = await service.getAliMonthlyQuality({ refresh: '1' });
 
     expect(stale.sourceStatus).toBe('stale');
+    expect(stale.syncedAt).toBe(first.syncedAt);
     expect(stale.issues).toHaveLength(1);
     expect(stale.ratings).toHaveLength(1);
     expect(stale.sources).toMatchObject({
@@ -955,6 +963,53 @@ describe('RiskInspectionService', () => {
       '评级表实时数据暂时不可用，当前展示最近一次成功同步的数据。',
     ]);
     expect(JSON.stringify(stale)).not.toContain('must-not-be-exposed');
+  });
+
+  test('reports the actual oldest source sync time independently of record creation time and cache reads', async () => {
+    const issues = [monthlyQualityRecord('quality-cached')];
+    const ratings = [{
+      ...monthlyQualityRatingRecord('rating-cached'),
+      created_time: Date.parse('2026-08-18T05:12:42.000Z'),
+      fields: {
+        ...monthlyQualityRatingRecord('rating-cached').fields,
+        创建时间: Date.parse('2026-08-18T05:12:42.000Z'),
+      },
+    }];
+    let issueFetchedAt = Date.parse('2026-12-21T02:08:23.036Z');
+    let ratingFetchedAt = Date.parse('2026-12-21T02:08:24.185Z');
+    mockedFetch.mockImplementation(async (_httpService, options) =>
+      options.tableName === '阿里月度质量评级' ? ratings : issues);
+    mockedFetchedAt.mockImplementation((records) => records === ratings ? ratingFetchedAt : issueFetchedAt);
+    const service = new RiskInspectionService(httpService);
+
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-21T02:09:00Z'));
+    try {
+      const first = await service.getAliMonthlyQuality({});
+      expect(first.sourceUpdatedAt).toBe('2026-08-18T05:12:42.000Z');
+      expect(first.syncedAt).toBe('2026-12-21T02:08:23.036Z');
+      expect(first.sourceStatus).toBe('fresh');
+
+      jest.setSystemTime(new Date('2026-12-21T02:15:00Z'));
+      const cached = await service.getAliMonthlyQuality({});
+      expect(cached.syncedAt).toBe(first.syncedAt);
+      expect(cached.sourceStatus).toBe('stale');
+      expect(cached.sources).toMatchObject({ issues: { status: 'stale' }, ratings: { status: 'stale' } });
+
+      issueFetchedAt = Date.now();
+      ratingFetchedAt = Date.now();
+      const refreshed = await service.getAliMonthlyQuality({ refresh: '1' });
+      expect(refreshed.syncedAt).toBe('2026-12-21T02:15:00.000Z');
+      expect(refreshed.sourceStatus).toBe('fresh');
+      expect(refreshed.sourceUpdatedAt).toBe(first.sourceUpdatedAt);
+
+      jest.setSystemTime(new Date('2026-12-21T02:16:00Z'));
+      mockedFetch.mockRejectedValue(new Error('source unavailable'));
+      const failed = await service.getAliMonthlyQuality({ refresh: '1' });
+      expect(failed.syncedAt).toBe(refreshed.syncedAt);
+      expect(failed.sourceStatus).toBe('stale');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('keeps fresh issue records when the rating source has no usable data', async () => {

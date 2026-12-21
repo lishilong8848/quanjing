@@ -17,6 +17,7 @@ import {
 } from 'react';
 
 import { getEquipmentLifecycleDashboard } from '@/api';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
@@ -37,7 +38,6 @@ import {
   DEFAULT_LIFECYCLE_FILTERS,
   buildLifecycleDrilldown,
   filterLifecycleAssets,
-  formatUpdatedAt,
   getLifecycleFilterOptions,
   paginateLifecycleAssets,
   type EquipmentLifecycleView,
@@ -133,7 +133,7 @@ function AssetLedger({
           <h2 data-slot="card-title">设备台账清单</h2>
           <span>共 {filteredTotal.toLocaleString()} 条 · 每页 {pageSize} 条</span>
         </div>
-        <span className="lifecycle-updated-at">更新于 {updatedAt}</span>
+        <span className="lifecycle-updated-at">最近成功同步：{updatedAt}</span>
       </CardHeader>
       <CardContent data-slot="card-content" className="lifecycle-ledger-content">
         {filters}
@@ -641,7 +641,7 @@ export default function EquipmentLifecycleDashboard({
             page={pagination.page}
             pageSize={pagination.pageSize}
             totalPages={pagination.totalPages}
-            updatedAt={formatUpdatedAt(view.updatedAt)}
+            updatedAt={formatSuccessfulSyncTime(view.syncedAt)}
             jumpPage={jumpPage}
             onJumpPageChange={setJumpPage}
             onJump={handleJump}

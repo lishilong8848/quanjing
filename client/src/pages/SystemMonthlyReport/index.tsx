@@ -62,6 +62,7 @@ import {
 } from '@/components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import { ManagementHeader } from '../PurchaseInventoryManagement/ManagementHeader';
 import {
   getSystemMonthlyReportDashboard,
@@ -622,8 +623,11 @@ export default function SystemMonthlyReportPage() {
         tone="soft"
         sourceLabel="华东1部分机房月报"
         updatedAt={
-          dashboard ? formatDateTime(dashboard.sourceUpdatedAt) : '读取中'
+          dashboard
+            ? `${formatSuccessfulSyncTime(dashboard.syncedAt)}${dashboard.stale || dashboard.syncState === 'stale' ? ' · 当前数据待刷新' : ''}`
+            : '读取中'
         }
+        updatedAtLabel="最近成功同步"
         refreshing={refreshing}
         onRefresh={() => void loadDashboard(canForceRefresh)}
         actions={

@@ -56,6 +56,7 @@ import {
 } from '@/api';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import type {
   ContractManagementDashboard,
   ContractManagementItem,
@@ -377,7 +378,8 @@ export default function ContractManagementPage() {
             />
           ) : undefined
         }
-        updatedAt={formatUpdatedAt(dashboard?.generatedAt)}
+        updatedAtLabel="最近成功同步"
+        updatedAt={`${formatSuccessfulSyncTime(dashboard?.syncedAt)}${dashboard && (dashboard.syncState === 'stale' || loadError) ? ' · 当前数据待刷新' : ''}`}
         refreshing={refreshing}
         filterLabel="定位合同筛选"
         onFilter={() => {
@@ -2231,14 +2233,6 @@ const compactCurrencyFormat = new Intl.NumberFormat('zh-CN', {
   maximumFractionDigits: 1,
 });
 const numberFormat = new Intl.NumberFormat('zh-CN');
-const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
 
 function formatCurrency(value: number): string {
   return currencyFormat.format(value || 0);
@@ -2257,13 +2251,6 @@ function formatDate(value: string | null): string {
   const date = new Date(`${value}T00:00:00`);
   if (Number.isNaN(date.getTime())) return '待补充';
   return dateFormat.format(date);
-}
-
-function formatUpdatedAt(value?: string): string {
-  if (!value) return '等待同步';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '等待同步';
-  return updatedAtFormat.format(date);
 }
 
 function createPaymentDispositionRequestId(): string {

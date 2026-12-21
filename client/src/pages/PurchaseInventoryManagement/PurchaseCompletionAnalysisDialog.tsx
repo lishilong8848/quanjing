@@ -46,6 +46,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import type {
   PurchaseInventoryRequestItem,
   PurchaseInventoryResponse,
@@ -96,20 +97,6 @@ function formatDate(value: string | null): string {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
-  });
-}
-
-function formatUpdatedAt(value: string | undefined): string {
-  if (!value) return '数据时间待同步';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '数据时间待同步';
-  return date.toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
   });
 }
 
@@ -200,8 +187,8 @@ export function PurchaseCompletionAnalysisDialog({
                 采购完成分析
               </DialogTitle>
               <DialogDescription className="mt-1 truncate text-xs text-blue-100">
-                {year} 年采购完成情况 · 数据更新时间{' '}
-                {formatUpdatedAt(dashboard?.generatedAt)}
+                {year} 年采购完成情况 · 最近成功同步{' '}
+                {formatSuccessfulSyncTime(dashboard?.syncedAt)}
               </DialogDescription>
             </div>
           </div>

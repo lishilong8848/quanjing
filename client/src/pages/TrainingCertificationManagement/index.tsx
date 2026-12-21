@@ -159,7 +159,7 @@ export default function TrainingCertificationManagementPage() {
             <Clock3 aria-hidden="true" />
             <span>
               {activeHeaderState?.updatedAt
-                ? `数据更新：${activeHeaderState.updatedAt}`
+                ? `最近成功同步：${activeHeaderState.updatedAt}`
                 : `${activeDefinition.label}数据准备中`}
             </span>
           </p>

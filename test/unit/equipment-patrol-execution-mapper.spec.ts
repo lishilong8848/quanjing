@@ -13,8 +13,10 @@ import { EquipmentPatrolExecutionService } from '../../server/modules/equipment-
 
 jest.mock('../../server/common/feishu/bitable-direct-read', () => {
   return {
+    ...jest.requireActual('../../server/common/feishu/bitable-direct-read'),
     fetchBitableRecords: jest.fn(),
     resolveBitableAppToken: jest.fn(),
+    getBitableRecordsFetchedAt: jest.fn(() => Date.parse('2026-12-21T02:17:00Z')),
   };
 });
 
@@ -224,6 +226,7 @@ describe('equipment patrol execution service', () => {
       month: '2026-07',
       sourceUrl,
       sourceMode: 'live',
+      syncedAt: '2026-12-21T02:17:00.000Z',
       stale: false,
       totalSourceRecords: 2,
       warnings: [],
@@ -249,17 +252,25 @@ describe('equipment patrol execution service', () => {
       new Error('request failed with tenant_access_token=secret-value'),
     );
 
-    const service = new EquipmentPatrolExecutionService(httpService);
-    const response = await service.getExecutions({
-      month: '2026-07',
-      refresh: '0',
-    });
-
-    expect(response.sourceMode).toBe('snapshot');
-    expect(response.stale).toBe(true);
-    expect(response.totalSourceRecords).toBe(128);
-    expect(response.records.length).toBeGreaterThan(0);
-    expect(response.warnings).toHaveLength(1);
-    expect(response.warnings.join(' ')).not.toContain('secret-value');
+    const snapshot = {
+      generatedAt: '2026-07-21T02:17:00.000Z',
+      sourceUrl,
+      records: [rawRecord('rec-snapshot', { '标题（名称）': 'A楼制冷单元轮巡', 计划开始时间: '2026-07-10 09:00:00' })],
+    };
+    const readSnapshot = jest.spyOn(require('node:fs/promises'), 'readFile')
+      .mockResolvedValue(JSON.stringify(snapshot));
+    try {
+      const service = new EquipmentPatrolExecutionService(httpService);
+      const response = await service.getExecutions({ month: '2026-07', refresh: '0' });
+      expect(response.sourceMode).toBe('snapshot');
+      expect(response.syncedAt).toBe(snapshot.generatedAt);
+      expect(response.stale).toBe(true);
+      expect(response.totalSourceRecords).toBe(1);
+      expect(response.records.length).toBeGreaterThan(0);
+      expect(response.warnings).toHaveLength(1);
+      expect(response.warnings.join(' ')).not.toContain('secret-value');
+    } finally {
+      readSnapshot.mockRestore();
+    }
   });
 });

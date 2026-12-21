@@ -89,6 +89,7 @@ export interface EquipmentPatrolSourceStatus {
   stale: boolean;
   monthMatches: boolean;
   sourceUpdatedAt: string | null;
+  syncedAt: string | null;
   generatedAt: string;
   sourceUrl: string;
   totalSourceRecords: number;
@@ -688,6 +689,7 @@ export function buildEquipmentPatrolExecutionView(
       stale: response.stale,
       monthMatches: response.month === dashboard.month,
       sourceUpdatedAt: response.sourceUpdatedAt,
+      syncedAt: response.syncedAt ?? null,
       generatedAt: response.generatedAt,
       sourceUrl: response.sourceUrl,
       totalSourceRecords: response.totalSourceRecords,

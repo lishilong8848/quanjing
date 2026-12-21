@@ -212,6 +212,38 @@ interface BitableRecordCacheEntry {
 }
 
 const bitableRecordCache = new Map<string, BitableRecordCacheEntry>();
+// Retain the timestamp with the returned records, even if a background refresh
+// replaces the cache entry while a caller is building its response.
+const bitableRecordsFetchedAt = new WeakMap<BitableRecordItem[], number>();
+const staleBitableRecordReads = new WeakSet<BitableRecordItem[]>();
+
+export function getBitableRecordsFetchedAt(records: BitableRecordItem[]): number | undefined {
+  return bitableRecordsFetchedAt.get(records);
+}
+
+export function isBitableRecordReadStale(records: BitableRecordItem[]): boolean {
+  return staleBitableRecordReads.has(records);
+}
+
+function oldestFetchedAt(times: readonly (number | null | undefined)[]): number | undefined {
+  if (!times.length || !times.every((time): time is number => typeof time === 'number' && Number.isFinite(time))) return;
+  return Math.min(...times);
+}
+
+/** The latest confirmed full view cannot be newer than its oldest constituent read. */
+export function getBitableSyncTime(times: readonly (number | null | undefined)[]): string | null {
+  const fetchedAt = oldestFetchedAt(times);
+  return fetchedAt === undefined ? null : new Date(fetchedAt).toISOString();
+}
+
+/** Preserve the read receipt when combining or projecting previously fetched rows. */
+export function inheritBitableReadMetadata(records: BitableRecordItem[], sources: readonly BitableRecordItem[][]): BitableRecordItem[] {
+  const fetchedAt = oldestFetchedAt(sources.map(getBitableRecordsFetchedAt));
+  if (fetchedAt !== undefined) bitableRecordsFetchedAt.set(records, fetchedAt);
+  if (sources.some(isBitableRecordReadStale)) staleBitableRecordReads.add(records);
+  return records;
+}
+
 const persistedBitableRecordWriteTails = new Map<string, Promise<void>>();
 // A read started before a business write must not republish its old result,
 // including when the memory entry was removed while that read was in flight.
@@ -534,7 +566,7 @@ export async function fetchBitableRecords(
       options,
     );
     assertCurrentRead();
-    const fetchedAt = Date.now();
+    const fetchedAt = getBitableRecordsFetchedAt(records) ?? Date.now();
     const effectiveCacheTtlMs =
       cacheTtlMs > 0 ? cacheTtlMs : DEFAULT_CACHE_TTL_MS;
     await writePersistedBitableRecordCache(
@@ -568,6 +600,7 @@ export async function fetchBitableRecords(
         return cached.records;
       }
       if (options.allowStale !== false) {
+        staleBitableRecordReads.add(cached.records);
         refreshBitableRecordsInBackground(
           httpService,
           options,
@@ -592,6 +625,7 @@ export async function fetchBitableRecords(
         persisted.expiresAt,
         persisted.fetchedAt + cacheTtlMs,
       );
+      bitableRecordsFetchedAt.set(persisted.records, persisted.fetchedAt);
       bitableRecordCache.set(cacheKey, {
         expiresAt: effectiveExpiresAt,
         fetchedAt: persisted.fetchedAt,
@@ -603,6 +637,7 @@ export async function fetchBitableRecords(
         return persisted.records;
       }
       if (options.allowStale !== false) {
+        staleBitableRecordReads.add(persisted.records);
         refreshBitableRecordsInBackground(
           httpService,
           options,
@@ -627,6 +662,7 @@ export async function fetchBitableRecords(
     const persisted = await readPersistedBitableRecordCache(cacheKey, options);
     assertCurrentRead();
     if (persisted) {
+      bitableRecordsFetchedAt.set(persisted.records, persisted.fetchedAt);
       previousCache = {
         expiresAt: persisted.expiresAt,
         fetchedAt: persisted.fetchedAt,
@@ -691,6 +727,7 @@ export async function fetchBitableRecords(
 
     options.validateRecords?.(records);
     assertCurrentRead();
+    bitableRecordsFetchedAt.set(records, Date.now());
     return records;
   })();
 
@@ -708,7 +745,7 @@ export async function fetchBitableRecords(
     assertCurrentRead();
     const shouldStoreFreshRecords = cacheTtlMs > 0 || options.forceRefresh;
     if (shouldStoreFreshRecords) {
-      const fetchedAt = Date.now();
+      const fetchedAt = getBitableRecordsFetchedAt(records) ?? Date.now();
       const effectiveCacheTtlMs =
         cacheTtlMs > 0 ? cacheTtlMs : DEFAULT_CACHE_TTL_MS;
       await writePersistedBitableRecordCache(
@@ -742,6 +779,7 @@ export async function fetchBitableRecords(
       }
     }
     if (previousCache?.records && !options.strict) {
+      staleBitableRecordReads.add(previousCache.records);
       localCacheLogger.warn(
         `Feishu refresh failed for ${options.tableName}; serving last successful snapshot (${previousCache.records.length} records): ${safeExternalErrorMessage(error)}`,
       );

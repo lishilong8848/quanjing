@@ -52,6 +52,7 @@ import {
   NativeSelectOption,
 } from '@/components/ui/native-select';
 import { cn } from '@/lib/utils';
+import { formatSuccessfulSyncTime } from '../../lib/sync-time';
 import type {
   InventoryItemsResponse,
   InventoryManagementDashboard,
@@ -376,6 +377,12 @@ export default function InventoryManagementPage() {
     category !== 'all' ||
     risk !== 'all' ||
     sort !== 'risk';
+  const syncData = needsDashboard ? dashboard : activeSection === 'ledger' && items !== EMPTY_ITEMS ? items : null;
+  const syncError = needsDashboard ? dashboardError : itemsError?.key === itemsViewKey ? itemsError.message : '';
+  const syncLoading = needsDashboard ? loading : itemsLoading;
+  const syncLabel = syncData
+    ? `${formatSuccessfulSyncTime(syncData.syncedAt)}${syncData.syncState === 'stale' || syncError ? ' · 当前数据待刷新' : ''}`
+    : syncLoading && !syncError ? '同步中' : '暂无记录';
 
   if (!accessLoading && !canReadInventory) return <div className="p-6" role="alert">当前账号无库存读取权限</div>;
 
@@ -387,13 +394,8 @@ export default function InventoryManagementPage() {
         searchValue={searchQuery}
         searchPlaceholder="搜索物品、SKU、楼栋、库位或负责人"
         sourceLabel="南通运维全景驾驶舱 · 库房管理"
-        updatedAt={
-          needsDashboard
-            ? dashboard
-              ? formatUpdatedAt(dashboard.generatedAt)
-              : '同步中'
-            : '按需加载'
-        }
+        updatedAtLabel={showHeaderRefresh ? '最近成功同步' : undefined}
+        updatedAt={showHeaderRefresh ? syncLabel : '按需加载'}
         refreshing={refreshing}
         onSearchChange={(value) => {
           setSearchQuery(value);
@@ -1385,14 +1387,6 @@ const dateTimeFormat = new Intl.DateTimeFormat('zh-CN', {
   minute: '2-digit',
   hour12: false,
 });
-const updatedAtFormat = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric',
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
 
 function formatNumber(value: number): string {
   return numberFormat.format(value);
@@ -1407,10 +1401,4 @@ function formatDateTime(value: string | null): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '时间待补充';
   return dateTimeFormat.format(date);
-}
-
-function formatUpdatedAt(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '时间待同步';
-  return updatedAtFormat.format(date);
 }

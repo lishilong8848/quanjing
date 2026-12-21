@@ -69,6 +69,10 @@ jest.mock(
     extractDisplayValues: jest.fn(() => []),
     extractNumberValue: jest.fn(() => null),
     fetchBitableRecords: jest.fn(),
+    getBitableRecordsFetchedAt: jest.requireActual('@server/common/feishu/bitable-direct-read').getBitableRecordsFetchedAt,
+    getBitableSyncTime: jest.requireActual('@server/common/feishu/bitable-direct-read').getBitableSyncTime,
+    inheritBitableReadMetadata: jest.requireActual('@server/common/feishu/bitable-direct-read').inheritBitableReadMetadata,
+    isBitableRecordReadStale: jest.requireActual('@server/common/feishu/bitable-direct-read').isBitableRecordReadStale,
     getRecordId: jest.fn(
       (record: { record_id?: string; id?: string }) =>
         record.record_id || record.id || '',

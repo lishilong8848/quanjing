@@ -35,7 +35,7 @@ import { CROSS_ISSUE_SOURCES, crossIssueKind, crossIssueLinks, crossIssueText, e
 
 interface AliRiskMapperOptions {
   month: string;
-  syncedAt: string;
+  syncedAt: string | null;
   asOfDate?: string;
 }
 
@@ -125,7 +125,7 @@ export function mapAliMonthlyQualityRatings(
 }
 
 type AliMonthlyQualityMapperOptions = {
-  syncedAt: string;
+  syncedAt: string | null;
   sources?: AliMonthlyQualityDataset['sources'];
   personnelDirectory?: ActivePersonnelDirectory;
 };
@@ -415,6 +415,7 @@ export function mapAliRiskInspectionDashboard(
 
   return {
     month: options.month,
+    trendMonth: asOfDate.slice(0, 7),
     summary: {
       historyTotal: issues.length,
       unrecorded: issues.filter(({ recordedInArk }) => !recordedInArk).length,

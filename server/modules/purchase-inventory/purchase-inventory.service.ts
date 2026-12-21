@@ -20,6 +20,9 @@ import {
   fetchBitableRecords,
   fetchBitableRecordsByIds,
   getBitableRecordCacheGeneration,
+  getBitableRecordsFetchedAt,
+  getBitableSyncTime,
+  inheritBitableReadMetadata,
   getRecordId,
   resolveBitableAppToken,
   type BitableRecordItem,
@@ -540,9 +543,9 @@ class PurchaseDashboardReader {
       const changedRows = missing.length
         ? await fetchBitableRecordsByIds(this.httpService, options, missing)
         : [];
-      executionRecords = mergeBitableRecords(
-        [...activeRecords, ...changedRows],
-        previous.records.filter(isCompletedExecutionRecord),
+      executionRecords = inheritBitableReadMetadata(
+        mergeBitableRecords([...activeRecords, ...changedRows], previous.records.filter(isCompletedExecutionRecord)),
+        [previous.records, activeRecords],
       );
     }
     if (generation !== getBitableRecordCacheGeneration(options.appToken, tableId)) {
@@ -582,6 +585,14 @@ class PurchaseDashboardReader {
       ).map(([key, section]) => [key, section.status]),
     ) as PurchaseInventoryResponse['sectionStatus'];
 
+    const syncedSources = Object.values(sourceSections)
+      .filter(({ status, records }) => status.configured && !status.omitted &&
+        (!status.message || getBitableRecordsFetchedAt(records) !== undefined))
+      .map(({ records }) => records);
+    if (readEnv('FEISHU_ACTIVE_EMPLOYEE_TABLE_ID') &&
+        (!sourceSnapshot.employeeError || getBitableRecordsFetchedAt(employees) !== undefined)) {
+      syncedSources.push(employees);
+    }
     const dashboard = buildPurchaseInventoryView({
       generatedAt: new Date().toISOString(),
       submissions: [],
@@ -593,6 +604,7 @@ class PurchaseDashboardReader {
       outbound: sections.outbound.records,
       sectionStatus,
     }, stableView);
+    dashboard.syncedAt = getBitableSyncTime(syncedSources.map(getBitableRecordsFetchedAt));
     const refreshErrors = [
       ...new Set(
         [
