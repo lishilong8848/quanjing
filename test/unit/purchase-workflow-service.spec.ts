@@ -23,7 +23,7 @@ import {
 } from '../../server/modules/purchase-inventory/purchase-workflow.service';
 import { InboundResponsibleUsersNotConfiguredException } from '../../server/modules/purchase-inventory/purchase-workflow.gateway';
 import { resolvePurchaseStage } from '../../server/modules/purchase-inventory/purchase-workflow.rules';
-import { PurchaseWorkflowStore } from '../../server/modules/purchase-inventory/purchase-workflow.store';
+import { PurchaseStageInboundAuthorityConflict, PurchaseWorkflowStore } from '../../server/modules/purchase-inventory/purchase-workflow.store';
 import type { InventoryMovementCreateResponse } from '../../shared/inventory-management.interface';
 import type { PurchaseWorkflowRecord } from '../../shared/purchase-workflow.interface';
 
@@ -4920,6 +4920,31 @@ describe('PurchaseWorkflowService', () => {
       );
     },
   );
+
+  it.each(['采购完成（已入库）', '到货已签收（待入库）'])('settles or backs off an old warehouse reminder with inconsistent approval evidence (%s)', async status => {
+    const now = new Date('2026-12-18T02:00:00.000Z');
+    const notification = { key: 'warehouse-stale', recordId: 'rec_execution_1', recipientOpenId: 'ou_warehouse',
+      kind: 'warehouse_inbound', status: 'processing', sendOutcome: 'unattempted', attempts: 33000, claimToken: 'stale-claim' };
+    const gateway = { getExecutionRecordAsApp: jest.fn().mockResolvedValue(record({ status })), sendInteractiveCard: jest.fn() };
+    const store = {
+      isLifecycleRecord: jest.fn().mockResolvedValue(false),
+      stageCardInboundAuthority: jest.fn().mockRejectedValue(new PurchaseStageInboundAuthorityConflict()),
+      completeNotification: jest.fn().mockResolvedValue(undefined), rescheduleNotification: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PurchaseWorkflowService(gateway as never, store as never);
+    const result = { processed: 0, failed: 0, errors: [] };
+    await (service as any).processNotification(notification, now, result);
+    expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+    if (status === '采购完成（已入库）') {
+      expect(store.stageCardInboundAuthority).not.toHaveBeenCalled();
+      expect(store.completeNotification).toHaveBeenCalledWith(notification.key, notification.claimToken, { businessStage: 'completed' }, now);
+      expect(store.rescheduleNotification).not.toHaveBeenCalled();
+    } else {
+      expect(store.completeNotification).not.toHaveBeenCalled();
+      expect(store.rescheduleNotification).toHaveBeenCalledWith(notification.key, notification.claimToken,
+        expect.any(PurchaseStageInboundAuthorityConflict), new Date(now.getTime() + 60 * 60_000), now);
+    }
+  });
 
   it.each([
     [1, 'rescheduleNotification'],

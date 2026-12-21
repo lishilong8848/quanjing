@@ -455,6 +455,33 @@ describe('purchase manager batch approval service', () => {
     }
   });
 
+  it('sends a newly registered approval card while the business worker waits on an older task', async () => {
+    const row = record('rec_new_approval', '新采购申请');
+    const gateway = {
+      getExecutionRecordAsApp: jest.fn(async () => row),
+      sendInteractiveCard: jest.fn().mockResolvedValue('om_new_approval'),
+      updateExecutionRecordAsApp: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PurchaseManagerApprovalService(gateway as never, store);
+    let release!: () => void;
+    let signalBlocked!: () => void;
+    const blocked = new Promise<void>(resolve => { signalBlocked = resolve; });
+    const wait = new Promise<null>(resolve => { release = () => resolve(null); });
+    const claim = jest.spyOn(store, 'takeNextManagerBusinessTask').mockImplementationOnce(() => { signalBlocked(); return wait; });
+    const olderRun = service.runAcceptedTasks(1);
+    try {
+      await blocked;
+      const listener = jest.fn();
+      const unsubscribe = service.onApprovalQueued(listener);
+      await service.enqueueApprovalBatch({ approvalBatchId: 'purchase-new-approval', requesterOpenId: row.requesterOpenId, recordIds: [row.recordId] });
+      expect(listener).toHaveBeenCalledTimes(1);
+      await expect(service.runQueuedApprovalDeliveries()).resolves.toMatchObject({ processed: 1, failed: 0 });
+      expect(gateway.sendInteractiveCard).toHaveBeenCalledTimes(1);
+      expect(await store.findManagerApprovalBatchCard('om_new_approval', 'ou_manager')).toMatchObject({ state: 'active' });
+      unsubscribe();
+    } finally { release(); await olderRun; claim.mockRestore(); }
+  });
+
   it('surfaces an unknown receipt delivery timeout without retrying a manual task', async () => {
     const fixture = await approvedReceiptBatch();
     fixture.markOrdered();
@@ -817,6 +844,56 @@ describe('purchase manager batch approval service', () => {
       expect(samples.map(sample => sample.reads)).toEqual([1, 1, 1]);
       expect(samples.map(sample => sample.claimed)).toEqual([true, false, false]);
     } finally { worker.mockRestore(); read.mockRestore(); }
+  });
+
+  it('accepts a manager decision within the callback budget with a production-sized duplicate receipt history', async () => {
+    const row = record('rec_approval_large_history', '审批测试');
+    const gateway = {
+      getExecutionRecordAsApp: jest.fn(async () => row),
+      sendInteractiveCard: jest.fn().mockResolvedValue('om_approval_large_history'),
+      updateExecutionRecordAsApp: jest.fn().mockResolvedValue(undefined),
+    };
+    const service = new PurchaseManagerApprovalService(gateway as never, store);
+    const batchId = 'purchase-approval-large-history';
+    await service.enqueueApprovalBatch({ approvalBatchId: batchId, requesterOpenId: row.requesterOpenId, recordIds: [row.recordId] });
+    await service.runQueuedApprovalDeliveries();
+    const file = join(directory, 'purchase-workflow-ledger.json');
+    const ledger = JSON.parse(await readFile(file, 'utf8'));
+    const timestamp = new Date().toISOString();
+    for (let i = 0; i < 44; i++) {
+      const uuid = `pmgr-1-${String(i).padStart(32, '0')}`;
+      const messageId = `om_${String(i).padStart(40, '0')}`;
+      const proof = { action: 'operator_verified_delivered', at: timestamp, operatorOpenId: '', generation: 1, deliveryUuid: uuid, messageId };
+      ledger.notifications.push({ businessEventId: `receipt-history-${i}`, recordId: `rec_history_${i}`, recipientOpenId: 'ou_history',
+        kind: 'manager_batch_receipt_requested', status: 'completed', attempts: 1, createdAt: timestamp, updatedAt: timestamp,
+        nextAttemptAt: timestamp, completedAt: timestamp, firstSendAttemptAt: timestamp, messageId, deliveryUuid: uuid,
+        sendOutcome: 'delivered', deliveryGeneration: 1, cardContext: ledger.managerApprovalBatches[0].cardContext,
+        deliveryAudit: Array.from({ length: 1000 }, () => proof) });
+    }
+    for (let i = 44; i < 1897; i++) ledger.notifications.push({
+      businessEventId: `synthetic-history-${i}`, recordId: `rec_history_${i}`, recipientOpenId: 'ou_history',
+      kind: 'purchase_completed', status: 'completed', attempts: 1, createdAt: timestamp, updatedAt: timestamp,
+      nextAttemptAt: timestamp, completedAt: timestamp, cardContext: JSON.stringify({ synthetic: 'x'.repeat(1800) }),
+    });
+    const bytes = JSON.stringify(ledger);
+    expect(Buffer.byteLength(bytes)).toBeGreaterThan(12_000_000);
+    await writeFile(file, bytes);
+    const read = jest.spyOn(store as any, 'read');
+    const execution = new FeishuCardActionExecution<Record<string, unknown>>(() => {});
+    const action = { kind: 'manager_batch_action' as const, action: 'approve_pending_comprehensive' as const,
+      eventId: 'evt_approval_large_history', operatorOpenId: 'ou_manager', messageId: 'om_approval_large_history', approvalBatchId: batchId };
+    try {
+      const response = await execution.run({ action }, () => service.handleManagerBatchCardAction(action));
+      expect(JSON.stringify(response)).toContain('同步');
+      expect(read).toHaveBeenCalledTimes(1);
+      const durable = JSON.parse(await readFile(file, 'utf8'));
+      expect(durable.managerApprovalBatchActions).toHaveLength(1);
+      expect(durable.managerApprovalBatchActions[0]).toMatchObject({ choice: 'comprehensive', status: 'pending' });
+      expect(durable.notifications.filter((entry: { kind: string }) => entry.kind === 'manager_batch_receipt_requested').every((entry: { deliveryAudit: unknown[] }) => entry.deliveryAudit.length === 1)).toBe(true);
+      await service.handleManagerBatchCardAction(action);
+      expect(await store.listManagerApprovalBatchActions()).toHaveLength(1);
+      expect(gateway.getExecutionRecordAsApp).toHaveBeenCalledTimes(1);
+    } finally { read.mockRestore(); }
   });
 
   it('exposes slow purchase ledger phases under production warn/error logging without payloads', async () => {

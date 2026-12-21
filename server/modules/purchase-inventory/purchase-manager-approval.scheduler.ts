@@ -23,7 +23,10 @@ export class PurchaseManagerApprovalScheduler
   private timer: NodeJS.Timeout | null = null;
   private runInProgress = false;
   private removeWebOrderListener?: () => void;
+  private removeApprovalListener?: () => void;
   private webReceipts?: Promise<void>;
+  private approvalDeliveries?: Promise<void>;
+  private approvalDeliveryRequested = false;
 
   constructor(private readonly service: PurchaseManagerApprovalService) {}
 
@@ -31,8 +34,10 @@ export class PurchaseManagerApprovalScheduler
     return runHotfixInitialization(this, async () => {
       if (!this.service.isEnabled() || this.timer) return;
       this.removeWebOrderListener = this.service.onWebOrderCompleted?.(() => this.wakeWebOrders());
+      this.removeApprovalListener = this.service.onApprovalQueued?.(() => this.wakeApprovalDeliveries());
       this.timer = setInterval(() => {
         this.wakeWebOrders();
+        if (this.runInProgress) this.wakeApprovalDeliveries();
         void this.poll();
       }, readPollIntervalMs());
       this.timer.unref?.();
@@ -42,10 +47,29 @@ export class PurchaseManagerApprovalScheduler
 
   async onModuleDestroy(): Promise<void> {
     this.removeWebOrderListener?.();
+    this.removeApprovalListener?.();
     await cancelHotfixInitialization(this);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     await this.webReceipts;
+    await this.approvalDeliveries;
+  }
+
+  private wakeApprovalDeliveries(): void {
+    if (!this.timer || !this.service.runQueuedApprovalDeliveries || !this.service.isEnabled()) return;
+    if (this.approvalDeliveries) {
+      this.approvalDeliveryRequested = true;
+      return;
+    }
+    this.approvalDeliveryRequested = false;
+    this.approvalDeliveries = this.service.runQueuedApprovalDeliveries().then(result => {
+      if (result.failed || result.manualReconciliation) this.logger.warn('采购新审批卡存在待重试或核对任务');
+    }).catch(() => {
+      this.logger.warn('采购新审批卡等待下一轮投递');
+    }).finally(() => {
+      this.approvalDeliveries = undefined;
+      if (this.approvalDeliveryRequested) this.wakeApprovalDeliveries();
+    });
   }
 
   private wakeWebOrders(): void {

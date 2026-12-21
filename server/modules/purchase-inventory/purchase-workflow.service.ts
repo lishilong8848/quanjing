@@ -64,6 +64,7 @@ import {
 import { mergeReceiptAttachmentTokens } from './purchase-receipt-material-policy';
 import {
   PurchaseWorkflowStore,
+  PurchaseStageInboundAuthorityConflict,
   inboundCompletionSnapshot,
   type PurchaseWorkflowCardActionEntry,
   type PurchaseWorkflowCommandEntry,
@@ -1810,8 +1811,17 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
       return { messageId };
     }
     if (notification.kind === 'warehouse_inbound') {
+      // Terminal records no longer require an inbound notification. The
+      // authoritative status may already be complete while an old approval
+      // snapshot still requires reconciliation.
+      if (record.recordId !== notification.recordId) throw new ConflictException('待入库提醒原采购记录不一致');
+      const lifecycleStage = resolvePurchaseLifecycleStage(record.status);
+      if (lifecycleStage === 'completed' || lifecycleStage === 'terminated') {
+        if (notification.sendOutcome === 'unknown') throw new ConflictException('原待入库提醒发送结果仍需核对');
+        return { businessStage: lifecycleStage };
+      }
       const staged = await this.store.stageCardInboundAuthority?.(record.recordId);
-      const stage = staged ? resolvePurchaseLifecycleStage(record.status) : resolvePurchaseStage(record.status);
+      const stage = staged ? lifecycleStage : resolvePurchaseStage(record.status);
       if (stage === 'completed' || stage === 'terminated') {
         if (notification.sendOutcome === 'unknown') throw new ConflictException('原待入库提醒发送结果仍需核对');
         return { businessStage: stage };
@@ -1980,6 +1990,14 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
     if (notification.status === 'manual_reconciliation' || notification.sendOutcome === 'manual_reconciliation') return;
     if (notification.kind === 'warehouse_inbound' && notification.sendOutcome === 'unattempted' && error instanceof ForbiddenException) {
       await this.store.failNotification(notification.key, notification.claimToken, error, now);
+      return;
+    }
+    if (notification.kind === 'warehouse_inbound' && notification.sendOutcome === 'unattempted' &&
+        error instanceof PurchaseStageInboundAuthorityConflict && notification.attempts >= TASK_MAX_ATTEMPTS) {
+      // Recheck after the approval reconciliation has had time to finish.
+      // Until then, repeated sends are unauthorized and cannot make progress.
+      await this.store.rescheduleNotification(notification.key, notification.claimToken, error,
+        new Date(now.getTime() + 60 * 60_000), now);
       return;
     }
     if (

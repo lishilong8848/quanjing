@@ -16,6 +16,7 @@ import type { PurchaseMethod } from '../../../shared/purchase-application.interf
 import { isBuildingSelfPurchaseAllowed, normalizeRequestedPurchaseMethod } from './purchase-procurement-method-policy';
 import { parsePurchaseLifecycleFormAction } from './purchase-lifecycle-form';
 import { readEnv } from '../../common/config/external-services.config';
+import { FairOperationQueue } from '../../common/fair-operation-queue';
 import { lifecyclePaymentUploadSourceFingerprint } from './purchase-lifecycle-payment-upload-gateway';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
 import { assertFeishuBusinessIdentity } from '../../common/access/feishu-business-identity';
@@ -166,7 +167,8 @@ export class PurchaseManagerApprovalService {
   private readonly logger = new Logger(PurchaseManagerApprovalService.name);
   private taskRunInProgress = false;
   private businessTaskRunTail: Promise<void> = Promise.resolve();
-  private deliveryTaskRunTail: Promise<void> = Promise.resolve();
+  private readonly deliveryTasks = new FairOperationQueue();
+  private approvalQueuedListener?: () => void;
   private receiptRecoveryCursor = 0;
   private webOrderReceiptCursor = '';
   private webOrderRun?: Promise<void>;
@@ -310,6 +312,7 @@ export class PurchaseManagerApprovalService {
       recipientOpenId: manager.openId,
       kind: 'manager_approval_requested',
     })));
+    this.notifyApprovalQueued();
   }
 
   async enqueueApprovalBatch(input: {
@@ -387,6 +390,7 @@ export class PurchaseManagerApprovalService {
           } else if (!recipient.fullView) throw new ForbiddenException('采购接收人身份无效');
         },
       });
+      this.notifyApprovalQueued();
       return;
     }
     await this.store.registerManagerApprovalBatch({
@@ -398,6 +402,17 @@ export class PurchaseManagerApprovalService {
       recordIds: input.recordIds,
       ...(input.flowVersion ? { flowVersion: input.flowVersion } : {}),
     });
+    this.notifyApprovalQueued();
+  }
+
+  onApprovalQueued(listener: () => void): () => void {
+    this.approvalQueuedListener = listener;
+    return () => { if (this.approvalQueuedListener === listener) this.approvalQueuedListener = undefined; };
+  }
+
+  private notifyApprovalQueued(): void {
+    try { this.approvalQueuedListener?.(); }
+    catch { /* The saved notification is also picked up by the scheduler. */ }
   }
 
   async handleManagerCardAction(
@@ -506,71 +521,48 @@ export class PurchaseManagerApprovalService {
         body: { elements: [{ tag: 'div', text: { tag: 'plain_text', content: claimed.claimed ? '审批处理中，请稍后查看卡片状态' : '该审批操作已受理，请稍后查看卡片状态' } }] } };
     }
     if (result.action === 'approve_item_comprehensive' || result.action === 'approve_item_building_self') throw new ConflictException('旧采购卡不支持逐项审批');
-    let current = await this.store.findManagerApprovalBatchCard(
-      result.messageId,
-      result.operatorOpenId,
-    );
-    if (!current) {
-      if (!result.approvalBatchId) {
-        throw new ConflictException('采购批次审批卡消息映射不存在');
-      }
-      current = (
-        await this.store.bindUnknownManagerApprovalBatchDeliveryFromCallback({
-          approvalBatchId: result.approvalBatchId,
-          messageId: result.messageId,
-          actorOpenId: result.operatorOpenId,
-        })
-      ).batch;
+    if (result.action === 'submit_item_reject') {
+      const claimed = await this.store.claimManagerApprovalBatchSelectedRejectFromCallback({
+        eventId: result.eventId,
+        rejectionReason: result.rejectionReason,
+        messageId: result.messageId,
+        actorOpenId: result.operatorOpenId,
+      }, new Date(), (batch, selectedRecordId) => this.assertMigratedApprovalActor(
+        batch, result.operatorOpenId, [selectedRecordId],
+      ));
+      return this.renderScopedManagerApprovalBatch(claimed.batch, result.operatorOpenId);
     }
-    if (
-      result.approvalBatchId &&
-      result.approvalBatchId !== current.approvalBatchId
-    ) {
-      throw new ConflictException('采购批次审批卡批次不匹配');
-    }
+    // New callbacks carry the batch identity. Older card navigation callbacks
+    // can still identify the batch from their already registered message.
+    const approvalBatchId = result.approvalBatchId ||
+      (await this.store.findManagerApprovalBatchCard(result.messageId, result.operatorOpenId))?.approvalBatchId;
+    if (!approvalBatchId) throw new ConflictException('采购批次审批卡消息映射不存在');
     if (result.action === 'open_item_reject') {
       const opened = await this.store.openManagerApprovalBatchRejectEditor({
-        approvalBatchId: current.approvalBatchId,
+        approvalBatchId,
         executionRecordId: result.executionRecordId,
         messageId: result.messageId,
         actorOpenId: result.operatorOpenId,
       }, new Date(), batch => this.assertMigratedApprovalActor(
         batch, result.operatorOpenId, [result.executionRecordId],
-      ));
+      ), true);
       return this.renderScopedManagerApprovalBatch(opened.batch, result.operatorOpenId);
     }
     if (result.action === 'cancel_item_reject') {
       const cancelled = await this.store.cancelManagerApprovalBatchRejectEditor(
         {
-          approvalBatchId: current.approvalBatchId,
+          approvalBatchId,
           messageId: result.messageId,
           actorOpenId: result.operatorOpenId,
         }, new Date(), batch => this.assertMigratedApprovalActor(
           batch, result.operatorOpenId, batch.selectedRejectRecordId ? [batch.selectedRejectRecordId] : [],
-        ),
+        ), true,
       );
       return this.renderScopedManagerApprovalBatch(cancelled.batch, result.operatorOpenId);
     }
-    if (result.action === 'submit_item_reject') {
-      const selectedRecordId = current.selectedRejectRecordId;
-      if (!selectedRecordId) {
-        throw new ConflictException('采购批次审批卡未选择驳回明细');
-      }
-      const claimed = await this.store.claimManagerApprovalBatchItemReject({
-        eventId: result.eventId,
-        approvalBatchId: current.approvalBatchId,
-        executionRecordId: selectedRecordId,
-        rejectionReason: result.rejectionReason,
-        messageId: result.messageId,
-        actorOpenId: result.operatorOpenId,
-      }, new Date(), batch => this.assertMigratedApprovalActor(
-        batch, result.operatorOpenId, [selectedRecordId],
-      ));
-      return this.renderScopedManagerApprovalBatch(claimed.batch, result.operatorOpenId);
-    }
     const claimed = await this.store.claimManagerApprovalBatchPendingApproval({
       eventId: result.eventId,
-      approvalBatchId: current.approvalBatchId,
+      approvalBatchId,
       choice:
         result.action === 'approve_pending_comprehensive'
           ? 'comprehensive'
@@ -580,7 +572,7 @@ export class PurchaseManagerApprovalService {
     }, new Date(), batch => {
       const replay = batch.items.filter(item => item.actionEventId === result.eventId && item.actorOpenId === result.operatorOpenId);
       this.assertMigratedApprovalActor(batch, result.operatorOpenId, (replay.length ? replay : batch.items.filter(item => item.status === 'pending')).map(item => item.executionRecordId));
-    });
+    }, true);
     return this.renderScopedManagerApprovalBatch(claimed.batch, result.operatorOpenId);
   }
 
@@ -1144,6 +1136,14 @@ export class PurchaseManagerApprovalService {
     return result;
   }
 
+  async runQueuedApprovalDeliveries(now = new Date()): Promise<PurchaseManagerApprovalTaskRunResult> {
+    const result: PurchaseManagerApprovalTaskRunResult = {
+      processed: 0, failed: 0, manualReconciliation: 0, alerts: [], errors: [],
+    };
+    if (this.isEnabled()) await this.processDeliveryTasks(20, now, result, true);
+    return result;
+  }
+
   private async processPendingTasks(
     limit: number,
     timestamp: Date,
@@ -1158,15 +1158,11 @@ export class PurchaseManagerApprovalService {
     this.businessTaskRunTail = business.then(() => undefined, () => undefined);
     const handled = await business;
     if (handled === limit) return handled;
-    const delivery = this.deliveryTaskRunTail.then(() =>
-      this.processDeliveryTasks(
-        limit - handled,
-        new Date(timestamp.getTime() + Date.now() - started),
-        result,
-      ),
+    return handled + await this.processDeliveryTasks(
+      limit - handled,
+      new Date(timestamp.getTime() + Date.now() - started),
+      result,
     );
-    this.deliveryTaskRunTail = delivery.then(() => undefined, () => undefined);
-    return handled + await delivery;
   }
 
   private async processBusinessTasks(
@@ -1204,30 +1200,34 @@ export class PurchaseManagerApprovalService {
     limit: number,
     timestamp: Date,
     result: PurchaseManagerApprovalTaskRunResult,
+    initialOnly = false,
   ): Promise<number> {
     let handled = 0;
     let preferInitialApproval = true;
     const notificationClockStarted = Date.now();
     for (; handled < limit; handled += 1) {
-      const notificationNow = new Date(timestamp.getTime() + Date.now() - notificationClockStarted);
-      const notification = await this.store.takeNextManagerApprovalNotification(
-        notificationNow,
-        MANAGER_NOTIFICATION_PREPARATION_LEASE_MS,
-        preferInitialApproval,
-        'delivery',
-      );
-      if (!notification) break;
-      // Alternate first delivery and the existing queue so neither can starve.
-      preferInitialApproval = !preferInitialApproval;
-      if (isManualManagerDeliveryTransition(notification)) {
-        await this.markManualManagerDeliveryBestEffort(notification, notificationNow, result);
-        result.manualReconciliation += 1;
-        result.alerts.push('经理审批卡投递结果需要人工核对');
-        continue;
-      }
-      if (await this.processNotification(notification, notificationNow, result)) {
-        result.processed += 1;
-      }
+      // Release the delivery queue after each card, so a newly registered
+      // approval can be sent between historical card updates.
+      const claimed = await this.deliveryTasks.enqueue(async () => {
+        const notificationNow = new Date(timestamp.getTime() + Date.now() - notificationClockStarted);
+        const notification = await this.store.takeNextManagerApprovalNotification(
+          notificationNow,
+          MANAGER_NOTIFICATION_PREPARATION_LEASE_MS,
+          preferInitialApproval,
+          initialOnly ? 'initial' : 'delivery',
+        );
+        if (!notification) return false;
+        preferInitialApproval = !preferInitialApproval;
+        if (isManualManagerDeliveryTransition(notification)) {
+          await this.markManualManagerDeliveryBestEffort(notification, notificationNow, result);
+          result.manualReconciliation += 1;
+          result.alerts.push('经理审批卡投递结果需要人工核对');
+        } else if (await this.processNotification(notification, notificationNow, result)) {
+          result.processed += 1;
+        }
+        return true;
+      }, initialOnly);
+      if (!claimed) break;
     }
     return handled;
   }
@@ -1712,11 +1712,10 @@ export class PurchaseManagerApprovalService {
           );
           continue;
         }
-        await this.updateProgramApprovalFieldsBestEffort(
-          recordIds,
-          buildReceiptDeliverySnapshotFields(recovered.notification, now),
-          'purchase-receipt-recovery-mark',
-          result,
+        const snapshot = buildReceiptDeliverySnapshotFields(recovered.notification, now);
+        const changedRecordIds = group.filter(record => !receiptDeliverySnapshotMatches(record, snapshot)).map(record => record.recordId);
+        if (changedRecordIds.length) await this.updateProgramApprovalFieldsBestEffort(
+          changedRecordIds, snapshot, 'purchase-receipt-recovery-mark', result,
         );
       } catch (error) {
         // A registration conflict precedes any send. Preserve the actual delivery evidence.
@@ -4686,6 +4685,21 @@ function buildReceiptDeliverySnapshotFields(
     });
   }
   return buildPurchaseReceiptCardRoutingFields(common);
+}
+
+function receiptDeliverySnapshotMatches(record: PurchaseWorkflowRecord, expected: Record<string, unknown>): boolean {
+  const fields = PURCHASE_MANAGER_APPROVAL_FIELDS;
+  const current: Record<string, unknown> = {
+    [fields.receiptBatchId]: record.receiptCardBatchId || '',
+    [fields.receiptDeliveryState]: record.receiptCardDeliveryStatus || '',
+    [fields.receiptDeliveryTime]: record.receiptCardDeliveredAt ?? null,
+    [fields.receiptMessageId]: record.receiptCardMessageId || '',
+    [fields.receiptDeliveryUuid]: record.receiptCardDeliveryUuid || '',
+    [fields.receiptDeliveryAttempts]: record.receiptCardDeliveryAttempts ?? 0,
+    [fields.receiptDeliveryLastAttemptAt]: record.receiptCardLastAttemptAt ?? null,
+    [fields.receiptDeliveryError]: record.receiptCardDeliveryError || '',
+  };
+  return Object.entries(expected).every(([key, value]) => current[key] === value);
 }
 
 function buildManagerBatchDeliverySnapshotFields(

@@ -515,6 +515,54 @@ describe('purchase requester receipt card Base recovery', () => {
     ).rejects.toThrow('采购签收恢复批次与已有台账冲突');
   });
 
+  it('compacts identical receipt proofs and leaves repeated delivered reconciliation byte-for-byte unchanged', async () => {
+    const record = pendingReceiptRecord();
+    const batchId = 'purchase-receipt-duplicate-proof';
+    const deliveredAt = new Date('2026-09-20T03:44:00.000Z');
+    const input = {
+      ...recoveryInput(record, batchId), batchIdSource: 'persisted' as const,
+      delivered: { messageId: 'om_verified_receipt', deliveryUuid: 'receipt-proof-uuid', attempts: 1, deliveredAt },
+    };
+    const first = await store.recoverManagerReceiptBatchAndEnqueue(input, deliveredAt);
+    const raw = JSON.parse(await readFile(ledgerPath, 'utf8'));
+    const task = raw.notifications.find((row: { key: string }) => row.key === first.notification!.key);
+    const proof = task.deliveryAudit[0];
+    const otherProof = { ...proof, at: new Date(deliveredAt.getTime() - 1000).toISOString(), operatorOpenId: 'ou_reviewer' };
+    const send = { ...proof, action: 'send_started', at: new Date(deliveredAt.getTime() - 2000).toISOString(), messageId: '' };
+    task.deliveryAudit = [send, otherProof, ...Array.from({ length: 998 }, () => ({ ...proof }))];
+    await writeFile(ledgerPath, JSON.stringify(raw));
+
+    // A read-only cache hit must still allow the next reconciliation to persist the compaction.
+    expect((await store.getNotification(first.notification!.key))?.deliveryAudit).toEqual([send, otherProof, proof]);
+    const recovered = await store.recoverManagerReceiptBatchAndEnqueue(input, new Date(deliveredAt.getTime() + 60_000));
+    expect(recovered.notification?.deliveryAudit).toEqual([send, otherProof, proof]);
+    const saved = await readFile(ledgerPath, 'utf8');
+    expect(JSON.parse(saved).notifications.find((row: { key: string }) => row.key === first.notification!.key).deliveryAudit).toEqual([send, otherProof, proof]);
+    const write = jest.spyOn(store as any, 'write');
+    try {
+      await store.recoverManagerReceiptBatchAndEnqueue(input, new Date(deliveredAt.getTime() + 120_000));
+      expect(write).not.toHaveBeenCalled();
+      expect(await readFile(ledgerPath, 'utf8')).toBe(saved);
+    } finally { write.mockRestore(); }
+
+    const confirmedRecord = pendingReceiptRecord({
+      receiptCardBatchId: batchId, receiptCardDeliveryStatus: '已送达',
+      receiptCardMessageId: input.delivered.messageId, receiptCardDeliveryUuid: input.delivered.deliveryUuid,
+      receiptCardDeliveredAt: deliveredAt.getTime(), receiptCardDeliveryAttempts: 1,
+      receiptCardLastAttemptAt: deliveredAt.getTime(), receiptCardDeliveryError: '',
+    });
+    const gateway = {
+      listExecutionRecordsAsApp: jest.fn(async (filter: string) => filter.includes('下单完成（待签收）') ? [confirmedRecord] : []),
+      getExecutionRecordAsApp: jest.fn(async () => confirmedRecord),
+      updateExecutionRecordAsApp: jest.fn(), sendInteractiveCard: jest.fn(),
+    };
+    const service = new PurchaseManagerApprovalService(gateway as never, store);
+    await expect(service.runPendingTasks(20, new Date(deliveredAt.getTime() + 180_000))).resolves.toMatchObject({ failed: 0 });
+    expect(gateway.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(gateway.updateExecutionRecordAsApp).not.toHaveBeenCalled();
+    expect(await readFile(ledgerPath, 'utf8')).toBe(saved);
+  });
+
   it('retains completed receipt tombstones beyond the terminal history limit', async () => {
     const record = pendingReceiptRecord();
     const batchId = 'purchase-receipt-retention-owner';

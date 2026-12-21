@@ -143,6 +143,36 @@ describe('PurchaseManagerApprovalScheduler', () => {
     expect(service.runPendingTasks).toHaveBeenCalledTimes(2);
   });
 
+  it('wakes new approval delivery during a slow reconciliation and coalesces repeated requests', async () => {
+    const cleanResult = { processed: 0, failed: 0, manualReconciliation: 0, alerts: [], errors: [] };
+    let finishMaintenance!: (value: typeof cleanResult) => void;
+    let finishDelivery!: (value: typeof cleanResult) => void;
+    let notify!: () => void;
+    const unsubscribe = jest.fn();
+    const service = {
+      isEnabled: () => true,
+      onApprovalQueued: jest.fn((listener: () => void) => { notify = listener; return unsubscribe; }),
+      runPendingTasks: jest.fn().mockReturnValue(new Promise(resolve => { finishMaintenance = resolve; })),
+      runQueuedApprovalDeliveries: jest.fn()
+        .mockImplementationOnce(() => new Promise(resolve => { finishDelivery = resolve; }))
+        .mockResolvedValue(cleanResult),
+    };
+    const scheduler = new PurchaseManagerApprovalScheduler(service as never);
+    await scheduler.onModuleInit();
+    notify();
+    notify();
+    expect(service.runQueuedApprovalDeliveries).toHaveBeenCalledTimes(1);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(service.runPendingTasks).toHaveBeenCalledTimes(1);
+    expect(service.runQueuedApprovalDeliveries).toHaveBeenCalledTimes(1);
+    finishDelivery(cleanResult);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(service.runQueuedApprovalDeliveries).toHaveBeenCalledTimes(2);
+    finishMaintenance(cleanResult);
+    await scheduler.onModuleDestroy();
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
   it('logs only aggregate attention counts and stays silent for a clean run', async () => {
     const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
     const service = {

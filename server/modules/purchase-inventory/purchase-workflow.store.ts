@@ -124,9 +124,10 @@ interface SharedLedgerState {
   lockPath: string;
   instanceId: string;
   operation: FairOperationQueue;
-  readCache?: { source: Buffer; ledger: PurchaseWorkflowLedger };
+  readCache?: { source: Buffer; ledger: PurchaseWorkflowLedger; receiptAuditCompacted: boolean };
   readOnlyOperation?: boolean;
   interactiveOperation?: boolean;
+  receiptAuditCompacted?: boolean;
   refCount: number;
   lockPromise: Promise<void> | null;
   lockOwned: boolean;
@@ -138,6 +139,10 @@ interface LedgerLockOwner {
 }
 
 class LedgerLockContentionException extends ServiceUnavailableException {}
+
+export class PurchaseStageInboundAuthorityConflict extends ConflictException {
+  constructor() { super('采购分阶段入库明细状态不可核对'); }
+}
 
 type LedgerLockInspection =
   | { kind: 'owner'; owner: LedgerLockOwner }
@@ -1937,7 +1942,7 @@ export class PurchaseWorkflowStore {
       if (!migrated) return null;
       const item = migrated.items.find(row => row.executionRecordId === recordId);
       if (batches.length !== 1 || item?.status !== 'approved' || !item.authorityTarget) {
-        throw new ConflictException('采购分阶段入库明细状态不可核对');
+        throw new PurchaseStageInboundAuthorityConflict();
       }
       return { approvalBatchId: migrated.approvalBatchId, appId: migrated.stageCardTransition!.appId, target: item.authorityTarget };
     });
@@ -3111,6 +3116,7 @@ export class PurchaseWorkflowStore {
       const ledger = await this.read();
       const timestamp = resolveNow(now).toISOString();
       let created = false;
+      let changed = Boolean(this.sharedState.receiptAuditCompacted);
       const requestedRecordIds = new Set(registration.recordIds);
       const webOrder = inputValue.webOrderKey ? ledger.commands.find(command =>
         command.key === inputValue.webOrderKey && command.action === 'order' && command.completedAt &&
@@ -3183,6 +3189,7 @@ export class PurchaseWorkflowStore {
         if (verifiedApproval && item && !item.purchaserOpenId && createIfMissing) {
           item.purchaserOpenId = normalizedItems[0]!.entry.purchaserOpenId;
           item.purchaserName = normalizedItems[0]!.entry.purchaserName;
+          changed = true;
         }
       } else {
         const conflictingBatchId = ledger.managerApprovalBatches.find(
@@ -3223,6 +3230,7 @@ export class PurchaseWorkflowStore {
         };
         ledger.managerApprovalBatches.push(batch);
         created = true;
+        changed = true;
       }
 
       const effectiveBatch = batch;
@@ -3294,6 +3302,7 @@ export class PurchaseWorkflowStore {
           completedAt: timestamp,
           nextAttemptAt: timestamp,
         });
+        changed = true;
       }
       const receiptOwners = ledger.notifications.filter(
         (entry) =>
@@ -3330,14 +3339,16 @@ export class PurchaseWorkflowStore {
           ) {
             throw new ConflictException('采购签收卡消息标识与本地台账冲突');
           }
-          notification = toDeliveredReceiptNotification(
+          const confirmed = toDeliveredReceiptNotification(
             notification,
             delivered,
           );
-          const notificationIndex = ledger.notifications.findIndex(
-            (entry) => entry.key === notification!.key,
-          );
-          ledger.notifications[notificationIndex] = notification;
+          if (confirmed !== notification) {
+            const notificationIndex = ledger.notifications.findIndex(entry => entry.key === notification!.key);
+            ledger.notifications[notificationIndex] = confirmed;
+            notification = confirmed;
+            changed = true;
+          }
         }
       } else {
         if (!createIfMissing && !delivered) {
@@ -3363,6 +3374,7 @@ export class PurchaseWorkflowStore {
             )
           : createNotificationEntry(notificationInput, timestamp);
         ledger.notifications.push(notification);
+        changed = true;
       }
       if (webOrder?.orderNotice) {
         const buyer = normalizedItems[0]!.entry.purchaserOpenId;
@@ -3379,16 +3391,13 @@ export class PurchaseWorkflowStore {
           refresh('manager_batch_purchase_refresh', buyer);
         if (notification.messageId && notification.sendOutcome === 'delivered') refresh('manager_batch_receipt_refresh', registration.requesterOpenId);
         delete webOrder.orderNotice.receiptCardHandoff;
+        changed = true;
       }
-      ledger.notifications = trimNotificationHistory(
-        ledger.notifications,
-        MAX_NOTIFICATIONS,
-      );
-      ledger.managerApprovalBatches = trimManagerApprovalBatchHistory(
-        ledger.managerApprovalBatches,
-        ledger.notifications,
-      );
-      await this.write(ledger);
+      if (changed) {
+        ledger.notifications = trimNotificationHistory(ledger.notifications, MAX_NOTIFICATIONS);
+        ledger.managerApprovalBatches = trimManagerApprovalBatchHistory(ledger.managerApprovalBatches, ledger.notifications);
+        await this.write(ledger);
+      }
       return {
         outcome: delivered
           ? created
@@ -3924,20 +3933,7 @@ export class PurchaseWorkflowStore {
     const messageId = boundedText(messageIdValue, MAX_DELIVERY_ID_LENGTH);
     const actorOpenId = boundedText(actorOpenIdValue, MAX_OPEN_ID_LENGTH);
     if (!messageId || !OPEN_ID_PATTERN.test(actorOpenId)) return null;
-    return this.enqueueCardRead(async () => {
-      const ledger = await this.read();
-      const matches = ledger.managerApprovalBatches.filter(
-        (entry) =>
-          managerBatchDeliveries(entry).some(delivery => delivery.recipientOpenId === actorOpenId && (entry.flowVersion === 'lifecycle_v1'
-            ? (ledger.lifecycleOutbox || []).some(row => row.replica.batchId === entry.approvalBatchId && row.replica.recipientOpenId === actorOpenId && row.replica.messageId === messageId && row.replica.state === 'delivered')
-            : delivery.messageId === messageId)) &&
-          entry.state !== 'awaiting_delivery',
-      );
-      if (matches.length > 1) {
-        throw new ConflictException('采购批次审批卡消息映射不唯一');
-      }
-      return matches[0] ? { ...managerBatchCardView(matches[0], actorOpenId), ...(matches[0].flowVersion === 'lifecycle_v1' ? { messageId } : {}) } : null;
-    });
+    return this.enqueueCardRead(async () => findManagerApprovalBatchCardInLedger(await this.read(), messageId, actorOpenId));
   }
 
   async bindUnknownManagerApprovalBatchDeliveryFromCallback(
@@ -3949,8 +3945,14 @@ export class PurchaseWorkflowStore {
     batch: PurchaseManagerApprovalBatchEntry;
   }> {
     const identity = normalizeManagerApprovalBatchCardIdentity(inputValue);
-    return this.enqueueCard(async () => {
-      const ledger = await this.read();
+    return this.enqueueCard(async () => this.bindManagerBatchDeliveryInLedger(await this.read(), identity, now));
+  }
+
+  private async bindManagerBatchDeliveryInLedger(
+    ledger: PurchaseWorkflowLedger,
+    identity: PurchaseManagerApprovalBatchCardIdentity,
+    now: Date | number,
+  ): Promise<{ bound: boolean; notification: PurchaseWorkflowNotificationEntry; batch: PurchaseManagerApprovalBatchEntry }> {
       const matches = ledger.managerApprovalBatches.filter(
         (entry) => entry.approvalBatchId === identity.approvalBatchId,
       );
@@ -4057,7 +4059,19 @@ export class PurchaseWorkflowStore {
       );
       await this.write(ledger);
       return { bound: true, notification, batch: managerBatchCardView(activeBatch, identity.actorOpenId) };
-    });
+  }
+
+  private async ensureManagerBatchCallbackBinding(
+    ledger: PurchaseWorkflowLedger,
+    identity: PurchaseManagerApprovalBatchCardIdentity,
+    now: Date | number,
+  ): Promise<void> {
+    const current = findManagerApprovalBatchCardInLedger(ledger, identity.messageId, identity.actorOpenId);
+    if (!current) {
+      await this.bindManagerBatchDeliveryInLedger(ledger, identity, now);
+    } else if (current.approvalBatchId !== identity.approvalBatchId) {
+      throw new ConflictException('采购批次审批卡批次不匹配');
+    }
   }
 
   async openManagerApprovalBatchRejectEditor(
@@ -4066,6 +4080,7 @@ export class PurchaseWorkflowStore {
     },
     now: Date | number = new Date(),
     authorize?: (batch: PurchaseManagerApprovalBatchEntry) => void,
+    recoverDeliveryFromCallback = false,
   ): Promise<{
     opened: boolean;
     batch: PurchaseManagerApprovalBatchEntry;
@@ -4074,6 +4089,7 @@ export class PurchaseWorkflowStore {
     const executionRecordId = normalizeRecordId(inputValue.executionRecordId);
     return this.enqueueCard(async () => {
       const ledger = await this.read();
+      if (recoverDeliveryFromCallback) await this.ensureManagerBatchCallbackBinding(ledger, input, now);
       const batch = requireActiveManagerApprovalBatch(ledger, input);
       if (batch.flowVersion === 'lifecycle_v1' || batch.stageCardTransition) {
         if (!authorize) throw new ForbiddenException('采购全流程卡片缺少当前职责校验');
@@ -4101,6 +4117,7 @@ export class PurchaseWorkflowStore {
     inputValue: PurchaseManagerApprovalBatchCardIdentity,
     now: Date | number = new Date(),
     authorize?: (batch: PurchaseManagerApprovalBatchEntry) => void,
+    recoverDeliveryFromCallback = false,
   ): Promise<{
     cancelled: boolean;
     batch: PurchaseManagerApprovalBatchEntry;
@@ -4108,6 +4125,7 @@ export class PurchaseWorkflowStore {
     const input = normalizeManagerApprovalBatchCardIdentity(inputValue);
     return this.enqueueCard(async () => {
       const ledger = await this.read();
+      if (recoverDeliveryFromCallback) await this.ensureManagerBatchCallbackBinding(ledger, input, now);
       const batch = requireActiveManagerApprovalBatch(ledger, input);
       if (batch.flowVersion === 'lifecycle_v1' || batch.stageCardTransition) {
         if (!authorize) throw new ForbiddenException('采购全流程卡片缺少当前职责校验');
@@ -4131,13 +4149,14 @@ export class PurchaseWorkflowStore {
     inputValue: PurchaseManagerApprovalBatchPendingClaimInput,
     now: Date | number = new Date(),
     authorize?: (batch: PurchaseManagerApprovalBatchEntry) => void,
+    recoverDeliveryFromCallback = false,
   ): Promise<{
     claimed: boolean;
     entry: PurchaseManagerApprovalBatchActionEntry | null;
     batch: PurchaseManagerApprovalBatchEntry;
   }> {
     const input = normalizeManagerApprovalBatchPendingClaim(inputValue);
-    return this.claimManagerApprovalBatchAction(input, now, authorize);
+    return this.claimManagerApprovalBatchAction(input, now, authorize, recoverDeliveryFromCallback);
   }
 
   /** Website source for a historical single card or a truly cardless record.
@@ -4538,10 +4557,28 @@ export class PurchaseWorkflowStore {
     });
   }
 
+  async claimManagerApprovalBatchSelectedRejectFromCallback(
+    value: { eventId: string; messageId: string; actorOpenId: string; rejectionReason: string },
+    now: Date | number,
+    authorize: (batch: PurchaseManagerApprovalBatchEntry, recordId: string) => void,
+  ) {
+    const messageId = boundedText(value.messageId, MAX_DELIVERY_ID_LENGTH);
+    const actorOpenId = boundedText(value.actorOpenId, MAX_OPEN_ID_LENGTH);
+    if (!messageId || !OPEN_ID_PATTERN.test(actorOpenId)) throw new ConflictException('采购批次审批卡身份不匹配');
+    return this.claimManagerApprovalBatchAction(ledger => {
+      const batch = findManagerApprovalBatchCardInLedger(ledger, messageId, actorOpenId);
+      if (!batch) throw new ConflictException('采购批次审批卡消息映射不存在');
+      if (!batch.selectedRejectRecordId) throw new ConflictException('采购批次审批卡未选择驳回明细');
+      return normalizeManagerApprovalBatchRejectClaim({ ...value, messageId, actorOpenId,
+        approvalBatchId: batch.approvalBatchId, executionRecordId: batch.selectedRejectRecordId });
+    }, now, batch => authorize(batch, batch.selectedRejectRecordId));
+  }
+
   private async claimManagerApprovalBatchAction(
-    input: NormalizedManagerApprovalBatchActionClaim,
+    inputValue: NormalizedManagerApprovalBatchActionClaim | ((ledger: PurchaseWorkflowLedger) => NormalizedManagerApprovalBatchActionClaim),
     now: Date | number,
     authorize?: (batch: PurchaseManagerApprovalBatchEntry) => void,
+    recoverDeliveryFromCallback = false,
   ): Promise<{
     claimed: boolean;
     entry: PurchaseManagerApprovalBatchActionEntry | null;
@@ -4549,6 +4586,8 @@ export class PurchaseWorkflowStore {
   }> {
     return this.enqueueCard(async () => {
       const ledger = await this.read();
+      const input = typeof inputValue === 'function' ? inputValue(ledger) : inputValue;
+      if (recoverDeliveryFromCallback) await this.ensureManagerBatchCallbackBinding(ledger, input, now);
       const replay = ledger.managerApprovalBatchActions.find(
         (entry) => entry.eventId === input.eventId,
       );
@@ -6256,12 +6295,12 @@ export class PurchaseWorkflowStore {
     now: Date | number = new Date(),
     leaseMs = DEFAULT_LEASE_MS,
     preferInitialApproval = false,
-    selection: 'all' | 'delivery' = 'all',
+    selection: 'all' | 'delivery' | 'initial' = 'all',
   ): Promise<PurchaseWorkflowNotificationEntry | null> {
     return this.enqueue(async () => {
       const timestamp = resolveNow(now);
       const ledger = await this.read();
-      const expiredIndex = ledger.notifications.findIndex(
+      const expiredIndex = selection === 'initial' ? -1 : ledger.notifications.findIndex(
         (entry) =>
           isManagerNotificationKind(entry.kind) &&
           isAvailable(entry, timestamp) &&
@@ -6338,13 +6377,14 @@ export class PurchaseWorkflowStore {
         await this.write(ledger);
         return manualNotification;
       }
-      const initialIndex = preferInitialApproval ? ledger.notifications.findIndex(
+      const initialIndex = (preferInitialApproval || selection === 'initial') ? ledger.notifications.findIndex(
         (entry) =>
           (entry.kind === 'manager_approval_requested' ||
             entry.kind === 'manager_batch_approval_requested') &&
           entry.status === 'pending' && entry.attempts === 0 &&
           isAvailable(entry, timestamp),
       ) : -1;
+      if (selection === 'initial' && initialIndex < 0) return null;
       const index = initialIndex >= 0 ? initialIndex : ledger.notifications.findIndex(
         (entry) =>
           isManagerNotificationKind(entry.kind) &&
@@ -7909,6 +7949,7 @@ export class PurchaseWorkflowStore {
       } finally {
         this.sharedState.readOnlyOperation = false;
         this.sharedState.interactiveOperation = false;
+        this.sharedState.receiptAuditCompacted = false;
       }
     };
     return this.sharedState.operation.enqueue(run, interactive);
@@ -7939,12 +7980,14 @@ export class PurchaseWorkflowStore {
   }
 
   private async read(): Promise<PurchaseWorkflowLedger> {
+    this.sharedState.receiptAuditCompacted = false;
     try {
       // Always read bytes: mtime/size alone can miss an external same-size edit.
       const source = await readApprovalLedgerBytes(this.ledgerPath, !!this.sharedState.interactiveOperation);
       const cached = this.sharedState.readCache;
       if (cached?.source.equals(source)) {
         const ledger = structuredClone(cached.ledger);
+        this.sharedState.receiptAuditCompacted = cached.receiptAuditCompacted;
         // This retention predicate depends on wall time even when file bytes are unchanged.
         ledger.managerApprovalCards = pruneResolvedManagerApprovalCards(ledger.managerApprovalCards, new Date(), ledger.notifications);
         return ledger;
@@ -7987,7 +8030,7 @@ export class PurchaseWorkflowStore {
         ? trimNotificationHistory(
             uniqueNotifications(
               parsed.notifications
-                .map(sanitizeNotification)
+                .map(entry => sanitizeNotification(entry, () => { this.sharedState.receiptAuditCompacted = true; }))
                 .filter(
                   (entry): entry is PurchaseWorkflowNotificationEntry =>
                     entry !== null,
@@ -8137,7 +8180,7 @@ export class PurchaseWorkflowStore {
       // Only explicitly read-only operations build a private snapshot. Mutations
       // never cache their tentative objects, or pay for an extra full ledger clone.
       if (this.sharedState.readOnlyOperation) this.sharedState.readCache = source.byteLength <= 16 * 1024 * 1024
-        ? { source, ledger: structuredClone(ledger) } : undefined;
+        ? { source, ledger: structuredClone(ledger), receiptAuditCompacted: Boolean(this.sharedState.receiptAuditCompacted) } : undefined;
       return ledger;
     } catch (error) {
       this.sharedState.readCache = undefined;
@@ -9353,6 +9396,22 @@ function isActiveManagerApprovalBatch(
   );
 }
 
+function findManagerApprovalBatchCardInLedger(
+  ledger: PurchaseWorkflowLedger,
+  messageId: string,
+  actorOpenId: string,
+): PurchaseManagerApprovalBatchEntry | null {
+  const matches = ledger.managerApprovalBatches.filter(
+    (entry) =>
+      managerBatchDeliveries(entry).some(delivery => delivery.recipientOpenId === actorOpenId && (entry.flowVersion === 'lifecycle_v1'
+        ? (ledger.lifecycleOutbox || []).some(row => row.replica.batchId === entry.approvalBatchId && row.replica.recipientOpenId === actorOpenId && row.replica.messageId === messageId && row.replica.state === 'delivered')
+        : delivery.messageId === messageId)) &&
+      entry.state !== 'awaiting_delivery',
+  );
+  if (matches.length > 1) throw new ConflictException('采购批次审批卡消息映射不唯一');
+  return matches[0] ? { ...managerBatchCardView(matches[0], actorOpenId), ...(matches[0].flowVersion === 'lifecycle_v1' ? { messageId } : {}) } : null;
+}
+
 function requireActiveManagerApprovalBatch(
   ledger: PurchaseWorkflowLedger,
   identity: PurchaseManagerApprovalBatchCardIdentity,
@@ -10380,6 +10439,13 @@ function toDeliveredReceiptNotification(
     throw new ConflictException('采购签收卡投递标识与本地台账冲突');
   }
   const deliveryUuid = evidence.deliveryUuid || entry.deliveryUuid;
+  if (entry.status === 'completed' && entry.sendOutcome === 'delivered' &&
+      entry.messageId === evidence.messageId && entry.deliveryUuid === deliveryUuid &&
+      entry.completedAt && entry.firstSendAttemptAt && !entry.claimToken && !entry.leaseUntil && !entry.lastError) {
+    // Base returns the same evidence on every historical reconciliation. Keep
+    // the original confirmed delivery and avoid rewriting an unchanged record.
+    return entry.attempts >= evidence.attempts ? entry : { ...entry, attempts: evidence.attempts };
+  }
   return {
     ...entry,
     status: 'completed',
@@ -10498,6 +10564,7 @@ function normalizePurchaseCardActionAuthority(value: unknown): PurchaseCardActio
 
 function sanitizeNotification(
   value: unknown,
+  onReceiptAuditCompacted: () => void,
 ): PurchaseWorkflowNotificationEntry | null {
   if (!isRecord(value)) return null;
   const businessEventId = boundedText(
@@ -10594,7 +10661,9 @@ function sanitizeNotification(
         : isManagerNotificationKind(kind)
           ? sanitizeManagerCardContext(value.cardContext)
           : sanitizeOptionalCardContext(value.cardContext),
-    deliveryAudit: Array.isArray(value.deliveryAudit)
+    deliveryAudit: kind === 'manager_batch_receipt_requested' && Array.isArray(value.deliveryAudit)
+      ? sanitizeReceiptDeliveryAudits(value.deliveryAudit, onReceiptAuditCompacted)
+      : Array.isArray(value.deliveryAudit)
       ? value.deliveryAudit
           .map(audit => sanitizeDeliveryAudit(audit, kind === 'approval_requested' ? { openId: recipientOpenId, messageId: boundedText(value.messageId, MAX_DELIVERY_ID_LENGTH) } : undefined))
           .filter(
@@ -11603,15 +11672,9 @@ function actionableReceiptBatchIds(
   for (const entry of entries) {
     if (entry.kind !== 'manager_batch_receipt_requested') continue;
     try {
-      const context = parsePurchaseManagerBatchApprovalCardContext(
-        entry.cardContext,
-      );
-      const pendingApprovedItem = context.items.some(
-        (item) =>
-          item.status === 'approved' &&
-          !completedReceipts.has(
-            `${context.approvalBatchId}\u0000${item.executionRecordId}`,
-          ),
+      const context = verifiedManagerBatchContext(entry.cardContext);
+      const pendingApprovedItem = context.approvedRecordIds.some(
+        (recordId) => !completedReceipts.has(`${context.approvalBatchId}\u0000${recordId}`),
       );
       if (pendingApprovedItem) result.add(context.approvalBatchId);
     } catch {
@@ -11628,10 +11691,7 @@ function receiptRequestedBatchIds(
   for (const entry of entries) {
     if (entry.kind !== 'manager_batch_receipt_requested') continue;
     try {
-      result.add(
-        parsePurchaseManagerBatchApprovalCardContext(entry.cardContext)
-          .approvalBatchId,
-      );
+      result.add(verifiedManagerBatchContext(entry.cardContext).approvalBatchId);
     } catch {
       continue;
     }
@@ -11672,10 +11732,7 @@ function notificationSupportsActionableReceiptBatch(
       entry.kind === 'manager_batch_receipt_requested' ||
       entry.kind === 'manager_batch_receipt_refresh'
     ) {
-      return actionableBatchIds.has(
-        parsePurchaseManagerBatchApprovalCardContext(entry.cardContext)
-          .approvalBatchId,
-      );
+      return actionableBatchIds.has(verifiedManagerBatchContext(entry.cardContext).approvalBatchId);
     }
     if (
       entry.kind === 'manager_batch_order_command' ||
@@ -11728,6 +11785,7 @@ function canonicalManagerCardContext(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error('Invalid manager approval card context');
   }
+  if (verifiedManagerBatchContexts.has(value)) return value;
   try {
     return serializePurchaseManagerApprovalCardContext(
       parsePurchaseManagerApprovalCardContext(value),
@@ -11741,9 +11799,36 @@ function canonicalManagerBatchCardContext(value: unknown): string {
   if (typeof value !== 'string' || !value.trim()) {
     throw new Error('Invalid manager batch approval card context');
   }
-  return serializePurchaseManagerBatchApprovalCardContext(
-    parsePurchaseManagerBatchApprovalCardContext(value),
-  );
+  verifiedManagerBatchContext(value);
+  return value;
+}
+
+// A batch snapshot is repeated in many historical delivery tasks. The parser
+// verifies the exact canonical string, so its immutable retention metadata can
+// be reused even when a different ledger entry has changed on disk.
+const MAX_VERIFIED_BATCH_CONTEXTS = 4096;
+const MAX_VERIFIED_BATCH_CONTEXT_CHARS = 8 * 1024 * 1024;
+const verifiedManagerBatchContexts = new Map<string, { approvalBatchId: string; approvedRecordIds: string[] }>();
+let verifiedManagerBatchContextChars = 0;
+
+function verifiedManagerBatchContext(value: string): { approvalBatchId: string; approvedRecordIds: string[] } {
+  const cached = verifiedManagerBatchContexts.get(value);
+  if (cached) return cached;
+  const context = parsePurchaseManagerBatchApprovalCardContext(value);
+  const summary = {
+    approvalBatchId: context.approvalBatchId,
+    approvedRecordIds: context.items.filter(item => item.status === 'approved').map(item => item.executionRecordId),
+  };
+  while (verifiedManagerBatchContexts.size >= MAX_VERIFIED_BATCH_CONTEXTS ||
+         verifiedManagerBatchContextChars + value.length > MAX_VERIFIED_BATCH_CONTEXT_CHARS) {
+    const oldest = verifiedManagerBatchContexts.keys().next().value;
+    if (oldest === undefined) return summary;
+    verifiedManagerBatchContexts.delete(oldest);
+    verifiedManagerBatchContextChars -= oldest.length;
+  }
+  verifiedManagerBatchContexts.set(value, summary);
+  verifiedManagerBatchContextChars += value.length;
+  return summary;
 }
 
 function sanitizeManagerCardContext(value: unknown): string {
@@ -11783,7 +11868,7 @@ function normalizeOptionalCardContext(value: unknown): string | undefined {
   const normalized = value.normalize('NFC').replace(/\r\n?/gu, '\n').trim();
   if (
     !normalized ||
-    Array.from(normalized).length > MAX_CARD_CONTEXT_LENGTH ||
+    (normalized.length > MAX_CARD_CONTEXT_LENGTH && Array.from(normalized).length > MAX_CARD_CONTEXT_LENGTH) ||
     /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u.test(normalized)
   ) {
     throw new Error('Invalid notification card context');
@@ -11804,6 +11889,28 @@ function appendDeliveryAudit(
   entry: PurchaseManagerApprovalDeliveryAuditEntry,
 ): PurchaseManagerApprovalDeliveryAuditEntry[] {
   return [...entries, entry].slice(-MAX_DELIVERY_AUDIT_ENTRIES);
+}
+
+function sanitizeReceiptDeliveryAudits(values: unknown[], onCompacted: () => void): PurchaseManagerApprovalDeliveryAuditEntry[] {
+  const seenProofs = new Set<string>();
+  const entries: PurchaseManagerApprovalDeliveryAuditEntry[] = [];
+  // Retain the newest occurrence of identical Base delivery evidence, plus
+  // every distinct send, rejection, recovery and verification event.
+  for (let i = values.length - 1; i >= 0; i--) {
+    const value = values[i];
+    const proof = isRecord(value) && value.action === 'operator_verified_delivered'
+      ? JSON.stringify([value.at, value.operatorOpenId, value.generation, value.deliveryUuid, value.messageId])
+      : null;
+    if (proof && seenProofs.has(proof)) {
+      onCompacted();
+      continue;
+    }
+    const entry = sanitizeDeliveryAudit(value);
+    if (!entry) continue;
+    if (proof) seenProofs.add(proof);
+    entries.push(entry);
+  }
+  return entries.slice(0, MAX_DELIVERY_AUDIT_ENTRIES).reverse();
 }
 
 function sanitizeDeliveryAudit(
