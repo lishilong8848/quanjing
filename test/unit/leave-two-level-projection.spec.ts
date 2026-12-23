@@ -28,6 +28,14 @@ describe('two-level leave projection without inventing another leave request', (
     const [_, original] = enrichScheduleRecordsWithLeaveApproval(source, data);
     expect(resolveApprovalAwareDutyStaffFromFields(original.fields).dutyStaff).toEqual(['同班同事', replacement.name]);
   });
+  it('respects an explicitly edited actual original post once the approved transfer has been applied', () => {
+    const source = records();
+    const fields = source[1].fields as Record<string, unknown>;
+    fields['值班人员（实际）程序修改'] = '人工补位 新增同事';
+    fields['值班人员（实际）'] = '人工补位 新增同事';
+    const [, original] = enrichScheduleRecordsWithLeaveApproval(source, snapshot());
+    expect(resolveApprovalAwareDutyStaffFromFields(original.fields).dutyStaff).toEqual(['人工补位', '新增同事']);
+  });
   it('only overlays the original schedule ids and preserves historical one-level projections', () => {
     const data = snapshot();
     const unrelated = { record_id: 'rec_unrelated', fields: { ...records()[1].fields } };

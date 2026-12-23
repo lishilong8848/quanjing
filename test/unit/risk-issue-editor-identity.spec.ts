@@ -69,18 +69,18 @@ test('list preview is instant, then only compatible typed changes survive author
   }
 });
 
-test('updating a Cross row never appends an edit or brings another row awaiting verification back into legacy', () => {
-  const awaiting = { ...crossIssue, id: 'recAwaiting', status: 'verification' as const };
+test('saving completion in a Cross row updates its closure rate once and keeps other completed work out of legacy', () => {
+  const awaiting = { ...crossIssue, id: 'recAwaiting', status: 'closed' as const, rectificationComplete: true, rectificationReviewed: false };
   const data: CrossInspectionDashboard = {
-    selectedMonth: '2026年12月', summary: { historyTotal: 2, monthlyTotal: 0, legacyTotal: 1, closureRate: 0 },
+    selectedMonth: '2026年12月', summary: { historyTotal: 2, monthlyTotal: 0, legacyTotal: 1, closureRate: 50 },
     buildingRectification: [], issues: [crossIssue, awaiting], legacyIssues: [crossIssue],
     options: { buildings: ['A楼'], months: ['2026年11月'], types: ['演练'] }, syncedAt: '', sourceUpdatedAt: null, sourceStatus: 'fresh', warnings: [],
   };
-  const saved = { ...crossIssue, description: '已编辑同一单', status: 'verification' as const };
+  const saved = { ...crossIssue, description: '已编辑同一单', status: 'closed' as const, rectificationComplete: true, rectificationReviewed: false };
   const patched = patchCrossRiskIssue(data, id, saved);
   expect(patched.issues).toEqual([saved, awaiting]);
   expect(patched.legacyIssues).toEqual([]);
-  expect(patched.summary).toMatchObject({ historyTotal: 2, legacyTotal: 0 });
+  expect(patched.summary).toMatchObject({ historyTotal: 2, legacyTotal: 0, closureRate: 100 });
   expect(patchCrossRiskIssue(data, 'recMissing', { ...saved, id: 'recMissing' })).toBe(data);
   expect(patchCrossRiskIssue(data, id, awaiting)).toBe(data);
   expect(patchCrossRiskIssue(data, 'recNew', { ...saved, id: 'recNew' }, true).issues.map(row => row.id)).toEqual(['recNew', id, 'recAwaiting']);

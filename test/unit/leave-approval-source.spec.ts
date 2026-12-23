@@ -313,6 +313,50 @@ describe('leave approval source', () => {
     ]);
   });
 
+  it('reads the program personnel name first and accepts an explicitly approved workflow status on a Base-entered leave', () => {
+    const fields = {
+      审批来源: '飞书工作流',
+      请假工作流状态: '已审批',
+      休假类型: '事假',
+      '休假人员姓名（程序）': '新请假人',
+      '休假人员（文本）': '旧公式姓名',
+      休假人员: '其他人员',
+      '替班人员（填姓名）': '替班甲',
+    };
+    const record = { record_id: 'rec_manual_status', fields };
+    const now = Date.now();
+    const snapshot = buildCachedLeaveApprovalSnapshot({ records: [record], fetchedAt: now, expiresAt: now + 60_000 }, now);
+    expect(snapshot).toMatchObject({ verified: true, requests: [{
+      recordId: record.record_id, leaveStaff: ['新请假人'], substituteStaff: ['替班甲'],
+      workflowApproved: true, manualBaseApproval: true,
+    }] });
+    expect(buildLeaveApprovalSnapshot([{
+      ...record, fields: { ...fields, 请假工作流状态: '待审批' },
+    }]).requests).toEqual([]);
+    expect(buildLeaveApprovalSnapshot([{
+      ...record, fields: { ...fields, '休假人员姓名（程序）': '' },
+    }]).requests[0].leaveStaff).toEqual(['旧公式姓名']);
+  });
+
+  it('allows backfill for a manually approved program-card row without a locally approved decision', () => {
+    const id = 'rec_manual_program_card';
+    const now = Date.now();
+    const main = { records: [{ record_id: id, fields: {
+      审批来源: '程序卡片', 请假工作流状态: '已审批', 休假类型: '事假',
+      '休假人员姓名（程序）': '请假甲', '替班人员（填姓名）': '替班甲',
+      系统影响排班记录ID: 'schedule-1',
+    } }], fetchedAt: now, expiresAt: now + 60_000 };
+    const projection = (status: string, resolvedAction?: string) => ({
+      fingerprint: status,
+      applications: new Map([[id, { status, resolvedAction, snapshot: { applicantName: '请假甲' } }]]),
+      actions: new Map(), updates: new Map(),
+    });
+    const manual = buildCachedLeaveApprovalSnapshot(main, now, 60_000, null, projection('manager_pending'));
+    expect(manual.requests[0]).toMatchObject({ platformManaged: true, manualBaseApproval: true, workflowApproved: true });
+    const normal = buildCachedLeaveApprovalSnapshot(main, now, 60_000, null, projection('approved', 'approve'));
+    expect(normal.requests[0].manualBaseApproval).toBeUndefined();
+  });
+
   it('projects typed program approvals by exact shift id without a populated raw leave field', () => {
     const programFields = {
       审批来源: '程序卡片',
@@ -328,11 +372,11 @@ describe('leave approval source', () => {
       { record_id: 'program-leave', fields: programFields },
       { record_id: 'old-cache', fields: { ...programFields, 休假类型: '' } },
       { record_id: 'legacy-leave', fields: { ...programFields, 审批来源: '', 系统审批完成标记: '审批结束' } },
-      { record_id: 'manual-in-progress', fields: { ...programFields, 审批来源: '飞书工作流', 系统审批完成标记: '' } },
+      { record_id: 'manual-workflow-approved', fields: { ...programFields, 审批来源: '飞书工作流', 系统审批完成标记: '' } },
       { record_id: 'manual-travel', fields: { ...programFields, 审批来源: '飞书工作流', 系统审批完成标记: '审批结束', 休假类型: '差旅' } },
       { record_id: 'pending-leave', fields: { ...programFields, 请假工作流状态: '待主管审批' } },
     ]);
-    expect(snapshot.requests.filter(request => request.manualBaseApproval).map(request => request.recordId)).toEqual(['legacy-leave']);
+    expect(snapshot.requests.filter(request => request.manualBaseApproval).map(request => request.recordId)).toEqual(['legacy-leave', 'manual-workflow-approved']);
     const withoutRawLeave = { ...scheduleRecord, fields: { ...scheduleRecord.fields, fld4xMPICY: '' } };
     const [exact, neighboring] = enrichScheduleRecordsWithLeaveApproval(
       [withoutRawLeave, { ...withoutRawLeave, record_id: 'schedule-2' }],

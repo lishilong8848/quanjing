@@ -78,9 +78,18 @@ export const LEAVE_APPROVAL_COMPLETE_FIELD_CANDIDATES = [
   '审批进度',
 ] as const;
 
+export const LEAVE_PERSON_FIELD_CANDIDATES = [
+  '休假人员姓名（程序）',
+  'flduijG0rJ',
+  '休假人员（文本）',
+  'fldoiQwQuq',
+  '休假人员',
+] as const;
+
 export const LEAVE_APPROVAL_FIELD_NAMES = [
   '系统审批完成标记',
   '系统影响排班记录ID',
+  '休假人员姓名（程序）',
   '休假人员（文本）',
   '休假人员',
   '休假类型',
@@ -146,6 +155,7 @@ export interface ApprovedLeaveRequest {
   impactedScheduleRecordIds: string[];
   platformManaged?: boolean;
   manualBaseApproval?: boolean;
+  workflowApproved?: boolean;
   isBusinessTravel?: boolean;
   assignmentRevision?: number;
   invalidAssignmentRevision?: boolean;
@@ -600,12 +610,14 @@ async function readCompatibleLeaveRequestSnapshot(appToken: string | undefined, 
   const options = { appToken, tableId, tableName: '请休假审批状态' };
   const current = await readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: LEAVE_APPROVAL_FIELD_NAMES });
   if (current && Date.now() - current.fetchedAt <= getLeaveApprovalLocalMaxAgeMs()) return current;
-  const previousNames = LEAVE_APPROVAL_FIELD_NAMES.filter((name) => name !== '休假类型');
-  const [previous, legacy] = await Promise.all([
+  const oldNames = LEAVE_APPROVAL_FIELD_NAMES.filter(name => name !== '休假人员姓名（程序）');
+  const previousNames = oldNames.filter(name => name !== '休假类型');
+  const [old, previous, legacy] = await Promise.all([
+    readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: oldNames }),
     readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: previousNames }),
     readLatestPersistedBitableRecordSnapshot({ ...options, fieldNames: previousNames.filter((name) => name !== '替班安排') }),
   ]);
-  return [previous, legacy].reduce(
+  return [old, previous, legacy].reduce(
     (newest, candidate) => candidate && (!newest || candidate.fetchedAt > newest.fetchedAt) ? candidate : newest,
     current,
   );
@@ -705,12 +717,9 @@ export function readApprovedLeaveAssignmentsFromFields(
 
 function validateLeaveApprovalRecords(records: BitableRecordItem[]): void {
   if (records.length === 0) return;
-  const hasVisibleMarker = records.some((record) =>
-    Object.prototype.hasOwnProperty.call(
-      record.fields || {},
-      '系统审批完成标记',
-    ),
-  );
+  const hasVisibleMarker = records.some(record => [
+    '系统审批完成标记', '请假工作流状态', '审批进度', 'fld1k05IQ9',
+  ].some(field => Object.hasOwn(record.fields || {}, field)));
   if (!hasVisibleMarker) {
     throw new Error('请休假审批完成标记不可用');
   }
@@ -723,6 +732,8 @@ function mapApprovedLeaveRequest(
   const leaveStaff = readApprovedLeaveStaff(fields);
   if (leaveStaff.length === 0) return null;
   const leaveType = extractDisplayText(pickField(fields, ['休假类型'])).trim();
+  const workflowApproved = isWorkflowApproved(fields);
+  const platformApproval = isPlatformApproval(fields);
   const revisionText = extractDisplayText(pickField(fields, ['替班调整版本'])).trim();
   const invalidAssignmentRevision = revisionText !== '' && (!Number.isSafeInteger(Number(revisionText)) || Number(revisionText) < 0);
 
@@ -740,10 +751,11 @@ function mapApprovedLeaveRequest(
     impactedScheduleRecordIds: extractStaffNames(
       pickField(fields, ['系统影响排班记录ID']),
     ),
-    ...(!isPlatformApproval(fields) && leaveType && leaveType !== '差旅'
+    ...(workflowApproved ? { workflowApproved: true } : {}),
+    ...(!platformApproval && (leaveType || workflowApproved) && leaveType !== '差旅'
       ? { manualBaseApproval: true }
       : {}),
-    ...(leaveType && isPlatformApproval(fields) ? {
+    ...(leaveType && platformApproval ? {
       platformManaged: true,
       isBusinessTravel: leaveType === '差旅',
     } : {}),
@@ -759,8 +771,8 @@ function mapApprovedLeaveRequest(
 }
 
 function readApprovedLeaveStaff(fields: Record<string, unknown>): string[] {
-  return isApprovalComplete(fields)
-    ? extractStaffNames(pickField(fields, ['休假人员（文本）', '休假人员']))
+  return isLeaveApprovalComplete(fields)
+    ? extractStaffNames(pickField(fields, [...LEAVE_PERSON_FIELD_CANDIDATES]))
     : [];
 }
 
@@ -814,9 +826,21 @@ function attachShiftDetails(
       const details = detailsByLeaveRecordId.get(request.recordId);
       const revision = request.assignmentRevision || 0;
       const current = details?.filter((detail) => detail.revision === revision);
+      const application = localProjection?.applications.get(request.recordId) as {
+        status?: string; resolvedAction?: string; snapshot?: { applicantName?: string };
+      } | undefined;
+      const locallyApproved = application?.resolvedAction === 'approve' &&
+        ['approved', 'approved_syncing', 'sync_error'].includes(application.status ?? '') &&
+        request.leaveStaff.length === 1 &&
+        normalizeStaffName(application.snapshot?.applicantName ?? '') === normalizeStaffName(request.leaveStaff[0]);
+      // The cloud workflow status may have been approved directly in Base
+      // while no local approval task exists to write back the actual roster.
+      const needsBackfill = request.workflowApproved && request.platformManaged &&
+        !request.isBusinessTravel && !locallyApproved;
       const candidate = {
         ...request,
         ...(current ? { shiftDetails: current } : {}),
+        ...(needsBackfill ? { manualBaseApproval: true } : {}),
       };
       const result = resolveLocalLeaveProjection(localProjection || { fingerprint: 'not-loaded', applications: new Map(), actions: new Map(), updates: new Map(), error: '原岗补位台账尚未读取' }, { ...candidate, ...(legacyMetadataRequests.has(request.recordId) ? { requiresOriginalPostMetadata: true } : {}) });
       if (result.kind === 'unavailable') return { ...candidate, substituteStaff: [], shiftDetails: [], unavailableReason: result.reason, unavailableScheduleRecordIds: result.scheduleRecordIds };
@@ -1030,20 +1054,38 @@ export function projectManualLeaveMovement(
   const rostered = new Set(extractStaffNames(pickField(fields, [
     'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
   ])).map(normalizeStaffName));
+  const actualField = ['fld2xDxrRH', '值班人员（实际）程序修改', '值班人员(实际)程序修改',
+    '值班人员程序修改', '值班人员（实际）手动修改', 'fldgeSx7S1', '值班人员（实际）', '值班人员(实际)']
+    .find(field => Object.hasOwn(fields, field));
+  const actualNames = new Set(extractStaffNames(actualField === undefined ? undefined : fields[actualField]).map(normalizeStaffName));
+  const recordedLeave = new Set(extractStaffNames(pickField(fields, [...RAW_LEAVE_STAFF_FIELD_CANDIDATES])).map(normalizeStaffName));
   const recordId = getRecordId(record);
   const leave = new Set<string>();
   const substitutes = new Set<string>();
   for (const request of requests) {
-    if (!request.manualBaseApproval || request.platformManaged || request.unavailableReason ||
+    if (!request.manualBaseApproval || request.isBusinessTravel || request.unavailableReason ||
         request.invalidAssignmentRevision || !request.startAt || !request.endAt ||
         (request.impactedScheduleRecordIds.length && !request.impactedScheduleRecordIds.includes(recordId))) continue;
+    // A newer program assignment must not fall back to a stale aggregate
+    // substitute while its per-shift details are still being synchronized.
+    if (request.platformManaged && request.shiftDetails && !request.shiftDetails.length &&
+        request.substituteStaff.length) continue;
     const names = request.shiftDetails?.length
       ? request.shiftDetails.filter(detail => detail.scheduleRecordIds.includes(recordId)).flatMap(detail => detail.substituteStaff)
       : request.substituteStaff;
     if (!request.shiftDetails?.length && names.length > 1 && !allowMultipleOnSingleRoster) continue;
     for (const name of request.leaveStaff) {
-      if (!rostered.has(normalizeStaffName(name)) ||
-          !requestAffectsSchedule({ ...request, impactedScheduleRecordIds: [] }, record, name) ||
+      const key = normalizeStaffName(name);
+      const exactWorkflowScope = request.workflowApproved && request.impactedScheduleRecordIds.length > 0;
+      const eligible = request.workflowApproved
+        ? actualNames.has(key) || recordedLeave.has(key) ||
+          ((exactWorkflowScope || actualField === undefined) && rostered.has(key))
+        : rostered.has(key);
+      const timeScope = { ...request, impactedScheduleRecordIds: [],
+        ...(exactWorkflowScope ? { building: '', team: '', shift: '' } : {}),
+      };
+      if (!eligible ||
+          !requestAffectsSchedule(timeScope, record, name) ||
           names.some(substitute => normalizeStaffName(substitute) === normalizeStaffName(name))) continue;
       leave.add(name);
       names.forEach(substitute => substitutes.add(substitute));
@@ -1059,16 +1101,44 @@ export function projectManualLeaveByRoster(
 ) {
   const result = new Map<string, Map<string, ReturnType<typeof projectManualLeaveMovement>>>();
   for (const request of requests) {
-    let uniqueRoster: BitableRecordItem | undefined;
+    let matchingRequest = request;
+    const matches = (candidate: ApprovedLeaveRequest) => records.filter(record =>
+      projectManualLeaveMovement(record, [{ ...candidate, substituteStaff: [] }]).leave.length,
+    );
+    let matched = matches(matchingRequest);
+    if (request.workflowApproved && !request.impactedScheduleRecordIds.length && !matched.length) {
+      // Formula-derived building/team can still refer to the old personnel
+      // column. Where the program name and actual shift are unambiguous, use
+      // the actual person's working time to locate the roster.
+      matchingRequest = { ...request, building: '', team: '', shift: '' };
+      matched = matches(matchingRequest);
+      if (!matched.length) {
+        // Retain original-roster matching for an employee the operator has
+        // already removed manually before marking the leave approved.
+        matchingRequest = { ...request, workflowApproved: false };
+        matched = matches(matchingRequest);
+      }
+    }
+    if (request.workflowApproved && !request.impactedScheduleRecordIds.length && matched.length > 1) {
+      // Without record IDs, avoid writing a leave to overlapping duplicate
+      // building/shift rows for the same person.
+      if (request.leaveStaff.length !== 1) continue;
+      const name = request.leaveStaff[0];
+      const schedules = matched.map(record => buildLeaveImpactSchedule(record, name))
+        .filter((row): row is LeaveRequestImpactSchedule => row !== null);
+      const impact = calculateLeaveRequestImpact(schedules, {
+        leaveStaffName: name, startAt: request.startAt || '', endAt: request.endAt || '',
+      });
+      if (impact.affectedSchedules.length !== matched.length ||
+          impact.affectedSchedules.some(row => row.leaveHours <= 0 || row.countedHours !== row.leaveHours)) continue;
+    }
     if (!request.shiftDetails?.length && request.substituteStaff.length > 1) {
       if (!request.startAt || !request.endAt || request.startAt.slice(0, 10) <= range.startDate ||
           request.endAt.slice(0, 10) > range.endDate) continue;
-      const matched = records.filter(record => projectManualLeaveMovement(record, [{ ...request, substituteStaff: [] }]).leave.length);
       if (matched.length !== 1) continue;
-      uniqueRoster = matched[0];
     }
-    for (const record of uniqueRoster ? [uniqueRoster] : records) {
-      const movement = projectManualLeaveMovement(record, [request], Boolean(uniqueRoster));
+    for (const record of matched) {
+      const movement = projectManualLeaveMovement(record, [matchingRequest], matched.length === 1);
       if (!movement.leave.length) continue;
       const id = getRecordId(record);
       const assignments = result.get(id) || new Map();
@@ -1141,15 +1211,13 @@ function isPlatformApproval(fields: Record<string, unknown>): boolean {
   return extractDisplayText(pickField(fields, ['审批来源'])).replace(/\s+/g, '') === '程序卡片';
 }
 
-function isApprovalComplete(fields: Record<string, unknown>): boolean {
-  if (isPlatformApproval(fields)) {
-    return (
-      extractDisplayText(pickField(fields, ['请假工作流状态']))
-        .trim()
-        .replace(/\s+/g, '') === '已审批'
-    );
-  }
+function isWorkflowApproved(fields: Record<string, unknown>): boolean {
+  return extractDisplayText(pickField(fields, ['请假工作流状态'])).replace(/\s+/g, '') === '已审批';
+}
 
+export function isLeaveApprovalComplete(fields: Record<string, unknown>): boolean {
+  if (isWorkflowApproved(fields)) return true;
+  if (isPlatformApproval(fields)) return false;
   return (
     extractDisplayText(
       pickField(fields, [...LEAVE_APPROVAL_COMPLETE_FIELD_CANDIDATES]),

@@ -32,12 +32,18 @@ const KIND_CASES = [
 ] as const;
 const API = `https://open.feishu.cn/open-apis/bitable/v1/apps/${CROSS_ISSUE_APP_TOKEN}/tables`;
 
-test('rectification notes alone do not count as closed', () => {
-  const issue = { record_id: 'rec_summary', fields: { 楼栋: '南通A楼', 月份: '11月', 类型: '演练', 演练: ['rec_detail'], 整改情况: '待补证' } };
+test('rectification content or completion closes an issue independently of review', () => {
+  const issue = { record_id: 'rec_summary', fields: { 楼栋: '南通A楼', 月份: '11月', 类型: '演练', 演练: ['rec_detail'], 整改情况: '' } };
   const statuses = [
-    [{ 整改措施: '待补证' }, 'pending', 0],
-    [{ 整改措施: '已处理', 整改完成: true }, 'verification', 0],
+    [{ 整改措施: '已回收' }, 'closed', 100],
+    [{ 整改措施: '已回收', 整改完成: false, 整改复核: false }, 'closed', 100],
+    [{ 整改措施: '已处理', 整改完成: true }, 'closed', 100],
+    [{ 整改措施: '已处理', 整改完成: true, 整改复核: false }, 'closed', 100],
     [{ 整改措施: '已处理', 整改完成: true, 整改复核: true }, 'closed', 100],
+    [{ 整改完成: true }, 'closed', 100],
+    [{ 整改措施: '重新培训演练', 整改完成: false, 整改复核: true }, 'closed', 100],
+    [{ 整改措施: '   ', 整改完成: false }, 'unresolved', 0],
+    [{ 整改完成: false, 整改复核: true }, 'unresolved', 0],
   ] as const;
   for (const [fields, status, closureRate] of statuses) {
     const data = mapCrossInspectionDashboard([issue], {
@@ -152,7 +158,7 @@ describe('cross-inspection issue Bitable writes', () => {
     const { http, seed, seedDetail, read, put, post, onChange } = harness();
     const people = jest.fn(async () => [{ value: 'ou_candidate', label: '可选人员' }]);
     const writer = new CrossIssueWriter(http, () => undefined, people, () => true, onChange);
-    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recOpenFast', { ...summary('drill', 'recFastDetail'), 问题提交人: [{ id: 'ou_existing', name: '原提出人' }] });
+    seed(CROSS_ISSUE_SUMMARY_TABLE, 'recOpenFast', { ...summary('drill', 'recFastDetail'), 整改情况: '原整改内容', 问题提交人: [{ id: 'ou_existing', name: '原提出人' }] });
     seedDetail(CROSS_ISSUE_SOURCES.drill.tableId, 'recFastDetail', 'recOpenFast', { 飞检楼栋: '南通A楼', 整改措施: '原整改内容' });
     const fast = await writer.editor('drill', 'recOpenFast', ADMIN, undefined, false);
     expect(people).not.toHaveBeenCalled();
@@ -162,11 +168,16 @@ describe('cross-inspection issue Bitable writes', () => {
     expect(people).toHaveBeenCalledTimes(1);
     expect(full.fields.find(field => field.key === 'owner')?.options?.map(option => option.value)).toEqual(['ou_candidate', 'ou_existing']);
     expect(full.revision).toBe(fast.revision);
-    await writer.save('drill', 'recOpenFast', { clientMutationId: MUTATION, revision: fast.revision, values: { rectification: '变更后的整改' } }, ADMIN);
+    const saved = await writer.save('drill', 'recOpenFast', { clientMutationId: MUTATION, revision: fast.revision, values: { rectification: '变更后的整改' } }, ADMIN);
+    expect(saved.issue).toMatchObject({ status: 'closed', rectification: '变更后的整改' });
     expect(people).toHaveBeenCalledTimes(1);
     expect(post).not.toHaveBeenCalled();
     expect(put).toHaveBeenCalledTimes(1);
     expect(read(CROSS_ISSUE_SOURCES.drill.tableId, 'recFastDetail')?.fields?.['整改措施']).toBe('变更后的整改');
+    const current = await writer.editor('drill', 'recOpenFast', ADMIN, undefined, false);
+    const cleared = await writer.save('drill', 'recOpenFast', { clientMutationId: '00000000-0000-4000-8000-000000000002', revision: current.revision, values: { rectification: '' } }, ADMIN);
+    expect(cleared.issue).toMatchObject({ status: 'unresolved', rectification: '' });
+    expect(read(CROSS_ISSUE_SUMMARY_TABLE, 'recOpenFast')?.fields?.['整改情况']).toBe('原整改内容');
   });
   const originalReceiptDir = process.env.RISK_CROSS_ISSUE_REGISTRATION_DIR;
   let receiptDir: string;
@@ -396,7 +407,8 @@ describe('cross-inspection issue Bitable writes', () => {
     await expect(service.saveCrossIssue('drill', recordId, {
       ...rectification, values: { ...rectification.values, building: '南通B楼' },
     }, principal)).rejects.toBeInstanceOf(ForbiddenException);
-    await service.saveCrossIssue('drill', recordId, rectification, principal);
+    const completed = await service.saveCrossIssue('drill', recordId, rectification, principal);
+    expect(completed.issue).toMatchObject({ status: 'closed', rectificationComplete: true });
     const [detailId] = read(CROSS_ISSUE_SUMMARY_TABLE, recordId)?.fields?.[drill.label] as string[];
     expect(read(drill.tableId, detailId)?.fields).toMatchObject({ 整改措施: '本楼整改完成', 整改完成: true, 飞检楼栋: '南通A楼' });
 

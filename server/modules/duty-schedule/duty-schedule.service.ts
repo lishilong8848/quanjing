@@ -3,7 +3,7 @@ import { assertBusinessOperation } from '../../common/access/assert-business-ope
 import type { DutyLocalSyncResult, DutyLocalSyncTaskResponse } from '../../../shared/duty-local-sync.interface';
 import { describeDutyLocalSyncFailure, DutyLocalSyncTasks, validDutyLocalSyncId } from './duty-local-sync.task';
 import { dutyThreeMonthRange } from './duty-local-sync.snapshot';
-import { rollingScheduleReader, synchronizeRollingSchedule } from './rolling-schedule-sync';
+import { readRollingScheduleRange, rollingScheduleReader, synchronizeRollingSchedule } from './rolling-schedule-sync';
 import { resolveDutyDailyReportStateFilePath } from './duty-daily-report-state-path';
 import {
   BadGatewayException,
@@ -62,6 +62,7 @@ import {
   extractDisplayValues,
   extractNumberValue,
   fetchBitableRecords,
+  fetchBitableRecordsByIds,
   getBitableRecordsFetchedAt,
   getBitableSyncTime,
   inheritBitableReadMetadata,
@@ -87,8 +88,11 @@ import {
   refreshVerifiedLeaveApprovalSnapshot,
   LeaveApprovalCacheError,
   SYSTEM_APPROVED_LEAVE_STAFF_FIELD,
+  SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD,
   SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
   SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD,
+  RAW_LEAVE_STAFF_FIELD_CANDIDATES,
+  RAW_SUBSTITUTE_STAFF_FIELD_CANDIDATES,
   waitForLeaveScheduleCacheRecovery,
   type LeaveApprovalSnapshot,
 } from '@server/common/feishu/leave-approval-source';
@@ -232,6 +236,7 @@ import {
   type LeaveSubstituteRepairItem,
 } from './leave-substitute-audit';
 import {
+  DUTY_STAFF_ACTUAL_FIELD_CANDIDATES,
   DUTY_STAFF_PROGRAM_MODIFIED_FIELD_CANDIDATES,
   findWritableDutyProgramModifiedBitableField,
   inferWritableDutyProgramModifiedFieldMetaFromRecordFieldNames,
@@ -249,7 +254,18 @@ import {
   toBitableFieldNamePayload,
   type BitableRecordUpdate,
 } from './bitable-record-update';
-import { buildDutyProgramModifiedRefreshItem } from './duty-program-modified-refresh';
+import {
+  buildDutyProgramModifiedRefreshPlan,
+  type DutyProgramModifiedRosterInput,
+} from './duty-program-modified-refresh';
+import {
+  dutyRosterRefreshLedgerPath,
+  lockDutyRosterRefreshLedger,
+  readDutyRosterRefreshLedger,
+  resolveDutyRosterRuleState,
+  saveDutyRosterRefreshLedger,
+  type DutyRosterRefreshLedger,
+} from './duty-program-modified-refresh-state';
 import {
   isLeaveRequestApprovalComplete,
   resolveApprovalAwareDutyStaffFromFields,
@@ -257,6 +273,7 @@ import {
 } from './approved-leave-visibility';
 import { isValidOoxmlDocument } from './change-request-document-validator';
 import {
+  addShanghaiDays,
   getDutyProgramModifiedRefreshWindow,
   type DutyStaffActualRefreshWindow,
 } from './duty-staff-actual-refresh-window';
@@ -5743,7 +5760,18 @@ export class DutyScheduleService {
       }
     }
     if (!isDatabaseDisabled()) {
-      await this.replaceLocalScheduleRecords(records, result.finalValues, rollingRange);
+      // A concurrent edit or uncertain write invalidates the earlier actual
+      // roster even if no write receipt was returned.
+      if (rollingRange && (result.failed || result.finalValues.size)) {
+        const verified = await readRollingScheduleRange({
+          appToken: this.scheduleAppToken, tableId: this.scheduleTableId, tableName: '值班排班',
+        }, rollingRange.startDate, rollingRange.endDate, { now });
+        await this.replaceLocalScheduleRecords(verified.flatMap(month => month.snapshot.records), new Map(), rollingRange);
+      } else if (result.failed) {
+        await this.replaceLocalScheduleRecords(await this.fetchFeishuScheduleRecords(true, true), new Map());
+      } else {
+        await this.replaceLocalScheduleRecords(records, result.finalValues, rollingRange);
+      }
     }
 
     return {
@@ -5756,7 +5784,7 @@ export class DutyScheduleService {
       updated: result.finalValues.size,
       skipped: Math.max(0, result.total - result.finalValues.size),
       failed: result.failed,
-      message: `值班人员（实际）程序修改规则刷新完成（${startDate}至${endDate}）：重置 ${result.reset} 条，规则调整 ${result.ruleUpdated} 条，失败 ${result.failed} 条`,
+      message: `值班人员（实际）程序修改规则刷新完成（${startDate}至${endDate}）：计划初始化/同步 ${result.reset} 条，规则调整 ${result.ruleUpdated} 条，失败 ${result.failed} 条`,
       failures: result.failures,
     };
   }
@@ -5766,6 +5794,23 @@ export class DutyScheduleService {
     window: DutyStaffActualRefreshWindow,
     assertCurrent?: () => Promise<void>,
   ): Promise<DutyProgramModifiedRefreshRecordsResult> {
+    const file = dutyRosterRefreshLedgerPath(this.scheduleAppToken, this.scheduleTableId);
+    const release = await lockDutyRosterRefreshLedger(file);
+    try {
+      const ledger = await readDutyRosterRefreshLedger(file);
+      return await this.applyProgramModifiedDutyStaffRules(records, window, file, ledger, assertCurrent);
+    } finally {
+      await release();
+    }
+  }
+
+  private async applyProgramModifiedDutyStaffRules(
+    records: BitableRecordItem[],
+    window: DutyStaffActualRefreshWindow,
+    file: string,
+    ledger: DutyRosterRefreshLedger,
+    assertCurrent?: () => Promise<void>,
+  ): Promise<DutyProgramModifiedRefreshRecordsResult> {
     const fieldMetas = await this.fetchScheduleFieldMetasWithFallback(records);
     const sourceField = this.findBitableField(
       fieldMetas,
@@ -5773,31 +5818,76 @@ export class DutyScheduleService {
       ['fldJi5bxBG'],
     );
     if (!sourceField) {
-      throw new Error('未找到「人员（文本）」字段，无法重置程序修改人员');
+      throw new Error('未找到「人员（文本）」字段，无法核对排班计划');
     }
     const programField = this.resolveDutyStaffActualField(fieldMetas);
-    const plan = this.buildProgramModifiedDutyStaffPlan(records, window, [
-      sourceField.field_id,
-      sourceField.field_name,
-      'fldJi5bxBG',
-      '人员（文本）',
-      '人员文本',
-      '人员',
-    ]);
+    const plannedCandidates = [sourceField.field_id, sourceField.field_name, 'fldJi5bxBG', '人员（文本）', '人员文本', '人员'];
+    const actualCandidates = [programField.field_id, programField.field_name, ...DUTY_STAFF_ACTUAL_FIELD_CANDIDATES];
+    const plan = this.buildProgramModifiedDutyStaffPlan(
+      records, window, plannedCandidates, actualCandidates, ledger,
+    );
     const fieldKey = programField.field_name || programField.field_id;
-    const stored = new Map(records.map((record) => [getRecordId(record), extractDisplayText(
-      pickField(record.fields || {}, [programField.field_id, programField.field_name]),
-    )]));
-    const changed = plan.filter((item) => stored.get(item.recordId) !== item.finalText);
+    const original = new Map(records.map(record => [getRecordId(record), record]));
+    const stored = new Map(records.map(record => [
+      getRecordId(record), this.readProgramModifiedStaff(record.fields || {}, actualCandidates),
+    ]));
+    const changed = plan.filter(item => item.state &&
+      !isDeepStrictEqual(stored.get(item.recordId) ?? [], item.state.actualStaff));
     const finalValues = new Map<string, string>();
-    if (changed.length === 0) return { total: plan.length, reset: 0, ruleUpdated: 0, failed: 0, failures: [], finalValues };
+    await assertCurrent?.();
+
+    // A direct Feishu edit may happen during the source read. Re-read only
+    // proposed writes and keep the newer roster/rule inputs if they changed.
+    const conflicts = new Set<string>();
+    if (changed.length) {
+      const fresh = await fetchBitableRecordsByIds(this.httpService, {
+        appToken: this.scheduleAppToken, tableId: this.scheduleTableId, tableName: '值班排班',
+      }, changed.map(item => item.recordId));
+      const freshById = new Map(fresh.map(record => [getRecordId(record), record]));
+      for (const item of changed) {
+        const before = original.get(item.recordId);
+        const after = freshById.get(item.recordId);
+        if (!before || !after || !isDeepStrictEqual(
+          this.programModifiedRefreshInputs(before.fields || {}, plannedCandidates, actualCandidates),
+          this.programModifiedRefreshInputs(after.fields || {}, plannedCandidates, actualCandidates),
+        )) conflicts.add(item.recordId);
+      }
+    }
+    const writes = changed.filter(item => !conflicts.has(item.recordId));
+    const writeIds = new Set(writes.map(item => item.recordId));
+    const failures = [...conflicts].map(recordId => ({ recordId, error: '排班内容已发生变化，保留最新实际人员' }));
+
+    // Save the last observed inputs and intent before the external write. A
+    // timeout or process restart can be reconciled using the next fresh read.
+    const keepFrom = addShanghaiDays(getDutyProgramModifiedRefreshWindow().startDate, -60);
+    const prepared: DutyRosterRefreshLedger = Object.fromEntries(Object.entries(ledger)
+      .filter(([, entry]) => (entry.pending?.next.scheduleDate ?? entry.settled?.scheduleDate ?? '') >= keepFrom));
+    for (const item of plan) {
+      if (!item.state || conflicts.has(item.recordId)) continue;
+      if (writeIds.has(item.recordId)) {
+        const beforeActual = stored.get(item.recordId);
+        prepared[item.recordId] = {
+          settled: resolveDutyRosterRuleState(ledger[item.recordId], item.state.scheduleDate, beforeActual),
+          pending: { beforeActualStaff: beforeActual ?? [], next: item.state },
+        };
+      } else {
+        prepared[item.recordId] = { settled: item.state };
+      }
+    }
+    if (!isDeepStrictEqual(ledger, prepared)) await saveDutyRosterRefreshLedger(file, prepared);
+    if (!writes.length) {
+      if (conflicts.size) invalidateBitableRecordCache({
+        appToken: this.scheduleAppToken, tableId: this.scheduleTableId, deletePersisted: true,
+      });
+      return { total: plan.length, reset: 0, ruleUpdated: 0, failed: failures.length, failures, finalValues };
+    }
 
     const tenantAccessToken = await this.getFeishuTenantAccessToken();
     await assertCurrent?.();
     let writeResult: Awaited<ReturnType<DutyScheduleService['batchUpdateScheduleTextField']>>;
     try {
       writeResult = await this.batchUpdateScheduleTextField(
-        changed.map((item) => ({ record_id: item.recordId, fields: { [fieldKey]: item.finalText } })),
+        writes.map(item => ({ record_id: item.recordId, fields: { [fieldKey]: item.finalText } })),
         this.scheduleAppToken,
         this.scheduleTableId,
         tenantAccessToken,
@@ -5811,20 +5901,46 @@ export class DutyScheduleService {
       });
     }
     const updatedIds = new Set(writeResult.updatedIds);
+    const settled = { ...prepared };
     let reset = 0;
-    for (const item of changed) {
+    for (const item of writes) {
       if (!updatedIds.has(item.recordId)) continue;
       finalValues.set(item.recordId, item.finalText);
+      settled[item.recordId] = { settled: item.state };
       if (item.resetText === item.finalText) reset++;
     }
+    if (!isDeepStrictEqual(settled, prepared)) await saveDutyRosterRefreshLedger(file, settled);
+    failures.push(...writeResult.failures);
     return {
       total: plan.length,
       reset,
       ruleUpdated: finalValues.size - reset,
-      failed: writeResult.failures.length,
-      failures: writeResult.failures,
+      failed: failures.length,
+      failures,
       finalValues,
     };
+  }
+
+  private readProgramModifiedStaff(fields: Record<string, unknown>, candidates: string[]): string[] | undefined {
+    const field = candidates.find(candidate => Object.hasOwn(fields, candidate));
+    return field === undefined ? undefined :
+      [...new Set(extractDisplayValues(fields[field]).flatMap(value => this.splitDutyPersonText(value)))];
+  }
+
+  private programModifiedRefreshInputs(
+    fields: Record<string, unknown>, plannedCandidates: string[], actualCandidates: string[],
+  ): unknown[] {
+    return [
+      this.extractScheduleDateFromFields(fields),
+      this.readProgramModifiedStaff(fields, actualCandidates),
+      ...[
+        plannedCandidates, [...RAW_LEAVE_STAFF_FIELD_CANDIDATES], [...RAW_SUBSTITUTE_STAFF_FIELD_CANDIDATES],
+        ['缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班', 'fldVhIK9z2'],
+        ['差旅人员', '出差人员', '差旅', '差旅人员信息', 'fld84KVIN7'],
+        ['fldnP4gXMn', 'fldUHstSKX', '机楼', '楼栋', '值守机楼'],
+        ['fldE9Gwnk7', '班组', '班别'], ['fldqPpOgW5', '班次', '值班班次'],
+      ].map(candidates => this.getSchedulePersonNamesFromCandidates(fields, candidates)),
+    ];
   }
 
   private buildProgramModifiedDutyStaffPlan(
@@ -5836,8 +5952,10 @@ export class DutyScheduleService {
       '人员文本',
       '人员',
     ],
+    actualStaffFieldCandidates: string[] = DUTY_STAFF_ACTUAL_FIELD_CANDIDATES,
+    ledger: DutyRosterRefreshLedger = {},
   ) {
-    const plan = records
+    const roster = records
       .map((record) => {
         const fields = record.fields || {};
         const recordId = getRecordId(record);
@@ -5868,17 +5986,39 @@ export class DutyScheduleService {
           return !travelSubstituteKeys.has(key) || leaveSubstituteKeys.has(key);
         });
 
-        return buildDutyProgramModifiedRefreshItem({
+        const actualStaff = this.readProgramModifiedStaff(fields, actualStaffFieldCandidates);
+        const rawReplacements = fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] === true
+          ? fields[SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD] : undefined;
+        return {
           recordId,
+          scheduleDate,
+          building: normalizeBuildingForFrontend(extractDisplayText(
+            pickField(fields, ['fldnP4gXMn', 'fldUHstSKX', '机楼', '楼栋', '值守机楼']),
+          )),
+          team: normalizeTeamForFrontend(extractDisplayText(
+            pickField(fields, ['fldE9Gwnk7', '班组', '班别']),
+          )),
+          shift: normalizeShiftForFrontend(extractDisplayText(
+            pickField(fields, ['fldqPpOgW5', '班次', '值班班次']),
+          )),
+          actualStaff,
+          previous: resolveDutyRosterRuleState(ledger[recordId], scheduleDate, actualStaff),
+          approvalVerified: fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== false,
+          rawLeaveStaff: approvedLeave.rawLeaveStaff,
+          rawSubstituteStaff: approvedLeave.rawSubstituteStaff,
+          postReplacements: Array.isArray(rawReplacements) ? rawReplacements : undefined,
           plannedStaff: this.getSchedulePersonNamesFromCandidates(
             fields,
             plannedStaffFieldCandidates,
           ),
-          leaveStaff: approvedLeave.leaveStaff,
+          leaveStaff: [
+            ...approvedLeave.leaveStaff,
+            ...assignments.filter(assignment => !assignment.isBusinessTravel).map(assignment => assignment.leaveStaffName),
+          ],
           substituteStaff: leaveSubstitutes,
           vacancySubstituteStaff: [
             ...this.getSchedulePersonNamesFromCandidates(fields, [
-              '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班',
+              '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班', 'fldVhIK9z2',
             ]),
             ...travelSubstitutes,
           ],
@@ -5888,20 +6028,16 @@ export class DutyScheduleService {
               '出差人员',
               '差旅',
               '差旅人员信息',
+              'fld84KVIN7',
             ]),
             ...this.getSchedulePersonNamesFromCandidates(fields, [
               SYSTEM_APPROVED_TRAVEL_STAFF_FIELD,
             ]),
           ],
-        });
+        } satisfies DutyProgramModifiedRosterInput;
       })
-      .filter(
-        (
-          item,
-        ): item is ReturnType<typeof buildDutyProgramModifiedRefreshItem> =>
-          Boolean(item),
-      );
-    return plan;
+      .filter((item): item is NonNullable<typeof item> => item !== null);
+    return buildDutyProgramModifiedRefreshPlan(roster, window);
   }
 
   private async batchUpdateScheduleTextField(

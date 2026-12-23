@@ -1963,8 +1963,15 @@ export class LeaveWorkflowService {
       ...assignments.flatMap((row) => row.scheduleRecordIds),
     ])];
     const activeIds = new Set(assignments.flatMap((row) => [...row.scheduleRecordIds, ...(row.originalPostBackfills || []).flatMap((backup) => backup.group.scheduleRecordIds)]));
+    const currentOriginalPosts = new Map(assignments.flatMap(row => (row.originalPostBackfills || []).flatMap(backup =>
+      backup.group.scheduleRecordIds.map(id => [id, { primary: row.substituteName, backup: backup.substituteName }] as const),
+    )));
     const releasedOriginalPosts = [...new Map(history.flatMap((row) => (row.originalPostBackfills || []).flatMap((backup) => {
-      const scheduleRecordIds = backup.group.scheduleRecordIds.filter((id) => !activeIds.has(id));
+      const scheduleRecordIds = backup.group.scheduleRecordIds.filter(id => {
+        if (!activeIds.has(id)) return true;
+        const current = currentOriginalPosts.get(id);
+        return !current || current.primary !== row.substituteName || current.backup !== backup.substituteName;
+      });
       return scheduleRecordIds.length ? [{ scheduleRecordIds, previousPrimaryName: row.substituteName, previousBackupName: backup.substituteName }] : [];
     })).map((row) => [JSON.stringify(row), row])).values()];
     const cleared = revision > 0 ? (application.snapshot.shiftGroups || [])

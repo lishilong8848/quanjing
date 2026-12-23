@@ -714,14 +714,15 @@ describe('RiskInspectionService', () => {
     expect(dashboard.issues).toHaveLength(3);
     for (const [i,kind] of kinds.entries()) {
       expect(dashboard.issues.find(issue => issue.type === kind)).toMatchObject({
-        inspectionItem:'样例项'+i,issueLevel:'一般',rectificationComplete:true,rectificationReviewed:false,
+        inspectionItem:'样例项'+i,issueLevel:'一般',rectificationComplete:true,rectificationReviewed:false,status:'closed',
       });
     }
+    expect(dashboard.summary.closureRate).toBe(100);
     expect(JSON.stringify(dashboard)).not.toContain('不得展示');
     expect(mockedFetch).toHaveBeenCalledTimes(4);
   });
 
-  test('does not project untrusted, shared, malformed or cross-specialty detail through the aggregate formula', async () => {
+  test('counts recorded summary results without exposing untrusted or cross-specialty detail', async () => {
     const cases = ['recOther', 'recShared', 'recMixed', 'recBroken', 'recSpecialty', 'recLocal'];
     mockedFetch.mockImplementation(async (_http, options) => cases.map((id, i) => {
       const key = 'recDetail' + i;
@@ -737,9 +738,9 @@ describe('RiskInspectionService', () => {
       role: 'professional_engineer', purchaseBuilding: 'A楼', specialties: ['电气'], permissionContext: { module: 'risk', action: 'read' },
     });
     expect(dashboard.issues.slice(0, 5)).toEqual(cases.slice(0, 5).map(id =>
-      expect.objectContaining({ id, rectification: '', status: 'unknown', canEdit: false })));
+      expect.objectContaining({ id, rectification: '', status: 'closed', canEdit: false })));
     expect(dashboard.issues[5]).toMatchObject({ status: 'closed', rectification: '本专业', canDraftRectification: true });
-    expect(dashboard.summary.closureRate).toBe(16.7);
+    expect(dashboard.summary.closureRate).toBe(100);
     expect(JSON.stringify(dashboard)).not.toContain('隐藏');
     expect(mockedFetch.mock.calls[1][1].fieldNames).toBeUndefined();
   });
@@ -756,7 +757,7 @@ describe('RiskInspectionService', () => {
     const service = new RiskInspectionService(httpService);
     const result = await service.getCrossDashboard({ refresh: '1' }, { role: 'admin', purchaseBuilding: null });
     expect(result.sourceStatus).toBe('stale');
-    expect(result.issues.map(issue => issue.status)).toEqual(['unknown', 'closed']);
+    expect(result.issues.map(issue => issue.status)).toEqual(['closed', 'closed']);
     expect(result.warnings).toContainEqual(expect.stringContaining('演练整改明细读取失败'));
     expect(JSON.stringify(result)).not.toMatch(/保密|not-for-users/);
     expect(mockedFetch.mock.calls.every(([, opts]) => opts.forceRefresh && opts.allowStale === false)).toBe(true);
@@ -909,8 +910,8 @@ describe('RiskInspectionService', () => {
     const service = new RiskInspectionService(httpService);
     const result = await service.getCrossDashboard({ month: '2026-06' });
     expect(result.issues).toMatchObject([
-      { id: 'recWrong', rectification: '', status: 'unknown', canEdit: false },
-      { id: 'recRight', rectification: 'B楼明细内容', status: 'verification' },
+      { id: 'recWrong', rectification: '', status: 'closed', canEdit: false },
+      { id: 'recRight', rectification: 'B楼明细内容', status: 'closed' },
     ]);
   });
 

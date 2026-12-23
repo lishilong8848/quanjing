@@ -50,6 +50,70 @@ describe('BitableSyncService approved leave schedule sync', () => {
     expect(project(row('长白', '长白'), [{ ...request, team: '' }]).leave).toEqual([]);
   });
 
+  it.each(['飞书工作流', '程序卡片'])('backfills a workflow status manually set to approved from %s and the program name', async source => {
+    const service = createService();
+    service.SCHEDULE_APP_TOKEN = 'app_schedule';
+    service.SCHEDULE_TABLE_ID = 'tblRV9KeWFh9xCkm';
+    const date = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(new Date());
+    const main = {
+      record_id: 'recManualStatus',
+      fields: {
+        审批来源: source, 请假工作流状态: '待审批', 休假类型: '事假',
+        '休假人员姓名（程序）': '实际请假人', '休假人员（文本）': '旧公式人员',
+        '替班人员（填姓名）': '新替班人',
+        休假开始时间: Date.parse(`${date}T18:00:00+08:00`),
+        休假结束时间: Date.parse(`${date}T23:00:00+08:00`),
+        机楼: '110站', 班组: '长白', '班次（有关联）': '白',
+        ...(source === '程序卡片' ? { 系统影响排班记录ID: 'recRosterManual' } : {}),
+      },
+    };
+    const projection = {
+      fingerprint: 'manual approval',
+      applications: new Map([[main.record_id, { status: 'manager_pending', snapshot: { applicantName: '实际请假人' } }]]),
+      actions: new Map(), updates: new Map(),
+    };
+    const snapshot = () => approvalSource.buildCachedLeaveApprovalSnapshot({
+      records: [main], fetchedAt: Date.now(), expiresAt: Date.now() + 60_000,
+    }, Date.now(), 60_000, null, projection);
+    let approval = snapshot();
+    const row = { record_id: 'recRosterManual', fields: {
+      排班日期: date, 机楼: 'B楼', 班组: 'A班', 班次: '夜班',
+      '人员（文本）': '原计划人员 人工同事',
+      '值班人员（实际）程序修改': '实际请假人 人工同事',
+      '请假人员（请假表）': '', '替班人员（请假表）': '',
+    } };
+    const unrelated = { record_id: 'recOtherManual', fields: {
+      ...row.fields, '人员（文本）': '旧公式人员', '值班人员（实际）程序修改': '旧公式人员',
+    } };
+    service.fetchLeaveRosterRange = jest.fn(async () => [structuredClone(row), structuredClone(unrelated)]);
+    service.fetchApprovedLeaveScheduleRows = jest.fn(async () => [[], [structuredClone(row)], approval]);
+    jest.spyOn(approvalSource, 'readCachedLeaveApprovalSnapshot').mockImplementation(async () => approval);
+    jest.spyOn(bitableRead, 'getTenantAccessToken').mockResolvedValue('tenant_token');
+    const write = jest.fn(async (_url, body) => {
+      for (const update of body.records) {
+        expect(update.record_id).toBe(row.record_id);
+        Object.assign(row.fields, update.fields);
+      }
+      return { data: { code: 0 } };
+    });
+    service.httpService = { axiosRef: { post: write } };
+    await service.syncManualLeaveMovements(approval);
+    expect(write).not.toHaveBeenCalled();
+    const previous = approval;
+    main.fields.请假工作流状态 = '已审批';
+    approval = snapshot();
+    await service.syncManualLeaveMovements(approval, previous);
+    expect(row.fields).toMatchObject({
+      '请假人员（请假表）': '实际请假人', '替班人员（请假表）': '新替班人',
+      '值班人员（实际）程序修改': '人工同事 新替班人',
+    });
+    expect(unrelated.fields['值班人员（实际）程序修改']).toBe('旧公式人员');
+    row.fields['值班人员（实际）程序修改'] = '人工同事 后续人工替换';
+    await service.syncManualLeaveMovements(approval, approval);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(row.fields['值班人员（实际）程序修改']).toBe('人工同事 后续人工替换');
+  });
+
   it('backfills completed Base approvals by original person and overlapping shift, preserving unrelated cells', async () => {
     const service = createService();
     service.SCHEDULE_APP_TOKEN = 'app_schedule';
@@ -168,6 +232,12 @@ describe('BitableSyncService approved leave schedule sync', () => {
       '替班人员（请假表）': '人工补位、替班丁',
       '值班人员（实际）程序修改': '原值班 人工补位 替班丁',
     });
+    expect(write).toHaveBeenCalledTimes(3);
+    // A user may adjust an already synced actual shift without changing the
+    // existing completed approval. The recurring backfill must respect that.
+    row.fields['值班人员（实际）程序修改'] = '原值班 人工补位 新实际人员';
+    await service.syncManualLeaveMovements(approval);
+    expect(row.fields['值班人员（实际）程序修改']).toBe('原值班 人工补位 新实际人员');
     expect(write).toHaveBeenCalledTimes(3);
   });
 
@@ -577,7 +647,7 @@ describe('BitableSyncService approved leave schedule sync', () => {
     expect(night.fields).toMatchObject({ '替班人员（请假表）': '晚班替班', '值班人员（实际）程序修改': '晚班替班' });
   });
 
-  it('keeps legacy requests without source schedule IDs on their existing actual-only write path', async () => {
+  it('keeps legacy requests without source schedule IDs on the actual-only path and preserves manual teammates', async () => {
     const { service, row, scope, verifiedApproval, write } = createMovementFixture();
     Object.assign(verifiedApproval.requests[0], {
       impactedScheduleRecordIds: [],
@@ -586,7 +656,7 @@ describe('BitableSyncService approved leave schedule sync', () => {
     });
     row.fields['请假人员（请假表）'] = '申请人';
     await expect(service.syncApprovedLeaveScheduleSnapshot([], scope)).resolves.toEqual({ nonDutyRecords: 0, scheduleRecords: 1 });
-    expect(write.mock.calls[0][1].records[0].fields).toEqual({ '值班人员（实际）程序修改': '原计划人员' });
+    expect(write.mock.calls[0][1].records[0].fields).toEqual({ '值班人员（实际）程序修改': '手工值班人' });
   });
 
   it('retains planned teammates when the actual column is uninitialized', async () => {

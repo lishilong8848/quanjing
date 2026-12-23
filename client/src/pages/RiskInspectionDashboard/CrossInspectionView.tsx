@@ -485,6 +485,8 @@ function RiskLedgerPanel({ data, onOpenDetail, onEdit }: CrossInspectionViewProp
   const [month, setMonth] = useState('all');
   const [type, setType] = useState('all');
   const [status, setStatus] = useState('all');
+  const statusOptions = useMemo(() => Object.entries(CROSS_STATUS_LABELS).filter(([value]) =>
+    value === 'closed' || value === 'unresolved' || data.issues.some(issue => issue.status === value)), [data.issues]);
   const showAction = useMemo(() => data.issues.some(row => row.canEdit && row.sourceKind && row.id), [data.issues]);
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -517,7 +519,8 @@ function RiskLedgerPanel({ data, onOpenDetail, onEdit }: CrossInspectionViewProp
     setBuilding(keep(data.options.buildings));
     setMonth(keep(data.options.months));
     setType(keep(data.options.types));
-  }, [data.options]);
+    setStatus(keep(statusOptions.map(([value]) => value)));
+  }, [data.options, statusOptions]);
 
   useEffect(() => {
     setPage((current) => Math.min(current, totalPages));
@@ -577,7 +580,7 @@ function RiskLedgerPanel({ data, onOpenDetail, onEdit }: CrossInspectionViewProp
                 <SelectTrigger aria-label="整改状态筛选"><SelectValue /></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">全部状态</SelectItem>
-                  {Object.entries(CROSS_STATUS_LABELS).map(([value, label]) => (
+                  {statusOptions.map(([value, label]) => (
                     <SelectItem key={value} value={value}>{label}</SelectItem>
                   ))}
                 </SelectContent>

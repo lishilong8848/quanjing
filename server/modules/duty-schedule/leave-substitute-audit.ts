@@ -1,3 +1,5 @@
+import { LEAVE_PERSON_FIELD_CANDIDATES } from '../../common/feishu/leave-approval-source';
+
 export interface BitableLikeRecord {
   id?: string;
   record_id?: string;
@@ -125,7 +127,7 @@ const LEAVE_FIELDS = {
   building: ['fldInfluwF', '机楼', '机楼 (有关联）'],
   team: ['fldQJiJPd0', '班组'],
   shift: ['fldcbi40pZ', '班次（有关联）', '班次'],
-  leaveStaff: ['fldoiQwQuq', '休假人员（文本）', '休假人员'],
+  leaveStaff: [...LEAVE_PERSON_FIELD_CANDIDATES],
   needSubstitute: ['fld7noByKE', '是否需要替班（替班打√）'],
   substituteStaff: ['fldpUkeEzS', '替班人员（填姓名）'],
 };

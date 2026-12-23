@@ -194,14 +194,14 @@ const CROSS_METRIC_DEFINITIONS = [
     label: '历史遗留未解决问题',
     icon: AlertTriangle,
     tone: 'danger',
-    description: '历史月份中仍待整改或未解决的问题数量，不含已整改待验收',
+    description: '历史月份中尚未完成整改的问题数量',
   },
   {
     key: 'closureRate',
     label: '问题销项率',
     icon: CheckCircle2,
     tone: 'indigo',
-    description: '已完成整改并通过复核的问题占台账总数，待核对问题未计入已销项数量',
+    description: '整改情况有内容或已勾选整改完成的问题占台账总数',
   },
 ] as const;
 

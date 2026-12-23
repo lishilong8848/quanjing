@@ -486,7 +486,7 @@ export class DutyScheduleAutomationService implements OnApplicationBootstrap {
   @BindTrigger('cron1[10 */4 * * *]', {
     actionName: 'RefreshProgramModifiedDutyStaffFromRules',
     actionDesc:
-      '每4小时重置并按请假、替班、缺岗和差旅规则刷新今日至未来15天程序修改人员',
+      '每4小时核对今日至未来15天实际人员，仅同步计划和已核验的人员变动，保留人工调整',
   })
   async autoRefreshProgramModifiedDutyStaffEvery4Hours() {
     return this.runProgramModifiedDutyStaffRefresh({

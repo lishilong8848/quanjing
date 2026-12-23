@@ -91,6 +91,7 @@ jest.mock(
     }),
     extractNumberValue: jest.fn(() => null),
     fetchBitableRecords: jest.fn(),
+    fetchBitableRecordsByIds: jest.fn(),
     getRecordId: jest.fn(
       (record: { record_id?: string; id?: string }) =>
         record.record_id || record.id || '',
@@ -121,10 +122,20 @@ jest.mock(
 import { DutyScheduleService } from '../../server/modules/duty-schedule/duty-schedule.service';
 import {
   fetchBitableRecords,
+  fetchBitableRecordsByIds,
   invalidateBitableRecordCache,
 } from '@server/common/feishu/bitable-direct-read';
+import * as rosterRefreshState from '../../server/modules/duty-schedule/duty-program-modified-refresh-state';
+
+jest.mock('../../server/modules/duty-schedule/duty-program-modified-refresh-state', () => ({
+  ...jest.requireActual('../../server/modules/duty-schedule/duty-program-modified-refresh-state'),
+  lockDutyRosterRefreshLedger: jest.fn(),
+  readDutyRosterRefreshLedger: jest.fn(),
+  saveDutyRosterRefreshLedger: jest.fn(),
+}));
 
 describe('personnel movement handling', () => {
+  let rosterLedger: rosterRefreshState.DutyRosterRefreshLedger;
   function createService() {
     const service = new DutyScheduleService(
       {} as never,
@@ -163,11 +174,20 @@ describe('personnel movement handling', () => {
       failures: [],
     }));
     service.replaceLocalScheduleRecords = jest.fn(async () => 0);
+    jest.mocked(fetchBitableRecordsByIds).mockImplementation(async (_http, _source, ids) =>
+      (await service.fetchFeishuScheduleRecords()).filter((record: { record_id: string }) => ids.includes(record.record_id)),
+    );
     return service;
   }
 
   beforeEach(() => {
     jest.clearAllMocks();
+    rosterLedger = {};
+    jest.mocked(rosterRefreshState.lockDutyRosterRefreshLedger).mockResolvedValue(async () => undefined);
+    jest.mocked(rosterRefreshState.readDutyRosterRefreshLedger).mockImplementation(async () => structuredClone(rosterLedger));
+    jest.mocked(rosterRefreshState.saveDutyRosterRefreshLedger).mockImplementation(async (_file, entries) => {
+      rosterLedger = structuredClone(entries);
+    });
   });
 
   function createManualTravelService(approval: Record<string, unknown> = {}) {
@@ -582,7 +602,7 @@ describe('personnel movement handling', () => {
     ], 'scheduleApp', 'scheduleTable', 'tenant-token');
   });
 
-  it('restores the original shift when an earlier program override is no longer needed', async () => {
+  it('preserves a directly edited actual roster when there is no verified rule changing it', async () => {
     const service = createService();
     service.syncLocalDutyStaffActual = jest.fn(async () => undefined);
     service.fetchFeishuScheduleRecords = jest.fn(async () => [
@@ -605,20 +625,42 @@ describe('personnel movement handling', () => {
     expect(result).toMatchObject({
       success: true,
       total: 1,
-      updated: 1,
-      skipped: 0,
+      updated: 0,
+      skipped: 1,
       failed: 0,
     });
-    expect(service.batchUpdateScheduleTextField).toHaveBeenNthCalledWith(
-      1,
-      [{
-        record_id: 'manually-adjusted',
-        fields: { '值班人员（实际）程序修改': '张三' },
-      }],
-      'scheduleApp',
-      'scheduleTable',
-      'tenant-token',
-    );
+    expect(service.batchUpdateScheduleTextField).not.toHaveBeenCalled();
+    expect(rosterLedger['manually-adjusted'].settled?.actualStaff).toEqual(['江亮']);
+  });
+
+  it('preserves a long-white adjustment after a verified overnight substitution, including the next-day refresh', async () => {
+    const service = createService();
+    const longWhiteFields = {
+      fldnP4gXMn: 'building_b', fldE9Gwnk7: 'long_white', fldqPpOgW5: 'long_white',
+      fldJi5bxBG: '替班甲 长白乙 差旅丙',
+    };
+    service.fetchFeishuScheduleRecords = jest.fn(async () => [
+      { record_id: 'night', fields: {
+        fldZSaDbGf: '2026-12-22', fldnP4gXMn: 'building_b', fldE9Gwnk7: 'shift_a', fldqPpOgW5: 'night',
+        fldJi5bxBG: '值班甲 请假乙', fld4xMPICY: '请假乙', fldZnstUS3: '替班甲',
+        __systemLeaveApprovalVerified: true, __systemApprovedLeaveStaff: ['请假乙'],
+        __systemApprovedSubstituteStaff: ['替班甲'],
+        '值班人员（实际）程序修改': '值班甲 替班甲',
+      } },
+      { record_id: 'long-white-service-date', fields: {
+        ...longWhiteFields, fldZSaDbGf: '2026-12-22', '值班人员（实际）程序修改': '长白乙 差旅丙',
+      } },
+      { record_id: 'long-white-rollover', fields: {
+        ...longWhiteFields, fldZSaDbGf: '2026-12-23', '值班人员（实际）程序修改': '长白乙 差旅丙', 差旅人员: '差旅丙',
+      } },
+    ]);
+
+    await expect(service.refreshProgramModifiedDutyStaffFromRules({
+      source: 'manual-sync', startDate: '2026-12-23', endDate: '2026-12-23',
+    })).resolves.toMatchObject({ success: true, total: 1, updated: 1, skipped: 0 });
+    expect(service.batchUpdateScheduleTextField).toHaveBeenCalledWith([
+      { record_id: 'long-white-rollover', fields: { '值班人员（实际）程序修改': '长白乙' } },
+    ], 'scheduleApp', 'scheduleTable', 'tenant-token');
   });
 
   it('leaves an already-correct rule result in Feishu untouched', async () => {
@@ -645,8 +687,11 @@ describe('personnel movement handling', () => {
     const service = createService();
     jest.mocked(invalidateBitableRecordCache).mockClear();
     const records = [{ record_id: 'changed', fields: {
-      fldZSaDbGf: '2026-07-14', fldJi5bxBG: '张三', '值班人员（实际）程序修改': '旧值',
+      fldZSaDbGf: '2026-07-14', fldJi5bxBG: '张三', '值班人员（实际）程序修改': '张三 人工甲',
+      '请假人员（请假表）': '张三', __systemLeaveApprovalVerified: true,
+      __systemApprovedLeaveStaff: ['张三'],
     } }];
+    jest.mocked(fetchBitableRecordsByIds).mockResolvedValue(records);
     const window = { startDate: '2026-07-14', endDate: '2026-07-17' };
     await expect(service.refreshProgramModifiedDutyStaffRecords(records, window, async () => {
       throw Error('排班来源已变化');
@@ -658,5 +703,31 @@ describe('personnel movement handling', () => {
     await expect(service.refreshProgramModifiedDutyStaffRecords(records, window)).rejects.toThrow('Feishu timeout');
     expect(service.batchUpdateScheduleTextField).toHaveBeenCalledTimes(1);
     expect(invalidateBitableRecordCache).toHaveBeenCalledWith({ appToken: 'scheduleApp', tableId: 'scheduleTable', deletePersisted: true });
+    expect(rosterLedger.changed.pending?.next.actualStaff).toEqual(['人工甲']);
+
+    // A later read proves the timeout hid a committed write. It is recovered
+    // without reverting the user's additional change.
+    records[0].fields['值班人员（实际）程序修改'] = '人工甲 人工乙';
+    await expect(service.refreshProgramModifiedDutyStaffRecords(records, window)).resolves.toMatchObject({ failed: 0 });
+    expect(service.batchUpdateScheduleTextField).toHaveBeenCalledTimes(1);
+    expect(rosterLedger.changed.settled?.actualStaff).toEqual(['人工甲', '人工乙']);
+  });
+
+  it('keeps the latest Feishu actual roster if a user edits it while the rule refresh is running', async () => {
+    const service = createService();
+    const before = { record_id: 'race', fields: {
+      fldZSaDbGf: '2026-12-23', fldJi5bxBG: '张三 李四',
+      '值班人员（实际）程序修改': '张三 李四', '请假人员（请假表）': '张三',
+      __systemLeaveApprovalVerified: true, __systemApprovedLeaveStaff: ['张三'],
+    } };
+    service.fetchFeishuScheduleRecords = jest.fn(async () => [before]);
+    jest.mocked(fetchBitableRecordsByIds).mockResolvedValue([{
+      ...before, fields: { ...before.fields, '值班人员（实际）程序修改': '张三 新人工人员' },
+    }]);
+    await expect(service.refreshProgramModifiedDutyStaffFromRules({
+      startDate: '2026-12-23', endDate: '2026-12-23',
+    })).resolves.toMatchObject({ success: false, updated: 0, failed: 1 });
+    expect(service.batchUpdateScheduleTextField).not.toHaveBeenCalled();
+    expect(rosterLedger.race).toBeUndefined();
   });
 });

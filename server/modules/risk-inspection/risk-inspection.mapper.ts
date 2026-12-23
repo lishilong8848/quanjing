@@ -16,7 +16,6 @@ import type {
   CrossInspectionDashboard,
   CrossInspectionIssue,
   CrossIssueKind,
-  CrossRectificationStatus,
   RiskDistributionItem,
 } from '../../../shared/risk-inspection.interface';
 import { recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
@@ -604,8 +603,12 @@ function mapCrossInspectionRecord(
   const detail = detailRecord?.fields;
   const detailUnavailable = mixed || (!emptyCrossIssueLink(link) && !detail);
   const canEdit = kind && options.canEdit ? !detailUnavailable && options.canEdit(record) : undefined;
-  const rectification = detailUnavailable ? '' : crossIssueText(detail ? detail['整改措施'] : fields['整改情况']);
-  const unlinkedWithoutEvidence = !!options.details && !!kind && !links.length && !rectification.trim();
+  const summaryRectification = crossIssueText(fields['整改情况']);
+  const detailRectification = crossIssueText(detail?.['整改措施']);
+  const rectification = detailUnavailable ? '' : detailRectification || summaryRectification;
+  // The summary's rectification result determines closure even if the detail link needs repair.
+  // A verified detail also provides the current result while the summary formula catches up.
+  const completed = Boolean(summaryRectification.trim() || detailRectification.trim() || detail?.['整改完成'] === true);
   const createdAt = extractDateTimeIso(fields['创建时间']) || extractDateTimeIso(record.created_time);
   const month = crossMonthParts(extractDisplayText(fields['月份']));
   const yearText = extractDisplayText(fields['年度']).trim();
@@ -631,7 +634,7 @@ function mapCrossInspectionRecord(
     description: crossIssueText(fields['问题']) || '—',
     owner: extractDisplayText(fields['问题提交人']) || '—',
     rectification,
-    status: detailUnavailable || unlinkedWithoutEvidence ? 'unknown' : normalizeCrossStatus(rectification, detail),
+    status: completed ? 'closed' : 'unresolved',
     createdAt,
   };
 }
@@ -801,19 +804,6 @@ function normalizeAliStatus(value: string): AliRiskStatus {
   if (value.includes('整改')) return 'rectifying';
   if (value.includes('挂起')) return 'suspended';
   return 'unknown';
-}
-
-function normalizeCrossStatus(value: string, detail?: Record<string, unknown>): CrossRectificationStatus {
-  if (detail) {
-    if (detail['整改复核'] === true && detail['整改完成'] !== true) return 'unknown';
-    if (detail['整改完成'] === true) return detail['整改复核'] === true ? 'closed' : 'verification';
-    return value.trim() ? 'pending' : 'unresolved';
-  }
-  const text = value.trim();
-  if (!text || /^(未整改|未解决|未完成|未销项)$/u.test(text)) return 'unresolved';
-  if (/^(待整改|整改中|进行中|待处理)$/u.test(text)) return 'pending';
-  if (/^(待验收|待复核)$/u.test(text)) return 'verification';
-  return text === '待核对' ? 'unknown' : 'closed';
 }
 
 function crossMonthParts(value: string) {

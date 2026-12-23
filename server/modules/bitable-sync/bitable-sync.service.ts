@@ -83,7 +83,7 @@ import {
   inferTemporarySubstituteStaff,
 } from '@server/modules/duty-schedule/leave-substitute-audit';
 import { resolveApprovalAwareDutyStaffFromFields } from '@server/modules/duty-schedule/approved-leave-visibility';
-import { buildDutyProgramModifiedRefreshItem } from '@server/modules/duty-schedule/duty-program-modified-refresh';
+import { reconcileDutyProgramModifiedRoster } from '@server/modules/duty-schedule/duty-program-modified-refresh';
 import {
   DUTY_STAFF_PROGRAM_MODIFIED_FIELD_CANDIDATES,
   pickDutyStaffActualField,
@@ -636,8 +636,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       ? projectManualLeaveByRoster(records, previous.requests.filter(request => request.manualBaseApproval), range)
       : undefined;
     const verified = enrichScheduleRecordsWithLeaveApproval(records, {
-      ...approval, requests: approval.requests.filter(request => !request.manualBaseApproval),
+      ...approval, requests: approval.requests.filter(request => !request.manualBaseApproval || request.platformManaged),
     });
+    const requestsById = new Map(requests.map(request => [request.recordId, request]));
     const manualMovementFields = new Map<string, Map<MovementField, Set<string>>>();
     for (const record of verified) {
       const id = getRecordId(record);
@@ -647,34 +648,56 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       if (!date || !movements?.size || fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) continue;
       const currentLeave = this.readMovementField(fields, SCHEDULE_LEAVE);
       const currentSubstitutes = this.readMovementField(fields, SCHEDULE_SUBSTITUTE);
+      const currentActual = this.readMovementField(fields, SCHEDULE_ACTUAL);
+      const hasActualCell = Object.hasOwn(fields, SCHEDULE_ACTUAL) ||
+        Object.hasOwn(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
       const before = { ...(prepared[id]?.requests || {}) };
       const after = { ...before };
       const pending = { ...before };
       const leave = new Set<string>();
       const substitutes = new Set<string>();
+      const newSubstitutes = new Set<string>();
+      let previouslyApplied = true;
       for (const [requestId, movement] of movements) {
         const priorMovement = prior?.get(id)?.get(requestId);
         if (!Object.hasOwn(before, requestId) && priorMovement?.leave.every(name => currentLeave.has(name))) {
           before[requestId] = priorMovement.substitutes.filter(name => currentSubstitutes.has(name));
         }
+        const request = requestsById.get(requestId);
+        if (!Object.hasOwn(before, requestId) && request?.workflowApproved &&
+            (hasActualCell || request.platformManaged) &&
+            movement.leave.every(name => currentLeave.has(name) && !currentActual.has(name)) &&
+            movement.substitutes.every(name => currentSubstitutes.has(name))) {
+          // A completed workflow may already have written the original
+          // decision before the recurring scan first sees the manual status.
+          // Preserve actual roster edits made after that write.
+          before[requestId] = [...movement.substitutes];
+        }
         after[requestId] = movement.substitutes;
         pending[requestId] = [...new Set([...(before[requestId] || []), ...movement.substitutes])];
         movement.leave.forEach(name => leave.add(name));
-        movement.substitutes.forEach(name => substitutes.add(name));
+        const leaveRecorded = movement.leave.every(name => currentLeave.has(name));
+        if (!leaveRecorded || !Object.hasOwn(before, requestId)) previouslyApplied = false;
+        for (const name of movement.substitutes) {
+          substitutes.add(name);
+          if (!leaveRecorded || !before[requestId]?.includes(name) || !currentSubstitutes.has(name)) {
+            newSubstitutes.add(name);
+            previouslyApplied = false;
+          }
+        }
       }
       const protectedSubstitutes = new Set([...Object.values(after).flat(), ...extractDisplayValues(fields[SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD]).flatMap(name => this.splitStaffNames(name))]);
       const obsolete = new Set([...movements.keys()].flatMap(requestId => before[requestId] || []).filter(name => !protectedSubstitutes.has(name)));
       const nextLeave = new Set([...currentLeave, ...leave]);
       const nextSubstitutes = new Set([...currentSubstitutes, ...substitutes].filter(name => !obsolete.has(name)));
-      const currentActual = this.readMovementField(fields, SCHEDULE_ACTUAL);
-      const hasActualCell = Object.hasOwn(fields, SCHEDULE_ACTUAL) ||
-        Object.hasOwn(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
-      const fallbackActual = hasActualCell ? [] : extractDisplayValues(
+      const fallbackActual = hasActualCell || previouslyApplied ? [] : extractDisplayValues(
         pickDutyStaffActualField(fields) ?? pickField(fields, [
           'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
         ]),
       ).flatMap(name => this.splitStaffNames(name));
-      const nextActual = new Set([...currentActual, ...fallbackActual, ...substitutes]);
+      // The approved source may have been backfilled earlier. A subsequent
+      // adjustment of the actual roster must survive this recurring task.
+      const nextActual = new Set([...currentActual, ...fallbackActual, ...newSubstitutes]);
       const rosteredOrCovering = new Set(extractDisplayValues(pickField(fields, [
         'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
       ])).concat(extractDisplayValues(pickField(fields, ['缺岗替班人员', '缺岗替班', '缺岗替代', '缺岗人员替班'])))
@@ -3835,6 +3858,7 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         affectedRecordIds,
         revisions: { 'non-duty': revisions[0], schedule: revisions[1] },
         movement,
+        legacyReleaseScope: { primaryRecordIds, releasedOriginalPosts: approvalScope?.releasedOriginalPosts ?? [] },
       });
     try {
       const affectedIds = (rows: BitableRecordItem[]) => rows.map(getRecordId).filter((id) => affectedRecordIds.has(id));
@@ -4086,9 +4110,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     }
     if (restored) {
       for (const name of restored) additions.add(name);
-      for (const row of scope.releasedOriginalPosts) {
-        if (row.scheduleRecordIds.includes(recordId)) obsoleteSubstitutes.add(row.previousBackupName);
-      }
+    }
+    for (const row of scope.releasedOriginalPosts) {
+      if (row.scheduleRecordIds.includes(recordId)) obsoleteSubstitutes.add(row.previousBackupName);
     }
     const vacancySubstitutes = new Set(extractDisplayValues(pickField(fields, [
       '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班',
@@ -4111,6 +4135,10 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     affectedRecordIds: Set<string>;
     revisions: Record<LeaveRosterKind, LeaveRosterRevision>;
     movement?: LeaveMovementScope;
+    legacyReleaseScope?: {
+      primaryRecordIds: Set<string>;
+      releasedOriginalPosts: NonNullable<ApprovedLeaveScheduleSyncScope['releasedOriginalPosts']>;
+    };
     manualMovementFields?: ReadonlyMap<string, Map<MovementField, Set<string>>>;
   }): Promise<{ updated: boolean; names: Map<string, Set<string>>; movementFields: Map<string, Map<MovementField, Set<string>>>; writes: Array<{
     kind: LeaveRosterKind; ids: Set<string>; before: LeaveRosterRevision; after: LeaveRosterRevision;
@@ -4154,14 +4182,14 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         const currentStaff = extractDisplayValues(
           pickField(fields, [SCHEDULE_ACTUAL, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]]) ?? pickDutyStaffActualField(fields),
         ).flatMap((name) => this.splitStaffNames(name));
-        const effectiveStaff = currentStaff.length ? currentStaff : plannedStaff;
+        const hasActualCell = DUTY_STAFF_PROGRAM_MODIFIED_FIELD_CANDIDATES.some(name => Object.hasOwn(fields, name)) ||
+          Object.hasOwn(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
+        const effectiveStaff = hasActualCell || currentStaff.length ? currentStaff : plannedStaff;
         if (input.movement && tableId === LEAVE_MOVEMENT_SCHEDULE_TABLE) {
           if (fields[SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD] !== true) {
             throw new ServiceUnavailableException(`请休假审批后排班记录尚未核验: ${recordId}`);
           }
           const movement = input.movement;
-          const hasActualCell = Object.prototype.hasOwnProperty.call(fields, SCHEDULE_ACTUAL) ||
-            Object.prototype.hasOwnProperty.call(fields, MOVEMENT_FIELD_IDS[SCHEDULE_ACTUAL]);
           const movementField = movement.request.isBusinessTravel ? SCHEDULE_TRAVEL : SCHEDULE_LEAVE;
           const alreadyApplied = movement.requestIds.has(recordId) &&
             this.readMovementField(fields, movementField).has(movement.applicantName);
@@ -4179,33 +4207,53 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
         }
         if (plannedStaff.length === 0 && currentStaff.length === 0) continue;
 
-        const refresh = buildDutyProgramModifiedRefreshItem({
+        const replacements = fields[SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD];
+        const approvedSubstitutes = extractDisplayValues(pickField(fields, [SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD]))
+          .flatMap(name => this.splitStaffNames(name));
+        const vacancySubstitutes = extractDisplayValues(pickField(fields, [
+          '缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班',
+        ])).flatMap(name => this.splitStaffNames(name));
+        const protectedNames = new Set([
+          ...plannedStaff, ...approvedSubstitutes, ...vacancySubstitutes,
+          ...(Array.isArray(replacements) ? replacements.map(row => row.addedStaff) : []),
+        ]);
+        const legacyActual = new Set(effectiveStaff);
+        // Explicit release receipts identify the old original post and old
+        // substitute even for legacy requests without per-shift metadata.
+        for (const released of input.legacyReleaseScope?.releasedOriginalPosts ?? []) {
+          if (released.scheduleRecordIds.includes(recordId)) {
+            if (!protectedNames.has(released.previousBackupName)) legacyActual.delete(released.previousBackupName);
+            if (!input.legacyReleaseScope?.primaryRecordIds.has(recordId) &&
+                !(Array.isArray(replacements) && replacements.length)) {
+              legacyActual.add(released.previousPrimaryName);
+            }
+          } else if (input.legacyReleaseScope?.primaryRecordIds.has(recordId) &&
+              !protectedNames.has(released.previousPrimaryName)) {
+            legacyActual.delete(released.previousPrimaryName);
+          }
+        }
+        const refresh = reconcileDutyProgramModifiedRoster({
           recordId,
+          scheduleDate: this.scheduleRecordDate(record) ?? '',
+          building: '', team: '', shift: '',
           plannedStaff,
+          actualStaff: [...legacyActual],
           leaveStaff: extractDisplayValues(
             pickField(fields, [SYSTEM_APPROVED_LEAVE_STAFF_FIELD]),
           ).flatMap((name) => this.splitStaffNames(name)),
-          substituteStaff: extractDisplayValues(
-            pickField(fields, [SYSTEM_APPROVED_SUBSTITUTE_STAFF_FIELD]),
-          ).flatMap((name) => this.splitStaffNames(name)),
-          vacancySubstituteStaff: extractDisplayValues(
-            pickField(fields, [
-              '缺岗替班',
-              '缺岗替班人员',
-              '缺岗替代',
-              '缺岗人员替班',
-            ]),
-          ).flatMap((name) => this.splitStaffNames(name)),
+          substituteStaff: approvedSubstitutes,
+          vacancySubstituteStaff: vacancySubstitutes,
+          rawLeaveStaff: [...this.readMovementField(fields, SCHEDULE_LEAVE)],
+          rawSubstituteStaff: [...this.readMovementField(fields, SCHEDULE_SUBSTITUTE)]
+            .filter(name => !approvedSubstitutes.includes(name)),
           travelStaff: extractDisplayValues(
             pickField(fields, ['差旅人员', '出差人员', '差旅', '差旅人员信息']),
           ).flatMap((name) => this.splitStaffNames(name)),
+          postReplacements: Array.isArray(replacements) ? replacements : undefined,
         });
-        const replacements = fields[SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD];
         const finalText = input.movement?.request.isBusinessTravel
           ? [...this.planLeaveMovement(recordId, fields, input.movement, plannedStaff, effectiveStaff).get(SCHEDULE_ACTUAL)!].join(' ')
-          : Array.isArray(replacements) && replacements.length
-            ? resolveApprovalAwareDutyStaffFromFields(fields).dutyStaff.join('、')
-            : refresh.finalText;
+          : refresh.finalText;
         const expectedNames = new Set(this.splitStaffNames(finalText));
         names.set(recordId, expectedNames);
         if (sameStringSet(new Set(currentStaff), expectedNames)) continue;

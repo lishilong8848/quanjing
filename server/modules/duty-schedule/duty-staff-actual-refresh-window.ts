@@ -18,7 +18,7 @@ function formatShanghaiDateKey(date: Date): string {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-function addShanghaiDays(dateKey: string, days: number): string {
+export function addShanghaiDays(dateKey: string, days: number): string {
   const timestamp = new Date(`${dateKey}T00:00:00+08:00`).getTime();
   return formatShanghaiDateKey(new Date(timestamp + days * DAY_MS));
 }

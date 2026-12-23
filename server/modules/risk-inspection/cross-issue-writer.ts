@@ -319,7 +319,11 @@ export class CrossIssueWriter {
 
   private result(record: BitableRecordItem, kind: CrossIssueKind, detail?: BitableRecordItem, detailWritable = false): SavedIssue {
     const details = detail?.record_id ? new Map([[kind + ':' + detail.record_id, detail]]) : new Map<string, BitableRecordItem>();
-    const issue = mapCrossInspectionDashboard([record], {
+    // Use the verified saved detail for the immediate result, including when its measures were cleared.
+    const currentRecord = detailWritable && detail
+      ? { ...record, fields: { ...record.fields, 整改情况: detail.fields?.['整改措施'] } }
+      : record;
+    const issue = mapCrossInspectionDashboard([currentRecord], {
       syncedAt: new Date().toISOString(), details, canEdit: () => true, canDraftRectification: () => detailWritable,
     }).issues[0];
     return { recordId: record.record_id!, issue };

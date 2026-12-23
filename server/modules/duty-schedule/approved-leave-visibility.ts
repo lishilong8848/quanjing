@@ -12,10 +12,11 @@ import {
   SYSTEM_LEAVE_APPROVAL_VERIFIED_FIELD,
   SYSTEM_APPROVED_POST_REPLACEMENTS_FIELD,
   SYSTEM_LEAVE_APPROVAL_ERROR_FIELD,
+  isLeaveApprovalComplete,
   type ApprovedPostReplacement,
 } from '@server/common/feishu/leave-approval-source';
-import { buildDutyProgramModifiedRefreshItem } from './duty-program-modified-refresh';
-import { pickDutyStaffActualField } from './duty-staff-actual-field';
+import { buildDutyProgramModifiedRefreshItem, reconcileDutyProgramModifiedRoster } from './duty-program-modified-refresh';
+import { DUTY_STAFF_PROGRAM_MODIFIED_FIELD_CANDIDATES, pickDutyStaffActualField } from './duty-staff-actual-field';
 import { normalizeDutyStaffDisplayName } from '@shared/duty-staff-name';
 
 export const APPROVED_LEAVE_STAFF_FIELD_CANDIDATES = [
@@ -141,13 +142,7 @@ export function resolveApprovedLeaveVisibilityFromFields(
 export function isLeaveRequestApprovalComplete(
   fields: Record<string, unknown>,
 ): boolean {
-  return (
-    extractDisplayText(
-      pickField(fields, [...LEAVE_APPROVAL_STATUS_FIELD_CANDIDATES]),
-    )
-      .trim()
-      .replace(/\s+/g, '') === '审批结束'
-  );
+  return isLeaveApprovalComplete(fields);
 }
 
 export interface ApprovalAwareDutyStaffVisibility extends ApprovedLeaveVisibility {
@@ -158,8 +153,10 @@ export function resolveApprovalAwareDutyStaffFromFields(
   fields: Record<string, unknown>,
 ): ApprovalAwareDutyStaffVisibility {
   const approvedLeave = resolveApprovedLeaveVisibilityFromFields(fields);
+  const actualField = ['fld2xDxrRH', ...DUTY_STAFF_PROGRAM_MODIFIED_FIELD_CANDIDATES]
+    .find(field => Object.hasOwn(fields, field));
   const currentDutyStaff = normalizeStaffNames(
-    extractDisplayValues(pickDutyStaffActualField(fields)),
+    extractDisplayValues(actualField === undefined ? pickDutyStaffActualField(fields) : fields[actualField]),
   );
   const travelStaff = normalizeStaffNames(
     extractDisplayValues(
@@ -175,22 +172,35 @@ export function resolveApprovalAwareDutyStaffFromFields(
   const replacements = Array.isArray(rawReplacements) ? rawReplacements as ApprovedPostReplacement[] : [];
   if (replacements.length) {
     const plannedStaff = normalizeStaffNames(extractDisplayValues(pickField(fields, ['fldJi5bxBG', '人员（文本）', '人员文本', '人员', 'flddMP5Au3', '值班人员（对照）', '值班人员(对照)'])));
-    const base = buildDutyProgramModifiedRefreshItem({
+    // Formula-only legacy snapshots are derived from the plan. When the
+    // writable actual field exists, keep the actual coworkers and apply only
+    // the named movement. An already cleared post can be manually covered.
+    const hasActualStaff = actualField !== undefined;
+    const actualKeys = new Set(activeDutyStaff.map(normalizeComparableName));
+    const applicableReplacements = hasActualStaff
+      ? replacements.filter(row => actualKeys.has(normalizeComparableName(row.removedStaff)) ||
+          actualKeys.has(normalizeComparableName(row.addedStaff)))
+      : replacements;
+    const manualReplacementKeys = new Set(replacements.filter(row => !applicableReplacements.includes(row))
+      .map(row => normalizeComparableName(row.addedStaff)));
+    const effective = reconcileDutyProgramModifiedRoster({
       recordId: '',
+      scheduleDate: '', building: '', team: '', shift: '',
       plannedStaff: plannedStaff.length ? plannedStaff : activeDutyStaff,
+      actualStaff: hasActualStaff ? activeDutyStaff : undefined,
       leaveStaff: approvedLeave.leaveStaff,
-      substituteStaff: approvedLeave.substituteStaff,
+      substituteStaff: approvedLeave.substituteStaff.filter(name => !manualReplacementKeys.has(normalizeComparableName(name))),
       vacancySubstituteStaff: normalizeStaffNames(extractDisplayValues(pickField(fields, ['缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班']))),
       travelStaff,
+      postReplacements: applicableReplacements,
     });
-    const removed = new Set(replacements.map((row) => normalizeComparableName(row.removedStaff)));
-    return { ...approvedLeave, dutyStaff: normalizeStaffNames([
-      ...normalizeStaffNames([base.finalText]).filter((name) => !removed.has(normalizeComparableName(name))),
-      ...replacements.map((row) => row.addedStaff),
-    ]).filter((name) => !travelStaffKeys.has(normalizeComparableName(name))) };
+    return { ...approvedLeave, dutyStaff: normalizeStaffNames([effective.finalText]) };
   }
   if (!approvedLeave.hasUnapprovedLeave) {
     return { ...approvedLeave, dutyStaff: activeDutyStaff };
+  }
+  if (actualField !== undefined && currentDutyStaff.length === 0) {
+    return { ...approvedLeave, dutyStaff: [] };
   }
 
   const plannedStaff = normalizeStaffNames(

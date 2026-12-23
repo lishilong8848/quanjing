@@ -580,7 +580,7 @@ describe('risk inspection data mapper', () => {
     });
   });
 
-  test('does not report a closure rate or an unresolved status for an unavailable linked detail', () => {
+  test('counts the recorded summary result when detail linkage is unavailable while keeping its content masked', () => {
     const records = [
       record('linked', {
         年度: '2026', 月份: '12月', 楼栋: 'A楼', 类型: '演练',
@@ -590,10 +590,10 @@ describe('risk inspection data mapper', () => {
     ];
     const options = { syncedAt: '2027-01-15T00:00:00.000Z', month: '2026-12' };
     const missing = mapCrossInspectionDashboard(records, options);
-    expect(missing.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
-    expect(missing.summary).toMatchObject({ historyTotal: 2, monthlyTotal: 2, closureRate: 50 });
-    expect(missing.buildingRectification.map(({ rate }) => rate)).toEqual([null, 100]);
-    expect(missing.warnings).toEqual([expect.stringContaining('1 项整改状态待核对')]);
+    expect(missing.issues[0]).toMatchObject({ status: 'closed', rectification: '' });
+    expect(missing.summary).toMatchObject({ historyTotal: 2, monthlyTotal: 2, closureRate: 100 });
+    expect(missing.buildingRectification.map(({ rate }) => rate)).toEqual([100, 100]);
+    expect(missing.warnings).toEqual([]);
     expect(mapCrossInspectionDashboard(records, { ...options, month: '2027-01' }).legacyIssues).toEqual([]);
 
     const ready = mapCrossInspectionDashboard(records, {
@@ -602,9 +602,9 @@ describe('risk inspection data mapper', () => {
         整改措施: '已填写措施', 整改完成: false, 整改复核: false,
       })]]),
     });
-    expect(ready.issues[0].status).toBe('pending');
-    expect(ready.summary.closureRate).toBe(50);
-    expect(ready.buildingRectification.map(({ rate }) => rate)).toEqual([0, 100]);
+    expect(ready.issues[0].status).toBe('closed');
+    expect(ready.summary.closureRate).toBe(100);
+    expect(ready.buildingRectification.map(({ rate }) => rate)).toEqual([100, 100]);
 
     const ambiguous = mapCrossInspectionDashboard([
       record('ambiguous', {
@@ -617,8 +617,11 @@ describe('risk inspection data mapper', () => {
         ['drill:recAlternativeDetail', record('recAlternativeDetail', { 整改完成: true, 整改复核: true })],
       ]),
     });
-    expect(ambiguous.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
-    expect(ambiguous.summary.closureRate).toBeNull();
+    expect(ambiguous.issues[0]).toMatchObject({ status: 'closed', rectification: '' });
+    expect(ambiguous.summary.closureRate).toBe(100);
+    const blank = mapCrossInspectionDashboard([record('unlinked', { ...records[0].fields, 整改情况: '' })], options);
+    expect(blank.issues[0]).toMatchObject({ status: 'unresolved', rectification: '' });
+    expect(blank.summary.closureRate).toBe(0);
   });
 
   test('uses Shanghai calendar periods across years and skips records whose year cannot be determined', () => {
@@ -646,19 +649,19 @@ describe('risk inspection data mapper', () => {
     const records = [
       record('reviewed', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recReviewed'] }, 演练: {}, 变更: {} }),
       record('awaiting-review', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recAwaiting'] }, 演练: {}, 变更: {} }),
-      record('still-open', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recOpen'] }, 演练: {}, 变更: {}, 整改情况: '已整改' }),
+      record('still-open', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recOpen'] }, 演练: {}, 变更: {}, 整改情况: '' }),
       record('unlinked', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: {}, 演练: {}, 变更: {} }),
     ];
     const details = new Map([
       ['other:recReviewed', record('recReviewed', { 整改完成: true, 整改复核: true, 整改措施: '完成更换' })],
-      ['other:recAwaiting', record('recAwaiting', { 整改完成: true, 整改措施: '完成更换' })],
-      ['other:recOpen', record('recOpen', { 整改完成: false, 整改措施: '正在更换' })],
+      ['other:recAwaiting', record('recAwaiting', { 整改完成: true, 整改复核: false, 整改措施: '完成更换' })],
+      ['other:recOpen', record('recOpen', { 整改完成: false, 整改措施: '' })],
     ]);
     const result = mapCrossInspectionDashboard(records, { month: '2026-12', syncedAt: '2026-12-10T07:00:00Z', details });
-    expect(result.issues.map(({ status }) => status)).toEqual(['closed', 'verification', 'pending', 'unknown']);
-    expect(result.issues.map(({ rectification }) => rectification)).toEqual(['完成更换', '完成更换', '正在更换', '']);
-    expect(result.legacyIssues.map(({ id }) => id)).toEqual(['still-open']);
-    expect(result.summary.closureRate).toBe(25);
+    expect(result.issues.map(({ status }) => status)).toEqual(['closed', 'closed', 'unresolved', 'unresolved']);
+    expect(result.issues.map(({ rectification }) => rectification)).toEqual(['完成更换', '完成更换', '', '']);
+    expect(result.legacyIssues.map(({ id }) => id)).toEqual(['still-open', 'unlinked']);
+    expect(result.summary.closureRate).toBe(50);
   });
 
   test('keeps narrative formatting and uses the latest visible source modification', () => {
@@ -674,10 +677,10 @@ describe('risk inspection data mapper', () => {
     expect(visible.sourceUpdatedAt).toBe('2026-12-03T10:20:00.000Z');
     const masked = mapCrossInspectionDashboard(rows, { ...opts, canReadDetail: () => false });
     expect(masked.sourceUpdatedAt).toBe('2026-12-01T01:00:00.000Z');
-    expect(masked.issues[0]).toMatchObject({ status: 'unknown', rectification: '' });
+    expect(masked.issues[0]).toMatchObject({ status: 'unresolved', rectification: '' });
   });
 
-  test('quarantines contradictory dates and review flags rather than counting them as closed', () => {
+  test('quarantines contradictory dates and treats nonempty rectification records as completed', () => {
     const options = { syncedAt: '2027-01-03T00:00:00Z', details: new Map([['other:recDetail',
       record('recDetail', { 整改复核: true, 整改完成: false })]]) };
     const result = mapCrossInspectionDashboard([
@@ -688,8 +691,8 @@ describe('risk inspection data mapper', () => {
     ], options);
     expect(result.options.months).toEqual(['2027年1月', '2026年12月']);
     expect(result.issues.map(item => item.month)).toEqual(['', '', '2026年12月', '2027年1月']);
-    expect(result.issues.map(item => item.status)).toEqual(['pending', 'unresolved', 'verification', 'unknown']);
-    expect(result.summary).toEqual({ historyTotal: 4, monthlyTotal: 1, legacyTotal: 0, closureRate: 0 });
+    expect(result.issues.map(item => item.status)).toEqual(['closed', 'closed', 'closed', 'unresolved']);
+    expect(result.summary).toEqual({ historyTotal: 4, monthlyTotal: 1, legacyTotal: 0, closureRate: 75 });
     expect(result.warnings).toContainEqual(expect.stringContaining('2 项问题缺少可核对的年月'));
   });
 
