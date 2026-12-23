@@ -331,6 +331,24 @@ function baseDecision(base: AuthorizationBasePolicy, principal: PolicyPrincipal,
 export function canPerformBusinessAction(principal: PolicyPrincipal, target: BusinessPermissionTarget): boolean {
   return decideBusinessPermission(principal, target).allowed;
 }
+
+/** Warehouse stock is shared within a building. Existing specialty grants
+ * authorize their building/action, while other business modules keep their
+ * original specialty policy. Multi-building operations still require every building. */
+export function decideInventoryPermission(principal: PolicyPrincipal, target: BusinessPermissionTarget): BusinessPermissionDecision {
+  if (target.module !== 'inventory') return decideBusinessPermission(principal, target);
+  const buildings = normalizedBusinessBuildings(target.building);
+  if (!buildings.length) return decideBusinessPermission(principal, { ...target, specialty: undefined });
+  const decisions = buildings.map(building => {
+    const points = PROFESSIONAL_SPECIALTIES.map(specialty => decideBusinessPermission(principal, { ...target, building, specialty }));
+    return points.find(point => point.allowed) || points.find(point => point.source === 'deny') || points[0];
+  });
+  return decisions.find(decision => !decision.allowed) || decisions[0];
+}
+
+export function canPerformInventoryAction(principal: PolicyPrincipal, target: BusinessPermissionTarget): boolean {
+  return decideInventoryPermission(principal, target).allowed;
+}
 export function hasBusinessPermissionSomewhere(principal: PolicyPrincipal, context: BusinessPermissionContext): boolean {
   return hasPermissionSomewhere(createBusinessPermissionEvaluator(principal),context);
 }

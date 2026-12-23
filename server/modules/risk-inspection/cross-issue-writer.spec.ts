@@ -10,7 +10,7 @@ import type { CrossIssueKind } from '../../../shared/risk-inspection.interface';
 import type { AccessConfigurationDirectory } from '../../common/access/access-configuration.directory';
 import { feishuIdentityFingerprint } from '../../common/access/feishu-access-approved-grants';
 import { getTenantAccessToken, invalidateBitableRecordCache, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
-import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueLinks } from './cross-issue-editor';
+import { CROSS_ISSUE_APP_TOKEN, CROSS_ISSUE_SOURCES, CROSS_ISSUE_SUMMARY_TABLE, crossIssueLinks, emptyCrossIssueLink } from './cross-issue-editor';
 import { canDraftCrossIssueRectification, canEditCrossIssue, canManageCrossIssues, type CrossIssuePrincipal, CrossIssueWriter } from './cross-issue-writer';
 import { mapCrossInspectionDashboard } from './risk-inspection.mapper';
 import { RiskInspectionService } from './risk-inspection.service';
@@ -126,10 +126,20 @@ function summary(kind: CrossIssueKind, detailId?: string, building = '南通A楼
   };
 }
 
+test('recognizes empty Feishu relationships while retaining malformed relationship checks', () => {
+  for (const value of [{}, [{}], null, [], { link_record_ids: [] }, { record_ids: [] }]) {
+    expect(emptyCrossIssueLink(value)).toBe(true);
+  }
+  for (const value of [{ link_record_ids: null }, { unknown: [] }, { link_record_ids: ['recDetail'] }, new Date()]) {
+    expect(emptyCrossIssueLink(value)).toBe(false);
+  }
+});
+
 test('only the same-building, exclusively owned linked detail permits drafting rectification', () => {
-  const record = { record_id: 'recSummary', fields: summary('drill', 'recDetail') };
+  const record = { record_id: 'recSummary', fields: { ...summary('drill', 'recDetail'), 其他: {}, 变更: {} } };
   const detail = { record_id: 'recDetail', fields: { 飞检楼栋: '南通A楼', 汇总表: { link_record_ids: ['recSummary'] }, 整改措施: '测试整改' } };
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, detail)).toBe(true);
+  expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 汇总表: {} } })).toBe(false);
   expect(canDraftCrossIssueRectification(BUILDING_ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 飞检楼栋: '南通B楼' } })).toBe(false);
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 汇总表: ['recSummary', 'recShared'] } })).toBe(false);
   expect(canDraftCrossIssueRectification(ADMIN, 'drill', record, { ...detail, fields: { ...detail.fields, 汇总表: ['recSummary', 'invalid'] } })).toBe(false);

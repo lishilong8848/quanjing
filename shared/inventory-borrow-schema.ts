@@ -43,6 +43,20 @@ export interface NativeOutboundStockFormulaIds extends BorrowStockFormulaIds {
   outboundProgramStatus: string;
 }
 
+export interface SkuWarehouseLookupIds {
+  ledgerTable: string;
+  ledgerSku: string;
+  ledgerBuilding: string;
+  movementTable: string;
+  movementSku: string;
+  movementBuilding: string;
+  quantity: string;
+}
+
+export interface SkuWarehouseStockFormulaIds extends StockFormulaIds {
+  borrowTotal: string;
+}
+
 function table(id: string) {
   if (!/^tbl[a-zA-Z0-9]+$/.test(id)) throw new Error('无效的多维表标识');
   return `bitable::$table[${id}]`;
@@ -86,6 +100,24 @@ export function withInventoryAdjustmentFormula(formula: string, ledgerTable: str
 }
 
 const normalizeStockFormula = (value: string) => value.replace(/"(?:[^"\\]|\\.)*"|\s+/gu, token => token.startsWith('"') ? token : '');
+
+// The revised ledger's lookup is the only source of posted movement quantities.
+// Match both orders of the two exact equality conditions, including the quantity column.
+export function skuWarehouseQuantityLookupMatches(actual: string | undefined, ids: SkuWarehouseLookupIds): boolean {
+  if (!actual) return false;
+  const ledger = table(ids.ledgerTable);
+  const sku = `CurrentValue.${column(ids.movementSku)}=${ledger}.${field(ids.ledgerSku)}`;
+  const building = `CurrentValue.${column(ids.movementBuilding)}=${ledger}.${field(ids.ledgerBuilding)}`;
+  const normalized = normalizeStockFormula(actual);
+  return [[sku, building], [building, sku]].some(conditions =>
+    normalized === normalizeStockFormula(`${table(ids.movementTable)}.FILTER(${conditions.join('&&')}).${column(ids.quantity)}.LISTCOMBINE().SUM()`));
+}
+
+export function skuWarehouseStockFormula(ids: SkuWarehouseStockFormulaIds): string {
+  const ledger = table(ids.ledgerTable);
+  const sum = (lookupId: string) => `SUM(${ledger}.${field(lookupId)}.MAP(IFERROR(VALUE(CurrentValue),0)))`;
+  return `${ledger}.${field(ids.initial)}+${sum(ids.inboundTotal)}-${sum(ids.borrowTotal)}-${sum(ids.outboundTotal)}`;
+}
 
 export function inventoryAdjustmentFormulaEnabled(formula: string, ledgerTable: string, deltaFieldId: string): boolean {
   if (!/^tbl[A-Za-z0-9]+$/.test(ledgerTable) || !/^fld[A-Za-z0-9]+$/.test(deltaFieldId)) return false;

@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { canPerformBusinessAction } from '../../../shared/business-permissions';
+import { canPerformInventoryAction } from '../../../shared/business-permissions';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS } from '../../../shared/inventory-borrow-return';
 import {
   BORROW_FIELDS,
@@ -56,6 +56,7 @@ import {
   buildInventoryMovementMaterialFields,
   INVENTORY_LEDGER_SPECIALTY_FIELD,
   INVENTORY_LEDGER_ZONE_FIELD,
+  readInventoryLedgerSpecialty,
   readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
 import { inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
@@ -109,7 +110,7 @@ const reconciliation = () =>
 const id = (s: unknown) => (typeof s === 'string' ? s.trim() : '');
 const ledgerTextFields = ['名称', '规格型号、设备序列号', '品牌', '一级分类', '二级分类', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD];
 const ledgerNumberFields = ['最小库存量', '物品单价'];
-export const borrowLedgerSpecialty = (row: BitableRecordItem) => text(row, INVENTORY_LEDGER_SPECIALTY_FIELD) || recordProfessionalSpecialty(row);
+export const borrowLedgerSpecialty = (row: BitableRecordItem) => text(row, INVENTORY_LEDGER_SPECIALTY_FIELD) || readInventoryLedgerSpecialty(row) || recordProfessionalSpecialty(row);
 function ledgerLabel(row: BitableRecordItem, name: string): string {
   if (name === '计数单位') return inventoryUnitWriteFields(row.fields?.[name]).计数单位 ?? '';
   function read(value: unknown): string {
@@ -358,15 +359,15 @@ export class InventoryBorrowService {
     specialty: string,
   ) {
     if (
-      !canPerformBusinessAction(principal, {
+      !canPerformInventoryAction(principal, {
         module: 'inventory',
         action: 'borrow',
         building: request.building,
         specialty,
       })
     )
-      throw new ForbiddenException('没有该楼栋及专业的借调权限');
-    assertProfessionalRecordScope(principal, specialty, request.destinationBuilding);
+      throw new ForbiddenException('没有该楼栋的借调权限');
+    assertProfessionalRecordScope({ ...principal, permissionContext: { module: 'inventory', action: 'borrow' } }, specialty, request.destinationBuilding);
   }
   private authorizeWrite(plan: BorrowPlan, caller?: AccessPrincipal) {
     const saved = plan.authorization;

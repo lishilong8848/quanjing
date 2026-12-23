@@ -1,5 +1,5 @@
 import type { AccessPrincipal } from './access-control.interface';
-import { canPerformBusinessAction } from './business-permissions';
+import { canPerformInventoryAction } from './business-permissions';
 import { WAREHOUSE_BUILDINGS } from './inventory-management.interface';
 
 export interface InventoryBorrowCancelPreview {
@@ -35,6 +35,6 @@ export function canCancelInventoryBorrow(
       record.building === record.destinationBuilding) return false;
   return [record.building, record.destinationBuilding].every(building =>
     WAREHOUSE_BUILDINGS.some(known => known === building) &&
-    canPerformBusinessAction(principal, { module: 'inventory', action: 'delete', building, specialty: record.specialty }),
+    canPerformInventoryAction(principal, { module: 'inventory', action: 'delete', building }),
   );
 }

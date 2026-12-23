@@ -3,7 +3,7 @@ import { BadRequestException, ConflictException, ForbiddenException, Injectable,
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import type { InventoryLedgerDeletionRequest, InventoryLedgerDeletionTask } from '../../../shared/inventory-ledger-deletion.interface';
-import { canPerformBusinessAction, hasBusinessPermissionSomewhere } from '../../../shared/business-permissions';
+import { canPerformInventoryAction, hasBusinessPermissionSomewhere } from '../../../shared/business-permissions';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
 import { readEnv, parseFeishuBitableLink } from '../../common/config/external-services.config';
 import { resolveBitableAppToken } from '../../common/feishu/bitable-direct-read';
@@ -121,7 +121,7 @@ export class InventoryLedgerDeletionService implements OnModuleInit, OnModuleDes
       const record = await this.gateway.tryGetRecord(appToken, tableId, entry.request.recordId, '库存台账');
       if (!record) { await this.finish(entry, 'completed', '库存台账已不存在，无需重复删除'); return; }
       const item = scopedInventoryItem(record, undefined, { ...principal, permissionContext: { module: 'inventory', action: 'delete' } });
-      if (!item || !canPerformBusinessAction(principal, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty })) throw new ForbiddenException('这条库存台账超出删除权限范围');
+      if (!item || !canPerformInventoryAction(principal, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty })) throw new ForbiddenException('这条库存台账超出删除权限范围');
       if (item.building !== entry.request.building || item.sku !== entry.request.expected.sku || item.quantity !== entry.request.expected.quantity || item.location !== entry.request.expected.location)
         throw new ConflictException('台账楼栋、物品、库存或库位已变化，请刷新后重新确认删除');
       // Refresh immediately before the destructive call to catch concurrent changes.
@@ -131,7 +131,7 @@ export class InventoryLedgerDeletionService implements OnModuleInit, OnModuleDes
       if (buildStableInventoryMutationFingerprint(latest.fields) !== buildStableInventoryMutationFingerprint(record.fields)) throw new ConflictException('库存台账正在变更，请刷新后重新确认删除');
       if (entry.principal.accountId && this.access) {
         const current = this.access.currentPrincipal(entry.principal.accountId, entry.principal.authorizationVersion);
-        if (!current || !canPerformBusinessAction(current, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty }))
+        if (!current || !canPerformInventoryAction(current, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty }))
           throw new ForbiddenException('账号权限已变化，请重新登录后操作');
       }
       entry.phase = 'deleting';

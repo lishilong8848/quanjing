@@ -15,6 +15,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import { INVENTORY_MOVEMENT_ITEM_FIELDS } from '../../shared/inventory-movement-metadata';
+import { skuWarehouseStockFormula } from '../../shared/inventory-borrow-schema';
 import type {
   InventoryMovementCreateRequest,
   InventoryMovementCreateResponse,
@@ -260,6 +261,84 @@ describe('InventoryMovementCommandService', () => {
         availableQuantity: 5,
       }),
     ]);
+  });
+
+  it.each(['existing', 'new', 'invalid-lookup', 'invalid-category'] as const)('handles the revised warehouse ledger for %s inbound', async mode => {
+    const inventoryTableId = 'tblInventoryCurrent';
+    const inboundTableId = 'tblInboundCurrent';
+    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = inventoryTableId;
+    process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = inboundTableId;
+    const schema = (fieldName: string, fieldId: string, type: number, formulaExpression?: string) =>
+      ({ fieldName, fieldId, type, formulaExpression, writable: [1, 2, 3].includes(type), uiType: '' });
+    const material = (fields: typeof MATERIAL_SCHEMAS) => fields.map((field, index) =>
+      ({ ...field, fieldId: `fldMaterial${index}`,
+        ...(field.fieldName === '规格型号、设备序列号' ? { fieldName: '规格型号', type: 1 } : {}),
+        ...(['名称', '品牌', '计数单位'].includes(field.fieldName) ? { type: 1 } : {}),
+      }));
+    const inventorySchemas = [
+      ...material(MATERIAL_SCHEMAS.filter(field => field.fieldName !== '物品类别号')).map(field =>
+        field.fieldName === '所属专业/设备/所持人' ? { ...field, fieldName: '所属设备', type: 1 } : field),
+      schema('物品类别号', 'fldLedgerSku', 1), schema('楼栋', 'fldLedgerBuilding', 3),
+      schema('存放位置（程序）', 'fldLocation', 3), schema('初始化库存数量', 'fldInitial', 2),
+      schema('当前累积入库数量', 'fldInboundTotal', 19,
+        `bitable::$table[${inboundTableId}].FILTER(CurrentValue.$column[fldInboundSku]=bitable::$table[${inventoryTableId}].$field[fldLedgerSku]&&CurrentValue.$column[fldInboundBuilding]=bitable::$table[${inventoryTableId}].$field[${mode === 'invalid-lookup' ? 'fldWrong' : 'fldLedgerBuilding'}]).$column[fldInboundQty].LISTCOMBINE().SUM()`),
+      schema('当前累积出库数量', 'fldOutboundTotal', 19), schema('当前累积借调数量', 'fldBorrowTotal', 19),
+      schema('剩余库存', 'fldRemaining', 20, skuWarehouseStockFormula({ ledgerTable: inventoryTableId,
+        initial: 'fldInitial', inboundTotal: 'fldInboundTotal', outboundTotal: 'fldOutboundTotal', borrowTotal: 'fldBorrowTotal' })),
+    ];
+    const inboundSchemas = [
+      ...material(MOVEMENT_MATERIAL_SCHEMAS.filter(field => field.fieldName !== '物品类别号')).map(field =>
+        field.fieldName === '所属专业/设备/所持人' ? { ...field, optionNames: ['电气'] } : field),
+      schema('物品类别号（程序）', 'fldInboundSku', 1), schema('楼栋', 'fldInboundBuilding', 3),
+      schema('入库数量', 'fldInboundQty', 2),
+    ];
+    const { '规格型号、设备序列号': _oldSpecification, ...previousFields } = INVENTORY.fields;
+    recordsByTable[inventoryTableId] = [
+      { record_id: INVENTORY.record_id, fields: {
+        ...previousFields, 物品类别号: 'A2007', 规格型号: 'MERV 8', 二级分类: '常备件A2', 一级分类: 'A备品备件类', 所属设备: '电气专业',
+      } },
+      { record_id: 'historical-mixed-category', fields: {
+        ...previousFields, 物品类别号: 'C3178', 规格型号: 'OLD', 二级分类: '常备件A2', 一级分类: 'C物资类',
+      } },
+    ];
+    recordsByTable[inboundTableId] = [];
+    gateway.getFieldSchemas.mockImplementation(async (_app, table) => table === inventoryTableId ? inventorySchemas : inboundSchemas);
+    installStatefulGateway();
+    const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
+    const request: InventoryMovementCreateRequest = mode === 'new' || mode === 'invalid-category' ? {
+      type: 'inbound', mode: 'new', clientMutationId: 'revised-new-inbound', building: 'A楼', quantity: 3,
+      occurredAt: '2026-07-12T10:00:00.000Z',
+      newItem: { primaryCategory: mode === 'invalid-category' ? 'C物资类' : 'A备品备件类', secondaryCategory: '常备件A2',
+        name: '新风滤芯', specification: 'MERV 8', location: 'A-1F-001', specialty: '电气' },
+    } : {
+      type: 'inbound', mode: 'existing', clientMutationId: 'revised-existing-inbound',
+      catalogRecordId: INVENTORY.record_id, sku: 'A2007', building: 'A楼', quantity: 2,
+      occurredAt: '2026-07-12T10:00:00.000Z',
+    };
+    if (mode === 'invalid-lookup') {
+      await expect(service.createMovement(request)).rejects.toThrow('入库查找引用或剩余库存公式');
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      return;
+    }
+    if (mode === 'invalid-category') {
+      await expect(service.createMovement(request)).rejects.toThrow('二级分类“常备件A2”已归属一级分类“A备品备件类”');
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      return;
+    }
+    const result = await service.createMovement(request);
+    const sku = mode === 'new' ? 'A2008' : 'A2007';
+    expect(result.movement).toMatchObject({ sku, specification: 'MERV 8', quantity: request.quantity });
+    expect(recordsByTable[inboundTableId][0].fields).toMatchObject({
+      '物品类别号（程序）': sku, 规格型号: 'MERV 8', 入库数量: request.quantity, '所属专业/设备/所持人': '电气',
+    });
+    expect(recordsByTable[inboundTableId][0].fields).not.toHaveProperty('物品类别号');
+    expect(recordsByTable[inboundTableId][0].fields).not.toHaveProperty('规格型号、设备序列号');
+    if (mode === 'new') {
+      expect(recordsByTable[inventoryTableId][2].fields).toMatchObject({ 物品类别号: sku, 规格型号: 'MERV 8', 初始化库存数量: 0, 所属设备: '电气' });
+      expect(recordsByTable[inventoryTableId][2].fields).not.toHaveProperty('所属专业/设备/所持人');
+    }
+    await service.createMovement(request);
+    expect(recordsByTable[inboundTableId]).toHaveLength(1);
   });
 
   it('recovers a completed old purchase from matching ledger and movement receipts without looking up the retired ID', async () => {
@@ -1374,7 +1453,7 @@ describe('InventoryMovementCommandService', () => {
     );
     const service = new InventoryMovementCommandService({ axiosRef: {} } as never, gateway as never);
 
-    await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toThrow('入库填写字段“名称”必须是可写单选类型');
+    await expect(service.createMovement(NEW_INBOUND_REQUEST)).rejects.toThrow('入库填写字段“名称”必须是可写文本或单选类型');
     expect(gateway.ensureTextField).not.toHaveBeenCalled();
     expect(gateway.createRecord).not.toHaveBeenCalled();
   });

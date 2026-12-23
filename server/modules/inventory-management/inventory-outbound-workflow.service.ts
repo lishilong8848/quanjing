@@ -9,7 +9,7 @@ import {
   NATIVE_OUTBOUND_STOCK_FIELDS,
   nativeOutboundStockFormula,
 } from '../../../shared/inventory-borrow-schema';
-import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../../shared/inventory-movement-metadata';
+import { INVENTORY_LEGACY_SPECIFICATION_FIELD, INVENTORY_LEGACY_SPECIALTY_FIELD, INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_SPECIFICATION_FIELD_NAMES, INVENTORY_SPECIALTY_FIELD_NAMES } from '../../../shared/inventory-movement-metadata';
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
@@ -74,7 +74,8 @@ import {
   readInventoryMovementMaterialValue,
   readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
-import { ledgerTextOrSelectFields } from './inventory-unit-write';
+import { inventorySpecialtyFieldName, inventorySpecificationFieldName, ledgerTextOrSelectFields } from './inventory-unit-write';
+import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula } from './inventory-warehouse-accounting';
 import {
   assertInventoryOutboundCanonicalRequest,
   buildInventoryOutboundRequestFingerprint as buildOutboundFingerprint,
@@ -99,6 +100,7 @@ import {
 
 const TABLES = {
   inventory: { name: '库存台账', env: 'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID' },
+  inbound: { name: '入库填写', env: 'FEISHU_WAREHOUSE_INBOUND_TABLE_ID' },
   outbound: { name: '出库填写', env: 'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID' },
   borrow: { name: '借调填写', env: 'FEISHU_WAREHOUSE_BORROW_TABLE_ID' },
 } as const;
@@ -147,6 +149,7 @@ export interface InventoryOutboundRecoveryOptions {
 interface OutboundConfig {
   appToken: string;
   inventoryTableId: string;
+  inboundTableId: string;
   outboundTableId: string;
   borrowTableId: string;
 }
@@ -957,6 +960,8 @@ export class InventoryOutboundWorkflowService
       OUTBOUND_DISPLAY_SKU_FIELD,
       INVENTORY_MOVEMENT_LOCATION_FIELD,
       ...INVENTORY_MOVEMENT_ITEM_FIELDS,
+      ...INVENTORY_SPECIFICATION_FIELD_NAMES.filter(name => name !== INVENTORY_LEGACY_SPECIFICATION_FIELD),
+      ...INVENTORY_SPECIALTY_FIELD_NAMES.filter(name => name !== INVENTORY_LEGACY_SPECIALTY_FIELD),
     ]) {
       const expected = prepared.fields[name];
       const readValue = name === '计数单位' ? readInventoryUnit : readInventoryMovementMaterialValue;
@@ -1824,7 +1829,6 @@ export class InventoryOutboundWorkflowService
     outbound: InventoryWorkflowFieldSchema[],
   ): Promise<void> {
     const binding = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.ledgerRecordId, 1);
-    const legacyLink = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink, 18);
     const quantity = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.quantity, 2);
     const status = requireSchemaField(outbound, NATIVE_OUTBOUND_STOCK_FIELDS.status, 1);
     if (!config.borrowTableId) throw new BadRequestException('借调填写未配置，无法校验出库记账公式');
@@ -1832,27 +1836,43 @@ export class InventoryOutboundWorkflowService
       this.gateway.getFieldSchemas(config.appToken, config.inventoryTableId, TABLES.inventory.name),
       this.gateway.getFieldSchemas(config.appToken, config.borrowTableId, TABLES.borrow.name),
     ]);
-    const expected = nativeOutboundStockFormula({
-      ledgerTable: config.inventoryTableId,
-      borrowTable: config.borrowTableId,
-      outboundTable: config.outboundTableId,
-      ledgerKey: requireSchemaField(stock, BORROW_FIELDS.ledgerKey, 1).fieldId,
-      inboundTotal: requireSchemaField(stock, '当前累积入库数量', 19).fieldId,
-      outboundTotal: requireSchemaField(stock, '当前累积出库数量', 19).fieldId,
-      initial: requireSchemaField(stock, '初始化库存数量', 2).fieldId,
-      quantity: requireSchemaField(borrow, '借调数量', 2).fieldId,
-      sourceId: requireSchemaField(borrow, BORROW_FIELDS.sourceId, 1).fieldId,
-      destinationId: requireSchemaField(borrow, BORROW_FIELDS.destinationId, 1).fieldId,
-      outboundLedgerId: binding.fieldId,
-      outboundLegacyLink: legacyLink.fieldId,
-      outboundQuantity: quantity.fieldId,
-      outboundProgramStatus: status.fieldId,
-    });
-    const actual = requireSchemaField(stock, '剩余库存', 20).formulaExpression;
-    const adjustment = stock.find(field => field.fieldName === INVENTORY_ADJUSTMENT_FIELDS.delta && field.type === 2);
-    if (!inventoryStockFormulaVariant(actual, expected, config.inventoryTableId, adjustment?.fieldId)) {
-      throw new BadRequestException('库存台账未启用按库存记录ID扣减的出库公式，暂不能提交');
+    requireSchemaField(stock, BORROW_FIELDS.ledgerKey, 1);
+    if (hasSkuWarehouseStockFormula(config.inventoryTableId, stock)) {
+      if (!config.inboundTableId) throw new BadRequestException('入库填写未配置，无法校验出库记账公式');
+      const inbound = await this.gateway.getFieldSchemas(config.appToken, config.inboundTableId, TABLES.inbound.name);
+      const lookup = (movementTableId: string, movement: InventoryWorkflowFieldSchema[], lookupName: string,
+        buildingField: string, quantityField: string) => hasSkuWarehouseQuantityLookup({
+        ledgerTableId: config.inventoryTableId, ledger: stock, movementTableId, movement, lookupName,
+        skuField: INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, buildingField, quantityField,
+      });
+      if (lookup(config.inboundTableId, inbound, '当前累积入库数量', '楼栋', '入库数量') &&
+          lookup(config.outboundTableId, outbound, '当前累积出库数量', '楼栋', '出库数量') &&
+          lookup(config.borrowTableId, borrow, '当前累积借调数量', '借出楼栋', '借调数量')) return;
+      throw new BadRequestException('库存台账出库查找引用或剩余库存公式未通过记账校验，暂不能提交');
     }
+    const legacyLink = outbound.find(field => field.fieldName === NATIVE_OUTBOUND_STOCK_FIELDS.legacyLink && field.type === 18);
+    if (legacyLink?.fieldId) {
+      const expected = nativeOutboundStockFormula({
+        ledgerTable: config.inventoryTableId,
+        borrowTable: config.borrowTableId,
+        outboundTable: config.outboundTableId,
+        ledgerKey: requireSchemaField(stock, BORROW_FIELDS.ledgerKey, 1).fieldId,
+        inboundTotal: requireSchemaField(stock, '当前累积入库数量', 19).fieldId,
+        outboundTotal: requireSchemaField(stock, '当前累积出库数量', 19).fieldId,
+        initial: requireSchemaField(stock, '初始化库存数量', 2).fieldId,
+        quantity: requireSchemaField(borrow, '借调数量', 2).fieldId,
+        sourceId: requireSchemaField(borrow, BORROW_FIELDS.sourceId, 1).fieldId,
+        destinationId: requireSchemaField(borrow, BORROW_FIELDS.destinationId, 1).fieldId,
+        outboundLedgerId: binding.fieldId,
+        outboundLegacyLink: legacyLink.fieldId,
+        outboundQuantity: quantity.fieldId,
+        outboundProgramStatus: status.fieldId,
+      });
+      const actual = requireSchemaField(stock, '剩余库存', 20).formulaExpression;
+      const adjustment = stock.find(field => field.fieldName === INVENTORY_ADJUSTMENT_FIELDS.delta && field.type === 2);
+      if (inventoryStockFormulaVariant(actual, expected, config.inventoryTableId, adjustment?.fieldId)) return;
+    }
+    throw new BadRequestException('库存台账出库查找引用或剩余库存公式未通过记账校验，暂不能提交');
   }
 
   private async ensureNativeLedgerKey(
@@ -1891,11 +1911,12 @@ export class InventoryOutboundWorkflowService
       tableName: '南通运维全景驾驶舱-库房管理',
     });
     const inventoryTableId = readEnv(TABLES.inventory.env);
+    const inboundTableId = readEnv(TABLES.inbound.env);
     const borrowTableId = readEnv(TABLES.borrow.env);
     const outboundTableId = readEnv(TABLES.outbound.env);
     if (!inventoryTableId) throw new Error(`${TABLES.inventory.name}未配置`);
     if (!outboundTableId) throw new Error(`${TABLES.outbound.name}未配置`);
-    return { appToken, inventoryTableId, outboundTableId, borrowTableId };
+    return { appToken, inventoryTableId, inboundTableId, outboundTableId, borrowTableId };
   }
 
   private runSerial<T>(
@@ -2008,15 +2029,21 @@ function buildNativeOutboundMaterial(
 ) {
   requireSchemaField(schema, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1);
   const unit = requireSchemaField(schema, '计数单位', [1, 3]);
+  const specificationField = inventorySpecificationFieldName(schema);
+  const specialtyField = inventorySpecialtyFieldName(schema);
   for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
     if (name !== INVENTORY_LEDGER_ZONE_FIELD && name !== '计数单位') {
-      requireSchemaField(schema, name, ledgerTextOrSelectFields.has(name) ? [1, 3] : 3);
+      const fieldName = name === INVENTORY_LEGACY_SPECIFICATION_FIELD ? specificationField :
+        name === INVENTORY_LEGACY_SPECIALTY_FIELD ? specialtyField : name;
+      requireSchemaField(schema, fieldName, ledgerTextOrSelectFields.has(fieldName) ? [1, 3] : 3);
     }
   }
   const zone = requireSchemaField(schema, INVENTORY_LEDGER_ZONE_FIELD, [3, 4]);
+  const specialty = requireSchemaField(schema, specialtyField, [1, 3]);
   // 飞书新增记录接口会追加不存在的单选/多选值，只传已核对的库存台账值。
   const material = buildInventoryMovementMaterialFields(fields, undefined, zone.type === 4 ? 4 : 3,
-    unit.type === 3 ? unit.optionNames : undefined);
+    unit.type === 3 ? unit.optionNames : undefined, specificationField, specialtyField,
+    specialty.type === 3 ? specialty.optionNames : undefined);
   if (!material.计数单位) {
     if (readInventoryUnit(fields?.计数单位)) {
       throw new BadRequestException('出库表有多个仅空白不同的计数单位选项，请核对对应选项后办理出库');
@@ -2033,7 +2060,10 @@ function canWriteOutboundDisplaySku(schema: InventoryWorkflowFieldSchema[], sku:
 }
 
 function assertProfessionalInventory(principal: AccessPrincipal | undefined, record: BitableRecordItem, building: WarehouseBuilding) {
-  assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), building);
+  if (!principal) return;
+  assertProfessionalRecordScope({ ...principal, permissionContext: { module: 'inventory',
+    action: principal.permissionContext?.module === 'inventory' ? principal.permissionContext.action : 'create' } },
+    readInventoryLedgerSpecialty(record), building);
 }
 
 function readOutboundBinding(fields: Record<string, unknown> | undefined): { recordId: string; native: boolean } {

@@ -67,6 +67,18 @@ describe('inventory inbound catalog rules', () => {
     expect(readInventoryLedgerSpecialty({ record_id: 'ledger-2', fields: { '所属专业/设备/所持人': '制造商', 专业: '暖通' } })).toBe('暖通');
   });
 
+  it('reads a renamed affiliated-device text field and copies only available professional select labels', () => {
+    const revised = { record_id: 'ledger-current', fields: { 所属设备: '电气专业' } };
+    expect(readInventoryLedgerSpecialty(revised)).toBe('电气');
+    expect(readInventoryLedgerSpecialty({ record_id: 'ledger-device', fields: { 所属设备: 'UPS' } })).toBe('');
+    expect(buildInventoryMovementMaterialFields(revised.fields, undefined, 3, undefined,
+      '规格型号', '所属专业/设备/所持人', ['电气', '暖通'])).toEqual({ '所属专业/设备/所持人': '电气' });
+    expect(buildInventoryMovementMaterialFields({ 所属设备: 'UPS' }, undefined, 3, undefined,
+      '规格型号', '所属专业/设备/所持人', ['电气', '暖通'])).toEqual({});
+    expect(buildInventoryMovementMaterialFields({ 所属设备: 'UPS' }, undefined, 3, undefined,
+      '规格型号', '所属设备')).toEqual({ 所属设备: 'UPS' });
+  });
+
   it('starts an empty A2 secondary category at A2001', () => {
     expect(
       generateInventorySku({

@@ -1,5 +1,5 @@
 import { ForbiddenException } from '@nestjs/common';
-import { canPerformBusinessAction } from '../../../shared/business-permissions';
+import { canPerformBusinessAction, canPerformInventoryAction } from '../../../shared/business-permissions';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import type { PurchaseWorkflowRecord } from '../../../shared/purchase-workflow.interface';
 import { assertPurchaseInboundExecutionScope } from '../inventory-management/inventory-access-policy';
@@ -96,7 +96,7 @@ export function assertPurchaseLifecycleAction(input: PurchaseLifecycleActionAuth
   }
   if (c.action === 'inbound') {
     if (stage !== 'inbound' || item.status !== 'approved' || !currentDuty || !within(currentDuty.warehouse, c.operatorOpenId) ||
-        !canPerformBusinessAction(principal, { module: 'inventory', action: 'confirm', ...target })) reject();
+        !canPerformInventoryAction(principal, { module: 'inventory', action: 'confirm', ...target })) reject();
     assertPurchaseInboundExecutionScope(principal, target.building);
     return;
   }

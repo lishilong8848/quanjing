@@ -98,7 +98,9 @@ describe('professional server boundary', () => {
     const schema = [getWarehouseInventoryLocationFieldName(), '一级分类', '二级分类', '名称', '规格型号、设备序列号', '品牌', '计数单位']
       .map(fieldName => ({ fieldName, type: 3, writable: true }));
     command.gateway = { getFieldSchemas: jest.fn().mockResolvedValue(schema), createRecord: jest.fn() };
-    command.validateInboundMaterialSchema = jest.fn().mockResolvedValue({});
+    command.validateInboundMaterialSchema = jest.fn().mockResolvedValue({
+      ledgerSpecificationField: '规格型号、设备序列号', ledgerSpecialtyField: INVENTORY_LEDGER_SPECIALTY_FIELD,
+    });
     const config = { appToken: 'test', inventoryTableId: 'inventory', inboundTableId: 'inbound' };
     await expect(command.ensureStrictInboundFields(config, true)).rejects.toThrow(INVENTORY_LEDGER_SPECIALTY_FIELD);
     expect(command.gateway.createRecord).not.toHaveBeenCalled();

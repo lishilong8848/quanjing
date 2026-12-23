@@ -3,6 +3,7 @@ import { getWarehouseInventoryLocationFieldName } from '../../common/config/ware
 import { extractNumberValue, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { INVENTORY_LEDGER_ZONE_FIELD, readInventoryMovementMaterialValue } from './inventory-inbound-catalog.rules';
 import type { InventoryWorkflowFieldSchema } from './inventory-workflow.gateway';
+import { inventorySpecificationFieldName } from './inventory-unit-write';
 
 const ZONES = ['库内', '库外'];
 
@@ -13,7 +14,7 @@ export function inventoryLedgerEditFields(
   const location = getWarehouseInventoryLocationFieldName();
   const definitions = [
     { key: '名称', label: '物品名称', required: true },
-    { key: '规格型号、设备序列号', label: '规格型号 / 设备序列号', required: true },
+    { key: inventorySpecificationFieldName(schemas), label: '规格型号 / 设备序列号', required: true },
     { key: '品牌', label: '品牌' },
     { key: '一级分类', label: '一级分类', required: true },
     { key: '二级分类', label: '二级分类', required: true },

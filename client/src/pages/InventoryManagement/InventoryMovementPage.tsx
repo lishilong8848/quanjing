@@ -2899,7 +2899,7 @@ export function InventoryMovementPage({
         return false;
       }
       if (!canActOnRecord('confirm', retryItem)) {
-        toast.error('当前账号无权办理该楼栋或专业的采购入库。');
+        toast.error('当前账号无权办理该楼栋的采购入库。');
         return false;
       }
       const purchaseRecoveryDraft = createPurchaseInboundRecoveryDraft(

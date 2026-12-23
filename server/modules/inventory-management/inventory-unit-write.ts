@@ -2,8 +2,19 @@ import { BadRequestException } from '@nestjs/common';
 import { extractDisplayText } from '../../common/feishu/bitable-direct-read';
 import { resolveInventoryUnitForWrite } from './inventory-inbound-catalog.rules';
 import type { InventoryWorkflowFieldSchema } from './inventory-workflow.gateway';
+import { INVENTORY_LEGACY_SPECIFICATION_FIELD, INVENTORY_LEGACY_SPECIALTY_FIELD, INVENTORY_SPECIFICATION_FIELD_NAMES, INVENTORY_SPECIALTY_FIELD_NAMES } from '../../../shared/inventory-movement-metadata';
 
-export const ledgerTextOrSelectFields = new Set(['规格型号、设备序列号', '品牌', '计数单位']);
+export const ledgerTextOrSelectFields = new Set(['名称', ...INVENTORY_SPECIFICATION_FIELD_NAMES, ...INVENTORY_SPECIALTY_FIELD_NAMES, '品牌', '计数单位']);
+
+export function inventorySpecificationFieldName(schema: readonly InventoryWorkflowFieldSchema[]): string {
+  return INVENTORY_SPECIFICATION_FIELD_NAMES.find(name => schema.some(field => field.fieldName === name && field.writable &&
+    (field.type === 1 || field.type === 3))) || INVENTORY_LEGACY_SPECIFICATION_FIELD;
+}
+
+export function inventorySpecialtyFieldName(schema: readonly InventoryWorkflowFieldSchema[]): string {
+  return INVENTORY_SPECIALTY_FIELD_NAMES.find(name => schema.some(field => field.fieldName === name && field.writable &&
+    (field.type === 1 || field.type === 3))) || INVENTORY_LEGACY_SPECIALTY_FIELD;
+}
 
 export function inventoryUnitOptions(schema: readonly InventoryWorkflowFieldSchema[]): string[] | undefined {
   return schema.find(field => field.fieldName === '计数单位' && field.type === 3)?.optionNames;

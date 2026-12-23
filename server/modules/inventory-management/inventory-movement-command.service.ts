@@ -25,8 +25,8 @@ import type {
   PurchaseInboundNewItemInput,
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
-import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
-import { INVENTORY_MOVEMENT_ITEM_FIELDS } from '../../../shared/inventory-movement-metadata';
+import { INVENTORY_NEW_ITEM_CATEGORY_OPTIONS, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { INVENTORY_LEGACY_SPECIFICATION_FIELD, INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_SPECIALTY_FIELD_NAMES } from '../../../shared/inventory-movement-metadata';
 import {
   parseFeishuBitableLink,
   readEnv,
@@ -53,11 +53,13 @@ import {
   isInventoryLedgerPreparationPending,
   readCommittedInventoryOriginalLocation,
   readInventoryMovementMaterialValue,
+  readInventorySpecification,
   readInventoryUnit,
   readInventoryLedgerPreparationText,
   readInventoryLedgerSpecialty,
 } from './inventory-inbound-catalog.rules';
-import { inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
+import { inventorySpecialtyFieldName, inventorySpecificationFieldName, inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
+import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula } from './inventory-warehouse-accounting';
 import {
   buildMovementCreateFields,
   buildMovementOptions,
@@ -109,17 +111,21 @@ interface RequiredInboundField {
 
 interface InboundMaterialTargets {
   zoneFieldType: InventoryMovementZoneFieldType;
+  skuField: string;
+  specificationField: string;
+  ledgerSpecificationField: string;
+  specialtyField: string;
+  ledgerSpecialtyField: string;
+  inboundSpecialtyOptions?: string[];
   inboundUnitOptions?: string[];
   ledgerUnitOptions?: string[];
 }
 
-const NATIVE_INBOUND_MATERIAL_FIELDS: readonly RequiredInboundField[] = [
-  { fieldName: '物品类别号', type: 1, autoCreateIfMissing: false },
-  ...INVENTORY_MOVEMENT_ITEM_FIELDS.map((fieldName): RequiredInboundField => ({
-    fieldName, type: 3, autoCreateIfMissing: false,
-    alternateType: fieldName === INVENTORY_LEDGER_ZONE_FIELD ? 4 : fieldName === '计数单位' ? 1 : undefined,
-  })),
-];
+const LEGACY_INBOUND_TARGETS: InboundMaterialTargets = {
+  zoneFieldType: 3, skuField: '物品类别号', specificationField: INVENTORY_LEGACY_SPECIFICATION_FIELD,
+  ledgerSpecificationField: INVENTORY_LEGACY_SPECIFICATION_FIELD,
+  specialtyField: INVENTORY_LEDGER_SPECIALTY_FIELD, ledgerSpecialtyField: INVENTORY_LEDGER_SPECIALTY_FIELD,
+};
 
 export interface TrustedInventoryNewInboundRequest extends Omit<
   InventoryNewInboundMovementCreateRequest,
@@ -266,10 +272,9 @@ export class InventoryMovementCommandService {
     });
     const inventory = rows.filter(record => !isInventoryLedgerPreparationPending(record));
     const actions = type === 'borrow' ? ['borrow'] as const : ['read','create','update','confirm'] as const;
+    const scoped = principal && (type === 'borrow' || isProfessionalBusinessPrincipal(principal) || principal.effectiveAuthorization);
     return buildMovementOptions({
-      catalog: (type === 'borrow' || isProfessionalBusinessPrincipal(principal) || principal?.effectiveAuthorization) && principal
-        ? inventory.filter(record => actions.some(action => canManageProfessionalRecord(principal, readInventoryLedgerSpecialty(record), building, { module:'inventory', action })))
-        : inventory,
+      catalog: !scoped || actions.some(action => canManageProfessionalRecord(principal, undefined, building, { module:'inventory', action })) ? inventory : [],
       inventory,
       catalogIsInventory: true,
       type,
@@ -281,13 +286,15 @@ export class InventoryMovementCommandService {
 
   async assertProfessionalRequest(principal: AccessPrincipal | undefined, request: InventoryMovementCreateRequest): Promise<void> {
     if (!isProfessionalBusinessPrincipal(principal)) return;
-    if ('mode' in request && request.mode === 'new') { assertProfessionalRecordScope(principal, request.newItem.specialty, request.building); return; }
+    const scope = { ...principal, permissionContext: { module: 'inventory' as const,
+      action: principal.permissionContext?.module === 'inventory' ? principal.permissionContext.action : request.type === 'borrow' ? 'borrow' as const : 'create' as const } };
+    if ('mode' in request && request.mode === 'new') { assertProfessionalRecordScope(scope, request.newItem.specialty, request.building); return; }
     const { appToken } = await this.resolveSource();
     const record = await this.findExistingLedger(appToken, this.resolveInventoryTableId(), request, {
       allowHistoricId: true, preferSelectedId: true,
     });
-    assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.building);
-    if ('destinationBuilding' in request && request.destinationBuilding) assertProfessionalRecordScope(principal, readInventoryLedgerSpecialty(record), request.destinationBuilding);
+    assertProfessionalRecordScope(scope, readInventoryLedgerSpecialty(record), request.building);
+    if ('destinationBuilding' in request && request.destinationBuilding) assertProfessionalRecordScope(scope, readInventoryLedgerSpecialty(record), request.destinationBuilding);
   }
 
   async createMovement(
@@ -400,15 +407,17 @@ export class InventoryMovementCommandService {
     if (!tableId) throw new Error(`${table.name}未配置`);
     const ledger = inventory.find(record => getRecordId(record) === option.inventoryRecordId);
     if (!ledger) throw new BadRequestException('未找到对应库存台账，请刷新后重新选择物品');
-    const { zoneFieldType, inboundUnitOptions } = await this.validateInboundMaterialSchema(appToken, tableId);
+    const { zoneFieldType, inboundUnitOptions, specificationField, skuField, specialtyField, inboundSpecialtyOptions } = await this.validateInboundMaterialSchema(appToken, tableId);
     const unit = inventoryUnitWriteFields(ledger.fields?.计数单位, inboundUnitOptions);
     await this.gateway.ensureTextField(appToken, tableId, INVENTORY_MOVEMENT_LOCATION_FIELD, table.name);
+    const { 物品类别号: _legacySku, ...movementFields } = buildMovementCreateFields(normalizedRequest, option);
     const recordId = await this.gateway.createRecord(
       appToken,
       tableId,
       {
-        ...buildMovementCreateFields(normalizedRequest, option),
-        ...buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType),
+        ...movementFields,
+        [skuField]: option.sku,
+        ...buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType, inboundUnitOptions, specificationField, specialtyField, inboundSpecialtyOptions),
         ...unit,
       },
       table.name,
@@ -481,7 +490,7 @@ export class InventoryMovementCommandService {
         }
 
         const preparedAt = new Date().toISOString();
-        const created = await this.createNewInventoryLedger(config, normalizedRequest, sourceKey, fingerprint, targets.ledgerUnitOptions, assertOwnership, undefined, preparedAt);
+        const created = await this.createNewInventoryLedger(config, normalizedRequest, sourceKey, fingerprint, targets, assertOwnership, undefined, preparedAt);
         assertPersistedMarker(
           created,
           '入库创建标识',
@@ -692,7 +701,7 @@ export class InventoryMovementCommandService {
     reopened?: CompletedPurchaseInboundRollback,
   ): Promise<TrustedInventoryInboundResult> {
     const config = await this.resolveStrictInboundConfig();
-    let targets: InboundMaterialTargets = { zoneFieldType: 3 };
+    let targets = LEGACY_INBOUND_TARGETS;
     if (!recoverOnly) {
       await assertWriteOwnership(assertOwnership);
       targets = await withInventoryStage('校验多维表入库字段', () =>
@@ -719,7 +728,7 @@ export class InventoryMovementCommandService {
     }
     const photos = await this.prepareInboundPhotos(config, request, principal, assertOwnership);
     const inventoryRecord = preflight.inventoryMarker ?? await this.createNewInventoryLedger(
-      config, request, sourceKey, fingerprint, targets.ledgerUnitOptions, assertOwnership, onPersistedStage,
+      config, request, sourceKey, fingerprint, targets, assertOwnership, onPersistedStage,
     );
     assertPersistedMarker(
       inventoryRecord,
@@ -806,7 +815,7 @@ export class InventoryMovementCommandService {
     reopened?: CompletedPurchaseInboundRollback,
   ): Promise<TrustedInventoryInboundResult> {
     const config = await this.resolveStrictInboundConfig();
-    let targets: InboundMaterialTargets = { zoneFieldType: 3 };
+    let targets = LEGACY_INBOUND_TARGETS;
     if (!recoverOnly) {
       await assertWriteOwnership(assertOwnership);
       targets = await withInventoryStage('校验多维表入库字段', () =>
@@ -927,7 +936,7 @@ export class InventoryMovementCommandService {
     sku: string,
     ledger: BitableRecordItem,
     location: string,
-    { zoneFieldType, inboundUnitOptions }: InboundMaterialTargets,
+    { zoneFieldType, inboundUnitOptions, skuField, specificationField, specialtyField, inboundSpecialtyOptions }: InboundMaterialTargets,
     sourceKey: string,
     fingerprint: string,
     recoverOnly: boolean,
@@ -959,19 +968,19 @@ export class InventoryMovementCommandService {
       throw new BadRequestException('未找到可恢复的采购入库记录');
     }
 
-    let material = buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType);
+    let material = buildInventoryMovementMaterialFields(ledger.fields, undefined, zoneFieldType, inboundUnitOptions, specificationField, specialtyField, inboundSpecialtyOptions);
     if (!material[INVENTORY_LEDGER_ZONE_FIELD] && request.mode === 'new' &&
         request.newItem.locationRecordId && this.storageLocationService) {
       const location = await this.storageLocationService.resolveSelectedLocation(
         request.building, request.newItem.locationRecordId, request.newItem.location,
       );
-      material = buildInventoryMovementMaterialFields(ledger.fields, location.category, zoneFieldType);
+      material = buildInventoryMovementMaterialFields(ledger.fields, location.category, zoneFieldType, inboundUnitOptions, specificationField, specialtyField, inboundSpecialtyOptions);
     }
     const fields = {
       ...material,
       ...inventoryUnitWriteFields(ledger.fields?.计数单位, inboundUnitOptions),
       [INVENTORY_MOVEMENT_LOCATION_FIELD]: location,
-      物品类别号: sku,
+      [skuField]: sku,
       入库数量: request.quantity,
       楼栋: request.building,
       入库日期: Date.parse(request.occurredAt),
@@ -1175,7 +1184,7 @@ export class InventoryMovementCommandService {
     request: TrustedInventoryNewInboundRequest,
     sourceKey: string,
     fingerprint: string,
-    unitOptions: readonly string[] | undefined,
+    targets: InboundMaterialTargets,
     assertOwnership?: InventoryWriteOwnershipGuard,
     onPersistedStage?: () => void,
     preparedAt?: string,
@@ -1189,11 +1198,11 @@ export class InventoryMovementCommandService {
       search(buildExactTextSearchFilter('二级分类', request.newItem.secondaryCategory)),
       search({ conjunction: 'and', conditions: [{ field_name: '物品类别号', operator: 'contains', value: [prefix] }] }),
     ]);
-    assertSecondaryCategoryPrimaryCategory(categoryRows, request);
+    assertSecondaryCategoryPrimaryCategory(categoryRows, request, targets.skuField === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD);
     const sku = generateSkuForNewInbound(categoryRows, request, prefixRows);
     const fields = {
-      ...buildInventoryNewLedgerFields({ building: request.building, sku, newItem: request.newItem }),
-      ...inventoryUnitWriteFields(request.newItem.unit, unitOptions),
+      ...buildInventoryNewLedgerFields({ building: request.building, sku, newItem: request.newItem }, targets.ledgerSpecificationField, targets.ledgerSpecialtyField),
+      ...inventoryUnitWriteFields(request.newItem.unit, targets.ledgerUnitOptions),
       入库创建标识: sourceKey,
       入库请求指纹: fingerprint,
       ...(preparedAt ? { 采购入库准备参数: JSON.stringify({ version: 1, status: 'prepared', preparedAt, request }) } : {}),
@@ -1227,7 +1236,7 @@ export class InventoryMovementCommandService {
           TABLES.inbound.name,
         ),
       ]);
-    const targets = await this.validateInboundMaterialSchema(config.appToken, config.inboundTableId, inboundSchemas);
+    const targets = await this.validateInboundMaterialSchema(config.appToken, config.inboundTableId, inboundSchemas, inventorySchemas);
     const inventoryMissing = this.missingInboundFields(
       TABLES.inventory.name,
       [
@@ -1241,7 +1250,7 @@ export class InventoryMovementCommandService {
         { fieldName: '初始化库存数量', type: 2 },
         { fieldName: '入库请求指纹', type: 1 },
         ...(createMaterial ? [
-          ...['一级分类', '二级分类', '名称', '规格型号、设备序列号', '品牌', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD]
+          ...['一级分类', '二级分类', '名称', targets.ledgerSpecificationField, '品牌', '计数单位', targets.ledgerSpecialtyField]
             .map(fieldName => ({ fieldName, type: 3 as const, alternateType: ledgerTextOrSelectFields.has(fieldName) ? 1 as const : undefined, autoCreateIfMissing: false })),
           { fieldName: '物品类别号', type: 1 as const, autoCreateIfMissing: false },
           { fieldName: '最小库存量', type: 2 as const, autoCreateIfMissing: false },
@@ -1271,10 +1280,45 @@ export class InventoryMovementCommandService {
     appToken: string,
     tableId: string,
     existingSchemas?: readonly InventoryWorkflowFieldSchema[],
+    inventorySchemas?: readonly InventoryWorkflowFieldSchema[],
   ): Promise<InboundMaterialTargets> {
     const schemas = existingSchemas ?? await this.gateway.getFieldSchemas(appToken, tableId, TABLES.inbound.name);
-    this.missingInboundFields(TABLES.inbound.name, NATIVE_INBOUND_MATERIAL_FIELDS, schemas);
+    const specificationField = inventorySpecificationFieldName(schemas);
+    const specialtyField = inventorySpecialtyFieldName(schemas);
+    let skuField = LEGACY_INBOUND_TARGETS.skuField;
+    const nativeSku = schemas.find(field => field.fieldName === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD && field.type === 1 && field.writable);
+    if (nativeSku) {
+      const inventoryTableId = this.resolveInventoryTableId();
+      inventorySchemas ??= await this.gateway.getFieldSchemas(appToken, inventoryTableId, TABLES.inventory.name);
+      const lookup = {
+        ledgerTableId: inventoryTableId, ledger: inventorySchemas, movementTableId: tableId, movement: schemas,
+        lookupName: '当前累积入库数量', buildingField: '楼栋', quantityField: '入库数量',
+      };
+      const matched = hasSkuWarehouseQuantityLookup({ ...lookup, skuField: nativeSku.fieldName });
+      const groupedStock = hasSkuWarehouseStockFormula(inventoryTableId, inventorySchemas);
+      if (matched) {
+        if (!groupedStock) {
+          throw new BadRequestException('库存台账剩余库存公式与当前物品类别号入库记账不一致，请先核对记账配置');
+        }
+        skuField = nativeSku.fieldName;
+      } else if ((groupedStock && !hasSkuWarehouseQuantityLookup({ ...lookup, skuField })) ||
+          !schemas.some(field => field.fieldName === skuField && field.type === 1 && field.writable)) {
+        throw new BadRequestException('库存台账入库查找引用或剩余库存公式与当前物品类别号不一致，请先核对记账配置');
+      }
+    }
+    const materialFields: RequiredInboundField[] = INVENTORY_MOVEMENT_ITEM_FIELDS.map(name => {
+      const fieldName = name === INVENTORY_LEGACY_SPECIFICATION_FIELD ? specificationField :
+        name === INVENTORY_LEDGER_SPECIALTY_FIELD ? specialtyField : name;
+      return { fieldName, type: 3, autoCreateIfMissing: false,
+        alternateType: name === INVENTORY_LEDGER_ZONE_FIELD ? 4 : ledgerTextOrSelectFields.has(fieldName) ? 1 : undefined };
+    });
+    this.missingInboundFields(TABLES.inbound.name, [{ fieldName: skuField, type: 1, autoCreateIfMissing: false }, ...materialFields], schemas);
     return {
+      skuField, specificationField,
+      ledgerSpecificationField: inventorySpecificationFieldName(inventorySchemas ?? []),
+      specialtyField,
+      ledgerSpecialtyField: inventorySpecialtyFieldName(inventorySchemas ?? []),
+      inboundSpecialtyOptions: schemas.find(field => field.fieldName === specialtyField && field.type === 3)?.optionNames,
       zoneFieldType: schemas.find(field => field.fieldName === INVENTORY_LEDGER_ZONE_FIELD)?.type === 4 ? 4 : 3,
       inboundUnitOptions: inventoryUnitOptions(schemas),
     };
@@ -1755,8 +1799,8 @@ function parsePersistedCatalog(
     ),
     building: requireBuilding(record.fields, '物品类别'),
     name: fieldText(record.fields, ['名称']),
-    specialty: firstNonEmptyFieldText(record.fields, [INVENTORY_LEDGER_SPECIALTY_FIELD, '专业']),
-    specification: fieldText(record.fields, ['规格型号、设备序列号']),
+    specialty: firstNonEmptyFieldText(record.fields, [...INVENTORY_SPECIALTY_FIELD_NAMES, '专业']),
+    specification: readInventorySpecification(record.fields),
     brand: fieldText(record.fields, ['品牌']),
     primaryCategory: fieldText(record.fields, ['一级分类']),
     secondaryCategory: fieldText(record.fields, ['二级分类']),
@@ -1835,7 +1879,7 @@ function parsePersistedInbound(
     sourceKey: fieldText(record.fields, ['入库来源']),
     fingerprint: fieldText(record.fields, ['入库请求指纹']),
     sku: normalizeSku(
-      fieldText(record.fields, ['物品类别号', '物品类别号（单选）']),
+      firstNonEmptyFieldText(record.fields, [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, '物品类别号', '物品类别号（单选）']),
     ),
     building: requireBuilding(record.fields, '入库填写'),
     quantity,
@@ -1860,7 +1904,7 @@ function assertNewCatalogMatchesRequest(
   request: TrustedInventoryNewInboundRequest,
 ): void {
   const expected = request.newItem;
-  if (expected.specialty) assertPersistedEqual(catalog.specialty || '', expected.specialty, '物品类别专业');
+  if (expected.specialty) assertPersistedEqual(catalog.specialty || '', expected.specialty, '物品所属设备');
   assertPersistedEqual(catalog.building, request.building, '物品类别楼栋');
   assertPersistedEqual(
     catalog.primaryCategory,
@@ -2033,7 +2077,19 @@ function withTransportMutation(
 function assertSecondaryCategoryPrimaryCategory(
   categoryCatalogRecords: BitableRecordItem[],
   request: TrustedInventoryNewInboundRequest,
+  useConfiguredCategories: boolean,
 ): void {
+  // The new ledger includes historical reclassified rows. Use the approved
+  // layout's category mapping for known categories when creating new stock.
+  const configured = useConfiguredCategories && INVENTORY_NEW_ITEM_CATEGORY_OPTIONS.find(option =>
+    option.secondaryCategories.some(category => category === request.newItem.secondaryCategory),
+  );
+  if (configured) {
+    if (configured.primaryCategory !== request.newItem.primaryCategory) {
+      throw new BadRequestException(`二级分类“${request.newItem.secondaryCategory}”已归属一级分类“${configured.primaryCategory}”`);
+    }
+    return;
+  }
   const conflictingPrimaryCategory = categoryCatalogRecords
     .map((record) => fieldText(record.fields, ['一级分类']))
     .find(

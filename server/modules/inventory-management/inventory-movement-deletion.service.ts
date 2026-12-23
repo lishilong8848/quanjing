@@ -1035,7 +1035,7 @@ function assertPurchaseMovementLink(
   movement: BitableRecordItem,
   purchase: ReturnType<typeof purchaseExecutionIdentity>,
 ): void {
-  const movementSku = normalizeSku(fieldText(movement, ['物品类别号']));
+  const movementSku = normalizeSku(fieldText(movement, [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]) || fieldText(movement, ['物品类别号']));
   const quantity = readMovementCorrection(movement, 'inbound')?.original.quantity ?? movementQuantity('inbound', movement);
   const requestCode = fieldText(movement, ['采购编码']);
   if (!movementSku || movementSku !== purchase.sku) throw new BadRequestException('入库记录与关联采购执行的物品类别号不一致');

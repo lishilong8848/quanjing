@@ -644,10 +644,10 @@ describe('risk inspection data mapper', () => {
 
   test('responds to real DuplexLink object shape and keeps completed work out of historical unresolved', () => {
     const records = [
-      record('reviewed', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recReviewed'] } }),
-      record('awaiting-review', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recAwaiting'] } }),
-      record('still-open', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recOpen'] }, 整改情况: '已整改' }),
-      record('unlinked', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: [] } }),
+      record('reviewed', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recReviewed'] }, 演练: {}, 变更: {} }),
+      record('awaiting-review', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recAwaiting'] }, 演练: {}, 变更: {} }),
+      record('still-open', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: { link_record_ids: ['recOpen'] }, 演练: {}, 变更: {}, 整改情况: '已整改' }),
+      record('unlinked', { 年度: '2026-11', 月份: '11', 类型: '其他', 其他: {}, 演练: {}, 变更: {} }),
     ];
     const details = new Map([
       ['other:recReviewed', record('recReviewed', { 整改完成: true, 整改复核: true, 整改措施: '完成更换' })],
@@ -656,6 +656,7 @@ describe('risk inspection data mapper', () => {
     ]);
     const result = mapCrossInspectionDashboard(records, { month: '2026-12', syncedAt: '2026-12-10T07:00:00Z', details });
     expect(result.issues.map(({ status }) => status)).toEqual(['closed', 'verification', 'pending', 'unknown']);
+    expect(result.issues.map(({ rectification }) => rectification)).toEqual(['完成更换', '完成更换', '正在更换', '']);
     expect(result.legacyIssues.map(({ id }) => id)).toEqual(['still-open']);
     expect(result.summary.closureRate).toBe(25);
   });

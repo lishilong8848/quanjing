@@ -1,6 +1,5 @@
-import { isProfessionalBusinessPrincipal, canPerformBusinessAction, businessBuildingsForAction } from '@shared/business-permissions';
+import { isProfessionalBusinessPrincipal, businessBuildingsForAction } from '@shared/business-permissions';
 import { accessBuildings } from '@shared/building-access';
-import { PROFESSIONAL_SPECIALTIES } from '@shared/professional-access';
 import { useAccess } from '@/access/AccessProvider';
 import { hasAuthenticatedAccessIdentity } from '../../access/access-policy';
 import { isPersonalAccessAccount } from '@shared/self-service-applicant';
@@ -638,7 +637,9 @@ export function InventoryMovementCreateDialog({
   const principal = useAccess();
   const canCreate = canUseInventoryAction(principal, type === 'borrow' ? 'borrow' : 'create');
   const allowedBuildings = useMemo(() => {
-    if (type === 'borrow') return businessBuildingsForAction(principal, { module: 'inventory', action: 'borrow' });
+    if (type === 'borrow' || isProfessionalBusinessPrincipal(principal) || principal.effectiveAuthorization) {
+      return businessBuildingsForAction(principal, { module: 'inventory', action: type === 'borrow' ? 'borrow' : 'create' });
+    }
     const scope = accessBuildings(principal);
     return WAREHOUSE_BUILDINGS.filter(value => !scope || scope.includes(value));
   }, [principal, type]);
@@ -650,7 +651,6 @@ export function InventoryMovementCreateDialog({
   const [form, setForm] = useState<FormState>(() =>
     createInitialForm(allowedBuildings.includes(initialBuilding) ? initialBuilding : allowedBuildings[0]),
   );
-  const specialtyOptions = isProfessionalBusinessPrincipal(principal) ? PROFESSIONAL_SPECIALTIES.filter(specialty => canPerformBusinessAction(principal, { module: 'inventory', action: 'create', building: form.building, specialty })) : PROFESSIONAL_SPECIALTIES;
   const [inboundMode, setInboundMode] = useState<InventoryInboundItemMode>(
     initialDraft?.mode || 'existing',
   );
@@ -790,6 +790,7 @@ export function InventoryMovementCreateDialog({
     const sequence = beginLatestRequest(requestSequence);
     const retryRequested = lastOptionRetry.current !== optionRetry;
     lastOptionRetry.current = optionRetry;
+    const refreshRequested = type !== 'borrow' || retryRequested;
     const cacheKey = inventoryMovementOptionKey(type, form.building, readScope);
     const cachedSnapshot = inventoryMovementOptionReads.peek(cacheKey) ?? [];
     let hasUsableSnapshot = cachedSnapshot.length > 0;
@@ -815,6 +816,13 @@ export function InventoryMovementCreateDialog({
       setSelectedItem((current) =>
         reconcileInventoryMovementSelection(current, scopedResult, type),
       );
+      if (type === 'outbound') {
+        setOutboundBatchLines(lines => lines.map(line => ({
+          ...line,
+          item: reconcileInventoryMovementSelection(line.item, scopedResult, type) ||
+            { ...line.item, stockConsistencyError: '库存台账已更新，请移除此物品后重新选择' },
+        })));
+      }
       setItems(
         filterInventoryMovementOptionsForPicker(
           scopedResult,
@@ -835,11 +843,12 @@ export function InventoryMovementCreateDialog({
             building: form.building,
             query: '',
             limit: INVENTORY_OPTION_SNAPSHOT_LIMIT,
+            refresh: refreshRequested,
           });
           return type === 'outbound'
             ? filterInventoryOutboundOptions(result, form.building)
             : result.filter(item => item.building === form.building);
-        }, retryRequested));
+        }, refreshRequested, refreshRequested));
         return;
       } catch (error) {
         if (isLatestRequest(requestSequence, sequence)) {
@@ -1169,7 +1178,6 @@ export function InventoryMovementCreateDialog({
     const draft = createInboundDraft();
     if (!canUseInventoryAction(principal, 'create', { building: draft.building, specialty: draft.mode === 'new' ? draft.newItem.specialty : draft.selectedItem?.specialty })) { setErrors({ submit: '当前权限不能操作所选物品和楼栋' }); return; }
     const nextErrors = validateInventoryInboundDraft(draft);
-    if (isProfessionalBusinessPrincipal(principal) && draft.mode === 'new' && !draft.newItem.specialty) nextErrors.submit = '请选择物品专业';
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length > 0) return;
     if (!onSubmit) {
@@ -1611,11 +1619,8 @@ export function InventoryMovementCreateDialog({
 
             {type === 'inbound' && inboundMode === 'new' && (
               <>
-                <FieldBlock label="专业" required={isProfessionalBusinessPrincipal(principal)}>
-                  <NativeSelect value={newItem.specialty || ''} onChange={event => setNewItem(current => ({ ...current, specialty: event.target.value }))}>
-                    <NativeSelectOption value="">请选择专业</NativeSelectOption>
-                    {specialtyOptions.map(specialty => <NativeSelectOption key={specialty} value={specialty}>{specialty}</NativeSelectOption>)}
-                  </NativeSelect>
+                <FieldBlock label="所属设备">
+                  <Input value={newItem.specialty || ''} onChange={event => setNewItem(current => ({ ...current, specialty: event.target.value }))} placeholder="选填所属设备" />
                 </FieldBlock>
                 <FieldBlock
                   label="一级分类"

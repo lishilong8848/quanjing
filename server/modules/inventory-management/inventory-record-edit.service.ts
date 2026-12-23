@@ -57,7 +57,7 @@ type EditSource = Awaited<ReturnType<InventoryManagementService['resolveRecordEd
 type EditTarget = ReturnType<typeof inventoryMovementEditTarget>;
 type LedgerEditState = ReturnType<typeof ledgerEditState>;
 const text = (record: BitableRecordItem, field: string) => extractDisplayText(record.fields?.[field]).trim();
-const materialIdentityFields = ['名称', '规格型号、设备序列号'];
+const materialIdentityFields = ['名称', '规格型号', '规格型号、设备序列号'];
 type MovementLedger = { source: EditSource; row: BitableRecordItem };
 type MovementStock = { ledger: MovementLedger; sign: number };
 type MovementEditContext = {

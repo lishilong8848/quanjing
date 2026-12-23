@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { filterProfessionalRecords, recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
+import { recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import { canManageProfessionalRecord, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
 import type {
   InventoryBuildingSummary,
@@ -25,7 +25,7 @@ import type {
 import { INVENTORY_MOVEMENT_NOTE_FIELD, WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
 import {
-  INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_RESPONSIBLE_OVERRIDE_FIELD,
+  INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_RESPONSIBLE_OVERRIDE_FIELD, INVENTORY_SPECIFICATION_FIELD_NAMES, INVENTORY_SPECIALTY_FIELD_NAMES,
 } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
@@ -162,11 +162,12 @@ function scopeInventoryRows<T extends { building: string; specialty?: string; de
   // Decide once per distinct authorization target within this request. In particular,
   // an export must still satisfy both read and export on the same building.
   const decisions = new Map<string, boolean>();
+  const context = principal.permissionContext ?? { module: 'inventory' as const, action: 'read' as const };
   function allowed(building: string, specialty?: string) {
-    const key = JSON.stringify([building, specialty]);
+    const key = context.module === 'inventory' ? building : JSON.stringify([building, specialty]);
     let result = decisions.get(key);
     if (result === undefined) {
-      result = professional ? canManageProfessionalRecord(principal!, specialty, building) : canAccessBuilding(principal!, building);
+      result = professional ? canManageProfessionalRecord(principal!, specialty, building, context) : canAccessBuilding(principal!, building);
       decisions.set(key, result);
     }
     return result;
@@ -202,8 +203,7 @@ export function scopedInventoryItem(
 ): InventoryManagementItem | undefined {
   if (isInventoryLedgerPreparationPending(record)) return;
   const item = mapInventoryItem(record, 0, catalogIndex(catalog));
-  if (!isProfessionalBusinessPrincipal(principal) && accessBuildings(principal) && !canAccessBuilding(principal, item.building)) return;
-  return filterProfessionalRecords(principal, [item], (candidate) => candidate.specialty)[0];
+  return scopeInventoryRows([item], principal)[0];
 }
 
 export function projectInventoryItems(
@@ -282,7 +282,10 @@ export function buildInventoryManagementSnapshot(
   const scopedPrincipal = isProfessionalBusinessPrincipal(input.principal);
   const scope = input.principal && !scopedPrincipal ? accessBuildings(input.principal) : null;
   const managers = buildManagerIndex(input.managers);
-  const visibleBuildings = scopedPrincipal ? WAREHOUSE_BUILDINGS.filter(building => PROFESSIONAL_SPECIALTIES.some(specialty => canManageProfessionalRecord(input.principal!, specialty, building))) : scope;
+  const context = input.principal?.permissionContext ?? { module: 'inventory' as const, action: 'read' as const };
+  const visibleBuildings = scopedPrincipal ? WAREHOUSE_BUILDINGS.filter(building => context.module === 'inventory'
+    ? canManageProfessionalRecord(input.principal!, undefined, building, context)
+    : PROFESSIONAL_SPECIALTIES.some(specialty => canManageProfessionalRecord(input.principal!, specialty, building, context))) : scope;
   const buildings = buildBuildingSummaries(items, managers).filter(item => !visibleBuildings || visibleBuildings.includes(item.building));
   const categories = buildCategorySummaries(items);
   const movements = {
@@ -505,7 +508,7 @@ function mapInventoryItem(
     name: resolvedText(fields, ['名称'], catalogFields) || '未命名物品',
     specification: resolvedText(
       fields,
-      ['规格型号、设备序列号'],
+      [...INVENTORY_SPECIFICATION_FIELD_NAMES],
       catalogFields,
     ),
     brand: resolvedText(fields, ['品牌'], catalogFields),
@@ -633,8 +636,8 @@ function ledgerMetadataIndex(records: BitableRecordItem[]): CatalogIndex {
     const key = catalogKey(sku, stockBuilding);
     if (conflicting.has(key)) continue;
     const previous = result.get(key);
-    if (previous && ['名称', '规格型号、设备序列号', '计数单位', '一级分类', '二级分类', '所属专业/设备/所持人']
-      .some((name) => text(previous, [name]) !== text(fields, [name]))) {
+    if (previous && ([['名称'], [...INVENTORY_SPECIFICATION_FIELD_NAMES], ['计数单位'], ['一级分类'], ['二级分类'], [...INVENTORY_SPECIALTY_FIELD_NAMES]]
+      .some(names => text(previous, names) !== text(fields, names)))) {
       result.delete(key);
       conflicting.add(key);
       continue;
@@ -789,7 +792,7 @@ function buildMovements(
         name: resolvedText(fields, ['名称'], catalogFields) || '未命名物品',
         specification: resolvedText(
           fields,
-          ['规格型号、设备序列号'],
+          [...INVENTORY_SPECIFICATION_FIELD_NAMES],
           catalogFields,
         ),
         quantity,

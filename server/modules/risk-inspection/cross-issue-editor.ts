@@ -42,6 +42,8 @@ export function emptyCrossIssueLink(value: unknown): boolean {
   if (value == null || value === '') return true;
   if (Array.isArray(value)) return value.every(emptyCrossIssueLink);
   if (typeof value !== 'object') return false;
+  // Feishu also returns an empty JSON object for an unpopulated DuplexLink.
+  if (Object.getPrototypeOf(value) === Object.prototype && Object.keys(value).length === 0) return true;
   const links = value as { link_record_ids?: unknown; record_ids?: unknown };
   const lists = [links.link_record_ids, links.record_ids].filter(list => list !== undefined);
   return !!lists.length && lists.every(list => Array.isArray(list) && !list.length);

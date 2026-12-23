@@ -1,5 +1,5 @@
 import type { AccessPrincipal } from './access-control.interface';
-import { canPerformBusinessAction, type BusinessPermissionContext } from './business-permissions';
+import { canPerformBusinessAction, canPerformInventoryAction, type BusinessPermissionContext } from './business-permissions';
 
 export const PROFESSIONAL_SPECIALTIES = ['电气', '暖通', '弱电', '消防', 'EHS', '土建'] as const;
 export type ProfessionalSpecialty = typeof PROFESSIONAL_SPECIALTIES[number];
@@ -20,5 +20,7 @@ export function canManageProfessionalRecord(
   building?: unknown, context: BusinessPermissionContext = principal.permissionContext || { module: 'equipment_ledger', action: 'read' },
 ): boolean {
   return [context,...(principal.permissionRequirements || []).filter(required=>required.module===context.module)]
-    .every(required=>canPerformBusinessAction(principal,{...required,specialty,building}));
+    .every(required=>required.module === 'inventory'
+      ? canPerformInventoryAction(principal,{...required,building})
+      : canPerformBusinessAction(principal,{...required,specialty,building}));
 }

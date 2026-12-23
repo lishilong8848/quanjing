@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import type { InventoryManagementItem, WarehouseBuilding } from '@shared/inventory-management.interface';
 import type { InventoryLedgerDeletionRequest, InventoryLedgerDeletionTask } from '@shared/inventory-ledger-deletion.interface';
-import { canPerformBusinessAction } from '@shared/business-permissions';
+import { canPerformInventoryAction } from '@shared/business-permissions';
 import { inventoryCommandIdentity, inventoryCommandError } from './inventory-command-context';
 import { invalidateInventoryMovementReads } from './inventory-read-cache';
 import { createLedgerDeletePolling, ledgerDeleteRequestMode, ledgerDeleteTaskMessage, validLedgerDeleteTask, type LedgerDeleteJournal } from './inventory-ledger-delete-polling';
@@ -31,7 +31,7 @@ export function InventoryLedgerDeleteAction({ item, onDeleted }: { item: Invento
   const [open, setOpen] = useState(false), [busy, setBusy] = useState(false), [message, setMessage] = useState('');
   const [journal, setJournal] = useState<LedgerDeleteJournal | null>(() => stored(key, item.recordId));
   const locked = useRef(false), selection = useRef(key), generation = useRef(0), submitting = useRef<AbortController | null>(null);
-  const canDelete = canPerformBusinessAction(principal, { module: 'inventory', action: 'delete', building: item.building, specialty: item.specialty });
+  const canDelete = canPerformInventoryAction(principal, { module: 'inventory', action: 'delete', building: item.building });
   const callback = useRef(onDeleted); callback.current = onDeleted;
   function remember(value: LedgerDeleteJournal, required = false) {
     if (required) localStorage.setItem(key, JSON.stringify(value));

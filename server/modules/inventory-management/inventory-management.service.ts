@@ -50,7 +50,7 @@ import {
 } from './inventory-management.mapper';
 import { describeInventoryLedgerImages, findInventoryLedgerImage, INVENTORY_PHOTO_FIELD, InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { InventoryWorkflowGateway } from './inventory-workflow.gateway';
-import { canPerformBusinessAction } from '../../../shared/business-permissions';
+import { canPerformInventoryAction } from '../../../shared/business-permissions';
 
 const CACHE_TTL_MS = 4 * 60 * 60 * 1000;
 const SCOPED_DASHBOARD_TTL_MS = 30_000;
@@ -415,7 +415,7 @@ export class InventoryManagementService
     if (!tableId) throw new ServiceUnavailableException('库存台账未配置');
     const record = await this.inventoryGateway.tryGetRecord(appToken, tableId, recordId, TABLES.inventory.name);
     const item = record && scopedInventoryItem(record, undefined, principal);
-    if (!record || !item || !canPerformBusinessAction(principal, {
+    if (!record || !item || !canPerformInventoryAction(principal, {
       module: 'inventory', action: 'read', building: item.building, specialty: item.specialty,
     })) throw new NotFoundException('物品图片不存在');
     const fileToken = findInventoryLedgerImage(record.fields?.[INVENTORY_PHOTO_FIELD], imageIndex);

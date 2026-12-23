@@ -160,7 +160,7 @@ export function createPurchaseInboundDraft(
     generatedSku: '',
     preparedAt: '',
     newItem: {
-      specialty: item.specialty,
+      specialty: undefined,
       primaryCategory: item.primaryCategory,
       secondaryCategory: item.secondaryCategory,
       name: item.itemName,
@@ -355,7 +355,7 @@ export function buildPurchaseInboundCategoryPrepareRequest({
 function normalizePurchaseNewItem(draft: PurchaseInboundNewItemDraft) {
   const minimumQuantityText = draft.minimumQuantity.trim();
   return {
-    ...(draft.specialty ? { specialty: draft.specialty } : {}),
+    ...(draft.specialty?.trim() ? { specialty: draft.specialty.trim() } : {}),
     primaryCategory: draft.primaryCategory.trim(),
     secondaryCategory: draft.secondaryCategory.trim(),
     name: draft.name.trim(),
@@ -1256,6 +1256,9 @@ export function PurchaseInboundConfirmationDialog({
                       updateNewItem('specification', event.target.value)
                     }
                   />
+                </Field>
+                <Field label="所属设备">
+                  <Input value={draft.newItem.specialty || ''} onChange={event => updateNewItem('specialty', event.target.value)} placeholder="选填所属设备" />
                 </Field>
                 <WarehouseStorageLocationField
                   building={draft.building}

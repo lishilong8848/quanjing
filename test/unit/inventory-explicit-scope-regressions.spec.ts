@@ -31,17 +31,20 @@ function snapshot(actor: AccessPrincipal) {
 }
 
 describe('inventory mapping and query policy do not reapply a raw-role building clamp', () => {
-  it('maps authoritative ledger specialty before filtering and retains the explicit B-building grant', () => {
+  it('maps ledger affiliation and shares all stock in the explicitly granted building', () => {
     const actor = principal(), result = snapshot(actor);
-    expect(result.items.map(item => [item.recordId, item.specialty])).toEqual([['inventory-a', '电气'], ['inventory-b', '电气']]);
+    expect(result.items.map(item => [item.recordId, item.specialty])).toEqual([
+      ['inventory-a', '电气'], ['inventory-b', '电气'], ['inventory-heat', '暖通'], ['inventory-unknown', undefined],
+    ]);
     expect(result.dashboard.buildings.map(item => item.building)).toEqual(['A楼', 'B楼']);
-    expect(result.dashboard.summary.inventoryLines).toBe(2);
+    expect(result.dashboard.summary.inventoryLines).toBe(4);
     expect(scopeInventoryDashboard(actor, result.dashboard)).toBe(result.dashboard);
     const items = queryInventoryItems(result.items, scopeInventoryItemsQuery(actor, { building: 'B楼' }));
-    expect(items.items.map(item => item.recordId)).toEqual(['inventory-b']);
+    expect(items.items.map(item => item.recordId)).toEqual(['inventory-b', 'inventory-heat', 'inventory-unknown']);
     const movements = queryInventoryMovements(result.movements, scopeInventoryMovementsQuery(actor, { type: 'inbound', building: 'B楼' }));
-    expect(movements.items.map(item => item.recordId)).toEqual(['inbound-b']);
-    expect(movements.items[0].specialty).toBe('电气');
+    expect(movements.items.map(item => item.recordId)).toEqual(expect.arrayContaining(['inbound-b', 'inbound-heat', 'inbound-unknown']));
+    expect(movements.items).toHaveLength(3);
+    expect(movements.items.find(item => item.recordId === 'inbound-b')?.specialty).toBe('电气');
   });
   it('does not borrow another module grant, and preserves the old role-only query behavior', () => {
     const actor = principal('read', 'purchase');
@@ -63,7 +66,7 @@ describe('inventory mapping and query policy do not reapply a raw-role building 
   it('retains an independent handover source grant outside the original native-role building', () => {
     const actor = principal(); actor.effectiveAuthorization!.overrides.rules = [];
     actor.effectiveAuthorization!.baseline.grantSnapshots = [{ baseline: { nativeRole: null, pages: [], rules: [{ id: 'transferred-b', module: 'inventory', actions: ['read'], effect: 'allow', buildings: ['B楼'], specialties: ['电气'] }] }, overrides: { rules: [], allowPages: [], denyPages: [] }, scope: { building: null } }];
-    expect(snapshot(actor).items.map(item => item.recordId)).toEqual(['inventory-a', 'inventory-b']);
+    expect(snapshot(actor).items.map(item => item.recordId)).toEqual(['inventory-a', 'inventory-b', 'inventory-heat', 'inventory-unknown']);
   });
   it('validates storage-location queries by actual permitted building instead of rewriting B to A', () => {
     expect(scopeStorageLocationQuery(principal(), { building: 'B楼' }).building).toBe('B楼');
@@ -72,7 +75,7 @@ describe('inventory mapping and query policy do not reapply a raw-role building 
 });
 
 describe('inventory writes retain record authority after removing the secondary legacy clamp', () => {
-  it('allows an explicitly granted B operation while checking both ends against the current ledger specialty', async () => {
+  it('allows an explicitly granted B operation regardless of equipment affiliation while checking both buildings', async () => {
     const actor = principal('create');
     const stock = (specialty: string) => raw('recNativeLedger', { 物品类别号: 'SYNTHETIC', 楼栋: 'B楼', '所属专业/设备/所持人': specialty, 名称: '合成物品', 计数单位: '个' });
     const gateway = { searchRecords: jest.fn(async () => [stock('配电')]), createRecord: jest.fn(), updateRecord: jest.fn() };
@@ -83,7 +86,9 @@ describe('inventory writes retain record authority after removing the secondary 
     await expect(service.assertProfessionalRequest(actor, request)).resolves.toBeUndefined();
     await expect(service.assertProfessionalRequest(actor, { ...request, destinationBuilding: 'C楼' })).rejects.toBeInstanceOf(ForbiddenException);
     gateway.searchRecords.mockResolvedValue([stock('暖通')]);
-    await expect(service.assertProfessionalRequest(actor, request)).rejects.toBeInstanceOf(ForbiddenException);
+    await expect(service.assertProfessionalRequest(actor, request)).resolves.toBeUndefined();
+    gateway.searchRecords.mockResolvedValue([stock('')]);
+    await expect(service.assertProfessionalRequest(actor, request)).resolves.toBeUndefined();
     expect(gateway.createRecord).not.toHaveBeenCalled(); expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
   it('accepts B outbound only after native ledger checks and rejects wrong action or mismatched building before reservation', async () => {
@@ -99,8 +104,8 @@ describe('inventory writes retain record authority after removing the secondary 
     await expect(service.acceptPending({ ...request, building: 'C楼' }, actor, 'synthetic-session-fingerprint')).rejects.toBeInstanceOf(ForbiddenException);
     const readOnlyExtra = principal('read'); readOnlyExtra.permissionContext = { module: 'inventory', action: 'create' }; readOnlyExtra.permissionRequirements = [{ module: 'inventory', action: 'create' }];
     await expect(service.acceptPending(request, readOnlyExtra, 'synthetic-session-fingerprint')).rejects.toBeInstanceOf(ForbiddenException);
-    gateway.getRecord.mockResolvedValue(catalog('B楼', '暖通'));
-    await expect(service.acceptPending(request, actor, 'synthetic-session-fingerprint')).rejects.toBeInstanceOf(ForbiddenException);
     expect(ledger.reserve).not.toHaveBeenCalled(); expect(gateway.createRecord).not.toHaveBeenCalled();
+    gateway.getRecord.mockResolvedValue(catalog('B楼', '暖通'));
+    await expect(service.acceptPending(request, actor, 'synthetic-session-fingerprint')).resolves.toMatchObject({ accepted: true, status: 'running' });
   });
 });

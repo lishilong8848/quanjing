@@ -902,8 +902,8 @@ describe('RiskInspectionService', () => {
   test('projects only the rectification whose real DuplexLink points to the same building', async () => {
     mockedFetch.mockImplementation(async (_httpService, options) => options.tableId === 'tblskUG3o7nbJAoJ'
       ? [
-        { record_id: 'recWrong', fields: { 楼栋: '南通A楼', 类型: '演练', 演练: { link_record_ids: ['recTarget'] }, 整改情况: 'B楼明细内容' } },
-        { record_id: 'recRight', fields: { 楼栋: '南通B楼', 类型: '演练', 演练: { link_record_ids: ['recTarget'] } } },
+        { record_id: 'recWrong', fields: { 楼栋: '南通A楼', 类型: '演练', 演练: { link_record_ids: ['recTarget'] }, 其他: {}, 变更: {}, 整改情况: 'B楼明细内容' } },
+        { record_id: 'recRight', fields: { 楼栋: '南通B楼', 类型: '演练', 演练: { link_record_ids: ['recTarget'] }, 其他: {}, 变更: {} } },
       ]
       : [{ record_id: 'recTarget', fields: { 飞检楼栋: '南通B楼', 整改措施: 'B楼明细内容', 整改完成: true } }]);
     const service = new RiskInspectionService(httpService);

@@ -7,6 +7,7 @@ import type {
   WarehouseBuilding,
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
+import { INVENTORY_SPECIALTY_FIELD_NAMES } from '../../../shared/inventory-movement-metadata';
 import { readInventoryUnit } from './inventory-inbound-catalog.rules';
 
 export interface PurchaseInboundSourceRecord {
@@ -445,7 +446,8 @@ function parsePreparedCategory(
     fieldText(fields, ['一级分类']) !== clean(item.primaryCategory) ||
     fieldText(fields, ['二级分类']) !== clean(item.secondaryCategory) ||
     fieldText(fields, ['名称']) !== clean(item.name) ||
-    fieldText(fields, ['规格型号、设备序列号']) !== clean(item.specification) ||
+    fieldText(fields, ['规格型号', '规格型号、设备序列号']) !== clean(item.specification) ||
+    (clean(item.specialty) && firstPopulatedText(fields, [...INVENTORY_SPECIALTY_FIELD_NAMES, '专业']) !== clean(item.specialty)) ||
     (item.brand !== undefined &&
       fieldText(fields, ['品牌']) !== clean(item.brand)) ||
     (item.unit !== undefined &&
@@ -464,6 +466,7 @@ function parsePreparedCategory(
     quantity: Number(request.quantity),
     occurredAt: new Date(Date.parse(clean(request.occurredAt))).toISOString(),
     newItem: {
+      ...(clean(item.specialty) ? { specialty: clean(item.specialty) } : {}),
       primaryCategory: clean(item.primaryCategory),
       secondaryCategory: clean(item.secondaryCategory),
       name: clean(item.name),

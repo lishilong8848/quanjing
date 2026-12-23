@@ -1,5 +1,5 @@
-import { canPerformBusinessAction, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
-import { canManageProfessionalRecord, PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
+import { canPerformInventoryAction, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { canManageProfessionalRecord } from '../../../shared/professional-access';
 import { accessBuildings, canAccessBuilding } from '../../../shared/building-access';
 import { filterProfessionalRecords } from '../../common/access/professional-record-scope';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
@@ -113,7 +113,7 @@ export function scopeInventoryMovementOptionsQuery(principal: AccessPrincipal, q
 export function scopeStorageLocationQuery(principal: AccessPrincipal, query: WarehouseStorageLocationQuery): WarehouseStorageLocationQuery {
   if (isProfessionalBusinessPrincipal(principal)) {
     const context = { module: 'inventory' as const, action: principal.permissionContext?.action || 'read' as const };
-    const allowed = BUILDING_ADMIN_BUILDINGS.filter(building => PROFESSIONAL_SPECIALTIES.some(specialty => canManageProfessionalRecord(principal, specialty, building, context)));
+    const allowed = BUILDING_ADMIN_BUILDINGS.filter(building => canManageProfessionalRecord(principal, undefined, building, context));
     if (!allowed.length || query.building && !allowed.includes(query.building)) denyAccess();
     return { ...query, building: query.building || allowed[0] };
   }
@@ -129,8 +129,7 @@ export function assertStorageLocationCreateScope(
   request: WarehouseStorageLocationCreateRequest,
 ): WarehouseStorageLocationCreateRequest {
   if (isProfessionalBusinessPrincipal(principal)) {
-    // A storage location has no specialty; a single-specialty grant cannot create shared infrastructure.
-    if (!PROFESSIONAL_SPECIALTIES.every(specialty => canPerformBusinessAction(principal, { module: 'inventory', action: 'create', building: request?.building, specialty }))) denyAccess();
+    if (!canPerformInventoryAction(principal, { module: 'inventory', action: 'create', building: request?.building })) denyAccess();
     return request;
   }
   const building = inventoryAdministratorBuildings(principal);
@@ -162,7 +161,9 @@ export function scopePendingPurchaseInbounds(
   principal: AccessPrincipal,
   response: PurchasePendingInboundResponse,
 ): PurchasePendingInboundResponse {
-  if (isProfessionalBusinessPrincipal(principal)) return { ...response, items: filterProfessionalRecords(principal, response.items, item => item.specialty) };
+  if (isProfessionalBusinessPrincipal(principal)) return { ...response, items: filterProfessionalRecords(
+    { ...principal, permissionContext: { module: 'inventory', action: principal.permissionContext?.action || 'read' } }, response.items, item => item.specialty,
+  ) };
   const building = inventoryAdministratorBuildings(principal);
   if (!building) return response;
   return {

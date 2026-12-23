@@ -1,6 +1,6 @@
 import type { AccessPrincipal } from './access-control.interface';
 import { canAccessBuilding } from './building-access';
-import { decideBusinessPermission, normalizedBusinessBuildings } from './business-permissions';
+import { decideInventoryPermission, normalizedBusinessBuildings } from './business-permissions';
 import { WAREHOUSE_BUILDINGS } from './inventory-management.interface';
 
 export function isInventoryEditableRecordId(value: unknown): value is string {
@@ -15,7 +15,7 @@ export function canEditInventoryLedger(
   const purchaseBuilding = principal.purchaseBuilding ?? principal.buildings?.[0] ?? null;
   if (principal.effectiveAuthorization ? normalizedBusinessBuildings(record.building).length !== 1 :
     !canAccessBuilding({ ...principal, purchaseBuilding }, record.building)) return false;
-  return decideBusinessPermission(principal, {
+  return decideInventoryPermission(principal, {
     module: 'inventory', action: 'update', building: record.building, specialty: record.specialty,
   }).allowed;
 }
@@ -26,6 +26,6 @@ export function canEditInventoryRecord(
 ): boolean {
   const decisions = WAREHOUSE_BUILDINGS
     .filter(building => building === record.building || building === record.destinationBuilding)
-    .map(building => decideBusinessPermission(principal, { module: 'inventory', action: 'update', building, specialty: record.specialty }));
+    .map(building => decideInventoryPermission(principal, { module: 'inventory', action: 'update', building }));
   return !decisions.some(decision => decision.source === 'deny') && decisions.some(decision => decision.allowed);
 }

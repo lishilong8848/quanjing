@@ -8,7 +8,7 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
-import { INVENTORY_LEDGER_SPECIALTY_FIELD, readInventoryUnit } from './inventory-inbound-catalog.rules';
+import { readInventoryLedgerSpecialty, readInventorySpecification, readInventoryUnit } from './inventory-inbound-catalog.rules';
 
 interface MovementSourceRecord {
   id?: string;
@@ -90,11 +90,11 @@ export function buildMovementOptions(input: {
         : available;
       return matched.map(inventory => ({
         catalogRecordId,
-        specialty: firstNonEmptyFieldText(fields, [INVENTORY_LEDGER_SPECIALTY_FIELD, '专业']),
+        specialty: readInventoryLedgerSpecialty({ record_id: catalogRecordId, fields }),
         inventoryRecordId: inventory?.recordId || '',
         sku,
         name: fieldText(fields, ['名称']) || '未命名物品',
-        specification: fieldText(fields, ['规格型号、设备序列号']),
+        specification: readInventorySpecification(fields),
         brand: fieldText(fields, ['品牌']),
         primaryCategory: fieldText(fields, ['一级分类']),
         secondaryCategory: fieldText(fields, ['二级分类']),

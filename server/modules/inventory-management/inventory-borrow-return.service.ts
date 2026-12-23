@@ -9,10 +9,8 @@ import {
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { canPerformBusinessAction } from '../../../shared/business-permissions';
-import { PROFESSIONAL_SPECIALTIES, normalizeProfessionalScope } from '../../../shared/professional-access';
+import { canPerformInventoryAction } from '../../../shared/business-permissions';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
-import { recordProfessionalSpecialty } from '../../common/access/professional-record-scope';
 import { BORROW_FIELDS } from '../../../shared/inventory-borrow-schema';
 import {
   BORROW_RETURN_FIELDS as F,
@@ -34,7 +32,7 @@ import {
 } from '../../common/feishu/bitable-direct-read';
 import { InventoryWarehouseRoleDirectory } from '../inventory-outbound-approval/inventory-warehouse-role-directory';
 import { extractLinkedRecordIds } from '../contract-management/contract-management.mapper';
-import { borrowLedgerSpecialty, InventoryBorrowService } from './inventory-borrow.service';
+import { InventoryBorrowService } from './inventory-borrow.service';
 import { readInventoryUnit } from './inventory-inbound-catalog.rules';
 import {
   InventoryBorrowStore,
@@ -184,7 +182,7 @@ export class InventoryBorrowReturnService {
     if (!plan?.completed) return undefined;
     const visible = [plan.request.building, plan.request.destinationBuilding].some((building) =>
       (['read', 'borrow'] as const).some((action) =>
-        canPerformBusinessAction(current, {
+        canPerformInventoryAction(current, {
           module: 'inventory',
           action,
           building,
@@ -200,10 +198,10 @@ export class InventoryBorrowReturnService {
     if (principal.impersonation) return undefined;
     const building = side === 'source' ? plan.request.building : plan.request.destinationBuilding;
     const scope = { module: 'inventory', action: 'borrow', building, specialty: plan.specialty } as const;
-    if (!canPerformBusinessAction(this.current(principal), scope)) return undefined;
+    if (!canPerformInventoryAction(this.current(principal), scope)) return undefined;
     const members = await this.roles.resolveApprovers(building, true);
     const current = this.current(principal);
-    if (!canPerformBusinessAction(current, scope)) return undefined;
+    if (!canPerformInventoryAction(current, scope)) return undefined;
     const { accounts, appId } = this.access.snapshot();
     const usable = accounts.filter(
       (a) =>
@@ -240,7 +238,7 @@ export class InventoryBorrowReturnService {
     const ids = new Set(matches.map((m) => m.openId));
     return ids.size === 1 &&
       /^ou_[a-zA-Z0-9_-]+$/.test(matches[0].openId) &&
-      canPerformBusinessAction(this.current(principal), scope)
+      canPerformInventoryAction(this.current(principal), scope)
       ? { openId: matches[0].openId, name: current.displayName || matches[0].name }
       : undefined;
   }
@@ -315,9 +313,9 @@ export class InventoryBorrowReturnService {
     const to = WAREHOUSE_BUILDINGS.find((b) => b === terms.destinationBuilding);
     const involved = WAREHOUSE_BUILDINGS.filter((b) => b === from || b === to);
     const current = this.current(principal);
-    const allowed = (person: AccessPrincipal, building: string, specialty: string) =>
-      canPerformBusinessAction(person, { module: 'inventory', action: 'read', building, specialty });
-    if (!involved.some((b) => PROFESSIONAL_SPECIALTIES.some((s) => allowed(current, b, s))))
+    const allowed = (person: AccessPrincipal, building: string) =>
+      canPerformInventoryAction(person, { module: 'inventory', action: 'read', building });
+    if (!involved.some((b) => allowed(current, b)))
       throw new ForbiddenException('没有查看该借调记录的权限');
 
     const proof = parseBorrowReturnEvidence(row.fields?.[F.evidence]);
@@ -332,16 +330,9 @@ export class InventoryBorrowReturnService {
         if (!(error instanceof InventoryWorkflowRecordNotFoundError)) throw error;
       }
     }
-    // An unverified specialty cannot grant a specialty-limited reader access to the line.
-    const raw = [recordProfessionalSpecialty(row), stock && borrowLedgerSpecialty(stock)].filter((value): value is string => Boolean(value));
-    const parts = raw.flatMap((value) => value.split(/[、,，;；/]/u).map((s) => s.trim()));
-    const specialties =
-      parts.length && parts.every((s) => normalizeProfessionalScope(s).length === 1)
-        ? normalizeProfessionalScope(parts)
-        : PROFESSIONAL_SPECIALTIES;
     const fresh = this.current(principal);
-    if (!involved.some((b) => specialties.every((s) => allowed(fresh, b, s))))
-      throw new ForbiddenException('没有查看该专业借调记录的权限');
+    if (!involved.some((b) => allowed(fresh, b)))
+      throw new ForbiddenException('没有查看该楼栋借调记录的权限');
     const quantity = extractNumberValue(row.fields?.['借调数量']);
     if (quantity === null || quantity <= 0)
       throw new ConflictException('历史借调数量缺失或无效，请核对原记录');

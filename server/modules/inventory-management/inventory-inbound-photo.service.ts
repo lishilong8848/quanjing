@@ -9,8 +9,7 @@ import FormData = require('form-data');
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { watermarkStocktakePhoto, type StocktakePhotoStamp } from './inventory-stocktake-photo-watermark';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import { canPerformBusinessAction } from '../../../shared/business-permissions';
-import { PROFESSIONAL_SPECIALTIES } from '../../../shared/professional-access';
+import { canPerformInventoryAction } from '../../../shared/business-permissions';
 import { STOCKTAKE_PHOTO_MAX_BYTES } from '../../../shared/inventory-stocktake.interface';
 import {
   INVENTORY_INBOUND_PHOTO_MAX_BYTES,
@@ -559,9 +558,8 @@ export class InventoryInboundPhotoService implements OnModuleDestroy {
       throw new BadRequestException('入库照片的楼栋或请求标识无效');
     }
     // Match either real inbound entry point. Submission validates its exact item and action again.
-    const allowed = (['create', 'confirm'] as const).some((action) =>
-      PROFESSIONAL_SPECIALTIES.some((specialty) =>
-        canPerformBusinessAction(principal, { module: 'inventory', action, building, specialty })));
+    const allowed = (['create', 'confirm'] as const).some(action =>
+      canPerformInventoryAction(principal, { module: 'inventory', action, building }));
     if (!allowed || !(principal.accountId || principal.displayName || principal.role === 'admin')) {
       throw new ForbiddenException('无权使用该楼栋的入库照片');
     }

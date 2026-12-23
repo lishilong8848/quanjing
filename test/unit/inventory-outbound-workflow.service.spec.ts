@@ -19,7 +19,7 @@ import {
 } from '@nestjs/common';
 import type { AccessPrincipal } from '../../shared/access-control.interface';
 import type { InventoryOutboundMovementCreateRequest } from '../../shared/inventory-management.interface';
-import { BORROW_FIELDS, INVENTORY_ADJUSTMENT_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula, withInventoryAdjustmentFormula } from '../../shared/inventory-borrow-schema';
+import { BORROW_FIELDS, INVENTORY_ADJUSTMENT_FIELDS, NATIVE_OUTBOUND_STOCK_FIELDS, nativeOutboundStockFormula, skuWarehouseStockFormula, withInventoryAdjustmentFormula } from '../../shared/inventory-borrow-schema';
 import { INVENTORY_MOVEMENT_ITEM_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../../shared/inventory-movement-metadata';
 import type { InventoryOutboundApprovalSnapshot, InventoryOutboundApprovalDecision } from '../../server/modules/inventory-outbound-approval/inventory-outbound-approval.types';
 import {
@@ -34,6 +34,7 @@ const ENV_KEYS = [
   'FEISHU_WAREHOUSE_SOURCE_URL',
   'FEISHU_WAREHOUSE_APP_TOKEN',
   'FEISHU_WAREHOUSE_INVENTORY_TABLE_ID',
+  'FEISHU_WAREHOUSE_INBOUND_TABLE_ID',
   'FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID',
   'FEISHU_WAREHOUSE_CATALOG_TABLE_ID',
   'FEISHU_WAREHOUSE_BORROW_TABLE_ID',
@@ -41,6 +42,7 @@ const ENV_KEYS = [
 
 const TABLES = {
   inventory: 'tblInventory',
+  inbound: 'tblInbound',
   outbound: 'tblOutbound',
   borrow: 'tblBorrow',
   catalog: 'tbl_catalog',
@@ -177,6 +179,7 @@ describe('InventoryOutboundWorkflowService', () => {
       'https://vnet.feishu.cn/base/QmxAbhXNJaA9YKsbfZyclzhGnSd';
     delete process.env.FEISHU_WAREHOUSE_APP_TOKEN;
     process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = TABLES.inventory;
+    process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = TABLES.inbound;
     process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = TABLES.outbound;
     process.env.FEISHU_WAREHOUSE_CATALOG_TABLE_ID = TABLES.catalog;
     process.env.FEISHU_WAREHOUSE_BORROW_TABLE_ID = TABLES.borrow;
@@ -248,6 +251,58 @@ describe('InventoryOutboundWorkflowService', () => {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+  });
+
+  it.each([true, false])('validates the revised warehouse lookup before posting an approved outbound (correct lookup %s)', async validLookup => {
+    const ledger = TABLES.inventory;
+    const lookup = (table: string, sku: string, building: string, quantity: string) =>
+      `bitable::$table[${table}].FILTER(CurrentValue.$column[${building}]=bitable::$table[${ledger}].$field[fldLedgerBuilding]&&CurrentValue.$column[${sku}]=bitable::$table[${ledger}].$field[fldLedgerSku]).$column[${quantity}].LISTCOMBINE().SUM()`;
+    const currentSchemas = {
+      ...fieldSchemas,
+      [TABLES.inventory]: [
+        field(BORROW_FIELDS.ledgerKey, 'fldLedgerKey', 1), field('物品类别号', 'fldLedgerSku', 1),
+        field('楼栋', 'fldLedgerBuilding', 3), field('初始化库存数量', 'fldInitial', 2),
+        field('当前累积入库数量', 'fldInTotal', 19, lookup(TABLES.inbound, 'fldInSku', 'fldInBuilding', 'fldInboundQty')),
+        field('当前累积出库数量', 'fldOutTotal', 19, lookup(TABLES.outbound, 'fldOutSku', 'fldOutBuilding', validLookup ? 'fldOutQty' : 'fldAppliedQty')),
+        field('当前累积借调数量', 'fldBorrowTotal', 19, lookup(TABLES.borrow, 'fldBorrowSku', 'fldBorrowBuilding', 'fldBorrowQty')),
+        field('剩余库存', 'fldRemaining', 20, skuWarehouseStockFormula({ ledgerTable: ledger, initial: 'fldInitial',
+          inboundTotal: 'fldInTotal', outboundTotal: 'fldOutTotal', borrowTotal: 'fldBorrowTotal' })),
+      ],
+      [TABLES.inbound]: [field(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldInSku', 1), field('楼栋', 'fldInBuilding', 3), field('入库数量', 'fldInboundQty', 2)],
+      [TABLES.outbound]: [
+        ...fieldSchemas[TABLES.outbound].filter(item => !['物品类别号', '物品类别号（单选）'].includes(item.fieldName))
+          .map(item => item.fieldName === '所属专业/设备/所持人' ? { ...item, optionNames: ['暖通'] }
+            : item.fieldName === '规格型号、设备序列号' ? { ...item, fieldName: '规格型号', type: 1 }
+            : ['名称', '品牌', '计数单位'].includes(item.fieldName) ? { ...item, type: 1 } : item),
+        field('楼栋', 'fldOutBuilding', 3),
+      ],
+      [TABLES.borrow]: [field(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 'fldBorrowSku', 1), field('借出楼栋', 'fldBorrowBuilding', 3), field('借调数量', 'fldBorrowQty', 2)],
+    };
+    gateway.getFieldSchemas.mockImplementation(async (_app, table: string) => currentSchemas[table]);
+    const stock = recordsByTable[TABLES.inventory][0];
+    delete stock.fields['规格型号、设备序列号'];
+    delete stock.fields['所属专业/设备/所持人'];
+    stock.fields.规格型号 = 'MERV 8';
+    stock.fields.所属设备 = '暖通专业';
+    const service = createService();
+    if (!validLookup) {
+      await expect(service.createPending(REQUEST, ADMIN)).rejects.toThrow('出库查找引用或剩余库存公式');
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      return;
+    }
+    const created = await service.createPending(REQUEST, ADMIN);
+    const fields = recordsByTable[TABLES.outbound][0].fields;
+    expect(fields).toMatchObject({ '物品类别号（程序）': REQUEST.sku, 规格型号: 'MERV 8', 名称: '测试滤芯', 程序出库状态: '待审批', '所属专业/设备/所持人': '暖通' });
+    expect(fields).not.toHaveProperty('物品类别号');
+    expect(fields).not.toHaveProperty('物品类别号（单选）');
+    expect(fields).not.toHaveProperty('规格型号、设备序列号');
+    expect(fields).not.toHaveProperty('出库数量');
+    expect(created.movement).toMatchObject({ specification: 'MERV 8', status: '待审批' });
+    await expect(service.confirm(created.recordId, { clientMutationId: 'new-schema-confirm' }, BUILDING_A_ADMIN)).rejects.toBeInstanceOf(ConflictException);
+    approveForWarehouseConfirmation(created.recordId);
+    const confirmed = await service.confirm(created.recordId, { clientMutationId: 'new-schema-confirm' }, BUILDING_A_ADMIN);
+    expect(confirmed.movement).toMatchObject({ status: '已出库', quantity: REQUEST.quantity });
+    expect(recordsByTable[TABLES.outbound][0].fields).toMatchObject({ 出库数量: REQUEST.quantity, 程序出库状态: '已出库' });
   });
 
   it('creates a routing record, registers its immutable approval snapshot, and never writes formal quantity or Stage', async () => {

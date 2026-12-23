@@ -1,4 +1,4 @@
-import { businessAuthorizationSnapshot, businessPermissionScopeKey, canPerformBusinessAction, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { businessAuthorizationSnapshot, businessPermissionScopeKey, canPerformBusinessAction, canPerformInventoryAction, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
 import { canAccessBuilding } from '../../../shared/building-access';
 import { assertProfessionalRecordScope } from '../../common/access/professional-record-scope';
 import { AccessConfigurationService } from '../../common/access/access-configuration.service';
@@ -1843,8 +1843,8 @@ export class PurchaseWorkflowService implements OnModuleDestroy {
                 target.building !== staged.target.building || target.specialty !== staged.target.specialty ||
                 !principal || principal.requiresPasswordChange ||
                 !duties?.some(person => person.openId === notification.recipientOpenId) ||
-                !canPerformBusinessAction(principal, { module: 'inventory', action: 'read', ...target }) ||
-                !canPerformBusinessAction(principal, { module: 'inventory', action: 'confirm', ...target })) {
+                !canPerformInventoryAction(principal, { module: 'inventory', action: 'read', ...target }) ||
+                !canPerformInventoryAction(principal, { module: 'inventory', action: 'confirm', ...target })) {
               throw new ForbiddenException('当前无该采购记录的入库职责');
             }
             assertPurchaseInboundExecutionScope(principal, target.building);

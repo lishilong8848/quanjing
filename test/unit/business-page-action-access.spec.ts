@@ -20,7 +20,7 @@ describe('business page action inputs', () => {
     expect(canUseInventoryAction(user, 'borrow', E)).toBe(true);
     expect(canUseInventoryAction(user, 'create', E)).toBe(false);
     expect(canUseInventoryAction(user, 'borrow', { ...E, building: 'D楼' })).toBe(false);
-    expect(canUseInventoryAction(user, 'borrow', { ...E, specialty: '暖通' })).toBe(false);
+    expect(canUseInventoryAction(user, 'borrow', { ...E, specialty: '暖通' })).toBe(true);
     const existing = rule('inventory', ['read', 'create']);
     expect(canUseInventoryAction(profile([existing]), 'borrow', E)).toBe(true);
     const denied = profile([existing], [rule('inventory', ['borrow'], { effect: 'deny' })]);
@@ -78,11 +78,13 @@ describe('inventory and stocktake record actions', () => {
     expect(canUseInventoryAction(user, 'confirm', aElectrical)).toBe(true);
     for (const action of ['create', 'update', 'delete'] as const) expect(canUseInventoryAction(user, action, aElectrical)).toBe(false);
   });
-  it('rejects a different building, specialty, or unavailable specialty', () => {
+  it('checks the warehouse building independently of department or missing department', () => {
     const user = profile([scoped('inventory', ['confirm'])]);
     expect(canUseInventoryAction(user, 'confirm', { ...aElectrical, building: 'B楼' })).toBe(false);
-    expect(canUseInventoryAction(user, 'confirm', { ...aElectrical, specialty: '暖通' })).toBe(false);
-    expect(canUseInventoryAction(user, 'confirm', { building: 'A楼' })).toBe(false);
+    expect(canUseInventoryAction(user, 'confirm', { ...aElectrical, specialty: '暖通' })).toBe(true);
+    expect(canUseInventoryAction(user, 'confirm', { building: 'A楼' })).toBe(true);
+    expect(canUseInventoryAction(user, 'confirm', { building: 'A楼', specialty: 'UPS' })).toBe(true);
+    expect(canUseInventoryAction(user, 'create', { building: 'A楼' })).toBe(false);
   });
   it('checks all rows in a stocktake batch and does not treat an empty batch as permission', () => {
     const user = profile([scoped('stocktake', ['confirm'])]);

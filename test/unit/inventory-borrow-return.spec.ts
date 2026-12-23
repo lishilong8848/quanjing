@@ -400,7 +400,7 @@ describe('跨楼借调同一行双向归还', () => {
     await expect(service.apply('recLegacy', report, to)).rejects.toThrow('原借调入账凭证');
     expect(gateway.updateRecord).not.toHaveBeenCalled();
   });
-  it('历史单不从原因推断去向，也不能通过不相符或缺失的专业绕过读取权限', async () => {
+  it('历史单不从原因推断去向，按来源库房授权且不引用其他楼栋的物品信息', async () => {
     const raw = {
       record_id: 'recLegacy',
       fields: { 借出楼栋: 'E楼', 借调原因: 'D楼使用', 借调数量: 3, [B.sourceId]: 'recInventory' },
@@ -416,14 +416,21 @@ describe('跨楼借调同一行双向归还', () => {
     try {
       for (const cat of [
         { 楼栋: 'E楼', 专业: '消防' },
-        { 楼栋: 'A楼', 专业: '电气' },
         { 楼栋: 'E楼', 专业: '' },
       ]) {
         gateway.getRecord
           .mockResolvedValueOnce(raw)
           .mockResolvedValueOnce({ record_id: 'recInventory', fields: cat });
-        await expect(service.getDetail('recLegacy', electrician)).rejects.toBeInstanceOf(ForbiddenException);
+        await expect(service.getDetail('recLegacy', electrician)).resolves.toMatchObject({
+          stage: 'unverified', legacyReadOnly: true, actions: [], sourceBuilding: 'E楼', destinationBuilding: '待核对',
+        });
       }
+      gateway.getRecord
+        .mockResolvedValueOnce(raw)
+        .mockResolvedValueOnce({ record_id: 'recInventory', fields: { 楼栋: 'A楼', 名称: 'A楼物品', 专业: '电气' } });
+      await expect(service.getDetail('recLegacy', electrician)).resolves.toMatchObject({
+        itemName: '名称待核对', sourceBuilding: 'E楼', legacyReadOnly: true, actions: [],
+      });
       gateway.getRecord
         .mockResolvedValueOnce(raw)
         .mockResolvedValueOnce({ record_id: 'recInventory', fields: { 楼栋: 'E楼', 专业: '电气' } });
