@@ -10,6 +10,8 @@ import {
   inventoryAdjustmentFormulaEnabled,
   NATIVE_OUTBOUND_STOCK_FIELDS as O,
   nativeOutboundStockFormula,
+  skuWarehouseBorrowStockFormula,
+  skuWarehouseStockFormula,
   withInventoryAdjustmentFormula,
 } from '../../shared/inventory-borrow-schema';
 import type { InventoryBorrowMovementCreateRequest } from '../../shared/inventory-management.interface';
@@ -47,6 +49,11 @@ const ids = {
 };
 const nativeOutboundIds = { ...ids, outboundTable: tables.outbound, outboundLedgerId: 'fldOutboundLedger',
   outboundLegacyLink: 'fldOutboundLegacy', outboundQuantity: 'fldOutboundQuantity', outboundProgramStatus: 'fldOutboundStatus' };
+const groupedIds = {
+  ...ids, ledgerSku: 'fldSku', ledgerBuilding: 'fldText0', borrowTotal: 'fldBorrowTotal',
+  movementSku: 'fldNativeSku', sourceBuilding: 'fldFromBuilding', destinationBuilding: 'fldNew0',
+  requiresReturn: 'fldNew1', mutation: 'fldNew2', stage: 'fldStageLabel', status: 'fldStatus', evidence: 'fldReturnEvidence',
+};
 const principal = {
   role: 'admin' as const,
   purchaseBuilding: null,
@@ -111,10 +118,19 @@ describe('跨楼栋借调收支', () => {
           fields[O.status] === O.confirmedStatus && !(fields[O.legacyLink]?.link_record_ids?.length))
           .reduce((sum, {fields}) => sum + fields[O.quantity], 0)
         : 0;
+      const grouped = formula === skuWarehouseBorrowStockFormula(groupedIds);
+      let debit = total(F.sourceId);
+      if (grouped) {
+        const matching = transfers.filter(({ fields }) => fields[INVENTORY_MOVEMENT_NATIVE_SKU_FIELD] === copy.fields.物品类别号 &&
+          fields.借出楼栋 === copy.fields.楼栋);
+        copy.fields.当前累积借调数量 = matching.reduce((n, row) => n + row.fields.借调数量, 0);
+        debit = matching.filter(({ fields }) => fields.归还办理状态 !== '双方已确认归还')
+          .reduce((n, row) => n + row.fields.借调数量, 0);
+      }
       copy.fields['剩余库存'] =
         (copy.fields['初始化库存数量'] || 0) +
         total(F.destinationId) -
-        total(F.sourceId) - (copy.fields['当前累积出库数量'] || 0) - nativeDebits +
+        debit - (copy.fields['当前累积出库数量'] || 0) - nativeDebits +
         (inventoryAdjustmentFormulaEnabled(formula, tables.inventory, 'fldDelta')
           ? copy.fields[INVENTORY_ADJUSTMENT_FIELDS.delta] || 0 : 0);
     }
@@ -230,6 +246,40 @@ describe('跨楼栋借调收支', () => {
       { invalidateCache: jest.fn() } as never,
       access as never,
     );
+  function useGroupedSchema() {
+    const inboundTable = 'tblInbound';
+    process.env.FEISHU_WAREHOUSE_INBOUND_TABLE_ID = inboundTable;
+    process.env.FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID = tables.outbound;
+    const lookup = (table: string, building: string, qty: string) =>
+      `bitable::$table[${table}].FILTER(CurrentValue.$column[fldNativeSku]=bitable::$table[tblStock].$field[fldSku]&&CurrentValue.$column[${building}]=bitable::$table[tblStock].$field[fldText0]).$column[${qty}].LISTCOMBINE().SUM()`;
+    const original = gateway.getFieldSchemas.getMockImplementation()!;
+    gateway.getFieldSchemas.mockImplementation(async (app, table) => {
+      if (table === inboundTable || table === tables.outbound) return [
+        field('楼栋', 3, 'fldBuilding'), field(INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, 1, 'fldNativeSku'),
+        field(table === inboundTable ? '入库数量' : '出库数量', 2, 'fldQty'),
+      ];
+      const schema = (await original(app, table)).map(f => {
+        if (f.fieldName === '规格型号、设备序列号') return { ...f, fieldName: '规格型号', type: 1 };
+        if (f.fieldName === '所属专业/设备/所持人') return table === tables.inventory
+          ? { ...f, fieldName: '所属设备', type: 1 } : { ...f, optionNames: ['配电柜'] };
+        if (['名称', '品牌', '计数单位'].includes(f.fieldName)) return { ...f, type: 1 };
+        if (f.fieldName === '当前累积入库数量') return { ...f, formulaExpression: lookup(inboundTable, 'fldBuilding', 'fldQty') };
+        if (f.fieldName === '当前累积出库数量') return { ...f, formulaExpression: lookup(tables.outbound, 'fldBuilding', 'fldQty') };
+        return f;
+      });
+      return table === tables.inventory
+        ? [...schema, field('当前累积借调数量', 19, 'fldBorrowTotal', lookup(tables.borrow, 'fldFromBuilding', 'fldQty'))]
+        : [...schema, field('借出楼栋', 3, 'fldFromBuilding')];
+    });
+    const stock = rows[tables.inventory][0].fields;
+    delete stock['规格型号、设备序列号'];
+    delete stock['所属专业/设备/所持人'];
+    delete stock.专业;
+    stock.规格型号 = '照明器件 A2';
+    stock.所属设备 = '配电柜';
+    formula = skuWarehouseBorrowStockFormula(groupedIds);
+    return () => gateway.getFieldSchemas.mockImplementation(original);
+  }
   beforeEach(() => {
     process.env = {
       ...previous,
@@ -270,7 +320,9 @@ describe('跨楼栋借调收支', () => {
     rmSync(path, { recursive: true, force: true });
     process.env = previous;
   });
-  it.each([false, true])('同一张借调表走完延期、拒收和双方确认，两次点击只回转一笔库存（适用调整 %s）', async (adjusted) => {
+  it.each(['legacy', 'adjusted', 'grouped'])('同一张借调表走完延期、拒收和双方确认，两次点击只回转一笔库存（%s）', async mode => {
+    const adjusted = mode === 'adjusted';
+    const restore = mode === 'grouped' ? useGroupedSchema() : undefined;
     if (adjusted) formula = withInventoryAdjustmentFormula(formula, tables.inventory, 'fldDelta');
     rows[tables.inventory][0].fields[INVENTORY_ADJUSTMENT_FIELDS.delta] = 3;
     const appId = 'cli_fixture';
@@ -294,6 +346,10 @@ describe('跨楼栋借调收支', () => {
     const {recordId} = await borrows.create({...request, requiresReturn:true, occurredAt:at(-24), expectedReturnAt:at(1)}, principal);
     const quantities = () => rows[tables.inventory].map(row=>project(tables.inventory,row).fields['剩余库存']);
     const row = rows[tables.borrow][0];
+    if (mode === 'grouped') {
+      expect(row.fields).toMatchObject({ 规格型号: '照明器件 A2', '所属专业/设备/所持人': '配电柜' });
+      expect(rows[tables.inventory][1].fields).toMatchObject({ 规格型号: '照明器件 A2', 所属设备: '配电柜' });
+    }
     const initial = await returns.getDetail(recordId,destination);
     const extended = await returns.apply(recordId,{revision:initial.revision,clientMutationId:'dest-extend-1',action:'extend',expectedReturnAt:at(5)},destination);
     expect(row.fields['预期归还时间']).toBe(Date.parse(at(5)));
@@ -322,6 +378,34 @@ describe('跨楼栋借调收支', () => {
       .resolves.toMatchObject({ stockReversed: false });
     expect(quantities()).toEqual([adjusted ? 18 : 15, 0]);
     expect(rows[tables.borrow]).toHaveLength(0);
+    restore?.();
+  });
+  it('只扣借出的旧公式不能受理新借调，启用收支后保留手工借出且退回一次', async () => {
+    const restore = useGroupedSchema();
+    try {
+      formula = skuWarehouseStockFormula(groupedIds);
+      await expect(createService().create(request, principal)).rejects.toThrow('只扣减借出数量');
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      expect(gateway.updateRecord).not.toHaveBeenCalled();
+      formula = skuWarehouseBorrowStockFormula(groupedIds);
+      rows[tables.inventory].push({ record_id: 'recDuplicate', fields: { ...rows[tables.inventory][0].fields } });
+      await expect(createService().create(request, principal)).rejects.toThrow('重复库存台账');
+      expect(gateway.createRecord).not.toHaveBeenCalled();
+      expect(gateway.updateRecord).not.toHaveBeenCalled();
+      rows[tables.inventory].pop();
+      rows[tables.borrow].push({ record_id: 'recManual', fields: {
+        [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: request.sku, 借出楼栋: request.building, 借调数量: 2,
+      } });
+      const receipt = await createService().create(request, principal);
+      expect(stocks()).toEqual([5, 8]);
+      const cancel = cancellationService();
+      const preview = await cancel.preview(receipt.recordId, principal);
+      await cancel.cancel(receipt.recordId, { clientMutationId: 'cancel-new-grouped', revision: preview.revision }, principal);
+      expect(stocks()).toEqual([13, 0]);
+      expect(rows[tables.borrow]).toHaveLength(1);
+    } finally {
+      restore();
+    }
   });
   function cancellationService() {
     const store = new InventoryBorrowStore(join(path, 'ledger.json'));

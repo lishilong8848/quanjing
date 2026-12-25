@@ -88,6 +88,19 @@ describe('inventory movement edit fields', () => {
   });
 });
 
+it('按原单及同楼同编号台账读取所属设备，旧选项缺失时也不会串到其他物品', () => {
+  const ledger = record('recDevice', { 楼栋: 'A楼', 物品类别号: 'A2001', 名称: '应急电源', 所属设备: 'UPS 输入柜' });
+  expect(projectInventoryItems([ledger])[0].equipment).toBe('UPS 输入柜');
+  const movements = [
+    record('recLegacy', { 楼栋: 'A楼', '物品类别号（程序）': 'A2001' }),
+    record('recSnapshot', { 楼栋: 'A楼', '物品类别号（程序）': 'A2001', 所属设备: 'UPS 输出柜' }),
+    record('recWrongSku', { 楼栋: 'A楼', '物品类别号（程序）': 'A2049', 出库库存记录ID: 'recDevice' }),
+    record('recWrongBuilding', { 楼栋: 'B楼', '物品类别号（程序）': 'A2001', 出库库存记录ID: 'recDevice' }),
+  ];
+  const mapped = projectInventoryMovementRows(movements, 'outbound', [ledger], []);
+  expect(mapped.map(item => item.equipment)).toEqual(['UPS 输入柜', 'UPS 输出柜', undefined, undefined]);
+});
+
 it('keeps reserved purchase SKUs off the active ledger and resolves native borrow history by exact in-building ID', () => {
   const stock = record('recStockA', { 楼栋: 'A楼', 物品类别号: 'A2001', 名称: '应急电源', 计数单位: '台', 剩余库存: 2 });
   const prepared = record('recPrepared', {

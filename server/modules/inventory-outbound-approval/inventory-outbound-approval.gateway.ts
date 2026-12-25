@@ -1344,7 +1344,7 @@ function requireApprovalVersion(value: unknown): number {
   return version;
 }
 
-function stableUuid(seed: string): string {
+export function stableUuid(seed: string): string {
   const bytes = createHash('sha256').update(seed).digest().subarray(0, 16);
   bytes[6] = (bytes[6] & 0x0f) | 0x50;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;

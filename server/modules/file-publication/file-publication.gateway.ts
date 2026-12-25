@@ -45,6 +45,9 @@ const RESERVED_FIELDS = new Set(['__proto__', 'constructor', 'prototype']);
 const RECORD_MISSING_CODE = 1254043;
 const RECORD_PAGE_SIZE = 50;
 const RECORD_FIELD_ERRORS = new Set([1254015, 1254044, 1254045, 1254060, 1254061, 1254062, 1254063, 1254064, 1254065, 1254130]);
+const SUPERVISOR_PUBLICATION_TABLE = { appToken: 'MliKbC3fXa8PXrsndKscmxjdn1g', tableId: 'tblL5N6TdeDS7I80' };
+const SUPERVISOR_PUBLICATION_TEXT_FIELD = 'fldphuVsCk';
+const PUBLICATION_CARD_TITLE = '文件发布通知';
 const deliveryRejections = new Map([
   [230001, '飞书拒绝了通知参数'],
   [230002, '机器人未加入目标群'],
@@ -316,14 +319,46 @@ function selectOptions(value: unknown): NonNullable<TableField['options']> {
   return options;
 }
 
-type FilePublicationCardData = {
-  title: string; code: string; files: readonly FilePublicationFile[];
-  notice?: FilePublicationNotice;
+type FilePublicationCardDocument = { title: string; code: string; notice?: FilePublicationNotice; recordId?: string };
+type FilePublicationCardData = FilePublicationCardDocument & {
+  files: readonly FilePublicationFile[];
   sourceUrl?: string;
   mode?: 'archive' | 'publish' | 'manual';
   manualMessage?: string;
-  documents?: readonly { title: string; code: string; notice?: FilePublicationNotice; recordId?: string }[];
+  documents?: readonly FilePublicationCardDocument[];
 };
+
+function publicationDocumentCopy(document: FilePublicationCardDocument) {
+  const nature = document.notice && FILE_PUBLICATION_NATURE[document.notice.nature];
+  const lines = [
+    nature ? `文件名称：${document.title}` : document.title,
+    ...(document.code ? [`文件编号：${document.code}`] : []),
+    ...(nature ? [`更新的版本号：${document.notice?.version || '—'}`] : []),
+  ];
+  return { nature, lines };
+}
+
+function manualPublicationAttachmentUrl(document: FilePublicationCardDocument, archiveLink: FilePublicationTableLink | null) {
+  return archiveLink && document.recordId && RECORD_ID.test(document.recordId)
+    ? filePublicationRecordUrl(archiveLink, document.recordId) : '';
+}
+
+function publicationPageUrl(batch: Omit<FilePublicationCardData, 'files'> & { id: string }): string {
+  try {
+    if (batch.mode === 'manual') {
+      const table = parseFilePublicationTableLink(batch.sourceUrl);
+      if (!table) throw new Error();
+      return table.url;
+    }
+    const page = new URL(readPublicApplicationUrl(['FEISHU_PUBLIC_BASE_URL', 'APP_PUBLIC_URL']));
+    if (page.protocol !== 'https:' || page.username || page.password || page.search || page.hash) throw new Error();
+    page.pathname = `${page.pathname.replace(/\/+$/u, '')}/file-publication`;
+    page.searchParams.set('batch', batch.id);
+    return page.toString();
+  } catch {
+    throw new FilePublicationDeliveryRejected('文件发布通知链接未配置');
+  }
+}
 
 export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'files'>, pageUrl: string): Record<string, unknown> {
   const line = (content: string) => ({ tag: 'div', text: { tag: 'plain_text', content } });
@@ -339,23 +374,21 @@ export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'f
       .map(action => ({ tag: 'column', width: 'auto', elements: [action] })),
   } : downloadButton;
   const entries = (batch.documents ?? [batch]).flatMap((document, index) => {
-    const notice = document.notice && FILE_PUBLICATION_NATURE[document.notice.nature];
+    const { nature, lines } = publicationDocumentCopy(document);
+    const attachmentUrl = batch.mode === 'manual' ? manualPublicationAttachmentUrl(document, archiveLink) : '';
     return [
       ...(index > 0 ? [{ tag: 'hr' }] : []),
-      ...(notice ? [{
+      ...(nature ? [{
         tag: 'markdown',
-        content: `${batch.documents ? `${index + 1}.` : ''}发布文件性质：<font color='${notice.color}'>${notice.label}</font>`,
+        content: `${batch.documents ? `${index + 1}.` : ''}发布文件性质：<font color='${nature.color}'>${nature.label}</font>`,
       }] : []),
-      line(notice ? `文件名称：${document.title}` : document.title),
-      ...(document.code ? [line(`文件编号：${document.code}`)] : []),
-      ...(notice ? [line(`更新的版本号：${document.notice?.version || '—'}`)] : []),
-      ...(batch.mode === 'manual' && archiveLink && 'recordId' in document && document.recordId && RECORD_ID.test(document.recordId)
-        ? [button('查看台账附件', filePublicationRecordUrl(archiveLink, document.recordId), 'default')] : []),
+      ...lines.map(line),
+      ...(attachmentUrl ? [button('查看台账附件', attachmentUrl, 'default')] : []),
     ];
   });
   return {
     schema: '2.0',
-    header: { template: 'blue', title: { tag: 'plain_text', content: '文件发布通知' } },
+    header: { template: 'blue', title: { tag: 'plain_text', content: PUBLICATION_CARD_TITLE } },
     body: { elements: [...(batch.manualMessage ? [line(batch.manualMessage)] : []), ...entries, actions] },
   };
 }
@@ -364,7 +397,6 @@ export function buildFilePublicationCard(batch: Omit<FilePublicationCardData, 'f
 export class FilePublicationGateway {
   private readonly presetPath = join(filePublicationStateRoot(), 'shared-table-presets.json');
   private recipientFields?: { key: string; deadline: number; fields: Promise<string[]> };
-  private readonly recipientNames = new Map<string, string>();
 
   constructor(private readonly http: HttpService) {}
 
@@ -721,7 +753,58 @@ export class FilePublicationGateway {
     return row.record_id;
   }
 
-  private async recipientRoster(criteria?: { query?: string; inputs?: readonly string[]; publisherId?: string }) {
+  async registerSupervisorPublication(batch: Omit<FilePublicationCardData, 'files'> & { id: string },
+    document: FilePublicationCardDocument, registrationId: string): Promise<string> {
+    this.assertBatchId(batch.id);
+    this.assertBatchId(registrationId);
+    const target = SUPERVISOR_PUBLICATION_TABLE;
+    const auth = await this.tenantToken();
+    const field = (await this.listFields(target, auth, true)).find(item => item.id === SUPERVISOR_PUBLICATION_TEXT_FIELD && item.type === 1);
+    if (!field) throw new BadGatewayException('主管多维表缺少文件发布登记文本字段');
+    const marker = `登记编号：${registrationId}`;
+    const url = recordsUrl(target);
+    const data = await this.api('核对主管多维文件发布登记', () => this.http.axiosRef.post(`${url}/search`, {
+      field_names: [field.name],
+      filter: { conjunction: 'and', conditions: [{ field_name: field.name, operator: 'contains', value: [marker] }] },
+    }, { ...this.request(auth), params: { page_size: 10 } }), 'table');
+    const rows = data.items ?? (data.total === 0 ? [] : undefined);
+    if (!Array.isArray(rows) || data.has_more || rows.length > 1) {
+      throw new BadGatewayException('主管多维文件发布登记无法唯一核对');
+    }
+    if (rows.length) {
+      const row = object(rows[0]);
+      if (typeof row.record_id !== 'string' || !RECORD_ID.test(row.record_id) ||
+        !recordText(object(row.fields)[field.name]).split(/\r?\n/u).includes(marker)) {
+        throw new BadGatewayException('主管多维文件发布登记回执无效');
+      }
+      return row.record_id;
+    }
+
+    const archiveLink = parseFilePublicationTableLink(batch.sourceUrl);
+    if (!archiveLink) throw new BadGatewayException('文件发布存档多维链接无效');
+    const attachmentUrl = batch.mode === 'manual' ? manualPublicationAttachmentUrl(document, archiveLink) : '';
+    const { nature, lines } = publicationDocumentCopy(document);
+    const content = [
+      PUBLICATION_CARD_TITLE,
+      ...(batch.manualMessage ? [batch.manualMessage] : []),
+      ...(nature ? [`发布文件性质：${nature.label}`] : []),
+      ...lines,
+      ...(attachmentUrl ? [`查看台账附件：${attachmentUrl}`] : []),
+      `存档多维链接：${archiveLink.url}`,
+      ...(batch.mode === 'manual' ? [] : [`查看并下载文件：${publicationPageUrl(batch)}`]),
+      marker,
+    ].join('\n');
+    const created = await this.api('登记主管多维文件发布记录', () => this.http.axiosRef.post(url, {
+      fields: { [field.name]: content },
+    }, { ...this.request(auth), params: { client_token: registrationId, ignore_consistency_check: false } }), 'table');
+    const recordId = object(created.record).record_id;
+    if (typeof recordId !== 'string' || !RECORD_ID.test(recordId)) {
+      throw new BadGatewayException('主管多维文件发布登记结果待核对');
+    }
+    return recordId;
+  }
+
+  private async recipientRoster(criteria?: { query?: string; publisherId?: string }) {
     try {
       return await withPersonnelDirectoryDeadline(this.loadRecipientRoster(criteria), RECIPIENT_PERSONNEL_WAIT_MS);
     } catch (error: unknown) {
@@ -732,7 +815,7 @@ export class FilePublicationGateway {
     }
   }
 
-  private async loadRecipientRoster(criteria?: { query?: string; inputs?: readonly string[]; publisherId?: string }) {
+  private async loadRecipientRoster(criteria?: { query?: string; publisherId?: string }) {
     const source = activePersonnelSource();
     let { appToken, tableId } = source;
     if (!appToken) {
@@ -760,19 +843,13 @@ export class FilePublicationGateway {
     const publisherId = criteria?.publisherId;
     const cachedPublisher = publisherId && appId ? cachedPeople.find(person =>
       OPEN_ID.test(person.openId) && `feishu-${feishuIdentityFingerprint(appId, person.openId)}` === publisherId) : undefined;
-    const inputs = cachedPublisher ? [cachedPublisher.openId] : criteria?.inputs ?? [];
     const conditions: BitableRecordSearchFilterCondition[] = [];
     if (criteria?.query && nameAvailable) {
       conditions.push({ field_name: '姓名', operator: 'contains', value: [criteria.query] });
     }
-    // 旧快照和搜索结果只提供姓名提示，实际发送前仍核对飞书记录及 Open ID。
-    let allInputsCovered = true;
-    for (const input of inputs) {
-      const directId = OPEN_ID.test(input);
-      const hint = directId ? this.recipientNames.get(input) ?? cachedPeople.find(person => person.openId === input)?.name : input;
-      if (nameAvailable && hint) conditions.push({ field_name: '姓名', operator: 'is', value: [hint] });
-      if (directId && directIdField) conditions.push({ field_name: directIdField, operator: 'is', value: [input] });
-      if (!(nameAvailable && hint) && !(directId && directIdField)) allInputsCovered = false;
+    if (cachedPublisher) {
+      if (nameAvailable) conditions.push({ field_name: '姓名', operator: 'is', value: [cachedPublisher.name] });
+      if (directIdField) conditions.push({ field_name: directIdField, operator: 'is', value: [cachedPublisher.openId] });
     }
     const records = await fetchBitableRecords(this.http, {
       appToken,
@@ -780,7 +857,7 @@ export class FilePublicationGateway {
       viewId: viewId || undefined,
       tableName: '在职人员',
       fieldNames,
-      ...(allInputsCovered && conditions.length ? { filter: { conjunction: 'or', conditions } } : {}),
+      ...(conditions.length ? { filter: { conjunction: 'or', conditions } } : {}),
       cacheTtlMs: RECIPIENT_PERSONNEL_TTL_MS,
       strict: true,
       allowStale: false,
@@ -823,16 +900,18 @@ export class FilePublicationGateway {
   }
 
   async searchRecipientPeople(query: string) {
+    // Keep the old search response available for clients that have not refreshed yet.
+    return (await this.listRecipientPeople(query)).slice(0, 20);
+  }
+
+  async listRecipientPeople(query?: string) {
     const seen = new Set<string>();
     const people: Array<{ openId: string; name: string; building: string; position: string }> = [];
-    for (const { openId, name, buildings, position } of await this.recipientRoster({ query })) {
+    for (const { openId, name, buildings, position } of await this.recipientRoster(query ? { query } : undefined)) {
       if (!OPEN_ID.test(openId) || seen.has(openId)) continue;
       seen.add(openId);
-      if (!name.normalize('NFC').toLowerCase().includes(query)) continue;
+      if (query && !name.normalize('NFC').toLowerCase().includes(query)) continue;
       people.push({ openId, name, building: buildings.map(value => value === '110' ? '110站' : `${value}楼`).join('、'), position });
-      if (this.recipientNames.size >= 500 && !this.recipientNames.has(openId)) this.recipientNames.clear();
-      this.recipientNames.set(openId, name);
-      if (people.length === 20) break;
     }
     return people;
   }
@@ -845,15 +924,22 @@ export class FilePublicationGateway {
     const peopleInputs = inputs.filter(input => !CHAT_ID.test(input));
     const people = new Map<string, FilePublicationGroup>();
     if (peopleInputs.length) {
-      const roster = await this.recipientRoster({ inputs: peopleInputs });
+      const roster = await this.recipientRoster();
+      const byId = new Map<string, (typeof roster)[number]>();
+      const byName = new Map<string, typeof roster>();
+      for (const person of roster) {
+        if (!byId.has(person.openId)) byId.set(person.openId, person);
+        const name = person.name.trim().normalize('NFC');
+        const existing = byName.get(name);
+        if (existing) existing.push(person);
+        else byName.set(name, [person]);
+      }
       for (const input of peopleInputs) {
         const directId = OPEN_ID.test(input);
-        const matches = roster.filter(person => directId
-          ? person.openId === input
-          : person.name.trim().normalize('NFC') === input);
-        const person = matches[0];
+        const matches = byName.get(input);
+        const person = directId ? byId.get(input) : matches?.[0];
         if (!person) throw new BadRequestException(`未找到通知人员“${input}”，请核对姓名或本应用 Open ID`);
-        if (!directId && matches.length > 1 && !matches.every(match => match.openId === person.openId && OPEN_ID.test(match.openId))) {
+        if (!directId && matches && matches.length > 1 && !matches.every(match => match.openId === person.openId && OPEN_ID.test(match.openId))) {
           throw new BadRequestException(`通知人员“${input}”重名，请填写对应的飞书 Open ID`);
         }
         if (!OPEN_ID.test(person.openId)) throw new BadRequestException(`“${person.name}”尚未绑定可接收通知的飞书账号`);
@@ -863,17 +949,19 @@ export class FilePublicationGateway {
     const customChatIds = inputs.filter(input => CHAT_ID.test(input) && !groups.has(input));
     if (customChatIds.length) {
       const auth = await this.tenantToken();
-      const chats = await Promise.all(customChatIds.map(async id => {
-        const data = await this.api('核对文件发布通知群', () => this.http.axiosRef.get(
-          `${FEISHU}/im/v1/chats/${id}`, this.request(auth),
-        ));
-        const name = label(data.name);
-        if (!name || (data.chat_mode !== 'group' && data.chat_mode !== 'topic')) {
-          throw new BadRequestException(`无法核对群“${id}”，请确认会话 ID 正确且机器人已加入该群`);
-        }
-        return { id, name, kind: 'group' as const };
-      }));
-      for (const chat of chats) groups.set(chat.id, chat);
+      const concurrency = 8;
+      for (let start = 0; start < customChatIds.length; start += concurrency) {
+        await Promise.all(customChatIds.slice(start, start + concurrency).map(async id => {
+          const data = await this.api('核对文件发布通知群', () => this.http.axiosRef.get(
+            `${FEISHU}/im/v1/chats/${id}`, this.request(auth),
+          ));
+          const name = label(data.name);
+          if (!name || (data.chat_mode !== 'group' && data.chat_mode !== 'topic')) {
+            throw new BadRequestException(`无法核对群“${id}”，请确认会话 ID 正确且机器人已加入该群`);
+          }
+          groups.set(id, { id, name, kind: 'group' });
+        }));
+      }
     }
     return inputs.map(input => (CHAT_ID.test(input) ? groups.get(input) : people.get(input))!);
   }
@@ -888,23 +976,7 @@ export class FilePublicationGateway {
     if (!group.kind && !this.groups().some(configured => configured.id === group.id)) {
       throw new FilePublicationDeliveryRejected('文件发布接收群组未在允许名单中');
     }
-    let pageUrl = '';
-    try {
-      if (batch.mode === 'manual') {
-        const table = parseFilePublicationTableLink(batch.sourceUrl);
-        if (!table) throw new Error();
-        pageUrl = table.url;
-      } else {
-        const page = new URL(readPublicApplicationUrl(['FEISHU_PUBLIC_BASE_URL', 'APP_PUBLIC_URL']));
-        if (page.protocol !== 'https:' || page.username || page.password || page.search || page.hash) throw new Error();
-        page.pathname = `${page.pathname.replace(/\/+$/u, '')}/file-publication`;
-        page.searchParams.set('batch', batch.id);
-        pageUrl = page.toString();
-      }
-    } catch {
-      throw new FilePublicationDeliveryRejected('文件发布通知链接未配置');
-    }
-    const card = buildFilePublicationCard(batch, pageUrl);
+    const card = buildFilePublicationCard(batch, publicationPageUrl(batch));
     const content = JSON.stringify(receipt ? {
       ...card,
       header: { template: 'green', title: { tag: 'plain_text', content: '文件已发布并存档' } },

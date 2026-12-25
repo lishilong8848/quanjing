@@ -1817,6 +1817,9 @@ export function InventoryMovementPage({
               recovery.clientMutationId,
               'failed', inboundRecoveryOwner,
             );
+            if (mountedRef.current && principalRequestPrincipalRef.current === principalFingerprint) {
+              setInboundState(current => failMutation(current, recovery.clientMutationId, error));
+            }
             if (
               recovery.kind === 'manual' &&
               isInventoryInboundRecoveryDraft(recovery.draft)
@@ -4412,6 +4415,11 @@ function MovementRecords({
                     <span className="block truncate" title={item.specification}>
                       {item.specification || '规格待补充'}
                     </span>
+                    {item.equipment && (
+                      <span className="mt-1 block truncate text-xs text-slate-500" title={item.equipment}>
+                        {item.equipment}
+                      </span>
+                    )}
                   </td>
                   <td className="max-w-48 px-4 py-3.5 text-slate-600">
                     <span className="block">{movementBuildings(item)}</span>
@@ -4560,6 +4568,7 @@ function MovementRecords({
                   <p className="mt-1 truncate text-xs text-slate-400">
                     {item.sku || '类别号待配置'} ·{' '}
                     {item.specification || '规格待补充'}
+                    {item.equipment && ` · ${item.equipment}`}
                   </p>
                 </div>
                 <strong className="shrink-0 text-sm tabular-nums text-slate-900">
@@ -4791,6 +4800,9 @@ function MovementStatus({
       ? item.approvalRejectionReason?.trim()
       : '';
   if (item.pendingSync) {
+    if (item.type === 'inbound' && item.status === '名称待审批') {
+      return <Badge className="border-amber-200 bg-amber-50 text-amber-700">名称待审批 · H 楼库房管理员</Badge>;
+    }
     if (pendingSyncUncertain) {
       return (
         <Badge

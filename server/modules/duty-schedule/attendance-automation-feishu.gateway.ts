@@ -34,11 +34,14 @@ import {
   type ApprovedLeaveRequest,
 } from '@server/common/feishu/leave-approval-source';
 import { ATTENDANCE_OVERTIME_FIELDS } from './attendance-overtime';
+import { reconcileHistoryResults, type HistoryResult } from './attendance-history-reconciliation';
+import { DingTalkAttendanceClient } from './dingtalk-attendance.client';
 import type {
   AttendanceAnomaly,
   AttendanceExpectation,
 } from './attendance-automation.rules';
 import { attendanceTimestamp, classifyAttendanceExpectations, normalizeOnDutyTimeResult } from './attendance-automation.rules';
+import { attendanceHistoryCategoryOf } from './attendance-history.model';
 import type { AttendanceAutomationTask } from './attendance-automation.scheduler';
 import type {
   DingTalkAttendanceRawDetail,
@@ -170,6 +173,8 @@ export class AttendanceAutomationFeishuGateway {
     private readonly httpService: HttpService,
     @Optional()
     private readonly correctionEvidenceStorage?: AttendanceCorrectionEvidenceStorageService,
+    @Optional()
+    private readonly attendanceClient?: DingTalkAttendanceClient,
   ) {}
 
   async readApprovedAttendanceLeave(): Promise<ApprovedLeaveRequest[]> {
@@ -643,10 +648,13 @@ export class AttendanceAutomationFeishuGateway {
     startDate: string,
     endDate: string,
     forceRefresh = true,
+    { deduplicateSubstitutionOvertime = false }: { deduplicateSubstitutionOvertime?: boolean } = {},
   ): Promise<ArchivedAttendancePeriodSummary> {
     assertDateKey(startDate);
     assertDateKey(endDate);
     if (startDate > endDate) throw new Error('考勤通晒日期范围无效');
+    // A night-shift checkout may be archived under the previous work date.
+    const dateBoundaryOffset = (deduplicateSubstitutionOvertime ? 2 : 1) * 86_400_000;
     const appToken =
       readEnv('FEISHU_ATTENDANCE_ARCHIVE_APP_TOKEN') ||
       DEFAULT_ATTENDANCE_APP_TOKEN;
@@ -660,6 +668,7 @@ export class AttendanceAutomationFeishuGateway {
       automaticFields: true,
       fieldNames: [
         '记录类型',
+        ...(deduplicateSubstitutionOvertime ? ['钉钉员工ID', '补卡状态', '补卡审批实例ID'] : []),
         '姓名',
         '工作日期',
         '打卡类型',
@@ -677,12 +686,12 @@ export class AttendanceAutomationFeishuGateway {
           {
             field_name: '工作日期',
             operator: 'isGreater',
-            value: ['ExactDate', String(Date.parse(`${startDate}T00:00:00+08:00`) - 86_400_000)],
+            value: ['ExactDate', String(Date.parse(`${startDate}T00:00:00+08:00`) - dateBoundaryOffset)],
           },
           {
             field_name: '工作日期',
             operator: 'isLess',
-            value: ['ExactDate', String(Date.parse(`${endDate}T00:00:00+08:00`) + 86_400_000)],
+            value: ['ExactDate', String(Date.parse(`${endDate}T00:00:00+08:00`) + dateBoundaryOffset)],
           },
         ],
       },
@@ -691,7 +700,15 @@ export class AttendanceAutomationFeishuGateway {
       allowStale: false,
       strict: true,
     });
-    return buildArchivedAttendancePeriodSummary(startDate, endDate, records);
+    const latest = buildLatestArchivedResultRecords(records);
+    const results = deduplicateSubstitutionOvertime
+      ? await reconcileHistoryResults({
+          latest, records, startDate, endDate,
+          readOvertime: () => this.readAttendanceOvertimeRecords(),
+          readResults: this.attendanceClient?.listAttendanceResults.bind(this.attendanceClient),
+        })
+      : latest;
+    return buildArchivedAttendancePeriodSummary(startDate, endDate, results, deduplicateSubstitutionOvertime);
   }
 
   async readArchivedAttendanceRecheckTargets(
@@ -1781,17 +1798,34 @@ function buildArchivedAttendanceSummary(
 function buildArchivedAttendancePeriodSummary(
   startDate: string,
   endDate: string,
-  records: readonly BitableRecordItem[],
+  latest: readonly LatestArchivedResultRecord[],
+  deduplicateSubstitutionOvertime: boolean,
 ): ArchivedAttendancePeriodSummary {
-  const current = buildLatestArchivedResultRecords(records).filter(
+  const current = latest.filter(
     (item) => item.businessDate >= startDate && item.businessDate <= endDate,
   );
+  const verifiedPunches = deduplicateSubstitutionOvertime
+    ? new Set(latest
+        .filter((item) => item.userId && item.verifiedNormalPunch)
+        .map(archivedPunchKey))
+    : undefined;
   const anomalies: ArchivedAttendancePeriodSummary['anomalies'] = [];
   const normal: AttendanceExpectation[] = [];
   const corrected: ArchivedAttendancePeriodSummary['corrected'] = [];
   let latestSyncTime = 0;
+  let checkedCount = 0;
   current.forEach((item) => {
     latestSyncTime = Math.max(latestSyncTime, item.syncTime);
+    if (
+      item.fromLeaveSubstitution &&
+      item.userId &&
+      item.reason &&
+      verifiedPunches?.has(archivedPunchKey(item)) &&
+      attendanceHistoryCategoryOf(item.reason) === 'missing'
+    ) {
+      return;
+    }
+    checkedCount += 1;
     if (item.reason)
       anomalies.push({
         ...item.expectation,
@@ -1806,7 +1840,7 @@ function buildArchivedAttendancePeriodSummary(
     startDate,
     endDate,
     fetchedAt: formatShanghaiMinuteFromEpoch(latestSyncTime || Date.now()),
-    checkedCount: current.length,
+    checkedCount,
     anomalies,
     normal,
     corrected,
@@ -1862,15 +1896,18 @@ export function findApprovedLeaveMissingPunchRecordIds(
   });
 }
 
-interface LatestArchivedResultRecord {
-  businessDate: string;
-  userId: string;
-  expectation: AttendanceExpectation;
-  reason: AttendanceAnomaly['reason'] | null;
-  syncTime: number;
+interface LatestArchivedResultRecord extends HistoryResult {
   archived: boolean;
-  corrected: boolean;
   task?: Exclude<AttendanceAutomationTask, 'archive-yesterday'>;
+}
+
+function archivedPunchKey({ userId, expectation }: LatestArchivedResultRecord): string {
+  return JSON.stringify([userId, expectation.expectedAt, expectation.direction]);
+}
+
+function hasArchivedPunch(actualTime: unknown, sourceType: unknown): boolean {
+  return (timestampFromValue(actualTime) ?? 0) > 0 &&
+    !/^(SYSTEM|SCHEDULE_COMPARISON)$/iu.test(String(sourceType ?? '').trim());
 }
 
 function buildLatestArchivedResultRecords(
@@ -1892,7 +1929,7 @@ function buildLatestArchivedResultRecords(
       const businessDate = formatShanghaiDateFromValue(fields.工作日期);
       const syncTime = timestampFromValue(fields.同步时间) || 0;
       for (const check of original.attendanceChecks) {
-        const event = check?.expectation as AttendanceExpectation | undefined;
+        const event = check?.expectation as (AttendanceExpectation & { fromLeaveSubstitution?: true }) | undefined;
         if (
           !event ||
           typeof event.key !== 'string' ||
@@ -1918,6 +1955,8 @@ function buildLatestArchivedResultRecords(
           [event],
           [{ ...check, expectationKey: event.key }],
         );
+        const validPunch = !check.invalidRecordMsg && !check.invalidReason && !check.invalid_reason &&
+          hasArchivedPunch(check.userCheckTime, check.sourceType);
         const item: LatestArchivedResultRecord = {
           businessDate,
           userId: extractDisplayText(fields.钉钉员工ID).trim(),
@@ -1926,6 +1965,15 @@ function buildLatestArchivedResultRecords(
           syncTime,
           archived: original.automationTask === 'archive-yesterday',
           corrected: isApprovedCorrectionCheck(check),
+          fromLeaveSubstitution: event.status === 'overtime' && event.fromLeaveSubstitution === true,
+          verifiedNormalPunch: classified.normal.length > 0 && validPunch,
+          ...(/APPROVE/iu.test(String(check.sourceType || '')) ? {
+            approval: {
+              instanceId: String(check.processInstanceId || '').trim(),
+              actualAt: timestampFromValue(check.userCheckTime),
+              normal: validPunch && check.timeResult === 'Normal',
+            },
+          } : {}),
           task: archivedAutomationTask(original.automationTask),
         };
         const previous = latest.get(event.key);
@@ -1952,15 +2000,19 @@ function buildLatestArchivedResultRecords(
     const correctionIssue = extractDisplayText(
       pickField(fields, ['补卡异常说明']),
     ).trim();
+    const reason = archivedAnomalyReason(normalizedStatus, legality, correctionIssue);
     const task = archivedAutomationTask(original.automationTask);
     const item: LatestArchivedResultRecord = {
       businessDate,
       userId: extractDisplayText(pickField(fields, ['钉钉员工ID'])).trim(),
       expectation,
-      reason: archivedAnomalyReason(normalizedStatus, legality, correctionIssue),
+      reason,
       syncTime,
       archived: original.automationTask === 'archive-yesterday',
       corrected: isApprovedCorrectionCheck(original),
+      fromLeaveSubstitution: false,
+      verifiedNormalPunch: !reason && legality !== '否' && ['正常', 'Normal'].includes(normalizedStatus) &&
+        hasArchivedPunch(fields.实际打卡时间, original.sourceType),
       ...(task ? { task } : {}),
     };
     const current = latest.get(expectation.key);

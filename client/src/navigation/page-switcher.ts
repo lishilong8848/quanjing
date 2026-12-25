@@ -5,6 +5,7 @@ import {
   Calendar,
   ClipboardCheck,
   ClipboardList,
+  Contact,
   BellRing,
   FileBarChart2,
   FileText,
@@ -167,6 +168,15 @@ export const PAGE_REGISTRY: readonly SwitcherPage[] = [
     icon: Users,
     domainKey: 'people',
     description: '查看组织、岗位与人员关系',
+  },
+  {
+    key: 'emergency-contacts',
+    label: '应急通讯录',
+    path: '/emergency-contacts',
+    icon: Contact,
+    domainKey: 'people',
+    description: '应急组别、岗位联系人与 B 角信息',
+    hiddenFromSwitcher: true,
   },
   {
     key: 'training-certification',

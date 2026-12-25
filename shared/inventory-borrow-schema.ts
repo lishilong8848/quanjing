@@ -1,3 +1,5 @@
+import { BORROW_RETURN_STAGE_LABELS } from './inventory-borrow-return';
+
 export const BORROW_FIELDS = {
   ledgerKey: '程序借调台账键',
   sourceId: '借出库存记录ID',
@@ -55,6 +57,19 @@ export interface SkuWarehouseLookupIds {
 
 export interface SkuWarehouseStockFormulaIds extends StockFormulaIds {
   borrowTotal: string;
+}
+
+export interface SkuWarehouseBorrowFormulaIds extends SkuWarehouseStockFormulaIds, BorrowStockFormulaIds {
+  ledgerSku: string;
+  ledgerBuilding: string;
+  movementSku: string;
+  sourceBuilding: string;
+  destinationBuilding: string;
+  mutation: string;
+  requiresReturn: string;
+  stage: string;
+  status: string;
+  evidence: string;
 }
 
 function table(id: string) {
@@ -117,6 +132,30 @@ export function skuWarehouseStockFormula(ids: SkuWarehouseStockFormulaIds): stri
   const ledger = table(ids.ledgerTable);
   const sum = (lookupId: string) => `SUM(${ledger}.${field(lookupId)}.MAP(IFERROR(VALUE(CurrentValue),0)))`;
   return `${ledger}.${field(ids.initial)}+${sum(ids.inboundTotal)}-${sum(ids.borrowTotal)}-${sum(ids.outboundTotal)}`;
+}
+
+// 当前累积借调数量已按物品和借出楼栋扣减所有借调，包含历史手工单。
+// 借入只给匹配原单的台账加账，确认归还后两端绑定清空，按原借出楼栋冲回扣减。
+export function skuWarehouseBorrowStockFormula(ids: SkuWarehouseBorrowFormulaIds): string {
+  const ledger = table(ids.ledgerTable);
+  const key = `${ledger}.${field(ids.ledgerKey)}`;
+  const stockSku = `${ledger}.${field(ids.ledgerSku)}`;
+  const building = `${ledger}.${field(ids.ledgerBuilding)}`;
+  const value = (id: string) => `CurrentValue.${column(id)}`;
+  const sum = (conditions: string[]) =>
+    `${table(ids.borrowTable)}.FILTER(${conditions.join('&&')}).${column(ids.quantity)}.LISTCOMBINE().SUM()`;
+  const programLoan = [`${value(ids.movementSku)}=${stockSku}`, `NOT(ISBLANK(${value(ids.mutation)}))`];
+  const incoming = sum([
+    ...programLoan, `${value(ids.destinationBuilding)}=${building}`,
+    `${value(ids.destinationId)}=${key}`, `NOT(ISBLANK(${value(ids.sourceId)}))`,
+  ]);
+  const returned = sum([
+    ...programLoan, `${value(ids.sourceBuilding)}=${building}`,
+    `ISBLANK(${value(ids.sourceId)})`, `ISBLANK(${value(ids.destinationId)})`,
+    `${value(ids.requiresReturn)}="是"`, `${value(ids.stage)}="${BORROW_RETURN_STAGE_LABELS.completed}"`,
+    `${value(ids.status)}="已归还"`, `NOT(ISBLANK(${value(ids.evidence)}))`,
+  ]);
+  return `${skuWarehouseStockFormula(ids)}+IF(ISBLANK(${key}),0,${incoming}+${returned})`;
 }
 
 export function inventoryAdjustmentFormulaEnabled(formula: string, ledgerTable: string, deltaFieldId: string): boolean {

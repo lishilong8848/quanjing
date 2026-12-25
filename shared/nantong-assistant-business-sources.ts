@@ -118,6 +118,7 @@ export const NANTONG_ASSISTANT_BUSINESS_SOURCES: readonly NantongAssistantBusine
   source('personnel_time_insights', 'overtime-hour-details', '加班工时明细', ['加班工时', '加班明细', '加班时数', '待确认加班', '已确认加班'],
     get('/api/personnel-time-insights', ['assistantOvertimeDetails'], { start: 'from', end: 'through' })),
   source('organization', 'organization', '组织与人员', ['组织', '人员名册', '岗位', '班组'], get('/api/bitable/organizations', ['organizations'])),
+  source('emergency_contacts', 'emergency-contacts', '应急通讯录', ['应急通讯录', '应急联系人', '应急联系电话'], '联系人及联系电话可由获授权的用户在应急通讯录页面查看。'),
   source('personnel_profile', 'staff-profiles', '人员岗位资料', ['员工资料', '人员资料', '人员岗位'], get('/api/bitable/person-profile-details', ['organizations'])),
   source('training', 'training-progress', '培训签到完成情况', ['培训', '签到率', '培训完成率', '培训完成情况'],
     get(training, ['assistantParticipation'], month), trainingPage),

@@ -19,7 +19,8 @@ import {
 import {
   createPublicationRequestId, deletePublicationHistoryEntry, downloadPublicationFile, loadPublicationBatch, loadPublicationHistory, loadPublicationOptions,
   lookupPublicationSubmission, parsePublication, publicationError, publicationNeedsFileDetails, publicationResultUncertain, publicationSchemaChanged,
-  publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
+  publicationRegistrationPending, publicationVersionConflict, retryPublicationDeliveries, reviewPublication, submitPublication,
+  SUPERVISOR_REGISTRATION_LABEL,
   type PublicationBatch, type PublicationDelivery, type PublicationFile, type PublicationGroup, type PublicationPreview,
   type PublicationOptions, type PublicationHistoryPage, type PublicationRecipientPerson, type PublicationSubmissionMode,
 } from './api';
@@ -27,7 +28,7 @@ import { canStartPublicationHistory, projectReview } from './history-load';
 import ManualPublication from './ManualPublication';
 import PresetManager from './PresetManager';
 import PublicationSourcePicker from './PublicationSourcePicker';
-import RecipientPeoplePicker from './RecipientPeoplePicker';
+import RecipientPeoplePicker, { usePublicationRecipientRoster } from './RecipientPeoplePicker';
 import RecordManager, { RecordField } from './RecordManager';
 import type { FilePublicationFieldValue } from '@shared/file-publication-fields';
 import {
@@ -35,10 +36,12 @@ import {
   restorePublicationFileEdits, restorePublicationRecipients, updatePublicationDraft, type PublicationDraft, type PublicationFileDraft,
 } from './publication-draft';
 import { publicationFileRow } from './publication-files';
+import {
+  EMPTY_PUBLICATION_AUDIENCE, changePublicationAudiencePerson, publicationAudiencePeople, publicationProcedureTypes,
+} from './publication-audience';
 import './styles.css';
 import './delivery-layout.css';
 
-const MAX_RECIPIENTS = 20;
 const TABLE_LINK_REQUIRED = '请复制飞书具体数据表的链接，链接中需包含 table=tbl…';
 const SINGLE_TABLE_LINK_REQUIRED = '检测到多个飞书数据表链接，请一次粘贴一个。';
 const PUBLICATION_UUID = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/iu;
@@ -109,7 +112,8 @@ function batchStatusLabel(batch: PublicationBatch) {
 }
 
 function batchIsActive(batch?: PublicationBatch) {
-  return !!batch && (batch.status === 'syncing' || batch.status === 'publishing' || batch.receiptStatus === 'pending');
+  return !!batch && (batch.status === 'syncing' || batch.status === 'publishing' || batch.receiptStatus === 'pending' ||
+    publicationRegistrationPending(batch));
 }
 
 export default function FilePublicationPage() {
@@ -154,7 +158,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const [files, setFiles] = useState<File[]>([]);
   const [groupIds, setGroupIds] = useState<string[]>([]);
   const [recipientText, setRecipientText] = useState('');
-  const [recipientPeople, setRecipientPeople] = useState<PublicationRecipientPerson[]>([]);
+  const [audience, setAudience] = useState(EMPTY_PUBLICATION_AUDIENCE);
   const [legacyRecipientInputs, setLegacyRecipientInputs] = useState<string[]>([]);
   const [preview, setPreview] = useState<PublicationPreview | null>(null);
   const [fileEdits, setFileEdits] = useState<Record<string, PublicationFileDraft>>({});
@@ -214,6 +218,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   const submitting = sendingMode !== null;
   const submitUncertain = pendingRequestId !== null;
   const locked = submitting || draftResetting || submitUncertain || !draftReady;
+  const roster = usePublicationRecipientRoster(scope, canPublish && visibleTab === 'publication' && !locked);
   const original = useQuery({
     queryKey: ['file-publication', 'submission', scope, pendingRequestId],
     queryFn: ({ signal }) => lookupPublicationSubmission(pendingRequestId!, signal),
@@ -246,25 +251,27 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   });
   const limits = options.data?.limits || FILE_PUBLICATION_LIMITS;
   const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+  const fileRows = files.map(file => publicationFileRow(file, preview, fileEdits[fileKey(file)]));
+  const procedureTypes = publicationProcedureTypes(audience.type, fileRows.map((row, index) => ({ name: files[index].name, code: row.code })));
+  const audienceLoading = !!procedureTypes.length && !roster.data;
+  const recipientPeople = submitUncertain && pendingDraft.current
+    ? restorePublicationRecipients(pendingDraft.current).people
+    : publicationAudiencePeople(audience, !!procedureTypes.length, roster.data ?? []);
   const manualGroupIds = publicationRecipientLines(recipientText);
-  const recipientInputs = [...new Set([...recipientPeople.map(person => person.openId), ...legacyRecipientInputs, ...manualGroupIds])];
-  const recipientCount = new Set([...groupIds, ...recipientInputs]).size;
+  const selectedIds = new Set(recipientPeople.map(person => person.openId));
+  const otherRecipientIds = [...new Set([...groupIds, ...legacyRecipientInputs, ...manualGroupIds])]
+    .filter(id => !selectedIds.has(id));
+  const recipientCount = recipientPeople.length + otherRecipientIds.length;
   const groupError = !submitUncertain && manualGroupIds.some(value => !PUBLICATION_GROUP_ID.test(value));
   const recipientError = groupError
     ? '群会话 ID 须以 oc_ 开头，每行填写一个。'
     : !submitUncertain && groupIds.some(id => !groups.some(group => group.id === id))
       ? '原草稿有已取消配置的通知群，请移除后重新填写群会话 ID。'
-      : !submitUncertain && (recipientCount > MAX_RECIPIENTS || recipientInputs.length > MAX_RECIPIENTS)
-      ? `每批最多通知 ${MAX_RECIPIENTS} 个不同人员或群。`
       : '';
   const groupName = (id: string) => groups.find(group => group.id === id)?.name ?? id;
-  const recipientNames = [...recipientPeople.map(person => person.building ? `${person.name}（${person.building}）` : person.name),
-    ...legacyRecipientInputs.filter(id => !recipientPeople.some(person => person.openId === id)),
-    ...[...new Set([...groupIds, ...manualGroupIds])].map(groupName)];
   const hasRecipients = recipientCount > 0;
   const titleField = preview?.fields.find(field => field.required);
   const codeFieldKey = preview?.codeFieldKey;
-  const fileRows = files.map(file => publicationFileRow(file, preview, fileEdits[fileKey(file)]));
   const archiveUrl = preview && !parsing && !schemaStale && !sourceUnavailable
     ? parseFilePublicationTableLink(preview.sourceUrl)?.url ?? '' : '';
   const extraFields = preview?.fields.filter(field => ![
@@ -295,7 +302,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setGroupIds(draft.groupIds);
     const recipients = restorePublicationRecipients(draft);
     setRecipientText(recipients.groupText);
-    setRecipientPeople(recipients.people);
+    setAudience(draft.recipientAudience ?? { ...EMPTY_PUBLICATION_AUDIENCE, additions: recipients.people });
     setLegacyRecipientInputs(recipients.legacy);
     setPreview(draft.preview);
     setFileEdits(restorePublicationFileEdits(draft));
@@ -322,13 +329,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
 
   useEffect(() => {
     if (!canPublish || !draftAccount || !draftReady || locked) return;
-    const hasDraft = link || files.length || recipientText || groupIds.length || recipientPeople.length || legacyRecipientInputs.length;
+    const hasDraft = link || files.length || recipientText || groupIds.length || legacyRecipientInputs.length ||
+      audience.type !== 'auto' || audience.additions.length || audience.exclusions.length;
     if (!hasDraft && !hadVisibleDraft.current) return;
     hadVisibleDraft.current = !!hasDraft;
     setDraftSaved(false);
     let active = true;
     void updatePublicationDraft(draftAccount, hasDraft ? {
-      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits: {}, fileEdits,
+      link, files, groupIds, recipientText, recipientPeople: audience.additions, recipientAudience: audience,
+      legacyRecipientInputs, preview, fieldEdits: {}, fileEdits,
       schemaStale: schemaStale || parsing, pendingRequestId: null,
     } : null).then(result => {
       if (!active) return;
@@ -341,7 +350,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
       if (active) setDraftIssue('草稿暂未保存，请释放浏览器存储空间后重试。');
     });
     return () => { active = false; };
-  }, [canPublish, draftAccount, draftReady, locked, link, files, groupIds, recipientText, recipientPeople,
+  }, [canPublish, draftAccount, draftReady, locked, link, files, groupIds, recipientText, audience,
     legacyRecipientInputs, preview, fileEdits, schemaStale, parsing, restoreDraft]);
 
   const clearDraftState = useCallback(() => {
@@ -354,7 +363,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     setFiles([]);
     setGroupIds([]);
     setRecipientText('');
-    setRecipientPeople([]);
+    setAudience(EMPTY_PUBLICATION_AUDIENCE);
     setLegacyRecipientInputs([]);
     setFileEdits({});
     setPendingRequestId(null);
@@ -546,10 +555,9 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
     addFiles(event.dataTransfer.files);
   }
 
-  function toggleRecipientPerson(person: PublicationRecipientPerson) {
-    if (locked || (recipientCount >= MAX_RECIPIENTS && !recipientPeople.some(entry => entry.openId === person.openId))) return;
-    setRecipientPeople(current => current.some(entry => entry.openId === person.openId)
-      ? current.filter(entry => entry.openId !== person.openId) : [...current, person]);
+  function changeRecipientPerson(person: PublicationRecipientPerson, selected: boolean) {
+    if (locked) return;
+    setAudience(current => changePublicationAudiencePerson(current, person, selected));
   }
 
   async function clearDraft() {
@@ -575,14 +583,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
   async function submit(mode: PublicationSubmissionMode) {
     if (!canPublish || (mode === 'archive' && !canArchive) ||
         (submitUncertain && mode !== pendingMode) || submitDisabled || !preview ||
-        (mode === 'release' && (recipientError || ((!hasRecipients || missingNotice || !archiveUrl) && !submitUncertain))) ||
+        (mode === 'release' && (recipientError || ((!hasRecipients || audienceLoading || missingNotice || !archiveUrl) && !submitUncertain))) ||
         submitInFlight.current) return;
     submitInFlight.current = true;
     setSendingMode(mode);
     setFormError('');
     setFeedback('');
     let draft: PublicationDraft | null = pendingDraft.current ?? {
-      link, files, groupIds, recipientText, recipientPeople, legacyRecipientInputs, preview, fieldEdits: {}, fileEdits,
+      link, files, groupIds, recipientText, recipientPeople, recipientAudience: audience,
+      legacyRecipientInputs, preview, fieldEdits: {}, fileEdits,
       schemaStale, pendingRequestId: null,
     };
     let accepted = 0;
@@ -614,6 +623,10 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
             return { metadata: item.metadata, notice: item.publicationNotice };
           }) : undefined;
           const attachments = documents || !active.fileEdits ? active.files : [file];
+          const recipients = restorePublicationRecipients(active);
+          const recipientInputs = [...new Set([
+            ...recipients.people.map(person => person.openId), ...recipients.legacy, ...publicationRecipientLines(recipients.groupText),
+          ])];
           await submitPublication(id, active.link.trim(), active.groupIds, row.metadata,
             attachments, recipientInputs, active.preview?.schemaVersion, mode, row.publicationNotice, documents);
         } catch (error) {
@@ -876,9 +889,10 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                 </div>
                 <div className="file-publication__form-stack">
                   <fieldset disabled={locked}>
-                    <legend className="file-publication__label">通知对象 <span>{hasRecipients ? `已选 ${recipientCount}/${MAX_RECIPIENTS}` : '发布时必选'}</span></legend>
-                    <RecipientPeoplePicker scope={scope} enabled={visibleTab === 'publication' && !locked}
-                      selected={recipientPeople} atLimit={recipientCount >= MAX_RECIPIENTS} onToggle={toggleRecipientPerson} />
+                    <legend className="file-publication__label">通知对象 <span>{hasRecipients ? `已选 ${recipientCount} 个` : '发布时必选'}</span></legend>
+                    <RecipientPeoplePicker roster={roster} type={audience.type} detectedTypes={procedureTypes} selected={recipientPeople}
+                      locked={locked} groups={otherRecipientIds.map(id => ({ id, name: groupName(id) }))}
+                      onTypeChange={type => setAudience(current => ({ ...current, type }))} onChange={changeRecipientPerson} />
                     {(groupIds.length > 0 || legacyRecipientInputs.length > 0) && <div className="file-publication__recipient-chips" aria-label="原草稿通知对象">
                       {groupIds.map(id => <button type="button" key={id} aria-label={`移除${groupName(id)}`} onClick={() => {
                         setGroupIds(current => current.filter(value => value !== id));
@@ -890,7 +904,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                     <div className="file-publication__recipient-input">
                       <label htmlFor="publication-recipients">手动填写群会话 ID</label>
                       <Textarea id="publication-recipients" rows={2} value={recipientText} autoComplete="off"
-                        placeholder="oc_ 开头，每行一个" maxLength={MAX_RECIPIENTS * 129 - 1}
+                        placeholder="oc_ 开头，每行一个"
                         aria-invalid={groupError} aria-describedby={recipientError ? 'publication-recipient-error' : undefined}
                         onChange={event => setRecipientText(event.target.value)} />
                       {recipientError && <p id="publication-recipient-error" className="file-publication__alert" role="alert">{recipientError}</p>}
@@ -913,7 +927,7 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                           </dl>
                         </li>)}
                       </ol>
-                      <dl><div><dt>通知对象</dt><dd>{hasRecipients ? recipientNames.join('、') : '待选择'}</dd></div></dl>
+                      <dl><div><dt>通知对象</dt><dd>{hasRecipients ? `${recipientCount} 个，名单见「预览发送对象」` : '待选择'}</dd></div></dl>
                       <div className="file-publication__notice-actions">
                         <Button type="button" variant="outline" size="sm" disabled>查看并下载文件</Button>
                         {archiveUrl
@@ -965,14 +979,15 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                  <span>
                    <ShieldCheck aria-hidden="true" />{!archiveUrl ? '请先解析存档多维链接'
                      : invalidLedgerInfo ? '请检查台账资料的填写格式'
-                       : missingTitle || missingNotice ? '请填齐每个文件的性质、名称、编号和发布版本号' : !hasRecipients ? '请选择通知人员或群后发布'
+                       : missingTitle || missingNotice ? '请填齐每个文件的性质、名称、编号和发布版本号'
+                       : audienceLoading ? '需先读取在职人员，才能按文件类型预选' : !hasRecipients ? '请选择通知人员或群后发布'
                        : '先发送发布通知，存档完成后再向发布人发送回执'}
                  </span>
                 <div>
                   <Button type="button" variant="outline" disabled={locked} onClick={() => { void clearDraft(); setFeedback(''); }}>重置</Button>
                   {(!submitUncertain || pendingMode === 'release') &&
                     <Button type="submit" disabled={submitDisabled || !!recipientError ||
-                      ((!hasRecipients || missingNotice || !archiveUrl) && !submitUncertain)}>
+                      ((!hasRecipients || audienceLoading || missingNotice || !archiveUrl) && !submitUncertain)}>
                       {sendingMode === 'release' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Send aria-hidden="true" />}
                       {sendingMode === 'release' ? '提交中' : submitUncertain ? '重试提交原批次' : '发布'}
                     </Button>}
@@ -1044,7 +1059,8 @@ function PublicationView({ scope, draftAccount, readAllowed }: {
                       </td>
                       <td data-label="文件编号">{batch.code || '—'}</td>
                       <td data-label="通知对象"><div className="file-publication__group-tags">
-                        {batch.groups.length ? batch.groups.map(group => <span key={group.id}>{recipientLabel(group)}</span>) : '—'}
+                        {batch.groups.length ? batch.groups.slice(0, 3).map(group => <span key={group.id}>{group.name || group.id}</span>) : '—'}
+                        {batch.groups.length > 3 && <small>共 {batch.groups.length} 个</small>}
                       </div></td>
                       <td data-label="发布人">{batch.publisher || '—'}</td>
                       <td data-label="提交时间">{formatDate(batch.submittedAt)}</td>
@@ -1281,6 +1297,8 @@ function BatchDialog({ initialBatch, mode, scope, close, reload }: {
           {batch.receiptStatus && <div><dt>发布人回执</dt><dd>{{
             pending: '待发送', sent: '已发送', uncertain: '发送结果待核对', unavailable: batch.receiptMessage || '飞书未送达，可在此查看存档结果',
           }[batch.receiptStatus]}</dd></div>}
+          {batch.supervisorRegistrationStatus && <div><dt>主管多维登记</dt>
+            <dd>{SUPERVISOR_REGISTRATION_LABEL[batch.supervisorRegistrationStatus]}</dd></div>}
           {batch.mode === 'manual' ? <div><dt>发布方式</dt><dd>手动发布</dd></div> :
             batch.status === 'archived' ? <div><dt>保存方式</dt><dd>仅保存到多维表</dd></div> :
             !batch.groups.length && <div><dt>通知对象</dt><dd>未选择</dd></div>}

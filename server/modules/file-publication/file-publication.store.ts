@@ -39,6 +39,7 @@ export interface PublicationArchiveRow {
   metadata: FilePublicationMetadata;
   prepared?: PreparedFilePublication;
   recordId?: string;
+  supervisorRecordId?: string;
   commitStartedAt?: number;
   deletedAt?: string;
 }
@@ -54,6 +55,7 @@ export interface PublicationBatch extends PublicationArchiveRow {
   manualMessage?: string;
   publisherFeishuAccountId?: string;
   publisherReceipt?: Delivery;
+  supervisorRegistration?: { failures: number; nextAttemptAt: number };
   submittedAt: string;
   groups: FilePublicationGroup[];
   schemaVersion?: string;

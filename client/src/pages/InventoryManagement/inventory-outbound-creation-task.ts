@@ -207,6 +207,7 @@ const REQUEST_KEYS = new Set([
   'reason',
 ]);
 const OPTIMISTIC_ITEM_KEYS = new Set([
+  'equipment',
   'specialty',
   'recordId',
   'clientMutationId',
@@ -346,6 +347,7 @@ function isOptimisticItem(value: unknown): value is InventoryMovementItem {
   if (
     !isRecord(value) ||
     !hasOnlyKeys(value, OPTIMISTIC_ITEM_KEYS) ||
+    (value.equipment !== undefined && typeof value.equipment !== 'string') ||
     (value.specialty !== undefined && typeof value.specialty !== 'string') ||
     !hasRequiredKeys(value, REQUIRED_OPTIMISTIC_ITEM_KEYS)
   ) {

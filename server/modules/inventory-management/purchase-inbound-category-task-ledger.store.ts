@@ -50,7 +50,15 @@ interface TaskOwner {
   leaseExpiresAt: string;
 }
 
+export interface InboundNameReview {
+  status: 'checking' | 'waiting' | 'approved' | 'rejected' | 'selected';
+  recipients: { openId: string; messageId: string }[];
+  decidedBy?: string;
+  decidedAt?: string;
+}
+
 export interface PurchaseInboundCategoryTaskLedgerEntry {
+  nameReview?: InboundNameReview;
   principal: AccessPrincipal;
   principalFingerprint: string;
   requestFingerprint: string;
@@ -222,7 +230,8 @@ export class PurchaseInboundCategoryTaskLedgerStore {
       this.readLedger()
         .entries.filter(
           (entry) =>
-            entry.task.status === 'pending' || entry.task.status === 'running',
+            entry.task.status === 'running' ||
+            (entry.task.status === 'pending' && entry.nameReview?.status !== 'waiting'),
         )
         .map(cloneEntry),
     );
@@ -250,6 +259,7 @@ export class PurchaseInboundCategoryTaskLedgerStore {
           leaseExpiresAt <= now.getTime());
       if (
         (entry.task.status !== 'pending' && !leaseExpired) ||
+        entry.nameReview?.status === 'waiting' ||
         this.claimedTaskIds.has(entry.task.id)
       ) {
         return { claimed: false, entry: cloneEntry(entry) };
@@ -278,6 +288,7 @@ export class PurchaseInboundCategoryTaskLedgerStore {
     taskId: string,
     task: PurchaseInboundCategoryTask,
     ownerToken: string,
+    nameReview?: InboundNameReview,
   ): Promise<PurchaseInboundCategoryTaskLedgerEntry> {
     return this.withLedgerLock(async () => {
       const ledger = this.readLedger();
@@ -292,6 +303,7 @@ export class PurchaseInboundCategoryTaskLedgerStore {
       ) {
         throw new ServiceUnavailableException('物品类别号任务租约已丢失');
       }
+      if (nameReview) entry.nameReview = nameReview;
       entry.task = JSON.parse(
         JSON.stringify(task),
       ) as PurchaseInboundCategoryTask;
@@ -301,6 +313,35 @@ export class PurchaseInboundCategoryTaskLedgerStore {
       }
       await this.writeLedger(ledger);
       return cloneEntry(entry);
+    });
+  }
+
+  async decideNameReview(taskId: string, openId: string, messageId: string, approved: boolean) {
+    return this.transactLedger(ledger => {
+      const entry = ledger.entries.find(item => item.task.id === taskId);
+      const review = entry?.nameReview;
+      if (!entry || !review?.recipients.some(user => user.openId === openId && user.messageId === messageId)) {
+        throw new ConflictException('名称审批卡片与申请不匹配');
+      }
+      if (review.status !== 'waiting' || entry.task.status !== 'pending') {
+        return { result: cloneEntry(entry), changed: false };
+      }
+      const now = this.now().toISOString();
+      review.status = approved ? 'approved' : 'rejected';
+      review.decidedBy = openId;
+      review.decidedAt = now;
+      entry.task.updatedAt = now;
+      entry.task.message = approved ? '名称审批已通过，正在继续办理' : 'H 楼库房管理员已驳回名称审批，请修改名称后重新提交';
+      if (!approved) {
+        entry.task = {
+          ...entry.task,
+          status: 'failed',
+          completedAt: now,
+          definitelyNotPrepared: true,
+          definitelyNotWritten: true,
+        } as PurchaseInboundCategoryTask;
+      }
+      return { result: cloneEntry(entry), changed: true };
     });
   }
 
@@ -600,6 +641,7 @@ function samePurchaseInboundCategoryBusinessRequest(
     clean(left?.newItem?.secondaryCategory) ===
       clean(right?.newItem?.secondaryCategory) &&
     clean(left?.newItem?.name) === clean(right?.newItem?.name) &&
+    clean(left?.newItem?.selectedLedgerName) === clean(right?.newItem?.selectedLedgerName) &&
     clean(left?.newItem?.specification) ===
       clean(right?.newItem?.specification) &&
     clean(left?.newItem?.location) === clean(right?.newItem?.location) &&

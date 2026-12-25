@@ -35,6 +35,7 @@ export type InventoryInboundTaskLedgerTask = InventoryInboundTask & {
 };
 
 export interface InventoryInboundTaskLedgerEntry {
+  nameReview?: PurchaseInboundCategoryTaskLedgerEntry['nameReview'];
   kind: 'manual' | 'purchase';
   principal: AccessPrincipal;
   principalFingerprint: string;
@@ -318,6 +319,7 @@ function sameNewItem(
     'primaryCategory',
     'secondaryCategory',
     'name',
+    'selectedLedgerName',
     'specification',
     'location',
   ]) {

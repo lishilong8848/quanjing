@@ -1,78 +1,69 @@
-import { useId, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Check, Search, X } from 'lucide-react';
-import { useDebounce } from '@/components/business-ui/entity-combobox/hooks';
+import { ChevronDown, Plus, UsersRound, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
-import { publicationError, searchPublicationRecipientPeople, type PublicationRecipientPerson } from './api';
+import { loadPublicationRecipientPeople, publicationError, type PublicationGroup, type PublicationRecipientPerson } from './api';
+import { PUBLICATION_PROCEDURE_TYPES, type PublicationAudienceType } from './publication-audience';
 
-function details(person: PublicationRecipientPerson) {
-  return [person.building, person.position].filter(Boolean).join(' · ');
-}
-
-export default function RecipientPeoplePicker({ scope, enabled, selected, atLimit, onToggle, closeOnSelect = false }: {
-  scope: string;
-  enabled: boolean;
-  selected: PublicationRecipientPerson[];
-  atLimit: boolean;
-  onToggle: (person: PublicationRecipientPerson) => void;
-  closeOnSelect?: boolean;
-}) {
-  const inputId = useId();
-  const [search, setSearch] = useState('');
-  const [focused, setFocused] = useState(false);
-  const keyword = search.trim();
-  const query = useDebounce(keyword, 200);
-  const showResults = enabled && focused && !!keyword;
-  const people = useQuery({
-    queryKey: ['file-publication', 'recipient-people', scope, query],
-    queryFn: ({ signal }) => searchPublicationRecipientPeople(query, signal),
-    enabled: showResults && query === keyword,
+export function usePublicationRecipientRoster(scope: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ['file-publication', 'recipient-people', scope],
+    queryFn: ({ signal }) => loadPublicationRecipientPeople(signal),
+    enabled,
     retry: false,
     staleTime: 60_000,
   });
+}
 
-  return (
-    <div className="file-publication__recipient-input file-publication__person-picker"
-      onFocus={() => setFocused(true)}
-      onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}>
-      <label htmlFor={inputId}>选择人员</label>
-      <div className="file-publication__search">
-        <Search aria-hidden="true" />
-        <Input id={inputId} type="search" value={search} maxLength={64} autoComplete="off"
-          placeholder="输入姓名搜索在职人员" onChange={event => setSearch(event.target.value)}
-          onKeyDown={event => {
-            if (!event.nativeEvent.isComposing && event.key === 'Enter') event.preventDefault();
-            if (event.key === 'Escape') setSearch('');
-          }} />
-      </div>
-      {showResults && <div className="file-publication__person-results" aria-label="在职人员搜索结果">
-        {query !== keyword || people.isPending ? <p className="file-publication__state" role="status">正在搜索人员…</p>
-          : people.isError ? <div className="file-publication__person-search-error" role="status">
-            <p>{publicationError(people.error, '暂时无法读取人员表。')}</p>
-            <Button type="button" size="sm" variant="outline" onClick={() => void people.refetch()}>重试</Button>
-          </div> : !people.data?.length ? <p className="file-publication__state" role="status">未找到可接收通知的在职人员</p>
-          : people.data.map(person => {
-            const checked = selected.some(entry => entry.openId === person.openId);
-            return <button type="button" key={person.openId} aria-pressed={checked} disabled={atLimit && !checked}
-              onClick={() => {
-                onToggle(person);
-                if (closeOnSelect) {
-                  setSearch('');
-                  setFocused(false);
-                }
-              }}>
-              <span><strong>{person.name}</strong>{details(person) && <small>{details(person)}</small>}</span>
-              {checked && <Check aria-hidden="true" />}
-            </button>;
-          })}
-      </div>}
-      {selected.length > 0 && <div className="file-publication__recipient-chips" aria-label="已选通知人员">
-        {selected.map(person => <button type="button" key={person.openId}
-          aria-label={`移除${person.name}${details(person) ? `（${details(person)}）` : ''}`} onClick={() => onToggle(person)}>
-          {person.name}{person.building && <small>{person.building}</small>}<X aria-hidden="true" />
-        </button>)}
-      </div>}
-    </div>
-  );
+export default function RecipientPeoplePicker({ roster, type, detectedTypes, selected, groups, locked, onTypeChange, onChange }: {
+  roster: ReturnType<typeof usePublicationRecipientRoster>;
+  type: PublicationAudienceType;
+  detectedTypes: readonly string[];
+  selected: PublicationRecipientPerson[];
+  groups: PublicationGroup[];
+  locked: boolean;
+  onTypeChange: (type: PublicationAudienceType) => void;
+  onChange: (person: PublicationRecipientPerson, selected: boolean) => void;
+}) {
+  const selectedIds = new Set(selected.map(person => person.openId));
+  const available = (roster.data ?? []).filter(person => !selectedIds.has(person.openId));
+  const ruleLabel = detectedTypes.length ? `${detectedTypes.join(' / ')} 默认通知工程师、主管和经理。`
+    : type === 'auto' ? '根据文件编号或文件名识别 EOP、MOP、SOP。' : '请选择本次需要通知的人员。';
+
+  const personRow = (person: PublicationRecipientPerson, add: boolean) => <li key={person.openId}>
+    <span><strong>{person.name}</strong><small>{[person.building, person.position].filter(Boolean).join(' · ')}</small></span>
+    <Button type="button" variant="ghost" size="icon" disabled={locked}
+      aria-label={`${add ? '添加' : '移除'} ${person.name} ${person.building} ${person.position}`}
+      onClick={() => onChange(person, add)}>{add ? <Plus aria-hidden="true" /> : <X aria-hidden="true" />}</Button>
+  </li>;
+
+  return <div className="file-publication__person-picker">
+    <label className="file-publication__recipient-input">文件类型
+      <select className="file-publication__select" value={type} disabled={locked}
+        onChange={event => onTypeChange(event.target.value as PublicationAudienceType)}>
+        <option value="auto">自动识别</option>
+        {PUBLICATION_PROCEDURE_TYPES.map(value => <option key={value} value={value}>{value}</option>)}
+        <option value="other">其他</option>
+      </select>
+    </label>
+    <p className="file-publication__state">{ruleLabel}</p>
+    {!roster.data && !locked && (roster.isError ? <div className="file-publication__notice-actions" role="status">
+      <p className="file-publication__alert">{publicationError(roster.error, '暂时无法读取在职人员表。')}</p>
+      <Button type="button" size="sm" variant="outline" onClick={() => void roster.refetch()}>重新读取</Button>
+    </div> : roster.isFetching && <p className="file-publication__state" role="status">正在读取在职人员…</p>)}
+
+    <details className="file-publication__preview-disclosure">
+      <summary><UsersRound aria-hidden="true" />预览发送对象（{selected.length + groups.length}）<ChevronDown aria-hidden="true" /></summary>
+      {selected.length || groups.length ? <ul className="file-publication__people-list" aria-label="即将发送的通知对象">
+        {selected.map(person => personRow(person, false))}
+        {groups.map(group => <li key={group.id}><span><strong>{group.name}</strong><small>群或原有通知对象</small></span></li>)}
+      </ul> : <p className="file-publication__state">当前未选择通知对象。</p>}
+    </details>
+
+    {!locked && roster.data && <details className="file-publication__preview-disclosure">
+      <summary><Plus aria-hidden="true" />手动添加人员<ChevronDown aria-hidden="true" /></summary>
+      {available.length ? <ul className="file-publication__people-list" aria-label="可添加的在职人员">
+        {available.map(person => personRow(person, true))}
+      </ul> : <p className="file-publication__state">没有其他可添加人员。</p>}
+    </details>}
+  </div>;
 }

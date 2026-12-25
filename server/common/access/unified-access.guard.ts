@@ -220,8 +220,9 @@ export class UnifiedAccessGuard implements CanActivate {
     const sandboxRequest = path.startsWith('/api/immersive-sandbox/');
     const correctionRequest = path === '/api/attendance/corrections' || path.startsWith('/api/attendance/corrections/');
     const drillReviewRequest = path === ALI_DRILL_REVIEW_API || path.startsWith(ALI_DRILL_REVIEW_API + '/');
+    const emergencyContactsRequest = path === '/api/emergency-contacts' || path.startsWith('/api/emergency-contacts/');
     const accessEnabled = this.access.isAccessControlEnabled();
-    if (!accessEnabled && (sandboxRequest || correctionRequest || drillReviewRequest)) return false;
+    if (!accessEnabled && (sandboxRequest || correctionRequest || drillReviewRequest || emergencyContactsRequest)) return false;
     if (!accessEnabled && !path.startsWith('/api/access/configuration')) {
       request.accessPrincipal = { role: 'admin', purchaseBuilding: null };
       request.accessPrincipalFingerprint =
@@ -291,6 +292,14 @@ export class UnifiedAccessGuard implements CanActivate {
         (!principal.effectiveAuthorization || validEffectiveAuthorization(principal.effectiveAuthorization, principal.role === 'admin'));
     }
     const business = classification.permission;
+    if (emergencyContactsRequest) {
+      const readPermission = { module: 'emergency_contacts', action: 'read' } as const;
+      if (!renewed?.principalFingerprint || cookie.diagnostic || !isSignedInBusinessPrincipal(principal) ||
+          business?.module !== 'emergency_contacts' || !hasBusinessPermissionSomewhere(principal, readPermission)) return false;
+      const inherited = this.access.pagePermissions?.(principal.role, principal.accountId, principal.authorizationVersion)?.paths ?? effectivePagePaths(principal.role);
+      return canReadPage(principal.role, '/emergency-contacts', personalPermissionPagePaths(principal, inherited)) &&
+        hasBusinessPermissionSomewhere(principal, business);
+    }
     const legacySelector = !principal.effectiveAuthorization && classification.route?.selectorPermissions && principal.personalRules?.length
       ? classification.candidatePermissions?.find(permission => hasBusinessPermissionSomewhere(principal, permission) &&
         principal.personalRules?.some(rule => rule.module === permission.module && rule.actions.includes(permission.action)))

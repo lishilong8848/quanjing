@@ -12,7 +12,7 @@ import {
 import { createHash } from 'node:crypto';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
 import { canPerformInventoryAction } from '../../../shared/business-permissions';
-import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS } from '../../../shared/inventory-borrow-return';
+import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
 import {
   BORROW_FIELDS,
   borrowStockFormula,
@@ -22,6 +22,7 @@ import {
   nativeOutboundStockFormula,
 } from '../../../shared/inventory-borrow-schema';
 import {
+  INVENTORY_LEGACY_SPECIFICATION_FIELD,
   INVENTORY_MOVEMENT_ITEM_FIELDS,
   INVENTORY_MOVEMENT_NATIVE_SKU_FIELD,
 } from '../../../shared/inventory-movement-metadata';
@@ -56,10 +57,16 @@ import {
   buildInventoryMovementMaterialFields,
   INVENTORY_LEDGER_SPECIALTY_FIELD,
   INVENTORY_LEDGER_ZONE_FIELD,
+  readInventoryAffiliation,
   readInventoryLedgerSpecialty,
+  readInventorySpecification,
   readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
-import { inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
+import {
+  inventoryMaterialFieldName, inventorySpecialtyFieldName, inventorySpecificationFieldName,
+  inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields,
+} from './inventory-unit-write';
+import { hasSkuWarehouseQuantityLookup, skuWarehouseBorrowAccounting } from './inventory-warehouse-accounting';
 import {
   InventoryMovementOperationCoordinator,
   inventoryStockResource,
@@ -86,16 +93,19 @@ type Source = {
 };
 type BorrowAccountingSchema = {
   stock: InventoryWorkflowFieldSchema[];
+  borrow: InventoryWorkflowFieldSchema[];
   zoneFieldType: 3 | 4;
   borrowUnitOptions?: string[];
   sourceLocationField?: InventoryWorkflowFieldSchema;
   nativeOutboundTable?: string;
+  groupedBySku?: boolean;
   adjustmentEnabled: boolean;
 };
 type Fields = Record<string, unknown>;
 type WritableBorrowStep = Exclude<BorrowStep, 'catalog'>;
 const tableNames = {
   inventory: '库存台账',
+  inbound: '入库填写',
   borrow: '借调填写',
   outbound: '出库填写',
 } as const;
@@ -108,15 +118,19 @@ const reconciliation = () =>
     '借调结果待核对，请保留原申请，使用原请求重试',
   );
 const id = (s: unknown) => (typeof s === 'string' ? s.trim() : '');
-const ledgerTextFields = ['名称', '规格型号、设备序列号', '品牌', '一级分类', '二级分类', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD];
+const ledgerTextFields = ['名称', INVENTORY_LEGACY_SPECIFICATION_FIELD, '品牌', '一级分类', '二级分类', '计数单位', INVENTORY_LEDGER_SPECIALTY_FIELD];
 const ledgerNumberFields = ['最小库存量', '物品单价'];
-export const borrowLedgerSpecialty = (row: BitableRecordItem) => text(row, INVENTORY_LEDGER_SPECIALTY_FIELD) || readInventoryLedgerSpecialty(row) || recordProfessionalSpecialty(row);
+export const borrowLedgerSpecialty = (row: BitableRecordItem) => readInventoryAffiliation(row.fields) || readInventoryLedgerSpecialty(row) || recordProfessionalSpecialty(row);
 function ledgerLabel(row: BitableRecordItem, name: string): string {
   if (name === '计数单位') return inventoryUnitWriteFields(row.fields?.[name]).计数单位 ?? '';
+  if (name === INVENTORY_LEGACY_SPECIFICATION_FIELD) return readInventorySpecification(row.fields);
+  if (name === INVENTORY_LEDGER_SPECIALTY_FIELD) return readInventoryAffiliation(row.fields);
   function read(value: unknown): string {
     if (value == null) return '';
     if (typeof value === 'string') return value.trim() ? value : '';
     if (Array.isArray(value) && value.length <= 1) return read(value[0]);
+    if (Array.isArray(value) && value.every(part => part?.type === 'text' && typeof part.text === 'string'))
+      return value.map(part => part.text).join('');
     if (value && !Array.isArray(value) && typeof value === 'object') {
       const cell = value as Record<string, unknown>;
       const label = cell.name ?? cell.text ?? cell.label ?? cell.value ?? cell.select;
@@ -145,8 +159,34 @@ function borrowMovementItemFields(row: BitableRecordItem, sku: string, zoneField
     ...buildInventoryMovementMaterialFields(row.fields, undefined, zoneFieldType),
   };
 }
+
+// The saved plan uses stable names across retries. Resolve each table's current column names only for the write.
+function destinationWriteFields(fields: NonNullable<BorrowPlan['ledgerFields']>, schema: InventoryWorkflowFieldSchema[]) {
+  return Object.fromEntries(Object.entries(fields).map(([name, value]) => [inventoryMaterialFieldName(name, schema), value]));
+}
+
+function movementWriteFields(plan: BorrowPlan, schema: BorrowAccountingSchema) {
+  const fields = plan.movementItemFields;
+  if (!fields) return {};
+  const specialty = inventorySpecialtyFieldName(schema.borrow);
+  const device = schema.borrow.find(field => field.fieldName === specialty && field.type === 3);
+  return {
+    [INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]: fields[INVENTORY_MOVEMENT_NATIVE_SKU_FIELD],
+    ...buildInventoryMovementMaterialFields(
+      { ...fields, 所属设备: readInventoryAffiliation(fields) }, undefined, schema.zoneFieldType, schema.borrowUnitOptions,
+      inventorySpecificationFieldName(schema.borrow), specialty, device?.optionNames,
+    ),
+  };
+}
 function materialFingerprint(fields: Fields): string {
   return digest(Object.hasOwn(fields, '计数单位') ? { ...fields, 计数单位: readInventoryUnit(fields.计数单位) } : fields);
+}
+
+function isConfirmedReturn(row: BitableRecordItem) {
+  return Boolean(text(row, BORROW_FIELDS.mutation)) && text(row, BORROW_FIELDS.requiresReturn) === '是' &&
+    text(row, BORROW_RETURN_FIELDS.stageLabel) === BORROW_RETURN_STAGE_LABELS.completed &&
+    text(row, '物品状态') === '已归还' && !text(row, BORROW_FIELDS.sourceId) &&
+    !text(row, BORROW_FIELDS.destinationId) && Boolean(text(row, BORROW_RETURN_FIELDS.evidence));
 }
 const clientTokenRetryWindowMs = 23 * 60 * 60 * 1000;
 const notWritten = (message: string) =>
@@ -269,7 +309,7 @@ export class InventoryBorrowService {
           schema = await this.verifySchema(source);
           candidate = plan;
         } else {
-          const [verified, stock, destination] = await Promise.all([
+          const [verified, selected, destination] = await Promise.all([
             this.verifySchema(source),
             request.inventoryRecordId
               ? this.gateway.getRecord(source.appToken, source.inventory, request.inventoryRecordId, tableNames.inventory)
@@ -277,6 +317,9 @@ export class InventoryBorrowService {
             this.matching(source, request.sku, request.destinationBuilding),
           ]);
           schema = verified;
+          // A SKU/building lookup would debit every duplicate, even when the caller selected one record ID.
+          const stock = verified.groupedBySku && request.inventoryRecordId
+            ? await this.matching(source, request.sku, request.building) : selected;
           candidate = this.prepare(source, request, principal, owner, key, fingerprint, schema, stock, destination);
         }
       } catch (error) {
@@ -437,25 +480,32 @@ export class InventoryBorrowService {
     const ids = [plan.sourceInventoryId, plan.records.inventory];
     if (!recordId || recordId !== plan.records.borrow || !ids[1] || ids[0] === ids[1]) throw reconciliation();
     const ledgerIds = [plan.sourceInventoryId, ids[1]];
-    const [rows, postings, { adjustmentEnabled, outbounds }] = await Promise.all([
+    const schema = await this.verifySchema(source, currentBorrowSchema);
+    if (schema.groupedBySku) await this.checkGroupedLedgers(source, plan, ids[1]);
+    const [rows, postings, outbounds] = await Promise.all([
       this.gateway.getRecords(source.appToken, source.inventory, ledgerIds, tableNames.inventory),
-      this.postings(source, ledgerIds),
-      this.verifySchema(source, currentBorrowSchema).then(async schema => ({
-        adjustmentEnabled: schema.adjustmentEnabled,
-        outbounds: await this.nativeOutboundDebits(source, schema.nativeOutboundTable, ledgerIds),
-      })),
+      this.postings(source, ledgerIds, schema.groupedBySku ? plan.request.sku : undefined),
+      this.nativeOutboundDebits(source, schema.nativeOutboundTable, ledgerIds),
     ]);
     const balances = ledgerIds.map((id, index) => {
       const row = rows.find(item => getRecordId(item) === id);
       const building = index === 0 ? plan.request.building : plan.request.destinationBuilding;
       if (!row || text(row, '楼栋') !== building || text(row,'物品类别号').toUpperCase() !== plan.request.sku) throw reconciliation();
       if (checkSpecialty && borrowLedgerSpecialty(row) !== plan.specialty)
-        throw new ConflictException('实际库存台账的专业已变化，请先核对借调归属');
-      return this.balance(row, postings, outbounds, adjustmentEnabled);
+        throw new ConflictException('实际库存台账的所属设备已变化，请先核对借调归属');
+      return this.balance(row, postings, outbounds, schema);
     });
     const original = postings.filter(row => getRecordId(row) === recordId);
     if (phase === 'after') {
-      if (original.length) throw reconciliation();
+      if (original.length) {
+        const evidence = parseBorrowReturnEvidence(original[0].fields?.[BORROW_RETURN_FIELDS.evidence]);
+        if (!schema.groupedBySku || original.length !== 1 || !isConfirmedReturn(original[0]) ||
+            text(original[0], INVENTORY_MOVEMENT_NATIVE_SKU_FIELD) !== plan.request.sku ||
+            text(original[0], '借出楼栋') !== plan.request.building ||
+            text(original[0], BORROW_FIELDS.mutation) !== '借调:' + plan.key ||
+            evidence?.stage !== 'completed' || evidence.sourceInventoryId !== ledgerIds[0] ||
+            evidence.destinationInventoryId !== ledgerIds[1]) throw reconciliation();
+      }
       return;
     }
     if (original.length !== 1 || text(original[0], BORROW_FIELDS.sourceId) !== ledgerIds[0] ||
@@ -469,7 +519,9 @@ export class InventoryBorrowService {
     if (balances[1] < quantity) throw new ConflictException('借入楼可用库存不足，无法确认整笔归还');
   }
   async verifyUnboundBorrowFormula(source: Source) {
-    await this.verifySchema(source);
+    const schema = await this.verifySchema(source);
+    if (schema.groupedBySku)
+      throw new ConflictException('历史借调已按物品类别号和楼栋记账，缺少原始凭证，无法直接撤销');
   }
   private async verifySchema(s: Source, currentBorrowSchema?: InventoryWorkflowFieldSchema[]): Promise<BorrowAccountingSchema> {
     const [stock, borrow] = await Promise.all([
@@ -483,10 +535,10 @@ export class InventoryBorrowService {
     const field = (
       fields: InventoryWorkflowFieldSchema[],
       name: string,
-      type: number,
+      type: number | readonly number[],
     ) => {
       const f = fields.find((item) => item.fieldName === name);
-      if (!f?.fieldId || f.type !== type)
+      if (!f?.fieldId || !(typeof type === 'number' ? f.type === type : type.includes(f.type!)))
         throw new BorrowConfigurationError('借调记账字段尚未正确配置：' + name);
       return f;
     };
@@ -511,10 +563,11 @@ export class InventoryBorrowService {
     const sourceLocationField = borrow.find(field => field.fieldName === INVENTORY_MOVEMENT_LOCATION_FIELD);
     for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
       if (name === INVENTORY_LEDGER_ZONE_FIELD) continue;
-      const type = name === '计数单位' && borrow.some(f => f.fieldName === name && f.type === 1) ? 1 : 3;
-      if (!field(borrow, name, type).writable)
-        throw new BorrowConfigurationError('借调物品资料尚未配置为可填写字段：' + name);
+      const target = inventoryMaterialFieldName(name, borrow);
+      if (!field(borrow, target, ledgerTextOrSelectFields.has(target) ? [1, 3] : 3).writable)
+        throw new BorrowConfigurationError('借调物品资料尚未配置为可填写字段：' + target);
     }
+    const material = { stock, borrow, zoneFieldType, borrowUnitOptions, sourceLocationField };
     const ids = {
       ledgerTable: s.inventory,
       borrowTable: s.borrow,
@@ -530,8 +583,27 @@ export class InventoryBorrowService {
     const adjustment = stock.find(item => item.fieldName === INVENTORY_ADJUSTMENT_FIELDS.delta && item.type === 2);
     const variant = (formula: string) => inventoryStockFormulaVariant(actual, formula, s.inventory, adjustment?.fieldId);
     const borrowVariant = variant(borrowStockFormula(ids));
-    if (borrowVariant) return { stock, zoneFieldType, borrowUnitOptions, sourceLocationField, adjustmentEnabled: borrowVariant === 'adjusted' };
+    if (borrowVariant) return { ...material, adjustmentEnabled: borrowVariant === 'adjusted' };
     const outboundTable = readEnv('FEISHU_WAREHOUSE_OUTBOUND_TABLE_ID');
+    const grouped = skuWarehouseBorrowAccounting(s.inventory, stock, s.borrow, borrow);
+    if (grouped?.enabled) {
+      const inboundTable = readEnv('FEISHU_WAREHOUSE_INBOUND_TABLE_ID');
+      if (!inboundTable || !outboundTable) throw new BorrowConfigurationError('入库或出库表未配置，无法校验借调库存');
+      const [inbound, outbound] = await Promise.all([
+        this.gateway.getFieldSchemas(s.appToken, inboundTable, tableNames.inbound),
+        this.gateway.getFieldSchemas(s.appToken, outboundTable, tableNames.outbound),
+      ]);
+      const lookup = (movementTableId: string, movement: InventoryWorkflowFieldSchema[], lookupName: string, quantityField: string) =>
+        hasSkuWarehouseQuantityLookup({
+          ledgerTableId: s.inventory, ledger: stock, movementTableId, movement, lookupName, quantityField,
+          skuField: INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, buildingField: '楼栋',
+        });
+      if (!lookup(inboundTable, inbound, '当前累积入库数量', '入库数量') ||
+          !lookup(outboundTable, outbound, '当前累积出库数量', '出库数量'))
+        throw new BorrowConfigurationError('入库或出库数量查找引用不一致，暂不能借调');
+      return { ...material, groupedBySku: true, adjustmentEnabled: grouped.adjustmentEnabled };
+    }
+    if (grouped) throw new BorrowConfigurationError('库存台账只扣减借出数量，请先配置借调收支和归还公式');
     if (outboundTable && actual?.replace(/\s+/g, '').includes(`bitable::$table[${outboundTable}].FILTER(`)) {
       const outbound = await this.gateway.getFieldSchemas(s.appToken, outboundTable, tableNames.outbound);
       const names = NATIVE_OUTBOUND_STOCK_FIELDS;
@@ -542,7 +614,7 @@ export class InventoryBorrowService {
         outboundProgramStatus: field(outbound, names.status, 1).fieldId!,
       });
       const outboundVariant = variant(formula);
-      if (outboundVariant) return { stock, zoneFieldType, borrowUnitOptions, sourceLocationField, nativeOutboundTable: outboundTable, adjustmentEnabled: outboundVariant === 'adjusted' };
+      if (outboundVariant) return { ...material, nativeOutboundTable: outboundTable, adjustmentEnabled: outboundVariant === 'adjusted' };
     }
     throw new BorrowConfigurationError('库存未启用借调收支公式，请先配置借调记账');
   }
@@ -581,6 +653,16 @@ export class InventoryBorrowService {
       );
     return rows[0];
   }
+
+  private async checkGroupedLedgers(source: Source, plan: BorrowPlan, destinationId: string) {
+    const { building, destinationBuilding, sku } = plan.request;
+    const [out, incoming] = await Promise.all([
+      this.matching(source, sku, building),
+      this.matching(source, sku, destinationBuilding),
+    ]);
+    if (!out || !incoming || getRecordId(out) !== plan.sourceInventoryId || getRecordId(incoming) !== destinationId)
+      throw new ConflictException('借调两端的库存台账已变化，请先核对');
+  }
   private prepare(
     s: Source,
     request: BorrowPlan['request'],
@@ -617,7 +699,7 @@ export class InventoryBorrowService {
     const ledgerFields = borrowDestinationFields(stock, request.destinationBuilding, request.sku);
     if (!destStock) {
       Object.assign(ledgerFields, inventoryUnitWriteFields(stock.fields?.计数单位, inventoryUnitOptions(stockSchema)));
-      for (const [name, value] of Object.entries(ledgerFields)) {
+      for (const [name, value] of Object.entries(destinationWriteFields(ledgerFields, stockSchema))) {
         const type = typeof value === 'number' ? 2 : name === '物品类别号' ? 1 : 3;
         if (!stockSchema.some(field => field.fieldName === name && field.writable &&
             (field.type === type || ledgerTextOrSelectFields.has(name) && field.type === 1)))
@@ -669,7 +751,7 @@ export class InventoryBorrowService {
     source: BitableRecordItem,
     destination: BitableRecordItem,
   ) {
-    for (const field of ['名称', '规格型号、设备序列号', '计数单位']) {
+    for (const field of ['名称', INVENTORY_LEGACY_SPECIFICATION_FIELD, '计数单位']) {
       if (ledgerLabel(source, field) !== ledgerLabel(destination, field))
         throw new ConflictException(
           '去向楼栋已有同编号但品名、规格或单位不同的物品，请核对',
@@ -693,9 +775,10 @@ export class InventoryBorrowService {
   private async execute(
     s: Source,
     plan: BorrowPlan,
-    { nativeOutboundTable, zoneFieldType, adjustmentEnabled, borrowUnitOptions, stock, sourceLocationField }: BorrowAccountingSchema,
+    schema: BorrowAccountingSchema,
     caller?: AccessPrincipal,
   ): Promise<InventoryBorrowReceipt> {
+    const { nativeOutboundTable, zoneFieldType, borrowUnitOptions, stock, sourceLocationField } = schema;
     if (plan.source !== sourceFingerprint(s, !!plan.ledgerFields))
       throw new ConflictException('借调多维表配置已变化，请核对原申请');
     const savedZone = plan.movementItemFields?.[INVENTORY_LEDGER_ZONE_FIELD];
@@ -717,7 +800,7 @@ export class InventoryBorrowService {
           s,
           plan,
           'inventory',
-          { ...plan.ledgerFields, ...inventoryUnitWriteFields(plan.ledgerFields.计数单位, inventoryUnitOptions(stock)) },
+          { ...destinationWriteFields(plan.ledgerFields, stock), ...inventoryUnitWriteFields(plan.ledgerFields.计数单位, inventoryUnitOptions(stock)) },
           marker,
           async () => {
             authorize();
@@ -728,9 +811,9 @@ export class InventoryBorrowService {
       }
       if (!destId) throw reconciliation();
       const destinationId = destId;
+      const material = { ...movementWriteFields(plan, schema), ...movementUnit };
       const fields = {
-        ...plan.movementItemFields,
-        ...movementUnit,
+        ...material,
         ...(plan.sourceLocation ? { [INVENTORY_MOVEMENT_LOCATION_FIELD]: plan.sourceLocation } : {}),
         [BORROW_RETURN_FIELDS.stageLabel]: BORROW_RETURN_STAGE_LABELS[request.requiresReturn ? 'awaiting-return' : 'not-required'],
         物品申请人: [{ id: request.applicantOpenId }],
@@ -763,19 +846,21 @@ export class InventoryBorrowService {
           }
           const originalFields = plan.ledgerFields;
           if (!originalFields) throw reconciliation();
+          if (schema.groupedBySku) await this.checkGroupedLedgers(s, plan, destinationId);
           const origin = await this.bindLedgers(s, plan, originalFields, destinationId);
           const [postings, outbounds] = await Promise.all([
-            this.postings(s, [plan.sourceInventoryId]),
+            this.postings(s, [plan.sourceInventoryId], schema.groupedBySku ? request.sku : undefined),
             this.nativeOutboundDebits(s, nativeOutboundTable, [plan.sourceInventoryId]),
           ]);
           if (await this.store.hasUnverifiedDebit(request.building, request.sku, plan.key))
             throw new ConflictException('来源楼该物品有库存变动待核对，请稍后再借调');
-          if (this.balance(origin, postings, outbounds, adjustmentEnabled) < request.quantity)
+          if (this.balance(origin, postings, outbounds, schema) < request.quantity)
             throw new ConflictException(
               '借出楼栋的可用库存已不足，请核对原借调',
             );
           authorize();
         },
+        material,
       );
       // The one movement is the debit and the credit. Verify both bindings and
       // each formula's visible result before notifying the recipient.
@@ -787,7 +872,7 @@ export class InventoryBorrowService {
           ledgerIds,
           tableNames.inventory,
         ),
-        this.postings(s, ledgerIds),
+        this.postings(s, ledgerIds, schema.groupedBySku ? request.sku : undefined),
         this.nativeOutboundDebits(s, nativeOutboundTable, ledgerIds),
       ]);
       if (
@@ -798,8 +883,8 @@ export class InventoryBorrowService {
         )
       )
         throw reconciliation();
-      this.balance(out, postings, outbounds, adjustmentEnabled, recordId, 'out');
-      this.balance(incoming, postings, outbounds, adjustmentEnabled, recordId, 'in');
+      this.balance(out, postings, outbounds, schema, recordId, 'out');
+      this.balance(incoming, postings, outbounds, schema, recordId, 'in');
       const receipt: InventoryBorrowReceipt = {
         clientMutationId: request.clientMutationId,
         recordId,
@@ -876,20 +961,20 @@ export class InventoryBorrowService {
     }
     return rows[0];
   }
-  private postings(s: Source, ids: string[]) {
+  private postings(s: Source, ids: string[], sku?: string) {
+    const conditions: { field_name: string; operator: 'is'; value: string[] }[] = ids.flatMap(key =>
+      [BORROW_FIELDS.sourceId, BORROW_FIELDS.destinationId].map(name => ({
+        field_name: name, operator: 'is' as const, value: [key],
+      })),
+    );
+    if (sku) conditions.push({ field_name: INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, operator: 'is', value: [sku] });
     return this.gateway.searchRecords({
       appToken: s.appToken,
       tableId: s.borrow,
       tableName: tableNames.borrow,
       filter: {
         conjunction: 'or',
-        conditions: ids.flatMap((key) =>
-          [BORROW_FIELDS.sourceId, BORROW_FIELDS.destinationId].map((name) => ({
-            field_name: name,
-            operator: 'is' as const,
-            value: [key],
-          })),
-        ),
+        conditions,
       },
     });
   }
@@ -918,17 +1003,19 @@ export class InventoryBorrowService {
     stock: BitableRecordItem,
     postings: BitableRecordItem[],
     nativeOutbounds: ReadonlyMap<string, number>,
-    adjustmentEnabled: boolean,
+    { adjustmentEnabled, groupedBySku }: BorrowAccountingSchema,
     expectedId?: string,
     side?: 'out' | 'in',
   ) {
     const key = getRecordId(stock);
-    const debits = postings.filter(
-      (row) => text(row, BORROW_FIELDS.sourceId) === key,
-    );
-    const credits = postings.filter(
-      (row) => text(row, BORROW_FIELDS.destinationId) === key,
-    );
+    const sku = text(stock, '物品类别号');
+    const building = text(stock, '楼栋');
+    const matchesSku = (row: BitableRecordItem) => text(row, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD) === sku;
+    const debits = postings.filter(row => text(row, BORROW_FIELDS.sourceId) === key &&
+      (!groupedBySku || (matchesSku(row) && text(row, '借出楼栋') === building)));
+    const credits = postings.filter(row => text(row, BORROW_FIELDS.destinationId) === key &&
+      (!groupedBySku || (matchesSku(row) && text(row, BORROW_FIELDS.destination) === building &&
+        text(row, BORROW_FIELDS.sourceId) && text(row, BORROW_FIELDS.mutation))));
     if (
       expectedId &&
       !(side === 'out' ? debits : credits).some(
@@ -936,11 +1023,10 @@ export class InventoryBorrowService {
       )
     )
       throw reconciliation();
-    const sum = (rows: BitableRecordItem[], field: string) =>
+    const sum = (rows: BitableRecordItem[]) =>
       rows.reduce((n, row) => {
         const qty = extractNumberValue(row.fields?.['借调数量']);
         if (
-          text(row, field) !== key ||
           qty === null ||
           qty <= 0 ||
           !Number.isSafeInteger(qty)
@@ -954,12 +1040,18 @@ export class InventoryBorrowService {
       if (n === null) throw reconciliation();
       return n;
     };
+    let debit = sum(debits);
+    if (groupedBySku) {
+      const gross = postings.filter(row => matchesSku(row) && text(row, '借出楼栋') === building);
+      const total = sum(gross);
+      if (total !== base('当前累积借调数量')) throw reconciliation();
+      debit = total - sum(gross.filter(isConfirmedReturn));
+    }
     const n =
       base('当前累积入库数量') -
       base('当前累积出库数量') +
       base('初始化库存数量') +
-      sum(credits, BORROW_FIELDS.destinationId) -
-      sum(debits, BORROW_FIELDS.sourceId) -
+      sum(credits) - debit -
       (nativeOutbounds.get(key) ?? 0) +
       (adjustmentEnabled ? base(INVENTORY_ADJUSTMENT_FIELDS.delta) : 0);
     const actual = extractNumberValue(stock.fields?.['剩余库存']);
@@ -978,6 +1070,7 @@ export class InventoryBorrowService {
     fields: Fields,
     marker: string,
     beforeDispatch: () => void | Promise<void>,
+    material: Fields = {},
   ): Promise<string> {
     const markerField =
       step === 'borrow' ? BORROW_FIELDS.mutation : '入库创建标识';
@@ -1104,7 +1197,7 @@ export class InventoryBorrowService {
           extractNumberValue(row.fields?.['预期归还时间']) !==
             Date.parse(plan.request.expectedReturnAt!)) ||
         (readMovementCorrection(row, 'borrow')?.original.quantity ?? extractNumberValue(row.fields?.['借调数量'])) !== plan.request.quantity ||
-        Object.entries(plan.movementItemFields || {}).some(([name, value]) =>
+        Object.entries(material).some(([name, value]) =>
           (name === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD ? text : ledgerLabel)(row, name) !==
             (name === '计数单位' ? readInventoryUnit(value) : Array.isArray(value) ? value[0] : value)))
     )

@@ -144,7 +144,10 @@ function snapshotElements(
     normalizeBusinessText(snapshot.brand, 80),
   ].join(' / ');
   return [
-    markdownField('出库编号', snapshot.outboundNumber, 160),
+    {
+      tag: 'markdown',
+      content: `出库编号\n${escapeMarkdown(formatOutboundNumber(snapshot))}`,
+    },
     markdownField(
       '物品 / 类别号',
       `${normalizeBusinessText(snapshot.itemName, 100)} / ${normalizeBusinessText(snapshot.sku, 80)}`,
@@ -322,11 +325,19 @@ function formatQuantity(value: number, unit: string): string {
   return `${quantity} ${normalizeBusinessText(unit, 20)}`;
 }
 
-function formatDateTime(value: unknown): string {
+// The formal outbound time is the requested time. The stored outboundNumber is also used for batch routing.
+function formatOutboundNumber(snapshot: InventoryOutboundApprovalSnapshot): string {
+  const time = formatDateTime(snapshot.appliedAt, true);
+  const buildingCode = normalizeBusinessText(snapshot.building, 40).replace(/[楼站]$/u, '');
+  const sku = normalizeBusinessText(snapshot.sku, 80);
+  return `${time}-${buildingCode}-${sku}`;
+}
+
+function formatDateTime(value: unknown, compact = false): string {
   const source = normalizeBusinessText(value, 80);
   if (source === '未提供') return source;
   const timestamp = Date.parse(source);
-  if (!Number.isFinite(timestamp)) return source.replace(/T/u, ' ');
+  if (!Number.isFinite(timestamp)) return compact ? '时间未提供' : source.replace(/T/u, ' ');
   const parts = new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Asia/Shanghai',
     year: 'numeric',
@@ -334,10 +345,16 @@ function formatDateTime(value: unknown): string {
     day: '2-digit',
     hour: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(timestamp);
   const read = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value || '';
+  if (compact) {
+    const date = `${read('year')}${read('month')}${read('day')}`;
+    const time = `${read('hour')}${read('minute')}${read('second')}`;
+    return date + time;
+  }
   return `${read('year')}-${read('month')}-${read('day')} ${read('hour')}:${read('minute')}`;
 }
 

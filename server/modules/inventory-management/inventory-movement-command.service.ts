@@ -4,6 +4,7 @@ import { assertProfessionalRecordScope } from '../../common/access/professional-
 import { HttpService } from '@nestjs/axios';
 import {
   BadRequestException,
+  ForbiddenException,
   ConflictException,
   Injectable,
   Optional,
@@ -58,8 +59,8 @@ import {
   readInventoryLedgerPreparationText,
   readInventoryLedgerSpecialty,
 } from './inventory-inbound-catalog.rules';
-import { inventorySpecialtyFieldName, inventorySpecificationFieldName, inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
-import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula } from './inventory-warehouse-accounting';
+import { inventoryMaterialFieldName, inventorySpecialtyFieldName, inventorySpecificationFieldName, inventoryUnitOptions, inventoryUnitWriteFields, ledgerTextOrSelectFields } from './inventory-unit-write';
+import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula, skuWarehouseBorrowAccounting } from './inventory-warehouse-accounting';
 import {
   buildMovementCreateFields,
   buildMovementOptions,
@@ -252,6 +253,33 @@ export class InventoryMovementCommandService {
     @Optional() private readonly storageLocationService?: InventoryStorageLocationService,
     @Optional() private readonly stockOperations?: InventoryMovementOperationCoordinator,
   ) {}
+
+  async getInboundNames(principal: AccessPrincipal, building: WarehouseBuilding, refresh = false): Promise<string[]> {
+    const target = parseBuilding(building);
+    if ((isProfessionalBusinessPrincipal(principal) || principal.effectiveAuthorization) &&
+        !(['create', 'confirm'] as const).some(action =>
+          canManageProfessionalRecord(principal, undefined, target, { module: 'inventory', action }))) {
+      throw new ForbiddenException('无权查询该楼栋入库名称');
+    }
+    const { appToken } = await this.resolveSource();
+    const records = await fetchBitableRecords(this.httpService, {
+      appToken,
+      tableId: this.resolveInventoryTableId(),
+      tableName: TABLES.inventory.name,
+      fieldNames: ['名称', '入库创建标识', '采购入库准备参数'],
+      cacheTtlMs: 60_000,
+      forceRefresh: refresh,
+      allowStale: false,
+      strict: true,
+    });
+    const names = new Set<string>();
+    for (const record of records) {
+      if (isInventoryLedgerPreparationPending(record)) continue;
+      const name = fieldText(record.fields, ['名称']);
+      if (name) names.add(name);
+    }
+    return [...names];
+  }
 
   async getOptions(
     query: InventoryMovementOptionsQuery,
@@ -1295,7 +1323,13 @@ export class InventoryMovementCommandService {
         lookupName: '当前累积入库数量', buildingField: '楼栋', quantityField: '入库数量',
       };
       const matched = hasSkuWarehouseQuantityLookup({ ...lookup, skuField: nativeSku.fieldName });
-      const groupedStock = hasSkuWarehouseStockFormula(inventoryTableId, inventorySchemas);
+      let groupedStock = hasSkuWarehouseStockFormula(inventoryTableId, inventorySchemas);
+      const borrowTableId = readEnv(TABLES.borrow.env);
+      if (!groupedStock && borrowTableId && inventorySchemas.some(field =>
+        field.fieldName === '剩余库存' && field.formulaExpression?.includes(`bitable::$table[${borrowTableId}].FILTER(`))) {
+        const borrow = await this.gateway.getFieldSchemas(appToken, borrowTableId, TABLES.borrow.name);
+        groupedStock = Boolean(skuWarehouseBorrowAccounting(inventoryTableId, inventorySchemas, borrowTableId, borrow)?.enabled);
+      }
       if (matched) {
         if (!groupedStock) {
           throw new BadRequestException('库存台账剩余库存公式与当前物品类别号入库记账不一致，请先核对记账配置');
@@ -1307,8 +1341,7 @@ export class InventoryMovementCommandService {
       }
     }
     const materialFields: RequiredInboundField[] = INVENTORY_MOVEMENT_ITEM_FIELDS.map(name => {
-      const fieldName = name === INVENTORY_LEGACY_SPECIFICATION_FIELD ? specificationField :
-        name === INVENTORY_LEDGER_SPECIALTY_FIELD ? specialtyField : name;
+      const fieldName = inventoryMaterialFieldName(name, schemas);
       return { fieldName, type: 3, autoCreateIfMissing: false,
         alternateType: name === INVENTORY_LEDGER_ZONE_FIELD ? 4 : ledgerTextOrSelectFields.has(fieldName) ? 1 : undefined };
     });

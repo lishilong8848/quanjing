@@ -596,6 +596,7 @@ export function selectVisibleMovementResponse<TDraft>(
     }
     rememberMovement(movement, seenRecordIds, seenClientMutationIds);
     visibleItems.push(movement);
+    if (movement.status === '名称待审批') continue;
     overlayCount += 1;
     overlayQuantity += movement.quantity;
   }

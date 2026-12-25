@@ -49,7 +49,7 @@ describe('inventory outbound approval cards', () => {
 
     for (const expected of [
       '出库编号',
-      'OUT-20260826-001',
+      '20260826103000-H-B1056',
       '地磅秤',
       'B1056',
       '正峰',
@@ -127,6 +127,42 @@ describe('inventory outbound approval cards', () => {
       expect(serialized).not.toContain('callback');
     },
   );
+
+  it.each([
+    ['D楼', '20261223175100-D-A2044'],
+    ['A楼', '20261223175100-A-A2044'],
+    ['110站', '20261223175100-110-A2044'],
+  ] as const)('出库编号仅使用%s的代号，来源楼栋保留全称', (building, expected) => {
+    const card = buildInventoryOutboundApprovalCard({
+      ...snapshot,
+      building,
+      sku: 'A2044',
+      appliedAt: '2026-12-23T17:51:00+08:00',
+    });
+    const visible = collectVisibleText(card);
+    expect(visible).toContain(`出库编号\n${expected}`);
+    expect(visible).toContain(`${building} / ${snapshot.location}`);
+  });
+
+  it('按北京时间显示出库时间、楼栋和物品类别号，审批和重发始终使用同一编号', () => {
+    const request: InventoryOutboundApprovalSnapshot = {
+      ...snapshot,
+      appliedAt: '2026-12-23T16:01:09Z',
+      building: 'D楼',
+      sku: 'A2044',
+    };
+    const decision = { ...approvedDecision, decidedAt: '2026-12-24T00:06:00+08:00' };
+    const cards = [
+      buildInventoryOutboundApprovalCard(request),
+      buildInventoryOutboundApprovalCard({ ...request, version: 2 }),
+      buildInventoryOutboundAcceptedCard(request, decision),
+      buildInventoryOutboundTerminalCard(request, decision),
+    ];
+    for (const card of cards) {
+      expect(collectVisibleText(card)).toContain('出库编号\n20261224000109-D-A2044');
+      expect(JSON.stringify(card)).not.toContain(request.outboundNumber);
+    }
+  });
 
   it('marks the final approval card as formally outbound with no second confirmation', () => {
     const card = buildInventoryOutboundTerminalCard(snapshot, approvedDecision);

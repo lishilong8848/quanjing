@@ -30,6 +30,7 @@ import {
   type PurchaseInboundCategoryTaskLedgerEntry,
 } from './purchase-inbound-category-task-ledger.store';
 import { PurchaseInboundConfirmationService } from './purchase-inbound-confirmation.service';
+import { InventoryInboundNameApprovalService } from './inventory-inbound-name-approval.service';
 
 export const PURCHASE_INBOUND_CATEGORY_TASK_SERVICE_OPTIONS =
   'PURCHASE_INBOUND_CATEGORY_TASK_SERVICE_OPTIONS';
@@ -77,6 +78,7 @@ export class PurchaseInboundCategoryTaskService
     @Optional()
     @Inject(PURCHASE_INBOUND_CATEGORY_TASK_SERVICE_OPTIONS)
     options: PurchaseInboundCategoryTaskServiceOptions = {},
+    @Optional() private readonly nameApproval?: InventoryInboundNameApprovalService,
   ) {
     this.retryDelayMs = positive(options.retryDelayMs, DEFAULT_RETRY_DELAY_MS);
     this.recoveryScanDelayMs = positive(
@@ -129,15 +131,16 @@ export class PurchaseInboundCategoryTaskService
         buildPurchaseInboundCategoryRequestFingerprint(request),
       request,
       attemptCount: 0,
+      ...(this.nameApproval ? { nameReview: { status: 'checking' as const, recipients: [] } } : {}),
       task: {
         id: `purchase-inbound-category-${randomUUID()}`,
         status: 'pending',
-        message: '物品类别号生成已受理，正在后台同步多维表',
+        message: this.nameApproval ? '正在核对物品名称' : '物品类别号生成已受理，正在后台同步多维表',
         createdAt: timestamp,
         updatedAt: timestamp,
       },
     });
-    if (reservation.entry.task.status === 'pending') {
+    if (reservation.entry.task.status === 'pending' && reservation.entry.nameReview?.status !== 'waiting') {
       this.scheduleTask(reservation.entry.task.id);
     }
     return acceptedTask(reservation.entry.task);
@@ -157,7 +160,7 @@ export class PurchaseInboundCategoryTaskService
     }
     assertInventoryMovementDeletionRole(principal);
     assertPurchaseInboundScope(principal, entry.request, []);
-    if (entry.task.status === 'pending') this.scheduleTask(taskId);
+    if (entry.task.status === 'pending' && entry.nameReview?.status !== 'waiting') this.scheduleTask(taskId);
     return { success: true, task: entry.task };
   }
 
@@ -243,6 +246,10 @@ export class PurchaseInboundCategoryTaskService
     heartbeat.unref?.();
     this.heartbeatTimers.set(taskId, heartbeat);
     try {
+      if (claim.entry.nameReview?.status === 'checking') {
+        if (!this.nameApproval) throw new ServiceUnavailableException('名称审批服务尚未就绪');
+        if (await this.nameApproval.holdForReview(claim.entry, ownerToken)) return false;
+      }
       const result = await this.preparationService.prepareCategory(
         claim.entry.request,
         claim.entry.principal,

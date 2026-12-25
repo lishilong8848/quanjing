@@ -19,13 +19,13 @@ type Column = [label: string, width: number];
 type ExportCell = string | number | null | XLSX.CellObject;
 const ledgerColumns: Column[] = [
   ['楼栋', 10], ['物品类别号', 16], ['物品名称', 27], ['规格型号', 26], ['品牌', 16],
-  ['一级分类', 16], ['二级分类', 19], ['所属专业', 16], ['库内外', 10], ['存放位置', 24],
+  ['一级分类', 16], ['二级分类', 19], ['所属设备', 20], ['库内外', 10], ['存放位置', 24],
   ['库存数量', 13], ['计数单位', 10], ['最小库存', 13], ['库存差额', 13], ['年度使用频次', 15],
   ['库存价值', 15], ['负责人', 19], ['库存状态', 22], ['管理备注', 36],
 ];
 const movementColumns: Column[] = [
   ['业务时间（北京时间）', 24], ['楼栋', 10], ['物品类别号', 16], ['物品名称', 27], ['规格型号', 26],
-  ['所属专业', 16], ['数量', 12], ['计数单位', 10], ['存放位置', 24], ['状态', 18],
+  ['所属设备', 20], ['数量', 12], ['计数单位', 10], ['存放位置', 24], ['状态', 18],
   ['经办人', 19], ['申请人', 19], ['事由', 36], ['管理备注', 36],
 ];
 const detailColumns: Record<InventoryMovementType, Column[]> = {
@@ -45,7 +45,7 @@ function excelDate(value: string | null): XLSX.CellObject | null {
 function ledgerRow(item: InventoryManagementItem): ExportCell[] {
   const risks = [item.negativeStock ? '负库存' : item.lowStock ? '低库存' : '', item.idle && '长期未用', item.pendingConfirmation && '待确认'];
   return [item.building, item.sku, item.name, item.specification, item.brand, item.primaryCategory,
-    item.secondaryCategory, item.specialty ?? '', item.storageType, item.location, item.quantity,
+    item.secondaryCategory, item.equipment ?? item.specialty ?? '', item.storageType, item.location, item.quantity,
     item.unit, item.minimumQuantity, item.difference, item.annualUsage, item.value,
     item.owners.join('、'), risks.filter(Boolean).join('、') || '正常', item.managementNote ?? ''];
 }
@@ -58,7 +58,7 @@ function movementRow(item: InventoryMovementItem): ExportCell[] {
     : item.type === 'outbound' ? [item.approvalRejectionReason || '']
     : [item.destinationBuilding, item.requiresReturn == null ? '' : noReturn ? '否' : '是',
         noReturn ? null : excelDate(item.expectedReturnAt), !noReturn && item.overdue ? '是' : '否'];
-  return [excelDate(item.occurredAt), item.building, item.sku, item.name, item.specification, item.specialty ?? '',
+  return [excelDate(item.occurredAt), item.building, item.sku, item.name, item.specification, item.equipment ?? item.specialty ?? '',
     item.quantity, item.unit, item.location, status, item.operator, item.applicant, item.reason, item.managementNote ?? '', ...detail];
 }
 

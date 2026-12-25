@@ -263,6 +263,16 @@ export class InventoryManagementController {
   }
 
   @ProfessionalScoped()
+  @Get('inbound-names')
+  @Header('Cache-Control', 'private, no-store')
+  getInboundNames(@Req() request: AccessRequest, @Query('building') building: WarehouseBuilding) {
+    const principal = requirePrincipal(request);
+    const scoped = scopeInventoryMovementOptionsQuery(principal, { type: 'inbound', building });
+    if (!building || scoped.building !== building) throw new ForbiddenException('无权查询该楼栋入库名称');
+    return this.movementCommandService.getInboundNames(principal, building);
+  }
+
+  @ProfessionalScoped()
   @Get('movement-options')
   getMovementOptions(
     @Req() request: AccessRequest,

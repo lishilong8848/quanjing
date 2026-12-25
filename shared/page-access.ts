@@ -46,6 +46,7 @@ export const PAGE_ACCESS_CATALOG = [
     "label": "组织架构",
     "group": "people"
   },
+  { path: '/emergency-contacts', label: '应急通讯录', group: 'people' },
   {
     "path": "/training-certification-management",
     "label": "培训持证",
@@ -331,6 +332,8 @@ const API_PAGES: readonly [RegExp, readonly string[], boolean][] = [
   [/^\/api\/bitable\/campus-operations-dashboard$/, ['/campus-operations-dashboard'], true],
   [/^\/api\/bitable\/campus-(?:training|certificate)-dashboard$/, ['/training-certification-management'], true],
   [/^\/api\/bitable\/(?:organizations|organization-person-profile)(?:\/|$)/, ['/organization'], true],
+  [/^\/api\/emergency-contacts$/, ['/emergency-contacts'], true],
+  [/^\/api\/emergency-contacts\//, ['/emergency-contacts'], false],
   [/^\/api\/duty-schedules\/construction-management(?:\/|$)/, ['/construction-management'], true],
 ];
 export function pageApiBinding(path: string): { pages: readonly string[]; readable: boolean } | undefined {

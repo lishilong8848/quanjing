@@ -529,6 +529,7 @@ function DetailItemsTable({
                   </strong>
                   <span className="mt-1 block truncate text-xs text-slate-400">
                     {item.sku || '类别号待配置'} · {item.specification || '规格待补充'}
+                    {item.equipment && ` · ${item.equipment}`}
                   </span>
                   <InventoryRecordManagementNote note={item.managementNote} />
                 </td>
@@ -574,6 +575,7 @@ function DetailItemsTable({
                 <h4 className="truncate text-sm font-semibold text-slate-900">{item.name}</h4>
                 <p className="mt-1 truncate text-xs text-slate-400">
                   {item.sku || '类别号待配置'} · {item.building} · {item.location || '库位待配置'}
+                  {item.equipment && ` · ${item.equipment}`}
                 </p>
               </div>
               <strong className={cn('shrink-0 tabular-nums', item.negativeStock ? 'text-rose-700' : 'text-slate-900')}>

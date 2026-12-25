@@ -1,6 +1,7 @@
 import type { PublicationPreview, PublicationRecipientPerson, PublicationSubmissionMode } from './api';
 import type { FilePublicationNotice } from '@shared/file-publication-notice';
 import type { FilePublicationFieldValue } from '@shared/file-publication-fields';
+import type { PublicationAudience } from './publication-audience';
 
 export type PublicationFieldEdits = Record<string, { name: string; value: FilePublicationFieldValue }>;
 
@@ -15,6 +16,7 @@ export type PublicationDraft = {
   groupIds: string[];
   recipientText: string;
   recipientPeople?: PublicationRecipientPerson[];
+  recipientAudience?: PublicationAudience;
   legacyRecipientInputs?: string[];
   preview: PublicationPreview | null;
   fieldEdits: PublicationFieldEdits;

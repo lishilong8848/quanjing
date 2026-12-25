@@ -339,6 +339,43 @@ describe('file publication Feishu adapter', () => {
     expect(http.post.mock.calls[0][1].uuid).toBe(http.post.mock.calls[1][1].uuid);
   });
 
+  it('stores the uploaded file card in the existing supervisor text field and recovers a lost write receipt', async () => {
+    const records = `${API}/bitable/v1/apps/MliKbC3fXa8PXrsndKscmxjdn1g/tables/tblL5N6TdeDS7I80/records`;
+    const registrationId = '7da26038-30a3-4934-870f-787644562816';
+    const batch = { id: UUID, sourceUrl: LINK, title: '测试文件', code: 'SOP-001', mode: 'publish' as const };
+    const document = { ...batch, notice: { nature: 'update' as const, code: 'SOP-001', version: 'V2.0' } };
+    http.get.mockResolvedValue(ok({ items: [{ field_id: 'fldphuVsCk', field_name: '文本', type: 1 }] }));
+    http.post.mockResolvedValueOnce(ok({ items: [], total: 0 })).mockRejectedValueOnce(new Error('Lost receipt'));
+    await expect(gateway.registerSupervisorPublication(batch, document, registrationId)).rejects.toThrow();
+    expect(http.post.mock.calls[0]).toEqual([`${records}/search`, {
+      field_names: ['文本'],
+      filter: { conjunction: 'and', conditions: [{ field_name: '文本', operator: 'contains', value: [`登记编号：${registrationId}`] }] },
+    }, expect.anything()]);
+    const expected = [
+      '文件发布通知', '发布文件性质：更新', '文件名称：测试文件', '文件编号：SOP-001', '更新的版本号：V2.0',
+      `存档多维链接：${LINK}`, `查看并下载文件：https://portal.example.test:3001/file-publication?batch=${UUID}`,
+      `登记编号：${registrationId}`,
+    ].join('\n');
+    expect(http.post.mock.calls[1]).toEqual([records, { fields: { 文本: expected } }, expect.objectContaining({
+      params: { client_token: registrationId, ignore_consistency_check: false },
+    })]);
+    http.post.mockResolvedValueOnce(ok({ items: [{ record_id: 'recSupervisor', fields: { 文本: [{ text: expected }] } }] }));
+    await expect(gateway.registerSupervisorPublication(batch, document, registrationId)).resolves.toBe('recSupervisor');
+    expect(http.post.mock.calls.filter(([url]) => url === records)).toHaveLength(1);
+  });
+
+  it('registers the description and record link from a manual publication card', async () => {
+    http.get.mockResolvedValue(ok({ items: [{ field_id: 'fldphuVsCk', field_name: '文本', type: 1 }] }));
+    http.post.mockResolvedValueOnce(ok({ total: 0 })).mockResolvedValueOnce(ok({ record: { record_id: 'recManualLog' } }));
+    const batch = { id: UUID, title: '操作手册', code: 'MOP-099', mode: 'manual' as const, sourceUrl: LINK, manualMessage: '请查阅最新版本' };
+    const document = { ...batch, recordId: 'recExisting', notice: { nature: 'new' as const, code: 'MOP-099', version: 'V1.0' } };
+    await expect(gateway.registerSupervisorPublication(batch, document, UUID)).resolves.toBe('recManualLog');
+    expect(http.post.mock.calls[1][1].fields.文本).toEqual([
+      '文件发布通知', '请查阅最新版本', '发布文件性质：新增', '文件名称：操作手册', '文件编号：MOP-099', '更新的版本号：V1.0',
+      `查看台账附件：${LINK}&record=recExisting`, `存档多维链接：${LINK}`, `登记编号：${UUID}`,
+    ].join('\n'));
+  });
+
   it('searches the active roster, deduplicates by Open ID and returns only picker fields', async () => {
     const first = { name: '测试同名', openId: 'ou_first', buildings: ['A', '110'], position: '工程师', employeeNo: 'private-fixture' };
     const roster = [
@@ -359,6 +396,14 @@ describe('file publication Feishu adapter', () => {
     expect(people.map(person => person.openId)).not.toContain('ou_other');
     expect(fetchBitableRecords).not.toHaveBeenCalled();
     expect(http.get).not.toHaveBeenCalled();
+    expect(http.post).not.toHaveBeenCalled();
+
+    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: false, fetchedAt: Date.now() } });
+    const directory = await gateway.listRecipientPeople();
+    expect(directory).toHaveLength(27);
+    cached.mockResolvedValueOnce({ selectablePersonnel: roster, snapshot: { stale: false, fetchedAt: Date.now() } });
+    const selected = await gateway.resolveManualRecipients(directory.map(person => person.openId));
+    expect(selected.map(person => person.id)).toEqual(directory.map(person => person.openId));
     expect(http.post).not.toHaveBeenCalled();
   });
 

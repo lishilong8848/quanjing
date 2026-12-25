@@ -28,7 +28,6 @@ const extensions = new Set([
 ]);
 const TABLE_RETRY_WINDOW_MS = 5 * 60_000;
 const NOTIFICATION_RETRY_WINDOW_MS = 55 * 60_000;
-const MAX_RECIPIENTS = 20;
 const HISTORY_STATUSES = new Set<PublicationStatus>(['syncing', 'pending', 'publishing', 'published', 'archived', 'rejected', 'failed']);
 export interface PublicationHistoryQuery {
   page?: unknown;
@@ -71,9 +70,9 @@ function historyDay(value: unknown, end: boolean): number | undefined {
 
 function manualRecipients(value: unknown): string[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > MAX_RECIPIENTS || value.some(input =>
+  if (!Array.isArray(value) || value.some(input =>
     typeof input !== 'string' || input.trim().length > 128 || /[\u0000-\u001f\u007f]/u.test(input))) {
-    throw new BadRequestException('最多填写 20 项通知对象，每项不超过 128 个字符');
+    throw new BadRequestException('请核对通知对象格式，每项不超过 128 个字符');
   }
   return [...new Set((value as string[]).map(input => input.trim().normalize('NFC')).filter(Boolean))].sort();
 }
@@ -317,7 +316,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
 
   async searchRecipientPeople(principal: AccessPrincipal | undefined, input: unknown) {
     requirePermission(principal, 'create');
-    if (input === undefined) return { people: [] };
+    if (input === undefined) return { people: await this.gateway.listRecipientPeople() };
     if (typeof input !== 'string' || input.length > 64 || /[\u0000-\u001f\u007f]/u.test(input)) {
       throw new BadRequestException('通知人员搜索词无效');
     }
@@ -387,6 +386,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         id: batchId, requestId, publisherId, fingerprint, publisher: submitterName(publisher),
         sourceUrl: draft.sourceUrl, title, code, metadata: {}, groups, documents,
         manualMessage: draft.message, mode: 'manual', status: 'publishing', submittedAt: new Date().toISOString(),
+        supervisorRegistration: { failures: 0, nextAttemptAt: 0 },
         files: files.map((file, index) => ({ ...file, id: documents[index].id })),
         deliveries: [], failures: 0, nextAttemptAt: 0,
       };
@@ -494,7 +494,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const requestId = input?.requestId;
     const recipientIds = input?.recipientIds;
     if (typeof requestId !== 'string' || !publicationIdPattern.test(requestId) ||
-        !Array.isArray(recipientIds) || !recipientIds.length || recipientIds.length > MAX_RECIPIENTS ||
+        !Array.isArray(recipientIds) || !recipientIds.length ||
         recipientIds.some(id => typeof id !== 'string' || !/^o[uc]_[A-Za-z0-9_-]{1,125}$/u.test(id))) {
       throw new BadRequestException('请选择发送失败的通知对象');
     }
@@ -508,7 +508,8 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         return batch;
       }
       if (!this.isDeliverable(batch)) throw new ConflictException('当前发布批次不能补发');
-      const deliveries = ids.map(id => batch.deliveries.find(item => item.groupId === id));
+      const byRecipient = new Map(batch.deliveries.map(item => [item.groupId, item]));
+      const deliveries = ids.map(id => byRecipient.get(id));
       if (deliveries.some(item => item?.phase !== 'failed' || item.messageId || item.needsCheck)) {
         throw new ConflictException('只有已确认发送失败的通知可以补发，请刷新批次状态');
       }
@@ -619,9 +620,6 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const recipientsById = new Map(added.map(recipient => [recipient.id, recipient]));
     for (const group of assignedGroups) recipientsById.set(group.id, group);
     if (!archive && !recipientsById.size) throw new BadRequestException('请选择至少一个通知人员或群');
-    if (recipientsById.size > MAX_RECIPIENTS) {
-      throw new BadRequestException('本批次最多通知 20 个不同人员或群组');
-    }
     const publisherFeishuAccountId = archive || publisher.impersonation ? undefined :
       /^feishu-[a-f0-9]{64}$/u.test(publisherId) ? publisherId : this.access?.verifiedPersonnelFeishuAccountId(publisher);
     return this.serialAdmission(async () => {
@@ -636,6 +634,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         status: archive ? 'syncing' : 'publishing',
         submittedAt: new Date().toISOString(), metadata, groups: [...recipientsById.values()],
         mode: archive ? 'archive' : 'publish',
+        ...(!archive ? { supervisorRegistration: { failures: 0, nextAttemptAt: 0 } } : {}),
         ...(notice ? { notice } : {}),
         ...(documents ? { documents } : {}),
         ...(publisherFeishuAccountId ? { publisherFeishuAccountId } : {}),
@@ -709,19 +708,49 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
   async processPending(now = Date.now()): Promise<void> {
     const started = Date.now();
     const batches = await this.store.list();
-    const ready = batches.filter(batch => (
-      (batch.status === 'syncing' || batch.status === 'publishing' || this.receiptPending(batch)) && batch.nextAttemptAt <= now
-    )).reverse();
+    const ready = batches.filter(batch => this.publicationWorkReady(batch, now) || this.supervisorRegistrationReady(batch, now)).reverse();
     for (const batch of ready.slice(0, 10)) {
       if (!this.mayProcess()) return;
       const batchTime = now + Math.max(0, Date.now() - started);
       await this.serialDelivery(batch.id, async () => {
         const current = await this.store.read(batch.id);
-        if (!current || this.isDeleted(current) || current.nextAttemptAt > batchTime) return;
-        if (current.status === 'publishing') await this.publish(current, batchTime);
-        else if (current.status === 'syncing') await this.register(current, batchTime);
-        if (this.receiptPending(current) && current.nextAttemptAt <= batchTime) await this.sendPublisherReceipt(current, batchTime);
+        if (!current) return;
+        if (this.publicationWorkReady(current, batchTime)) {
+          if (current.status === 'publishing') await this.publish(current, batchTime);
+          else if (current.status === 'syncing') await this.register(current, batchTime);
+          if (this.receiptPending(current) && current.nextAttemptAt <= batchTime) await this.sendPublisherReceipt(current, batchTime);
+        }
+        if (this.supervisorRegistrationReady(current, batchTime)) await this.registerWithSupervisor(current);
       });
+    }
+  }
+
+  private publicationWorkReady(batch: PublicationBatch, now: number): boolean {
+    return !this.isDeleted(batch) && batch.nextAttemptAt <= now &&
+      (batch.status === 'syncing' || batch.status === 'publishing' || this.receiptPending(batch));
+  }
+
+  private supervisorRegistrationReady(batch: PublicationBatch, now: number): boolean {
+    return batch.status === 'published' && !!batch.supervisorRegistration && batch.supervisorRegistration.nextAttemptAt <= now &&
+      (batch.documents ?? [batch]).some(row => !row.supervisorRecordId);
+  }
+
+  private async registerWithSupervisor(batch: PublicationBatch) {
+    const registration = batch.supervisorRegistration!;
+    for (const row of batch.documents ?? [batch]) {
+      if (row.supervisorRecordId) continue;
+      if (!this.mayProcess()) return;
+      // Reuse the same registration token even if the process restarts after Feishu received the write.
+      const registrationId = batchIdFor('supervisor-registration', row.id);
+      try {
+        row.supervisorRecordId = await this.gateway.registerSupervisorPublication(batch, row, registrationId);
+      } catch {
+        if (!registration.failures) this.logger.warn('主管多维文件发布登记暂未确认，将自动重试');
+        registration.nextAttemptAt = Date.now() + this.backoff(++registration.failures);
+        await this.store.save(batch);
+        return;
+      }
+      await this.store.save(batch);
     }
   }
 
@@ -811,13 +840,15 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     }
     let retry = false;
     const started = Date.now();
+    const byRecipient = new Map(batch.deliveries.map(entry => [entry.groupId, entry]));
     for (const group of batch.groups) {
       if (!this.mayProcess()) return;
-      let delivery = batch.deliveries.find(entry => entry.groupId === group.id);
+      let delivery = byRecipient.get(group.id);
       if (delivery?.messageId || delivery?.needsCheck || delivery?.phase === 'failed') continue;
       if (!delivery) {
         delivery = { groupId: group.id, firstAttemptAt: 0 };
         batch.deliveries.push(delivery);
+        byRecipient.set(group.id, delivery);
       }
       retry = (await this.deliver(batch, group, delivery, now + Math.max(0, Date.now() - started))) || retry;
       if (!this.mayProcess()) return;
@@ -826,8 +857,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
       batch.nextAttemptAt = now + this.backoff(++batch.failures);
       batch.error = '部分通知待确认，系统将按原通知重试';
     } else if (batch.mode === 'publish' || batch.mode === 'manual') {
-      const allDelivered = batch.groups.every(group => batch.deliveries.some(delivery =>
-        delivery.groupId === group.id && !!delivery.messageId));
+      const allDelivered = batch.groups.every(group => !!byRecipient.get(group.id)?.messageId);
       batch.status = allDelivered ? (batch.mode === 'manual' ? 'published' : 'syncing') : 'failed';
       if (allDelivered) {
         batch.publishedAt = new Date(now).toISOString();
@@ -964,11 +994,17 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
     const canApprove = allowed(principal, 'approve');
     const canRetry = this.canRetry(batch, principal);
     const receipt = batch.publisherReceipt;
+    const byRecipient = new Map(batch.deliveries.map(entry => [entry.groupId, entry]));
+    const supervisorRegistered = (document ? [document] : documents ?? [batch]).every(row => !!row.supervisorRecordId);
     const manualTable = mode === 'manual' && canPerformBusinessAction(principal, { module: 'file_publication_table', action: 'read' })
       ? parseFilePublicationTableLink(batch.sourceUrl) : null;
     return {
       id, title, code, groups, publisher, submittedAt, status, mode, notice, files, publishedAt, error,
       ...(mode === 'manual' ? { manualMessage: batch.manualMessage } : {}),
+      ...(batch.supervisorRegistration && status === 'published' ? {
+        supervisorRegistrationStatus: supervisorRegistered ? 'registered' :
+          batch.supervisorRegistration.failures ? 'retrying' : 'pending',
+      } : {}),
       ...(document ? { documentId: document.id } : {}),
       ...(documents && !document ? { documents: documents.map(({ id: fileId, title, code, notice, recordId }) =>
         ({ fileId, title, code, notice, archived: !!recordId,
@@ -979,7 +1015,7 @@ export class FilePublicationService implements OnModuleInit, OnModuleDestroy {
         receiptMessage: receipt?.message,
       } : {}),
       deliveries: groups.map(group => {
-        const entry = batch.deliveries.find(item => item.groupId === group.id);
+        const entry = byRecipient.get(group.id);
         const status = entry?.messageId ? 'sent' : entry?.needsCheck ? 'uncertain' :
           entry?.phase === 'failed' ? 'failed' : entry?.phase === 'sending' || entry?.firstAttemptAt ? 'sending' :
           reviewed?.decision === 'reject' ? 'not_applicable' : 'pending';

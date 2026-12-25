@@ -78,6 +78,7 @@ export interface InventoryInboundPhotoUploadResponse {
 }
 
 export interface InventoryManagementItem {
+  equipment?: string;
   images?: InventoryItemImage[];
   specialty?: string;
   managementNote?: string;
@@ -225,6 +226,7 @@ export function isInventoryNewItemCategoryPair(
 }
 
 export interface InventoryNewItemInput {
+  selectedLedgerName?: string;
   specialty?: string;
   primaryCategory: string;
   secondaryCategory: string;
@@ -235,6 +237,7 @@ export interface InventoryNewItemInput {
 }
 
 export interface InventoryMovementOptionItem {
+  equipment?: string;
   specialty?: string;
   catalogRecordId: string;
   inventoryRecordId: string;
@@ -763,6 +766,7 @@ export interface PurchaseInboundConfirmResponse {
 }
 
 export interface InventoryMovementItem {
+  equipment?: string;
   specialty?: string;
   managementNote?: string;
   recordId: string;

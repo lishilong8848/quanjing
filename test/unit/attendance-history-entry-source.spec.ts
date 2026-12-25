@@ -8,7 +8,7 @@ describe('attendance history entry', () => {
       'client/src/components/attendance/TodayAttendanceAnomalyList.tsx',
     ),
     'utf8',
-  );
+  ).replace(/\r\n/g, '\n');
 
   it('只在主页考勤卡片提供历史查询入口', () => {
     expect(source).toContain(

@@ -13,6 +13,8 @@ import { getTenantAccessToken, resolveBitableAppToken } from '../server/common/f
 import { parseFeishuBitableLink, readEnv } from '../server/common/config/external-services.config';
 import { BORROW_FIELDS, borrowStockFormula, originalStockFormula } from '../shared/inventory-borrow-schema';
 import { BORROW_RETURN_FIELDS } from '../shared/inventory-borrow-return';
+import { INVENTORY_MOVEMENT_NATIVE_SKU_FIELD } from '../shared/inventory-movement-metadata';
+import { skuWarehouseBorrowAccounting } from '../server/modules/inventory-management/inventory-warehouse-accounting';
 
 interface FieldDescription { text?: string; disable_sync?: boolean }
 interface Field {
@@ -57,16 +59,22 @@ function required(rows: Field[], name: string, type: number) {
   if (matches.length !== 1 || matches[0].type !== type || !/^fld[A-Za-z0-9]+$/.test(matches[0].field_id)) throw new Error(`字段需核对：${name}`);
   return matches[0];
 }
+
+function workflowFields(rows: Field[]) {
+  return rows.map(row => ({
+    fieldName: row.field_name, fieldId: row.field_id, type: row.type, uiType: row.ui_type || '',
+    writable: [1, 2, 3, 4, 5, 11].includes(row.type), formulaExpression: row.property?.formula_expression,
+  }));
+}
+
 export async function configureBorrow(api: FieldApi, ledgerTable: string, borrowTable: string, catalogTable: string, apply: Mode) {
-  const tables = [ledgerTable, borrowTable, catalogTable];
-  if (new Set(tables).size !== 3 || !tables.every(id=>/^tbl[a-zA-Z0-9]+$/.test(id)))
+  const tables = [ledgerTable, borrowTable, ...(catalogTable ? [catalogTable] : [])];
+  if (new Set(tables).size !== tables.length || !tables.every(id=>/^tbl[a-zA-Z0-9]+$/.test(id)))
     throw new Error('请配置正确的库存台账、物品类别和借调填写表');
   const inspect = async () => {
-    const [ledger, borrow, catalog] = await Promise.all(tables.map(id=>api.list(id)));
-    for (const rows of [ledger,catalog]) {
-      required(rows, '入库创建标识', 1);
-      required(rows, '入库请求指纹', 1);
-    }
+    const [ledger, borrow] = await Promise.all([api.list(ledgerTable), api.list(borrowTable)]);
+    required(ledger, '入库创建标识', 1);
+    required(ledger, '入库请求指纹', 1);
     const ids = {
       ledgerTable, borrowTable,
       inboundTotal: required(ledger, '当前累积入库数量', 19).field_id,
@@ -75,16 +83,32 @@ export async function configureBorrow(api: FieldApi, ledgerTable: string, borrow
       quantity: required(borrow, '借调数量', 2).field_id,
     };
     required(borrow, '借出楼栋', 3);
-    const link = required(borrow, '物品类别号', 18);
-    if (link.property?.table_id && link.property.table_id !== catalogTable) throw new Error('借调物品类别号关联的不是所选物品类别表');
     for (const [name, type] of Object.entries({
       '借调时间': 5, '预期归还时间': 5, '物品申请人': 11, '经办人': 11, '借调原因': 1, '物品状态': 3,
     })) required(borrow, name, type);
+    const balance = required(ledger, '剩余库存', 20);
+    if (ledger.some(row => row.field_name === '当前累积借调数量') &&
+        borrow.some(row => row.field_name === INVENTORY_MOVEMENT_NATIVE_SKU_FIELD)) {
+      const accounting = skuWarehouseBorrowAccounting(ledgerTable, workflowFields(ledger), borrowTable, workflowFields(borrow));
+      if (!accounting) throw new Error('借调数量查找引用或剩余库存公式与当前物品类别号、楼栋不匹配');
+      required(borrow, BORROW_FIELDS.fingerprint, 1);
+      required(borrow, BORROW_RETURN_FIELDS.returnedAt, 5);
+      required(borrow, BORROW_RETURN_FIELDS.confirmedAt, 5);
+      return {
+        balance, expected: accounting.candidate, missing: [], ready: accounting.enabled,
+        formulaReady: accounting.enabled, original: accounting.original,
+      };
+    }
+    if (!catalogTable) throw new Error('原借调关联模式需要配置物品类别表');
+    const catalog = await api.list(catalogTable);
+    required(catalog, '入库创建标识', 1);
+    required(catalog, '入库请求指纹', 1);
+    const link = required(borrow, '物品类别号', 18);
+    if (link.property?.table_id && link.property.table_id !== catalogTable) throw new Error('借调物品类别号关联的不是所选物品类别表');
     for (const rows of [ledger, catalog]) {
       required(rows, '楼栋', 3);
       required(rows, '物品类别号', 1);
     }
-    const balance = required(ledger, '剩余库存', 20);
     const missing: Array<{ table: string; name: string; type: number }> = [];
     for (const [key,name] of Object.entries(BORROW_FIELDS)) {
       const ledgerField = key === 'ledgerKey';

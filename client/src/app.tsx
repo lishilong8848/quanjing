@@ -68,6 +68,7 @@ const NantongBaseHomePage = lazyRoute(() => import('./pages/NantongBaseHome'));
 const OrganizationPage = lazyRoute(
   () => import('./pages/OrganizationPage/OrganizationPage'),
 );
+const EmergencyContactsPage = lazyRoute(() => import('./pages/EmergencyContacts'));
 const OperationsArchitecturePage = lazyRoute(
   () => import('./pages/OperationsArchitecture'),
 );
@@ -390,6 +391,7 @@ const appRouteElements = (
             <Route path="/immersive-sandbox/:sceneId" element={<ImmersiveSandboxPage />} />
             {/* 组织架构页面 */}
             <Route path="/organization" element={<OrganizationPage />} />
+            <Route path="/emergency-contacts" element={<EmergencyContactsPage />} />
             {/* 值班人员修正页面 */}
             <Route
               path="/duty-staff-repair"

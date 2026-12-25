@@ -1035,9 +1035,10 @@ function InventoryTable({
                       </strong>
                       <span
                         className="mt-1 block truncate text-xs text-slate-400"
-                        title={`${item.sku || '类别号待配置'} · ${item.specification || '规格待补充'}`}
+                        title={`${item.sku || '类别号待配置'} · ${item.specification || '规格待补充'}${item.equipment ? ` · ${item.equipment}` : ''}`}
                       >
                         {item.sku || '类别号待配置'} · {item.specification || '规格待补充'}
+                        {item.equipment && ` · ${item.equipment}`}
                       </span>
                       <InventoryRecordManagementNote note={item.managementNote} />
                     </div>
@@ -1101,6 +1102,7 @@ function InventoryTable({
                   </h3>
                   <p className="mt-1 truncate text-xs text-slate-400">
                     {item.sku || '类别号待配置'} · {item.primaryCategory}
+                    {item.equipment && ` · ${item.equipment}`}
                   </p>
                 </div>
               </div>

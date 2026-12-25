@@ -369,7 +369,7 @@ export function createPurchaseInboundCategoryTaskCoordinator(
       phase = background ? 'accepted' : 'syncing';
       active = {
         ...journal,
-        message: background
+        message: background && !task.message.includes('名称审批')
           ? '类别号仍在后台生成，可安全关闭窗口'
           : task.message,
         updatedAt: now(),

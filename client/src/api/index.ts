@@ -1299,6 +1299,16 @@ export async function getInventoryMovementDeletionTaskStatus(
   return response.data as InventoryMovementDeletionTaskStatusResponse;
 }
 
+export async function getInventoryInboundNames(building: WarehouseBuilding): Promise<string[]> {
+  const response = await axiosForBackend({
+    url: '/api/inventory-management/inbound-names',
+    method: 'GET',
+    params: { building },
+    timeout: 120_000,
+  });
+  return response.data;
+}
+
 export async function getInventoryMovementOptions(
   query: InventoryMovementOptionsQuery,
 ): Promise<InventoryMovementOptionItem[]> {
@@ -1597,6 +1607,7 @@ async function awaitInventoryInboundTaskResult<
       );
       if (options.isActive?.() === false) break;
       if (!isInventoryInboundTaskDeferred(resolution)) return resolution;
+      if (resolution.message.includes('名称审批中')) return resolution;
       deferred = resolution;
     } catch (error) {
       if (options.isActive?.() === false) break;

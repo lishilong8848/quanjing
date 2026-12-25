@@ -82,11 +82,10 @@ describe('attendance history model', () => {
       { name: '张三', buildings: ['H楼'], count: 2 },
       { name: '陈诚', buildings: ['110站'], count: 1 },
       { name: '李四', buildings: ['B楼'], count: 1 },
-      { name: '王五', buildings: ['B楼'], count: 1 },
     ]);
     expect(result.buildingRanking).toEqual([
-      { building: 'B楼', peopleCount: 2, count: 2 },
       { building: 'H楼', peopleCount: 1, count: 2 },
+      { building: 'B楼', peopleCount: 1, count: 1 },
       { building: '110站', peopleCount: 1, count: 1 },
     ]);
     expect(result.items.map((item) => item.category)).toEqual([

@@ -27,6 +27,7 @@ import { DashboardDataSyncScheduler } from './modules/dashboard-data-sync/dashbo
 import { PersonnelTimeInsightsModule } from './modules/personnel-time-insights/personnel-time-insights.module';
 import { ThresholdModule } from './modules/threshold-management/threshold.module';
 import { MeetingManagementModule } from './modules/meeting-management/meeting.module';
+import { EmergencyContactsModule } from './modules/emergency-contacts/emergency-contacts.module';
 
 @Module({
   imports: [
@@ -58,6 +59,7 @@ import { MeetingManagementModule } from './modules/meeting-management/meeting.mo
     PersonnelTimeInsightsModule,
     ThresholdModule,
     MeetingManagementModule,
+    EmergencyContactsModule,
     // ====== @route-section: business-modules END ======
 
     // ⚠️ @route-order: last

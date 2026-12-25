@@ -84,6 +84,7 @@ const EXPECTED_ADMIN_PATHS = [
   '/monthly-schedule',
   '/attendance-corrections',
   '/organization',
+  '/emergency-contacts',
   '/training-certification-management',
   '/construction-management',
   '/risk-inspection-dashboard/cross',
@@ -111,6 +112,7 @@ const EXPECTED_ADMIN_PATHS = [
 const EXPECTED_ADMIN_SWITCHER_PATHS = EXPECTED_ADMIN_PATHS.filter(
   (path) =>
     path !== '/today-focus-checklist' &&
+    path !== '/emergency-contacts' &&
     path !== '/attendance-corrections' &&
     path !== '/risk-inspection-dashboard/cross' &&
     path !== '/equipment-lifecycle-dashboard',
@@ -156,6 +158,12 @@ describe('global page navigation directory', () => {
     expect(
       groupedPages.flatMap((domain) => domain.pages.map((page) => page.path)),
     ).toEqual(EXPECTED_ADMIN_SWITCHER_PATHS);
+  });
+
+  it('keeps the emergency directory route registered without listing it in the app switcher', () => {
+    expect(findNavigationPage('/emergency-contacts')?.path).toBe('/emergency-contacts');
+    expect(getAccessibleSwitcherPages('admin').map(page => page.path)).not.toContain('/emergency-contacts');
+    expect(getAccessibleSwitcherPages('guest').map(page => page.path)).not.toContain('/emergency-contacts');
   });
 
   it('places the twin graph first in equipment operations and opens it as a safe external link', () => {

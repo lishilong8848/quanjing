@@ -38,6 +38,10 @@ describe('file publication HTTP flow', () => {
       const person = { id: 'ou_person', name: '测试收件人', kind: 'person' };
       const people = [{ openId: person.id, name: person.name, building: 'B楼', position: '值班员' }];
       const searchRecipientPeople = jest.fn(async () => people);
+      const roster = [...people, ...Array.from({ length: 26 }, (_, index) => ({
+        openId: `ou_engineer_${index}`, name: `工程师 ${index}`, building: 'A楼', position: '电气工程师',
+      }))];
+      const listRecipientPeople = jest.fn(async () => roster);
       const resolveManualRecipients = jest.fn(async () => [manualGroup, person, groups[0]]);
       const prepareBatch = jest.fn(async (input: Parameters<FilePublicationGateway['prepareBatch']>[0]) => ({
         ...preview, title: input.metadata.fldTitle, code: input.metadata.fldCode,
@@ -46,11 +50,13 @@ describe('file publication HTTP flow', () => {
       const commitBatch = jest.fn(async (_body: unknown, id: string) => 'rec_' + id);
       const deleteArchivedRecord = jest.fn(async (_target: unknown, _id: string) => {});
       const notifyRecipient = jest.fn(async (_batch: { id: string }, _group: { id: string; name: string }) => 'om_publication');
+      const registerSupervisorPublication = jest.fn(async () => 'recSupervisorFixture');
       const module = await Test.createTestingModule({ imports: [FilePublicationModule] })
         .overrideProvider(FilePublicationGateway).useValue({
           tables: () => [{ link, label: preview.tableName }], groups: () => groups, parse: async () => preview,
           recordSources: () => [{ url: link, label: preview.tableName }],
           prepareBatch, commitBatch, deleteArchivedRecord, notifyRecipient, resolveManualRecipients, searchRecipientPeople,
+          listRecipientPeople, registerSupervisorPublication,
         }).compile();
       app = module.createNestApplication();
       app.use((request: Request, _response: Response, next: NextFunction) => {
@@ -75,7 +81,11 @@ describe('file publication HTTP flow', () => {
       expect((await send('/options')).status).toBe(403);
       const search = `/recipient-people?q=${encodeURIComponent(' 测试 ')}`;
       expect((await send(search)).status).toBe(403);
-      expect(await (await send('/recipient-people', 'publisher')).json()).toEqual({ people: [] });
+      expect((await send('/recipient-people')).status).toBe(403);
+      expect(listRecipientPeople).not.toHaveBeenCalled();
+      const rosterResponse = await send('/recipient-people', 'publisher');
+      expect(rosterResponse.headers.get('Cache-Control')).toBe('private, no-store');
+      expect(await rosterResponse.json()).toEqual({ people: roster });
       expect((await send('/recipient-people?q=one&q=two', 'publisher')).status).toBe(400);
       expect(searchRecipientPeople).not.toHaveBeenCalled();
       const candidates = await send(search, 'publisher');
@@ -139,6 +149,7 @@ describe('file publication HTTP flow', () => {
 
       await service.processPending();
       expect(prepareBatch).toHaveBeenCalledTimes(2);
+      expect(registerSupervisorPublication).toHaveBeenCalledTimes(2);
       expect(commitBatch).toHaveBeenCalledTimes(2);
       expect(notifyRecipient).toHaveBeenCalledTimes(batch.groups.length * 2);
       for (const entry of [batch, second]) {

@@ -101,6 +101,7 @@ export function buildAttendanceHistoryRankings(
     { building: string; names: Set<string>; count: number }
   >();
   items.forEach((item) => {
+    if (item.category === 'corrected') return;
     const person = people.get(item.name) || {
       name: item.name,
       buildings: new Set<string>(),

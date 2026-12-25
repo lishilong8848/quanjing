@@ -35,6 +35,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { InboundNameField } from './InboundNameField';
 import { Label } from '@/components/ui/label';
 import {
   NativeSelect,
@@ -373,6 +374,7 @@ export function buildInventoryInboundSubmission({
       primaryCategory: draft.newItem.primaryCategory.trim(),
       secondaryCategory: draft.newItem.secondaryCategory.trim(),
       name: draft.newItem.name.trim(),
+      ...(draft.newItem.selectedLedgerName ? { selectedLedgerName: draft.newItem.selectedLedgerName } : {}),
       specification: draft.newItem.specification.trim(),
       location: draft.newItem.location.trim(),
       locationRecordId: draft.newItem.locationRecordId!.trim(),
@@ -412,7 +414,7 @@ export function buildInventoryInboundSubmission({
       reason: '',
       operator: '',
       applicant: '',
-      status: '同步中',
+      status: request.mode === 'new' && !request.newItem.selectedLedgerName ? '名称待审批' : '同步中',
       occurredAt,
       expectedReturnAt: null,
       overdue: false,
@@ -470,6 +472,7 @@ export function filterInventoryMovementOptionsForPicker(
         item.name,
         item.specification,
         item.brand,
+        item.equipment,
         item.primaryCategory,
         item.secondaryCategory,
         item.location,
@@ -1559,6 +1562,7 @@ export function InventoryMovementCreateDialog({
                                   <small className="mt-0.5 block truncate text-slate-400">
                                     {item.sku} ·{' '}
                                     {item.specification || '规格未填写'} ·{' '}
+                                    {item.equipment && `${item.equipment} · `}
                                     {item.location || '库位未配置'}
                                   </small>
                                 </span>
@@ -1674,12 +1678,16 @@ export function InventoryMovementCreateDialog({
                   </NativeSelect>
                 </FieldBlock>
                 <FieldBlock label="物品名称" required error={errors.name}>
-                  <Input
-                    value={newItem.name}
-                    onChange={(event) =>
-                      updateNewItem('name', event.target.value)
-                    }
-                    placeholder="请输入物品名称"
+                  <InboundNameField
+                    building={form.building}
+                    name={newItem.name}
+                    selected={newItem.selectedLedgerName}
+                    disabled={retryLocked}
+                    onChange={(name, selectedLedgerName) => {
+                      invalidateInboundRetryClientMutationId();
+                      setNewItem(current => ({ ...current, name, selectedLedgerName }));
+                      setErrors(current => ({ ...current, name: '', submit: '' }));
+                    }}
                   />
                 </FieldBlock>
                 <FieldBlock
@@ -1733,6 +1741,7 @@ export function InventoryMovementCreateDialog({
                       <p className="mt-2 text-xs leading-5 text-slate-500">
                         {selectedItem.specification || '规格未填写'} ·{' '}
                         {selectedItem.brand || '品牌未填写'} ·{' '}
+                        {selectedItem.equipment && `${selectedItem.equipment} · `}
                         {selectedItem.primaryCategory || '分类未填写'}
                       </p>
                       <p className="mt-1 flex items-center gap-1 text-xs text-slate-500">

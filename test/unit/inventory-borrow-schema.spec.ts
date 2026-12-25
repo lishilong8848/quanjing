@@ -1,5 +1,5 @@
 import { configureBorrow } from '../../scripts/configure-inventory-borrow';
-import { BORROW_FIELDS, borrowStockFormula, originalStockFormula } from '../../shared/inventory-borrow-schema';
+import { BORROW_FIELDS, borrowStockFormula, originalStockFormula, skuWarehouseStockFormula } from '../../shared/inventory-borrow-schema';
 import { BORROW_RETURN_FIELDS } from '../../shared/inventory-borrow-return';
 
 function fixture() {
@@ -30,6 +30,30 @@ function fixture() {
   return { run: (apply: Parameters<typeof configureBorrow>[4]) => configureBorrow(api, 'tblLedger','tblBorrow','tblCatalog',apply), balance, ids, tables, api };
 }
 describe('库存借调字段配置', () => {
+  it('按物品和楼栋累计借出时，原公式保留手工借出，只给匹配的借入和已确认归还加账', async () => {
+    const { run, tables, ids, balance, api } = fixture();
+    await run('fields-only');
+    const lookup = 'bitable::$table[tblBorrow].FILTER(CurrentValue.$column[fldNativeSku]=bitable::$table[tblLedger].$field[fldSku]&&' +
+      'CurrentValue.$column[fldSource]=bitable::$table[tblLedger].$field[fldBuilding]).$column[fldQty].LISTCOMBINE().SUM()';
+    tables.tblLedger.push({ field_name: '当前累积借调数量', field_id: 'fldBorrow', type: 19, property: { formula_expression: lookup, formatter: '0' } });
+    tables.tblBorrow.find(field => field.field_name === '物品类别号')!.type = 1;
+    tables.tblBorrow.push({ field_name: '物品类别号（程序）', field_id: 'fldNativeSku', type: 1, property: { formula_expression: undefined, formatter: '' } });
+    const original = skuWarehouseStockFormula({ ...ids, borrowTotal: 'fldBorrow' });
+    balance.property.formula_expression = original;
+    const { snapshot } = await run('formula-snapshot');
+    expect(snapshot?.candidate.startsWith(original + '+IF(ISBLANK(')).toBe(true);
+    expect(snapshot?.candidate).toContain('CurrentValue.$column[fldNativeSku]=bitable::$table[tblLedger].$field[fldSku]');
+    expect(snapshot?.candidate).toContain('双方已确认归还');
+    expect(snapshot?.candidate).toContain('已归还');
+    expect(api.formula).not.toHaveBeenCalled();
+    await run('formula-only');
+    expect(balance.property.formula_expression).toEqual(snapshot?.candidate);
+    await run('formula-only');
+    expect(api.formula).toHaveBeenCalledTimes(1);
+    tables.tblLedger.at(-1)!.property.formula_expression = lookup.replace('fldQty', 'fldOther');
+    await expect(run('formula-only')).rejects.toThrow('查找引用');
+    expect(api.formula).toHaveBeenCalledTimes(1);
+  });
   it('仅补字段时按原表分配借调和归还字段，第二次执行不重复创建或更新库存公式', async () => {
     const {run,api,balance,tables} = fixture();
     const original = JSON.stringify(balance);

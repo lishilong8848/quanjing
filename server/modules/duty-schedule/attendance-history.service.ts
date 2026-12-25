@@ -51,6 +51,7 @@ export class AttendanceHistoryService {
       startDate,
       endDate,
       forceRefresh,
+      { deduplicateSubstitutionOvertime: true },
     );
     const value = buildAttendanceHistoryResponse(summary);
     this.cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, value });

@@ -74,8 +74,8 @@ import {
   readInventoryMovementMaterialValue,
   readInventoryUnit,
 } from './inventory-inbound-catalog.rules';
-import { inventorySpecialtyFieldName, inventorySpecificationFieldName, ledgerTextOrSelectFields } from './inventory-unit-write';
-import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula } from './inventory-warehouse-accounting';
+import { inventoryMaterialFieldName, inventorySpecialtyFieldName, inventorySpecificationFieldName, ledgerTextOrSelectFields } from './inventory-unit-write';
+import { hasSkuWarehouseQuantityLookup, hasSkuWarehouseStockFormula, skuWarehouseBorrowAccounting } from './inventory-warehouse-accounting';
 import {
   assertInventoryOutboundCanonicalRequest,
   buildInventoryOutboundRequestFingerprint as buildOutboundFingerprint,
@@ -1837,7 +1837,8 @@ export class InventoryOutboundWorkflowService
       this.gateway.getFieldSchemas(config.appToken, config.borrowTableId, TABLES.borrow.name),
     ]);
     requireSchemaField(stock, BORROW_FIELDS.ledgerKey, 1);
-    if (hasSkuWarehouseStockFormula(config.inventoryTableId, stock)) {
+    if (hasSkuWarehouseStockFormula(config.inventoryTableId, stock) ||
+        skuWarehouseBorrowAccounting(config.inventoryTableId, stock, config.borrowTableId, borrow)?.enabled) {
       if (!config.inboundTableId) throw new BadRequestException('入库填写未配置，无法校验出库记账公式');
       const inbound = await this.gateway.getFieldSchemas(config.appToken, config.inboundTableId, TABLES.inbound.name);
       const lookup = (movementTableId: string, movement: InventoryWorkflowFieldSchema[], lookupName: string,
@@ -2033,8 +2034,7 @@ function buildNativeOutboundMaterial(
   const specialtyField = inventorySpecialtyFieldName(schema);
   for (const name of INVENTORY_MOVEMENT_ITEM_FIELDS) {
     if (name !== INVENTORY_LEDGER_ZONE_FIELD && name !== '计数单位') {
-      const fieldName = name === INVENTORY_LEGACY_SPECIFICATION_FIELD ? specificationField :
-        name === INVENTORY_LEGACY_SPECIALTY_FIELD ? specialtyField : name;
+      const fieldName = inventoryMaterialFieldName(name, schema);
       requireSchemaField(schema, fieldName, ledgerTextOrSelectFields.has(fieldName) ? [1, 3] : 3);
     }
   }

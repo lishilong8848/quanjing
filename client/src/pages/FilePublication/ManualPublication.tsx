@@ -8,18 +8,21 @@ import { useDebounce } from '@/components/business-ui/entity-combobox/hooks';
 import { FILE_PUBLICATION_LIMITS } from '@shared/file-publication-limits';
 import { FILE_PUBLICATION_NATURE, FILE_PUBLICATION_CODE_LIMIT, FILE_PUBLICATION_VERSION_LIMIT,
   MANUAL_PUBLICATION_MESSAGE_LIMIT, type FilePublicationNotice } from '@shared/file-publication-notice';
-import { createPublicationRequestId, lookupPublicationSubmission, publicationError, publicationResultUncertain,
+import { createPublicationRequestId, lookupPublicationSubmission, publicationError, publicationRegistrationPending, publicationResultUncertain,
+  SUPERVISOR_REGISTRATION_LABEL,
   submitManualPublication, verifyManualPublication, type ManualPublicationDraft, type PublicationBatch,
-  type PublicationGroup, type PublicationRecipientPerson, type PublicationSource } from './api';
+  type PublicationGroup, type PublicationSource } from './api';
 import PublicationSourcePicker from './PublicationSourcePicker';
-import RecipientPeoplePicker from './RecipientPeoplePicker';
+import RecipientPeoplePicker, { usePublicationRecipientRoster } from './RecipientPeoplePicker';
+import {
+  EMPTY_PUBLICATION_AUDIENCE, changePublicationAudiencePerson, publicationAudiencePeople, publicationProcedureTypes,
+} from './publication-audience';
 import { PUBLICATION_GROUP_ID, publicationRecipientLines } from './publication-draft';
 
 type FileRow = { id: string; record: string; fileName: string; title: string; code: string; version: string;
   nature: FilePublicationNotice['nature'] | '' };
 
 const newFile = (): FileRow => ({ id: createPublicationRequestId(), record: '', fileName: '', title: '', code: '', version: '', nature: '' });
-const MAX_RECIPIENTS = 20;
 
 export default function ManualPublication({ enabled, scope, sources, favoriteUrls, groups, onSubmitted }: {
   enabled: boolean;
@@ -32,7 +35,7 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
   const [link, setLink] = useState('');
   const [rows, setRows] = useState(() => [newFile()]);
   const [message, setMessage] = useState('');
-  const [people, setPeople] = useState<PublicationRecipientPerson[]>([]);
+  const [audience, setAudience] = useState(EMPTY_PUBLICATION_AUDIENCE);
   const [groupIds, setGroupIds] = useState<string[]>([]);
   const [groupText, setGroupText] = useState('');
   const [error, setError] = useState('');
@@ -51,6 +54,7 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
   const draftKey = JSON.stringify(draft);
   const settledDraft = useDebounce(draftKey, 450);
   const locked = sending || uncertain || !!accepted;
+  const roster = usePublicationRecipientRoster(scope, enabled && !locked);
   const verifyEnabled = enabled && ready && draftKey === settledDraft && !locked;
   const verification = useQuery({
     queryKey: ['file-publication', 'manual-verification', scope, draftKey],
@@ -60,17 +64,20 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
     refetchOnWindowFocus: false,
   });
   const verified = verifyEnabled && !verification.isFetching && !verification.isError && verification.data;
+  const detectedTypes = publicationProcedureTypes(audience.type, rows.map(row => ({ name: row.fileName, code: row.code })));
+  const people = publicationAudiencePeople(audience, !!detectedTypes.length, roster.data ?? []);
   const groupInputs = publicationRecipientLines(groupText);
-  const recipientInputs = [...new Set([...people.map(person => person.openId), ...groupIds, ...groupInputs])];
+  const selectedGroupIds = [...new Set([...groupIds, ...groupInputs])];
+  const recipientInputs = [...people.map(person => person.openId), ...selectedGroupIds];
   const invalidGroups = groupInputs.some(id => !PUBLICATION_GROUP_ID.test(id)) ||
     groupIds.some(id => !groups.some(group => group.id === id));
-  const atLimit = recipientInputs.length >= MAX_RECIPIENTS;
-  const recipientsValid = !!recipientInputs.length && recipientInputs.length <= MAX_RECIPIENTS && !invalidGroups;
+  const recipientsValid = !!recipientInputs.length && !invalidGroups && (!detectedTypes.length || !!roster.data);
   const delivery = useQuery({
     queryKey: ['file-publication', 'manual-result', scope, accepted?.requestId],
     queryFn: ({ signal }) => lookupPublicationSubmission(accepted!.requestId, signal),
-    enabled: enabled && accepted?.batch.status === 'publishing',
-    refetchInterval: query => query.state.data?.status && query.state.data.status !== 'publishing' ? false : 4000,
+    enabled: enabled && (accepted?.batch.status === 'publishing' || publicationRegistrationPending(accepted?.batch)),
+    refetchInterval: query => query.state.data?.status && query.state.data.status !== 'publishing' &&
+      !publicationRegistrationPending(query.state.data) ? false : 4000,
     retry: false,
   });
   const batch = delivery.data ?? accepted?.batch;
@@ -124,7 +131,7 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
   function reset() {
     setRows([newFile()]);
     setMessage('');
-    setPeople([]);
+    setAudience(EMPTY_PUBLICATION_AUDIENCE);
     setGroupIds([]);
     setGroupText('');
     setAccepted(undefined);
@@ -182,16 +189,17 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
       </fieldset>
 
       <fieldset className="file-publication__form-stack" disabled={locked}>
-        <legend className="file-publication__label">通知对象 <span>已选 {recipientInputs.length}/{MAX_RECIPIENTS}</span></legend>
-        <RecipientPeoplePicker scope={scope} enabled={enabled && !locked} selected={people} atLimit={atLimit} closeOnSelect
-          onToggle={person => {
-            setPeople(current => current.some(item => item.openId === person.openId)
-              ? current.filter(item => item.openId !== person.openId) : [...current, person]);
+        <legend className="file-publication__label">通知对象 <span>已选 {recipientInputs.length} 个</span></legend>
+        <RecipientPeoplePicker roster={roster} type={audience.type} detectedTypes={detectedTypes} locked={locked}
+          selected={people} groups={selectedGroupIds.map(id => ({ id, name: groups.find(group => group.id === id)?.name ?? id }))}
+          onTypeChange={type => { setAudience(current => ({ ...current, type })); setError(''); }}
+          onChange={(person, selected) => {
+            setAudience(current => changePublicationAudiencePerson(current, person, selected));
             setError('');
           }} />
         {groups.length > 0 && <div className="file-publication__group-tags" aria-label="预设通知群">
           {groups.map(group => <label key={group.id}>
-            <input type="checkbox" checked={groupIds.includes(group.id)} disabled={atLimit && !recipientInputs.includes(group.id)}
+            <input type="checkbox" checked={groupIds.includes(group.id)}
               onChange={event => {
                 const checked = event.currentTarget.checked;
                 setGroupIds(current => checked ? [...current, group.id] : current.filter(id => id !== group.id));
@@ -202,7 +210,6 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
         <label>手动填写群会话 ID<Textarea rows={2} value={groupText} autoComplete="off" aria-invalid={invalidGroups}
           onChange={event => { setGroupText(event.target.value); setError(''); }} placeholder="每行一个 oc_ 开头的群会话 ID" /></label>
         {invalidGroups && <p role="alert" className="file-publication__alert">请检查群会话 ID 和已选预设群。</p>}
-        {recipientInputs.length > MAX_RECIPIENTS && <p role="alert" className="file-publication__alert">每批最多通知 20 个不同人员或群。</p>}
       </fieldset>
 
       {!accepted && !uncertain && <div aria-live="polite">
@@ -218,6 +225,7 @@ export default function ManualPublication({ enabled, scope, sources, favoriteUrl
         <p className={batch.error ? 'file-publication__alert' : 'file-publication__state'}>
           {batch.status === 'published' ? <><CheckCircle2 aria-hidden="true" /> 已发送文件发布通知</> :
             batch.status === 'failed' ? batch.error || '通知发送失败，请查看发布历史。' : '已受理，正在发送文件发布通知…'}
+          {batch.supervisorRegistrationStatus && ` · 主管多维${SUPERVISOR_REGISTRATION_LABEL[batch.supervisorRegistrationStatus]}`}
         </p>
         <Button type="button" variant="outline" onClick={reset}>新建手动发布</Button>
       </div> : <div>

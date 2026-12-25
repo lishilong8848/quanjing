@@ -96,6 +96,7 @@ const CREATE_DRAFT_KEYS = new Set([
   'reason',
 ]);
 const SELECTED_ITEM_KEYS = new Set([
+  'equipment',
   'specialty',
   'catalogRecordId',
   'inventoryRecordId',
@@ -112,7 +113,7 @@ const SELECTED_ITEM_KEYS = new Set([
   'stockConsistencyError',
 ]);
 const REQUIRED_SELECTED_ITEM_KEYS = [...SELECTED_ITEM_KEYS].filter(
-  (key) => key !== 'stockConsistencyError' && key !== 'specialty',
+  (key) => key !== 'stockConsistencyError' && key !== 'specialty' && key !== 'equipment',
 );
 const APPLICANT_KEYS = new Set([
   'recordId',
@@ -124,6 +125,7 @@ const APPLICANT_KEYS = new Set([
   'specialty',
 ]);
 const ITEM_SNAPSHOT_KEYS = new Set([
+  'equipment',
   'specialty',
   'recordId',
   'clientMutationId',
@@ -208,6 +210,7 @@ function isSelectedItem(value: unknown): value is Record<string, unknown> {
   return (
     isRecord(value) &&
     hasExactKeys(value, SELECTED_ITEM_KEYS, REQUIRED_SELECTED_ITEM_KEYS) &&
+    (value.equipment === undefined || isString(value.equipment)) &&
     (value.specialty === undefined || isString(value.specialty)) &&
     isIdentifier(value.catalogRecordId) &&
     isIdentifier(value.inventoryRecordId) &&
@@ -267,6 +270,7 @@ function isOutboundItemSnapshot(
   return (
     isRecord(value) &&
     hasExactKeys(value, ITEM_SNAPSHOT_KEYS, REQUIRED_ITEM_SNAPSHOT_KEYS) &&
+    (value.equipment === undefined || isString(value.equipment)) &&
     (value.specialty === undefined || isString(value.specialty)) &&
     isIdentifier(value.recordId) &&
     (value.clientMutationId === undefined ||

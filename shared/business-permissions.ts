@@ -55,6 +55,7 @@ const STORED_BUSINESS_MODULES = [
   { id: 'exception_followup', label: '异常事项跟进', page: '/monthly-schedule', scoped: false, actions: editing },
   { id: 'organization', label: '组织与人员资料', page: '/organization', scoped: false, actions: ['read', 'refresh'] },
   { id: 'organization_profile', label: '组织人员详细档案', page: '/organization', scoped: false, actions: ['read'] },
+  { id: 'emergency_contacts', label: '应急通讯录', page: '/emergency-contacts', scoped: false, actions: editing },
   { id: 'personnel_profile', label: '排班人员详细资料', page: '/monthly-schedule', scoped: false, actions: ['read','refresh'] },
   { id: 'training', label: '培训管理', page: '/training-certification-management', scoped: false, actions: ['read', 'refresh'] },
   { id: 'certification', label: '持证管理', page: '/training-certification-management', scoped: false, actions: ['read', 'refresh','notify'] },
@@ -164,6 +165,7 @@ function roleDefault(principal: PolicyPrincipal, target: BusinessPermissionTarge
     return target.action !== 'approve' && ['editor', 'professional_admin', 'professional_engineer'].includes(principal.role);
   }
   if (target.module === 'organization_profile') return principal.role === 'editor';
+  if (target.module === 'emergency_contacts') return principal.role === 'editor' && target.action !== 'delete';
   if (target.module === 'personnel_time_insights') return false;
   if (target.module === 'personnel_profile') return ['editor','duty_editor'].includes(principal.role);
   if (target.module === 'change_requests') return target.action === 'create' && principal.role !== 'site_member';

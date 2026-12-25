@@ -103,4 +103,17 @@ describe('attendance history presentation', () => {
       buildings: [{ building: 'B楼', peopleCount: 1, count: 1 }],
     });
   });
+
+  it('保留补卡后正常的筛选结果，人员和楼栋异常排行只统计异常', () => {
+    const corrected = filterAttendanceHistoryItems(items, 'corrected');
+    expect(corrected).toEqual([items[1]]);
+    expect(buildAttendanceHistoryRankings(corrected)).toEqual({ people: [], buildings: [] });
+    expect(buildAttendanceHistoryRankings(items)).toEqual({
+      people: expect.arrayContaining([{ name: '王五', buildings: ['B楼'], count: 1 }]),
+      buildings: [
+        { building: 'B楼', peopleCount: 2, count: 2 },
+        { building: 'H楼', peopleCount: 1, count: 1 },
+      ],
+    });
+  });
 });

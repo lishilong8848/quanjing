@@ -30,7 +30,8 @@ beforeEach(() => mockRequest.mockReset());
 it('exports every server-sorted ledger row and omits list pagination, including when invoked from a later page', async () => {
   const query = { type: 'ledger' as const, building: 'D楼' as const, sort: 'quantityAsc' as const, risk: 'low' as const,
     category: '耗材', search: '000', page: 3, pageSize: 20 };
-  const items = Array.from({ length: 49 }, (_, index) => ({ ...ledger, sku: `000${index}`, quantity: index - 2 }));
+  const items = Array.from({ length: 49 }, (_, index) => ({ ...ledger, sku: `000${index}`, quantity: index - 2,
+    equipment: 'UPS 输入柜', specialty: '电气' }));
   const { sheet, file, rows } = await roundtrip(query, items);
   expect(mockRequest).toHaveBeenCalledTimes(1);
   expect(mockRequest).toHaveBeenCalledWith(expect.objectContaining({
@@ -43,6 +44,8 @@ it('exports every server-sorted ledger row and omits list pagination, including 
   expect(sheet.B6.t).toBe('s');
   expect(sheet.C6).toMatchObject({ t: 's', v: '=SUM(1,2)' });
   expect(sheet.C6.f).toBeUndefined();
+  expect(sheet.H5.v).toBe('所属设备');
+  expect(sheet.H6.v).toBe('UPS 输入柜');
   expect(sheet.K6).toMatchObject({ t: 'n', v: -2 });
   expect(sheet['!autofilter']?.ref).toBe('A5:S54');
   const xml = strFromU8(unzipSync(file.bytes)['xl/worksheets/sheet1.xml']);

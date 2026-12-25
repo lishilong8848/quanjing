@@ -16,6 +16,12 @@ export function inventorySpecialtyFieldName(schema: readonly InventoryWorkflowFi
     (field.type === 1 || field.type === 3))) || INVENTORY_LEGACY_SPECIALTY_FIELD;
 }
 
+export function inventoryMaterialFieldName(name: string, schema: readonly InventoryWorkflowFieldSchema[]): string {
+  if (name === INVENTORY_LEGACY_SPECIFICATION_FIELD) return inventorySpecificationFieldName(schema);
+  if (name === INVENTORY_LEGACY_SPECIALTY_FIELD) return inventorySpecialtyFieldName(schema);
+  return name;
+}
+
 export function inventoryUnitOptions(schema: readonly InventoryWorkflowFieldSchema[]): string[] | undefined {
   return schema.find(field => field.fieldName === '计数单位' && field.type === 3)?.optionNames;
 }

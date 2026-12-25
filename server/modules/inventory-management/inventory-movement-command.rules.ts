@@ -8,7 +8,7 @@ import type {
 } from '../../../shared/inventory-management.interface';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import { getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
-import { readInventoryLedgerSpecialty, readInventorySpecification, readInventoryUnit } from './inventory-inbound-catalog.rules';
+import { readInventoryAffiliation, readInventoryLedgerSpecialty, readInventorySpecification, readInventoryUnit } from './inventory-inbound-catalog.rules';
 
 interface MovementSourceRecord {
   id?: string;
@@ -90,6 +90,7 @@ export function buildMovementOptions(input: {
         : available;
       return matched.map(inventory => ({
         catalogRecordId,
+        equipment: readInventoryAffiliation(fields),
         specialty: readInventoryLedgerSpecialty({ record_id: catalogRecordId, fields }),
         inventoryRecordId: inventory?.recordId || '',
         sku,
@@ -116,6 +117,7 @@ export function buildMovementOptions(input: {
         item.name,
         item.specification,
         item.brand,
+        item.equipment,
         item.primaryCategory,
         item.secondaryCategory,
         item.location,

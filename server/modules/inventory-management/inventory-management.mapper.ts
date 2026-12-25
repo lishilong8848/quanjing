@@ -28,7 +28,7 @@ import {
   INVENTORY_INBOUND_RESPONSIBLE_FIELDS, INVENTORY_MOVEMENT_NATIVE_SKU_FIELD, INVENTORY_RESPONSIBLE_OVERRIDE_FIELD, INVENTORY_SPECIFICATION_FIELD_NAMES, INVENTORY_SPECIALTY_FIELD_NAMES,
 } from '../../../shared/inventory-movement-metadata';
 import { BORROW_RETURN_FIELDS, BORROW_RETURN_STAGE_LABELS, hasBorrowReturnEvidence, parseBorrowReturnEvidence } from '../../../shared/inventory-borrow-return';
-import { isInventoryLedgerPreparationPending, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
+import { isInventoryLedgerPreparationPending, readInventoryAffiliation, readInventoryLedgerSpecialty, readInventoryUnit } from './inventory-inbound-catalog.rules';
 import { getWarehouseInventoryLocationFieldName, getWarehouseInventoryLocationReadFieldNames, INVENTORY_MOVEMENT_LOCATION_FIELD } from '../../common/config/warehouse-inventory-location.config';
 import { describeInventoryLedgerImages, INVENTORY_PHOTO_FIELD } from './inventory-inbound-photo.service';
 import { extractOpenIds } from './inventory-workflow.rules';
@@ -372,6 +372,7 @@ export function queryInventoryItems(
       item.name,
       item.specification,
       item.brand,
+      item.equipment,
       item.primaryCategory,
       item.secondaryCategory,
       item.building,
@@ -427,6 +428,7 @@ export function queryInventoryMovements(
       item.sku,
       item.name,
       item.specification,
+      item.equipment,
       item.building,
       item.destinationBuilding,
       item.location,
@@ -484,6 +486,7 @@ function mapInventoryItem(
   const sku = text(fields, ['物品类别号']);
   const inventoryBuilding = building(fields, ['楼栋']);
   const catalogFields = findCatalogFields(catalog, sku, inventoryBuilding);
+  const equipment = readInventoryAffiliation(fields) || readInventoryAffiliation(catalogFields);
   const specialty = readInventoryLedgerSpecialty(record) || recordProfessionalSpecialty({ record_id: '', fields: catalogFields });
   const quantity = number(fields, ['剩余库存']) ?? 0;
   const minimumQuantity =
@@ -502,6 +505,7 @@ function mapInventoryItem(
   return {
     recordId,
     ...(images.length ? { images } : {}),
+    ...(equipment ? { equipment } : {}),
     ...(specialty ? { specialty } : {}),
     ...(managementNote ? { managementNote } : {}),
     sku,
@@ -779,12 +783,17 @@ function buildMovements(
         : (number(fields, [inbound ? '入库数量' : '借调数量']) ?? 0);
       const clientMutationId = outbound ? text(fields, ['出库创建标识']) : '';
       const catalogRecord = { record_id: '', fields: catalogFields };
+      // A legacy movement select may not have the device option. Only use the matching ledger in that case.
+      const equipment = readInventoryAffiliation(fields) ||
+        (nativeLedger && usableSku && text(catalogFields, ['物品类别号']) === usableSku &&
+          (!ledgerId || sameBuildingLedger) ? readInventoryAffiliation(catalogFields) : '');
       const specialty = (nativeLedger ? readInventoryLedgerSpecialty(record) || readInventoryLedgerSpecialty(catalogRecord) : recordProfessionalSpecialty(catalogRecord)) ||
         recordProfessionalSpecialty(record);
       const managementNote = readInventoryMovementEditText(fields[INVENTORY_MOVEMENT_NOTE_FIELD]);
       const origin = inbound ? text(fields, ['入库来源']) : '';
       const item = {
         recordId: getRecordId(record) || `${type}:${index}`,
+        ...(equipment ? { equipment } : {}),
         ...(specialty ? { specialty } : {}),
         ...(clientMutationId ? { clientMutationId } : {}),
         type,

@@ -34,6 +34,8 @@ import { parseTodayOperationsAnomalyCardAction } from '../bitable-sync/today-ope
 import { TodayOperationsAnomalyService } from '../bitable-sync/today-operations-anomaly.service';
 import { TodayOperationsFollowUpCardService } from '../bitable-sync/today-operations-follow-up-card.service';
 import { InventoryOutboundApprovalService } from '../inventory-outbound-approval/inventory-outbound-approval.service';
+import { ModuleRef } from '@nestjs/core';
+import { InventoryInboundNameApprovalService } from '../inventory-management/inventory-inbound-name-approval.service';
 import { ThresholdAdjustmentService } from '../threshold-management/threshold-adjustment.service';
 import { FeishuCardActionExecution, FeishuCardActionDeadlineError, CARD_ACTION_PROCESSING_RESPONSE, deferFeishuCardWork } from '../../common/feishu-card-action-execution';
 import { cardActionDiagnosticName } from '../../common/feishu-card-action-diagnostics';
@@ -61,6 +63,7 @@ type CardActionKind =
   | 'overtime'
   | 'purchase'
   | 'inventory_outbound'
+  | 'inventory_inbound_name'
   | 'threshold_adjustment'
   | 'today_operations_followup'
   | 'today_operations_anomaly';
@@ -91,6 +94,7 @@ export class FeishuCardActionRouter {
     @Optional() private readonly lifecycleReceiptImages?: PurchaseLifecycleReceiptImageRuntime,
     @Optional() private readonly profileReviews?: PersonnelProfileCardActionService,
     @Optional() private readonly attendanceCorrections?: AttendanceCorrectionCardActions,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   isAnyEnabled(): boolean {
@@ -129,7 +133,7 @@ export class FeishuCardActionRouter {
         const businessAt = performance.now();
         const result = await this.dispatch(payload, kind).finally(() => { phases.businessMs = Math.round(performance.now() - businessAt); });
         phases.toast = result.toast.type;
-        const source = kind === 'inventory_outbound' || kind === 'threshold_adjustment' ? 'inventory-outbound'
+        const source = kind === 'inventory_outbound' || kind === 'inventory_inbound_name' || kind === 'threshold_adjustment' ? 'inventory-outbound'
           : kind === 'today_operations_followup' || kind === 'today_operations_anomaly' ? 'today-operations' : kind;
         if (source !== 'attendance_correction' && source !== 'e_training_download') void observeCardCallbackResult(source, payload, result);
         return result;
@@ -187,6 +191,11 @@ export class FeishuCardActionRouter {
       if (kind === 'leave') return await this.handleLeave(payload);
       if (kind === 'today_operations_anomaly') {
         return await this.handleTodayOperationsAnomaly(payload);
+      }
+      if (kind === 'inventory_inbound_name') {
+        const approval = this.moduleRef?.get(InventoryInboundNameApprovalService, { strict: false });
+        if (!approval) throw new ServiceUnavailableException('入库名称审批服务尚未就绪');
+        return approval.handle(payload);
       }
       if (kind === 'inventory_outbound') {
         return await this.handleInventoryOutbound(payload);
@@ -676,6 +685,7 @@ function classifyCardAction(payload: unknown): CardActionKind {
     return 'purchase';
   }
   const actionValue = requireObject(action.value);
+  if (actionValue.workflowType === 'inventory_inbound_name') return 'inventory_inbound_name';
   if(actionValue.workflowType==='profile_change')return 'profile_change';
   if (actionValue.workflowType === 'today_operations_followup') return 'today_operations_followup';
   if (actionValue.workflowType === 'threshold_adjustment') {

@@ -86,6 +86,7 @@ export interface PublicationBatch {
   notice?: FilePublicationNotice;
   receiptStatus?: 'pending' | 'sent' | 'uncertain' | 'unavailable';
   receiptMessage?: string;
+  supervisorRegistrationStatus?: 'pending' | 'retrying' | 'registered';
   files: PublicationFile[];
   canReview: boolean;
   canDownload: boolean;
@@ -100,6 +101,16 @@ export interface PublicationDelivery {
   status: 'pending' | 'sending' | 'sent' | 'failed' | 'uncertain' | 'not_applicable';
   message?: string;
   canRetry?: boolean;
+}
+
+export const SUPERVISOR_REGISTRATION_LABEL = {
+  pending: '待登记',
+  retrying: '登记待确认，系统将重试',
+  registered: '已登记',
+} as const;
+
+export function publicationRegistrationPending(batch?: PublicationBatch | null) {
+  return batch?.supervisorRegistrationStatus === 'pending' || batch?.supervisorRegistrationStatus === 'retrying';
 }
 
 interface PublicationHistoryQuery {
@@ -171,9 +182,9 @@ export async function loadPublicationOptions(signal?: AbortSignal) {
   return data;
 }
 
-export async function searchPublicationRecipientPeople(q: string, signal?: AbortSignal) {
+export async function loadPublicationRecipientPeople(signal?: AbortSignal) {
   const { data } = await axiosForBackend<{ people: PublicationRecipientPerson[] }>({
-    url: `${ROOT}/recipient-people`, params: { q }, timeout: 25_000, signal,
+    url: `${ROOT}/recipient-people`, timeout: 25_000, signal,
   });
   return data.people;
 }

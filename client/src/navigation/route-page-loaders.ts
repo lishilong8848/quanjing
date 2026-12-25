@@ -20,6 +20,7 @@ const bootLoaders = new Map<string, () => Promise<unknown>>([
   ['/campus-operations-dashboard', () => import('../pages/CampusOperationsDashboard')],
   ['/monthly-operations', () => import('../pages/MonthlyOperations')],
   ['/organization', () => import('../pages/OrganizationPage/OrganizationPage')],
+  ['/emergency-contacts', () => import('../pages/EmergencyContacts')],
   ['/training-certification-management', () => import('../pages/TrainingCertificationManagement')],
   ['/operations-tools-management', () => import('../pages/OperationsToolsManagement')],
   ['/contract-management', () => import('../pages/ContractManagement')],

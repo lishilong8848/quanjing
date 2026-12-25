@@ -108,6 +108,7 @@ export function AttendanceHistoryDialog({
     () => buildAttendanceHistoryRankings(filteredItems),
     [filteredItems],
   );
+  const rankingEntries = rankingMode === 'person' ? rankings.people : rankings.buildings;
   const isLoading =
     activeTab === 'attendance'
       ? state === 'loading'
@@ -436,10 +437,10 @@ export function AttendanceHistoryDialog({
                           />
                         </div>
                         <ol className="max-h-[44vh] divide-y overflow-y-auto px-3">
-                          {(rankingMode === 'person'
-                            ? rankings.people
-                            : rankings.buildings
-                          ).map((entry, index) => (
+                          {!rankingEntries.length && (
+                            <li className="px-1 py-4 text-sm text-slate-500">当前筛选范围内暂无异常</li>
+                          )}
+                          {rankingEntries.map((entry, index) => (
                             <li
                               key={
                                 'name' in entry ? entry.name : entry.building

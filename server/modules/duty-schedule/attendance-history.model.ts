@@ -56,8 +56,8 @@ export function buildAttendanceHistoryResponse(
     correctedCount: correctedItems.length,
     items,
     categoryBreakdown: buildCategoryBreakdown(items),
-    personRanking: buildPersonRanking(items),
-    buildingRanking: buildBuildingRanking(items),
+    personRanking: buildPersonRanking(anomalyItems),
+    buildingRanking: buildBuildingRanking(anomalyItems),
   };
 }
 

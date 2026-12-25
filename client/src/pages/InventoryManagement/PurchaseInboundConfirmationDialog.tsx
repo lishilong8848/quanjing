@@ -19,6 +19,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
+import { InboundNameField } from './InboundNameField';
 import { Label } from '@/components/ui/label';
 import {
   NativeSelect,
@@ -52,6 +53,7 @@ import {
 } from './purchase-inbound-category-task-coordinator';
 
 export interface PurchaseInboundNewItemDraft {
+  selectedLedgerName?: string;
   specialty?: string;
   primaryCategory: string;
   secondaryCategory: string;
@@ -196,6 +198,7 @@ export function restorePurchaseInboundDraftFromCategoryTask(
       primaryCategory: request.newItem.primaryCategory,
       secondaryCategory: request.newItem.secondaryCategory,
       name: request.newItem.name,
+      selectedLedgerName: request.newItem.selectedLedgerName,
       specification: request.newItem.specification,
       location: request.newItem.location,
       ...(request.newItem.locationRecordId?.trim()
@@ -359,6 +362,7 @@ function normalizePurchaseNewItem(draft: PurchaseInboundNewItemDraft) {
     primaryCategory: draft.primaryCategory.trim(),
     secondaryCategory: draft.secondaryCategory.trim(),
     name: draft.name.trim(),
+    ...(draft.selectedLedgerName ? { selectedLedgerName: draft.selectedLedgerName } : {}),
     specification: draft.specification.trim(),
     location: draft.location.trim(),
     ...(draft.locationRecordId?.trim()
@@ -1242,11 +1246,15 @@ export function PurchaseInboundConfirmationDialog({
                   </NativeSelect>
                 </Field>
                 <Field label="物品名称" required error={errors.name}>
-                  <Input
-                    value={draft.newItem.name}
-                    onChange={(event) =>
-                      updateNewItem('name', event.target.value)
-                    }
+                  <InboundNameField
+                    building={draft.building}
+                    name={draft.newItem.name}
+                    selected={draft.newItem.selectedLedgerName}
+                    disabled={preparedNew || categoryTaskActive || retryLocked}
+                    onChange={(name, selectedLedgerName) => {
+                      updateNewItem('name', name);
+                      updateNewItem('selectedLedgerName', selectedLedgerName);
+                    }}
                   />
                 </Field>
                 <Field label="规格型号" required error={errors.specification}>

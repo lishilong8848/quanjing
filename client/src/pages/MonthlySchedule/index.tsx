@@ -31,6 +31,7 @@ import { createCalendarDaySummaryCache, reuseSameDateValue } from './calendar-ch
 import { calendarFollowUpRange, useCalendarFollowUps } from './use-calendar-follow-ups';
 import { useLocalScheduleSync } from './use-local-schedule-sync';
 import { LocalScheduleSyncStatus } from './LocalScheduleSyncStatus';
+import EmergencyContactsEntry from '../EmergencyContacts/EmergencyContactsEntry';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import {
@@ -10717,8 +10718,8 @@ function MonthlySchedulePageContent() {
 
   const calendarWeatherSection = (
     <section className="duty-calendar-weather-section mb-5 rounded-xl border border-blue-100 bg-white p-2.5 shadow-sm">
-      <div className="mb-2 flex justify-start">
-        <div className="flex flex-wrap items-center justify-start gap-2 text-[11px]">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-start gap-2 text-[11px]">
           <span className="duty-status-pill duty-status-pill-sealing rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-center font-semibold text-rose-700">
             封网
           </span>
@@ -11098,6 +11099,7 @@ function MonthlySchedulePageContent() {
             </DropdownMenu>
           )}
         </div>
+        {!isScreenshotMode && <EmergencyContactsEntry />}
       </div>
       {canRefreshMonthlySchedule && <LocalScheduleSyncStatus state={localSync.state} onCheck={() => void localSync.check()} onRetry={() => void handleManualSync()} onReload={() => void localSync.refreshView()} />}
       <div className="grid duty-calendar-weather-grid items-stretch gap-3">

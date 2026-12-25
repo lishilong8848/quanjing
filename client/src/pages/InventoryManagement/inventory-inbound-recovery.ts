@@ -116,6 +116,7 @@ const PURCHASE_NEW_REQUEST_KEYS = new Set([
 const MANUAL_OPTIONAL_REQUEST_KEYS = new Set(['photoIds']);
 const PURCHASE_OPTIONAL_REQUEST_KEYS = new Set(['photoIds', 'responsibilityGeneration']);
 const MANUAL_REQUEST_NEW_ITEM_KEYS = new Set([
+  'selectedLedgerName',
   'specialty',
   'primaryCategory',
   'secondaryCategory',
@@ -160,6 +161,7 @@ const PURCHASE_OPTIONAL_FORM_KEYS = new Set([
   'responsibilityGeneration',
 ]);
 const MANUAL_NEW_ITEM_KEYS = new Set([
+  'selectedLedgerName',
   'specialty',
   'primaryCategory',
   'secondaryCategory',
@@ -169,6 +171,7 @@ const MANUAL_NEW_ITEM_KEYS = new Set([
   'locationRecordId',
 ]);
 const MANUAL_OPTIONAL_NEW_ITEM_KEYS = new Set([
+  'selectedLedgerName',
   'locationRecordId',
   'specialty',
 ]);
@@ -180,10 +183,12 @@ const PURCHASE_NEW_ITEM_KEYS = new Set([
   'minimumQuantity',
 ]);
 const PURCHASE_OPTIONAL_NEW_ITEM_KEYS = new Set([
+  'selectedLedgerName',
   'locationRecordId',
   'specialty',
 ]);
 const INVENTORY_OPTION_KEYS = new Set([
+  'equipment',
   'specialty',
   'catalogRecordId',
   'inventoryRecordId',
@@ -200,6 +205,7 @@ const INVENTORY_OPTION_KEYS = new Set([
   'stockConsistencyError',
 ]);
 const INVENTORY_OPTION_OPTIONAL_KEYS = new Set([
+  'equipment',
   'stockConsistencyError',
   'specialty',
 ]);
@@ -249,6 +255,7 @@ const PREPARED_CATEGORY_KEYS = new Set([
   'newItem',
 ]);
 const PREPARED_NEW_ITEM_KEYS = new Set([
+  'selectedLedgerName',
   'specialty',
   'primaryCategory',
   'secondaryCategory',
@@ -362,6 +369,7 @@ function isStrictInboundNewItem(
   if (
     !isRecord(value) ||
     !hasOnlyKeys(value, allowedKeys) ||
+    (value.selectedLedgerName !== undefined && value.selectedLedgerName !== value.name) ||
     !isOptionalSpecialty(value.specialty) ||
     ![
       'primaryCategory',
@@ -443,6 +451,7 @@ function isInventoryOption(value: unknown): boolean {
   if (
     !isRecord(value) ||
     !hasOnlyKeys(value, INVENTORY_OPTION_KEYS) ||
+    (value.equipment !== undefined && typeof value.equipment !== 'string') ||
     !isOptionalSpecialty(value.specialty) ||
     !hasRequiredKeys(
       value,
@@ -558,6 +567,7 @@ function isPreparedPurchaseCategory(value: unknown): boolean {
     Number(value.quantity) <= 0 ||
     !isRecord(value.newItem) ||
     !hasOnlyKeys(value.newItem, PREPARED_NEW_ITEM_KEYS) ||
+    (value.newItem.selectedLedgerName !== undefined && value.newItem.selectedLedgerName !== value.newItem.name) ||
     !isOptionalSpecialty(value.newItem.specialty) ||
     !hasRequiredKeys(value.newItem, PREPARED_REQUIRED_NEW_ITEM_KEYS)
   ) {

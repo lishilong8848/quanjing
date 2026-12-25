@@ -16,6 +16,7 @@ import { AccessConfigurationService } from '../../common/access/access-configura
 import { extractDisplayText, extractNumberValue, getRecordId, type BitableRecordItem } from '../../common/feishu/bitable-direct-read';
 import { borrowReturnOperationKeys, validBorrowReturnRow } from './inventory-borrow-return.service';
 import { borrowLedgerSpecialty, InventoryBorrowService } from './inventory-borrow.service';
+import { readInventoryLedgerSpecialty } from './inventory-inbound-catalog.rules';
 import { InventoryBorrowStore, type BorrowCancellation, type BorrowPlan } from './inventory-borrow.store';
 import { buildStableInventoryMutationFingerprint as fingerprint } from './inventory-idempotency-fingerprint';
 import { parseDeterministicDateTime, readBorrowRecordTerms } from './inventory-management.mapper';
@@ -87,7 +88,8 @@ export class InventoryBorrowCancellationService {
     const destinationBuilding = WAREHOUSE_BUILDINGS.find(b => b === terms.destinationBuilding);
     if (!building || !destinationBuilding || building === destinationBuilding)
       throw new ConflictException('借调双方楼栋缺失或冲突，请先核对原单');
-    const specialty = borrowLedgerSpecialty(row) || plan?.specialty || '';
+    const recordedDevice = borrowLedgerSpecialty(row);
+    const specialty = plan?.specialty || recordedDevice;
     const scope = { building, destinationBuilding, specialty };
     this.authorize(principal, scope);
     const quantity = extractNumberValue(fields['借调数量']);
@@ -95,7 +97,10 @@ export class InventoryBorrowCancellationService {
       throw new ConflictException('借调数量缺失或无效，请先核对原单');
     let stockWillReverse = false;
     if (plan) {
-      if (plan.pendingReturn || !validBorrowReturnRow(row, plan) || specialty !== plan.specialty ||
+      // Older select fields can contain the short label for a device recorded as text in the ledger.
+      const shortLabel = readInventoryLedgerSpecialty({ record_id: '', fields: { 所属设备: plan.specialty } });
+      if (plan.pendingReturn || !validBorrowReturnRow(row, plan) ||
+          (recordedDevice && recordedDevice !== plan.specialty && recordedDevice !== shortLabel) ||
           (plan.ledgerFields && extractDisplayText(fields[INVENTORY_MOVEMENT_NATIVE_SKU_FIELD]).trim().toUpperCase() !== plan.request.sku) ||
           terms.destinationBuilding !== plan.request.destinationBuilding)
         throw new ConflictException('借调或归还凭证与原单不一致，请先核对');

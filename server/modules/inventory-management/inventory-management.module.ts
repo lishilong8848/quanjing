@@ -10,6 +10,7 @@ import { InventoryRecordEditService } from './inventory-record-edit.service';
 import { InventoryManagementService } from './inventory-management.service';
 import { InventoryInboundTaskLedgerStore } from './inventory-inbound-task-ledger.store';
 import { InventoryInboundTaskService } from './inventory-inbound-task.service';
+import { InventoryInboundNameApprovalService } from './inventory-inbound-name-approval.service';
 import { InventoryInboundPhotoService } from './inventory-inbound-photo.service';
 import { InventoryMovementCommandService } from './inventory-movement-command.service';
 import { InventoryBorrowService } from './inventory-borrow.service';
@@ -53,6 +54,7 @@ import { PERSONNEL_PREVIEW_READERS } from '../../common/access/personnel-preview
     InventoryFullPersonnelHandoverAdapter,
     { provide: PERSONNEL_PREVIEW_READERS.inventory, useExisting: InventoryFullPersonnelHandoverAdapter },
     InventoryInboundTaskService,
+    InventoryInboundNameApprovalService,
     InventoryInboundPhotoService,
     InventoryMovementCommandService,
     InventoryBorrowStore,

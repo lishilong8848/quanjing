@@ -117,6 +117,40 @@ describe('UnifiedAccessGuard', () => {
     restoreEnvironment('LOCAL_ACCESS_TRUST_PROXY', originalTrustProxy);
   });
 
+  it('restricts emergency directory data and export to signed-in users with the matching page and action permissions', () => {
+    const path = '/api/emergency-contacts';
+    const allowed = (suffix = '', method = 'GET') => guard.canActivate(makeContext(path + suffix, { method, cookie: `${COOKIE_NAME}=fixture-token` }).context);
+    expect(allowed()).toBe(false);
+    expect(allowed('/export')).toBe(false);
+    authenticateAs('admin');
+    expect(allowed()).toBe(false); // The directory requires a confirmed session fingerprint.
+    const principal = (role: AccessRole): AccessPrincipal => ({ role, purchaseBuilding: null, accountId: 'directory-fixture' });
+    renew.mockReturnValue({ principal: principal('guest'), principalFingerprint: 'directory-fixture' });
+    expect(allowed()).toBe(false);
+    expect(allowed('/export')).toBe(false);
+    renew.mockReturnValue({ principal: principal('editor'), principalFingerprint: 'directory-fixture' });
+    expect(allowed()).toBe(true);
+    expect(allowed('/export')).toBe(true);
+    expect(allowed('/records', 'POST')).toBe(true);
+    expect(allowed('/records/recExample', 'PATCH')).toBe(true);
+    expect(allowed('/records/recExample/delete', 'POST')).toBe(false);
+    expect(allowed('/unknown', 'POST')).toBe(false);
+    renew.mockReturnValue({ principal: principal('admin'), principalFingerprint: 'directory-fixture' });
+    expect(allowed('/records/recExample/delete', 'POST')).toBe(true);
+    renew.mockReturnValue({ principal: principal('professional_engineer'), principalFingerprint: 'directory-fixture' });
+    expect(allowed()).toBe(false);
+    const limited: AccessPrincipal = { ...principal('guest'), effectiveAuthorization: {
+      mode: 'independent', baseline: { nativeRole: null, pages: ['/emergency-contacts'], rules: [] },
+      overrides: { allowPages: [], denyPages: [], rules: [] },
+    } };
+    renew.mockReturnValue({ principal: limited, principalFingerprint: 'directory-fixture' });
+    expect(allowed()).toBe(true);
+    expect(allowed('/export')).toBe(false);
+    expect(allowed('/updater', 'PATCH')).toBe(false);
+    limited.effectiveAuthorization!.overrides.denyPages.push('/emergency-contacts');
+    expect(allowed()).toBe(false);
+  });
+
   it('decorators attach class and method metadata understood by the guard', () => {
     @PublicAccess()
     class PublicController {}

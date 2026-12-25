@@ -39,6 +39,7 @@ import {
   type ManualInventoryInboundTaskRequest,
 } from './inventory-inbound-task-ledger.store';
 import { InventoryMovementCommandService } from './inventory-movement-command.service';
+import { InventoryInboundNameApprovalService } from './inventory-inbound-name-approval.service';
 import { InventoryMovementDeletionTaskLedgerStore } from './inventory-movement-deletion-task-ledger.store';
 import { InventoryInboundPhotoService, normalizeInventoryInboundPhotoIds } from './inventory-inbound-photo.service';
 import { InventoryStorageLocationService } from './inventory-storage-location.service';
@@ -100,6 +101,7 @@ export class InventoryInboundTaskService
     @Optional() private readonly accessConfiguration?: AccessConfigurationService,
     @Optional() private readonly photoService?: InventoryInboundPhotoService,
     @Optional() private readonly deletionTaskLedger?: InventoryMovementDeletionTaskLedgerStore,
+    @Optional() private readonly nameApproval?: InventoryInboundNameApprovalService,
   ) {
     this.retryDelayMs = positive(options.retryDelayMs, DEFAULT_RETRY_DELAY_MS);
     this.recoveryScanDelayMs = positive(
@@ -186,7 +188,7 @@ export class InventoryInboundTaskService
         entry.request as ManualInventoryInboundTaskRequest,
       );
     }
-    if (entry.task.status === 'pending') this.scheduleTask(taskId);
+    if (entry.task.status === 'pending' && entry.nameReview?.status !== 'waiting') this.scheduleTask(taskId);
     if (entry.task.status === 'completed') {
       if (await this.isDeletedPurchaseResult(entry)) {
         throw deletedPurchaseTaskConflict();
@@ -228,11 +230,14 @@ export class InventoryInboundTaskService
         JSON.stringify(request),
       ) as InventoryInboundTaskRequest,
       attemptCount: 0,
+      ...(this.nameApproval && request.mode === 'new' && kind === 'manual'
+        ? { nameReview: { status: 'checking' as const, recipients: [] } } : {}),
       task: {
         id: `inventory-inbound-${kind}-${randomUUID()}`,
         kind,
         status: 'pending',
-        message: '入库申请已受理，正在后台同步多维表',
+        message: this.nameApproval && request.mode === 'new' && kind === 'manual'
+          ? '入库申请已受理，正在核对物品名称' : '入库申请已受理，正在后台同步多维表',
         createdAt: timestamp,
         updatedAt: timestamp,
       },
@@ -241,7 +246,7 @@ export class InventoryInboundTaskService
       entry.principal.accountId, entry.principal.authorizationVersion, entry.principal.role, entry.principal.purchaseBuilding,
       entry.principal.specialties, entry.principal.buildings,
     )) : await this.taskLedger.reserveInbound(entry);
-    if (reservation.entry.task.status === 'pending') {
+    if (reservation.entry.task.status === 'pending' && reservation.entry.nameReview?.status !== 'waiting') {
       this.scheduleTask(reservation.entry.task.id);
     }
     if (reservation.entry.task.status === 'completed') {
@@ -385,6 +390,10 @@ export class InventoryInboundTaskService
         ? claim.entry.task.businessResult
         : undefined;
     try {
+      if (claim.entry.nameReview?.status === 'checking') {
+        if (!this.nameApproval) throw new ServiceUnavailableException('名称审批服务尚未就绪');
+        if (await this.nameApproval.holdForReview(claim.entry, ownerToken)) return null;
+      }
       let result:
         | InventoryMovementCreateResponse
         | PurchaseInboundConfirmResponse;
