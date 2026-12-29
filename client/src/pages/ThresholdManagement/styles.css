@@ -1,5 +1,7 @@
 .threshold-page,
 .threshold-dialog,
+.threshold-cell-history,
+.threshold-remark-tooltip,
 .threshold-value-tooltip {
   --tm-bg: hsl(217 100% 97%);
   --tm-bg-middle: hsl(214 100% 99%);
@@ -626,6 +628,226 @@
 .threshold-cell-body > .threshold-sync {
   display: block;
   padding: 0 0.75rem 0.375rem;
+}
+.threshold-matrix-cell:has(.threshold-cell-badges),
+.threshold-table td:has(.threshold-cell-badges) {
+  position: relative;
+}
+.threshold-matrix-cell:has(.threshold-cell-badges) .threshold-cell-value {
+  padding-inline: 1.5rem;
+}
+.threshold-table td:has(.threshold-cell-badges) {
+  padding-right: 1.5rem;
+}
+.threshold-matrix-cell:has(.threshold-history-trigger):has(.threshold-remark-trigger) .threshold-cell-value,
+.threshold-table td:has(.threshold-history-trigger):has(.threshold-remark-trigger) {
+  padding-top: 1.5rem;
+}
+.threshold-matrix-cell:has(.threshold-history-trigger[data-state='open']),
+.threshold-table td:has(.threshold-history-trigger[data-state='open']) {
+  box-shadow: inset 0 0 0 1px var(--tm-blue);
+}
+.threshold-cell-badges {
+  position: absolute;
+  top: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+}
+.threshold-history-trigger,
+.threshold-remark-trigger {
+  display: grid;
+  place-items: center;
+  min-width: 1.5rem;
+  height: 1.5rem;
+  padding-inline: 0.25rem;
+}
+.threshold-remark-trigger {
+  color: var(--tm-blue);
+  border-radius: 0.375rem;
+}
+.threshold-remark-trigger:hover,
+.threshold-remark-trigger:focus-visible {
+  background: var(--tm-selected);
+  color: var(--tm-blue);
+}
+.threshold-remark-trigger[data-empty] {
+  color: var(--tm-muted);
+}
+@media (hover: hover) and (pointer: fine) {
+  .threshold-remark-trigger[data-empty] {
+    opacity: 0;
+  }
+  td:hover .threshold-remark-trigger[data-empty],
+  td:focus-within .threshold-remark-trigger[data-empty] {
+    opacity: 1;
+  }
+}
+.threshold-remark-tooltip {
+  width: max-content;
+  max-width: min(22rem, calc(100vw - 1.5rem));
+  padding: 0.75rem 0.875rem;
+  border: 1px solid var(--tm-border);
+  border-radius: var(--tm-radius);
+  background: white;
+  box-shadow: 0 0.5rem 1.5rem hsl(215 40% 20% / 14%);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+}
+.threshold-remark-tooltip strong {
+  color: var(--tm-blue);
+}
+.threshold-remark-tooltip p,
+.threshold-remark-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-wrap: wrap;
+}
+.threshold-remark-tooltip p {
+  max-height: min(12rem, 40dvh);
+  margin-top: 0.25rem;
+  overflow-y: auto;
+}
+.threshold-remark-tooltip > span {
+  color: var(--tm-muted);
+  font-size: 0.75rem;
+}
+.threshold-remark-tooltip span > svg {
+  background: transparent;
+  fill: white;
+  stroke: var(--tm-border);
+  rotate: none;
+  translate: none;
+}
+.threshold-dialog.threshold-remark-dialog {
+  width: min(28rem, calc(100vw - 2rem));
+}
+.threshold-remark-value {
+  display: flex;
+  align-items: baseline;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  border-radius: var(--tm-radius);
+  background: var(--tm-header);
+  font-size: 0.875rem;
+}
+.threshold-remark-value span {
+  flex-shrink: 0;
+  color: var(--tm-muted);
+}
+.threshold-remark-value strong {
+  overflow-wrap: anywhere;
+}
+.threshold-remark-dialog textarea {
+  min-height: 6rem;
+  max-height: 40dvh;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+.threshold-history-trigger span {
+  min-width: 1rem;
+  padding-inline: 0.25rem;
+  border-radius: 999px;
+  color: white;
+  background: var(--tm-blue);
+  font-size: 0.6875rem;
+  line-height: 1rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.threshold-history-trigger:hover span,
+.threshold-history-trigger[data-state='open'] span {
+  background: hsl(221 83% 43%);
+}
+.threshold-cell-history {
+  display: flex;
+  flex-direction: column;
+  width: min(22rem, calc(100vw - 1.5rem));
+  max-height: min(26rem, var(--radix-popover-content-available-height, 75dvh));
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--tm-border);
+  border-radius: 0.75rem;
+  background: white;
+  box-shadow: 0 0.5rem 1.5rem hsl(215 40% 20% / 14%);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.threshold-history-arrow {
+  fill: white;
+  stroke: var(--tm-border);
+  stroke-width: 1px;
+}
+.threshold-history-title,
+.threshold-history-meta,
+.threshold-history-values {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+.threshold-history-title {
+  font-size: 1rem;
+}
+.threshold-history-title > svg,
+.threshold-history-title span,
+.threshold-history-values strong {
+  color: var(--tm-blue);
+}
+.threshold-history-title span {
+  padding: 0.0625rem 0.5rem;
+  background: var(--tm-selected);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+.threshold-history-title button {
+  margin-left: auto;
+  padding: 0.375rem;
+  border-radius: 0.375rem;
+  color: var(--tm-muted);
+  cursor: pointer;
+}
+.threshold-history-title button:hover,
+.threshold-history-title button:focus-visible {
+  background: var(--tm-selected);
+  color: var(--tm-blue);
+}
+.threshold-history-target {
+  margin: 0.25rem 0 0.625rem;
+  color: var(--tm-muted);
+}
+.threshold-history-entries {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.threshold-history-entries li {
+  border-top: 1px solid var(--tm-grid);
+  padding: 0.625rem 0;
+}
+.threshold-history-entries li:last-child {
+  padding-bottom: 0;
+}
+.threshold-history-meta {
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+.threshold-history-meta time {
+  flex-shrink: 0;
+}
+.threshold-history-values {
+  margin-block: 0.125rem;
+  color: var(--tm-muted);
+  font-size: 1rem;
+  font-variant-numeric: tabular-nums;
+}
+.threshold-history-values svg {
+  flex-shrink: 0;
+}
+.threshold-history-values span,
+.threshold-history-values strong,
+.threshold-history-entries p {
+  white-space: pre-wrap;
 }
 .threshold-sync {
   color: var(--tm-blue);

@@ -65,14 +65,18 @@ it('includes yesterday alarm tagging anomalies with a direct date link, but omit
   expect(zero).not.toContain('查看告警异常');
 });
 
-it('marks an otherwise normal card orange for alarm tags only', () => {
+it('keeps the blue heading and highlights alarm counts in red', () => {
   const normal = {
     ...input,
     sections: [], archiveRecordCount: undefined,
     patrol: { businessDate: input.reportDate, startDate: input.reportDate, endDate: '2026-09-15', generatedAt: '2026-09-08T01:35:00Z', evaluatedFacilityPoints: 3, checks: [], totalIssues: 0, hasAlerts: false },
     alarmTagAnomalies: { date: '2026-09-07', count: 1, detailsUrl: 'https://example.test/alarm-tag-anomalies?date=2026-09-07' },
   };
-  expect(buildAttendanceMorningBrief(normal).header.template).toBe('orange');
+  const card = buildAttendanceMorningBrief(normal);
+  expect(card.header.template).toBe('blue');
+  expect(card.body.elements[0]).toMatchObject({
+    header: { title: { content: expect.stringContaining('<font color="red">昨日告警 1 项</font>') } },
+  });
   expect(buildAttendanceMorningBrief({ ...normal, alarmTagAnomalies: { ...normal.alarmTagAnomalies, count: 0 } }).header.template).toBe('green');
 });
 
@@ -106,9 +110,9 @@ it('groups by building and person, distinguishes directions, dates and capacity 
   expect(text).toContain('巡视数据暂不可用');
   expect(card.header.template).toBe('orange');
   expect(card.body.elements.length).toBeLessThanOrEqual(5);
-  expect(
-    card.body.elements.every((element) => element.tag === 'column_set'),
-  ).toBe(true);
+  expect(card.body.elements[0]).toMatchObject({
+    tag: 'collapsible_panel', element_id: 'daily_alerts', expanded: false,
+  });
   expect(text).toContain('text_tag');
   expect(text).toContain('异常跟进');
   const button = findButton(card, '异常跟进');
@@ -196,6 +200,7 @@ it('labels attendance unavailable without hiding available patrol checks', () =>
 
 const monthlyProgress = {
   maintenance: { summary: '计划 8 项，已完成 5 项（62.5%），进行中 2 项，逾期未完成 1 项',
+    counts: { total: 8, completed: 5, running: 2, overdue: 1, missingBuilding: 0 },
     rows: [{ building: 'A楼', text: '计划 3 项，已完成 1 项，进行中 1 项，逾期未完成 1 项' }] },
   unplanned: { summary: '本月无非计划性维护', rows: [] },
   training: { summary: '签到 83%，考核通过 72%',
@@ -203,7 +208,11 @@ const monthlyProgress = {
   risk: { summary: '未排查 2 项，待审核 1 项',
     rows: [{ building: 'A楼', text: '未排查 2 项，待审核 1 项' }] },
   drill: { summary: '完成 1/3 项，剩余 2 项',
+    counts: { total: 3, completed: 1 },
     rows: [{ building: 'C楼', text: '完成 1/3 项，剩余 2 项' }] },
+  stocktake: { summary: '已确认 1/2 项，待盘点 1 项，账实差异 1 项',
+    counts: { total: 2, completed: 1, differences: 1 },
+    rows: [{ building: 'D楼', text: '已确认 1/2 项，待盘点 1 项，账实差异 1 项' }] },
 };
 const monthlyProgressLinks = {
   monthlyOperations: 'https://example.test/monthly-operations',
@@ -226,14 +235,28 @@ describe('unified monthly morning progress', () => {
     expect(drill.rows.map(row => row.building)).toEqual(['A楼', 'B楼']);
   });
 
-  it.each(['2026-11-01', '2026-11-24', '2026-12-01'])('includes all category summaries without building breakdown on %s', date => {
+  it.each(['2026-11-01', '2026-11-24', '2026-12-01'])('includes collapsed project details from the first day on %s', date => {
     const card = build(date);
     const text = JSON.stringify(card);
     expect(text.match(/本月任务进展/g)).toHaveLength(1);
     expect(text).toContain(`本月任务进展 · ${date.slice(0, 7)}`);
     for (const section of Object.values(monthlyProgress)) expect(text).toContain(section.summary);
-    expect(text).not.toContain('building=');
-    expect(text).not.toContain(monthlyProgress.training.rows[0].text);
+    const panels = card.body.elements.filter(element => String(element.element_id).startsWith('month_'));
+    expect(panels.map(panel => panel.element_id)).toEqual([
+      'month_maintenance', 'month_unplanned', 'month_drill', 'month_training', 'month_risk', 'month_stocktake',
+    ]);
+    for (const panel of panels) {
+      expect(panel).toMatchObject({
+        tag: 'collapsible_panel', expanded: false,
+        header: { title: { tag: 'markdown' }, icon_position: 'right' },
+        elements: [expect.objectContaining({ tag: 'markdown' })],
+      });
+      expect(JSON.stringify(panel.header)).not.toContain('building=');
+    }
+    expect(text).toContain('维护逾期 1 项');
+    expect(text).toContain('盘点差异 1 项');
+    expect(text).toContain('building=');
+    expect(text).toContain(monthlyProgress.training.rows[0].text);
     expect(text).not.toContain('月度培训进展');
     expect(text).not.toContain('风险排查与演练推进');
     expect(findButton(card, '异常跟进')).toBeDefined();

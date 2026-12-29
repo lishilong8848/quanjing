@@ -4,11 +4,15 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import type { ThresholdRecord } from '@shared/threshold-management.interface';
 import { SelectFiltered, type BatchSelection } from './ThresholdBatch';
+import type { ThresholdChangeIndex } from './ThresholdChangeBadge';
+import { ThresholdCellBadges, type ThresholdRemarkControls } from './ThresholdRemark';
 
 export const needsThresholdReview = (record: ThresholdRecord) =>
   !record.value || !record.building || record.kind === '待核对';
 export const ThresholdList = memo(function ThresholdList({
   batch,
+  changesById,
+  remarks,
   records,
   pending,
   canDelete,
@@ -18,6 +22,8 @@ export const ThresholdList = memo(function ThresholdList({
   onDelete,
 }: {
   batch?: BatchSelection;
+  changesById?: ThresholdChangeIndex;
+  remarks?: ThresholdRemarkControls;
   records: ThresholdRecord[];
   pending: Set<string>;
   canDelete: boolean;
@@ -94,6 +100,12 @@ export const ThresholdList = memo(function ThresholdList({
                   使能 {record.enabled}
                 </span>
               )}
+              <ThresholdCellBadges
+                record={record}
+                label={[record.device, record.location, record.section, record.parameter].filter(Boolean).join(' · ')}
+                changesById={changesById}
+                remarks={remarks}
+              />
             </td>
             <td>
               <span className="threshold-mobile-label">状态</span>

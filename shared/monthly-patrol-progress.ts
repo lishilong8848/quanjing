@@ -3,6 +3,15 @@ export const MONTHLY_OPERATION_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E�
 export interface MonthlyPatrolProgressSection {
   summary: string;
   rows: { building?: string; text: string }[];
+  // Earlier saved morning briefs only have summary and rows.
+  counts?: {
+    total: number;
+    completed: number;
+    running?: number;
+    overdue?: number;
+    missingBuilding?: number;
+    differences?: number;
+  };
 }
 
 export interface MonthlyPatrolProgress {
@@ -11,6 +20,7 @@ export interface MonthlyPatrolProgress {
   training: MonthlyPatrolProgressSection;
   risk: MonthlyPatrolProgressSection;
   drill: MonthlyPatrolProgressSection;
+  stocktake?: MonthlyPatrolProgressSection;
 }
 
 export const unavailableMonthlyPatrolProgress = (): MonthlyPatrolProgressSection => ({

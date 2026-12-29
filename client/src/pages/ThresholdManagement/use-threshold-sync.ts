@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import type { ThresholdMutationResult } from '@shared/threshold-management.interface';
+import type { ThresholdMutationResult, ThresholdValueChange } from '@shared/threshold-management.interface';
 import { getThresholdSync, retryThresholdSync, thresholdError } from './api';
 
-export function useThresholdSync(initial?: ThresholdMutationResult[], enabled = true) {
+export function useThresholdSync(
+  initial?: ThresholdMutationResult[],
+  enabled = true,
+  onDirectChange?: (change: ThresholdValueChange) => void,
+) {
   const [jobs, setJobs] = useState<Record<string, ThresholdMutationResult>>({});
   const [error, setError] = useState('');
   const announced = useRef(new Set<string>());
@@ -88,6 +92,7 @@ export function useThresholdSync(initial?: ThresholdMutationResult[], enabled = 
             !announced.current.has(result.clientMutationId)
           ) {
             announced.current.add(result.clientMutationId);
+            if (result.directChange) onDirectChange?.(result.directChange);
             if (result.sync?.state === 'success')
               toast.success(
                 result.operation === 'delete'
@@ -116,7 +121,7 @@ export function useThresholdSync(initial?: ThresholdMutationResult[], enabled = 
       controller.abort();
       clearTimeout(timer);
     };
-  }, [ids, enabled]);
+  }, [ids, enabled, onDirectChange]);
   const retry = useCallback(
     async (id: string) => {
       if (retries.current.has(id)) return;

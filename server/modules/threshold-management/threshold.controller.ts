@@ -1,4 +1,4 @@
-import { canPerformBusinessAction, isProfessionalBusinessPrincipal } from '../../../shared/business-permissions';
+import { canPerformBusinessAction, isProfessionalBusinessPrincipal, isSignedInBusinessPrincipal } from '../../../shared/business-permissions';
 import {
   Body,
   Controller,
@@ -12,7 +12,7 @@ import {
 } from '@nestjs/common';
 import type { Request } from 'express';
 import type { AccessPrincipal } from '../../../shared/access-control.interface';
-import type { ThresholdCommand } from '../../../shared/threshold-management.interface';
+import type { ThresholdCommand, ThresholdRecord, ThresholdRemarkCommand } from '../../../shared/threshold-management.interface';
 import { ThresholdStore, type ThresholdMutationScopeCheck } from './threshold.store';
 import { ThresholdSyncService } from './threshold-sync.service';
 import { Optional } from '@nestjs/common';
@@ -49,16 +49,46 @@ export class ThresholdController {
     if (force === 'true') this.actor(request);
     const snapshotOnly = view === 'snapshot';
     if (!snapshotOnly) this.sync?.refreshSource(force === 'true');
-    const snapshot = this.store.list(snapshotOnly);
+    const principal = request.accessPrincipal;
+    const canReadDirect = principal?.role === 'admin' && request['accessPageRead'] !== true
+      ? (record: ThresholdRecord) => canPerformBusinessAction(principal, {
+          module: 'thresholds', action: 'read', building: record.building, specialty: record.profession,
+        })
+      : undefined;
+    const snapshot = this.store.list(snapshotOnly, canReadDirect);
     const status = this.sync?.sourceStatus();
     if (snapshotOnly && !snapshot.updatedAt && !status?.checkedAt) {
       throw new ServiceUnavailableException('阈值尚无已核对的快照');
     }
+    const reader = principal && { ...principal, permissionContext: { module: 'thresholds', action: 'read' } as const };
+    const scoped = filterProfessionalRecords(reader, snapshot.records, record => record.profession);
+    const records = !principal || isProfessionalBusinessPrincipal(reader) || accessBuildings(principal) === null
+      ? scoped
+      : scoped.filter(record => canAccessBuilding(principal, record.building));
+    const visibleIds = snapshot.remarks && new Set(records.map(record => record.id));
     return {
       ...snapshot,
-      records: filterProfessionalRecords(request.accessPrincipal && { ...request.accessPrincipal, permissionContext: { module: 'thresholds', action: 'read' } }, snapshot.records, record => record.profession).filter(record => !request.accessPrincipal || isProfessionalBusinessPrincipal({ ...request.accessPrincipal, permissionContext: { module: 'thresholds', action: 'read' } }) || accessBuildings(request.accessPrincipal) === null || canAccessBuilding(request.accessPrincipal, record.building)),
+      records,
+      ...(visibleIds && { remarks: snapshot.remarks!.filter(remark => visibleIds.has(remark.thresholdId)) }),
       ...(status ? { sourceSync: status } : {}),
     };
+  }
+  @Post('remarks')
+  @ProfessionalScoped()
+  saveRemark(
+    @Body() body: ThresholdRemarkCommand,
+    @Req() request: Request & { accessPrincipal?: AccessPrincipal },
+  ) {
+    const principal = request.accessPrincipal;
+    if (!isSignedInBusinessPrincipal(principal) || request['accessPageRead'] === true)
+      throw new ForbiddenException('当前账号无权修改阈值备注');
+    this.actor(request);
+    return this.store.saveRemark(body, principal.displayName, ([record]) => {
+      const scope = { module: 'thresholds', building: record.building, specialty: record.profession } as const;
+      if (!canPerformBusinessAction(principal, { ...scope, action: 'read' }) ||
+          !canPerformBusinessAction(principal, { ...scope, action: 'update' }))
+        throw new ForbiddenException('当前账号无权修改该楼栋或专业的阈值备注');
+    });
   }
   @AdminOnly()
   @Post('mutations')
@@ -73,7 +103,7 @@ export class ThresholdController {
         typeof body.clientMutationId !== 'string' ||
         !/^threshold-direct-[a-zA-Z0-9_-]{8,140}$/.test(body.clientMutationId))
       throw new BadRequestException('编辑或删除阈值需提供当前记录版本和提交标识，请刷新后重试');
-    const result = this.store.mutate(body, actor);
+    const result = this.store.mutate(body, actor, request.accessPrincipal.displayName);
     if (result.sync?.state === 'pending') this.sync?.kick();
     return result;
   }
@@ -131,7 +161,7 @@ export class ThresholdController {
       values.some((id) => !/^[a-zA-Z0-9_-]{8,160}$/.test(id))
     )
       throw new BadRequestException('同步任务标识无效');
-    return this.store.syncResults(values, this.syncScope(request, 'read'));
+    return this.store.syncResults(values, this.syncScope(request, 'read'), request.accessPrincipal?.role === 'admin');
   }
   @ProfessionalScoped()
   @Get('sync/source')
@@ -140,9 +170,11 @@ export class ThresholdController {
   ) {
     this.read(request);
     if (request['accessPageRead'] !== true) this.sync?.refreshSource();
+    const { revision, remarksRevision } = this.store.list();
     return {
       sourceSync: this.sync?.sourceStatus(),
-      revision: this.store.list().revision,
+      revision,
+      ...(remarksRevision && { remarksRevision }),
     };
   }
   @Post('sync/retry')

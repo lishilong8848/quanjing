@@ -86,7 +86,10 @@ describe('阈值持久化与幂等', () => {
     expect(() => controller.mutate({ ...command, clientMutationId: 'approved-qa-save-1' }, request('admin'))).toThrow('提交标识');
     const saved = controller.mutate(command, request('admin'));
     expect(saved.record).toMatchObject({ value: '225', version: existing.version + 1 });
+    expect(saved.directChange).toMatchObject({ thresholdId: existing.id, previousValue: '220', value: '225' });
     expect(controller.mutate(command, request('admin'))).toEqual(saved);
+    expect(controller.list(request('admin')).directChanges).toEqual([saved.directChange]);
+    expect(controller.list(request('editor')).directChanges).toBeUndefined();
     expect(() => controller.mutate({ ...command, clientMutationId: 'threshold-direct-qa-save-2' }, request('admin'))).toThrow('已被修改');
     expect(controller.list(request('editor')).records).toHaveLength(1);
     const deletion = { operation: 'delete' as const, id: existing.id,
@@ -99,6 +102,93 @@ describe('阈值持久化与幂等', () => {
     expect(deleted.record).toBeNull();
     expect(controller.mutate(deletion, request('admin'))).toEqual(deleted);
     expect(controller.list(request('admin')).records).toHaveLength(0);
+    expect(controller.list(request('admin')).directChanges).toBeUndefined();
+  });
+
+  test('工程师只可在授权范围内读写备注，不能借备注接口改变设定值', () => {
+    const a = { ...input, id: 'electric-a', version: 1, updatedAt: '', source: null } as ThresholdRecord;
+    const b = { ...a, id: 'electric-b', building: 'B楼' };
+    const hvac = { ...a, id: 'hvac-a', profession: '暖通' };
+    const controller = new ThresholdController(new ThresholdStore(join(dir, 'records.json'), [a, b, hvac], [], true));
+    const engineer = { accessPrincipal: {
+      role: 'professional_engineer', accountId: 'test-engineer', displayName: '工程师',
+      purchaseBuilding: 'A楼', buildings: ['A楼'], specialties: ['电气'],
+    } } as never;
+    const admin = { accessPrincipal: { role: 'admin', accountId: 'test-admin' } } as never;
+    const command = { thresholdId: a.id, text: '  按现场铭牌执行\n复核时间待定  ', expectedThresholdVersion: 1, expectedRemarkVersion: 0 };
+    controller.saveRemark({ ...command, thresholdId: b.id }, admin);
+    const added = controller.saveRemark(command, engineer);
+    expect(added).toMatchObject({ text: '按现场铭牌执行\n复核时间待定', operator: '工程师' });
+    expect(controller.saveRemark(command, engineer)).toEqual(added);
+    expect(controller.list(engineer).remarks).toEqual([added]);
+    expect(controller.list(admin).remarks).toHaveLength(2);
+    for (const thresholdId of [b.id, hvac.id]) {
+      expect(() => controller.saveRemark({ ...command, thresholdId }, engineer)).toThrow('无权修改');
+    }
+    expect(() => controller.saveRemark(command, { accessPrincipal: { role: 'guest' } } as never)).toThrow('无权修改');
+    expect(() => controller.saveRemark({ ...command, value: '900' } as never, engineer)).toThrow('备注内容');
+    expect(() => controller.saveRemark({ ...command, text: '   ' }, engineer)).toThrow('备注内容');
+    expect(() => controller.saveRemark({ ...command, text: 'x'.repeat(4001) }, engineer)).toThrow('备注内容');
+    expect(controller.list(engineer).records).toEqual([a]);
+  });
+
+  test('修改备注有独立版本，保留原表、审批和云端同步，删除阈值时移除对应备注', () => {
+    const path = join(dir, 'records.json');
+    const record = { ...input, id: 'electric-a', note: '原表备注', version: 1, updatedAt: '', source: null } as ThresholdRecord;
+    const store = new ThresholdStore(path, [record], [], true);
+    const controller = new ThresholdController(store);
+    const admin = { accessPrincipal: { role: 'admin', accountId: 'test-admin' } } as never;
+    const initial = store.list();
+    const command = { thresholdId: record.id, text: '现场说明', expectedThresholdVersion: 1, expectedRemarkVersion: 0 };
+    const added = controller.saveRemark(command, admin);
+    expect(store.adoptCloud([record], initial.revision)).toBe(true);
+    const updated = controller.saveRemark({ ...command, expectedRemarkVersion: added.version, text: '已复核' }, admin);
+    expect(() => controller.saveRemark({ ...command, text: '旧窗口提交' }, admin)).toThrow('备注已被修改');
+    expect(controller.sourceStatus(admin).remarksRevision).toBe(updated.version);
+    expect(store.list().revision).toBe(initial.revision);
+    expect(store.list().records).toEqual(initial.records);
+    expect(store.pendingSync()).toEqual([]);
+    expect(store.list().directChanges).toBeUndefined();
+    const reloaded = new ThresholdStore(path, [], [], true);
+    expect(reloaded.list().remarks).toEqual([updated]);
+    const applied = reloaded.mutateApprovedBatch([{
+      operation: 'update', clientMutationId: 'approved-ta-00000000-0000-0000-0000-000000000001',
+      id: record.id, expectedVersion: record.version, expectedContent: thresholdContentFingerprint(record),
+      record: { ...record, value: '230' },
+    }])[0];
+    expect(applied).toHaveProperty('result.record.value', '230');
+    expect(reloaded.list().remarks).toEqual([updated]);
+    expect(reloaded.list().records[0].note).toBe('原表备注');
+    expect(() => controller.saveRemark({ ...command, text: '旧数值上的备注' }, admin)).toThrow('阈值已变化');
+    reloaded.finishSync('approved-ta-00000000-0000-0000-0000-000000000001', { state: 'success' });
+    expect(reloaded.adoptCloud([], reloaded.list().revision)).toBe(true);
+    expect(reloaded.list().remarks).toBeUndefined();
+  });
+
+  test('管理员直接调整只在同步成功后记录一次，普通读取不返回直接编辑历史', () => {
+    const record = { ...input, id: 'electric-1', version: 1, updatedAt: '', source: null } as ThresholdRecord;
+    const store = new ThresholdStore(join(dir, 'records.json'), [record], [], true);
+    const controller = new ThresholdController(store);
+    const admin = { accessPrincipal: { role: 'admin', accountId: 'qa', displayName: '王工' } } as never;
+    const editor = { accessPrincipal: { role: 'editor', accountId: 'other' } } as never;
+    const id = 'threshold-direct-qa-edit-1';
+    const result = controller.mutate({
+      operation: 'update', clientMutationId: id, id: record.id, expectedVersion: record.version,
+      expectedContent: thresholdContentFingerprint(record), record: { ...record, value: '230' },
+    }, admin);
+    expect(result.directChange).toBeUndefined();
+    expect(controller.list(admin).directChanges).toBeUndefined();
+    store.finishSync(id, { state: 'error', error: '同步失败' });
+    expect(controller.list(admin).directChanges).toBeUndefined();
+    store.finishSync(id, { state: 'success' });
+    const change = {
+      id, thresholdId: record.id, previousValue: '220', value: '230',
+      changedAt: result.updatedAt, operator: '王工',
+    };
+    expect(controller.status(id, admin)[0].directChange).toEqual(change);
+    expect(controller.list(admin).directChanges).toEqual([change]);
+    expect(controller.status(id, editor)[0].directChange).toBeUndefined();
+    expect(controller.list(admin, undefined, 'snapshot').directChanges).toBeUndefined();
   });
 
   test('弱电一次导入，直存后重启和电气暖通云端刷新均保留修改', () => {

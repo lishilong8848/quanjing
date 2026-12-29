@@ -61,6 +61,7 @@ import { buildAttendanceMorningBrief } from './attendance-morning-brief.card';
 import { TrainingDashboardService } from '../bitable-sync/training-dashboard.service';
 import { MonthlyOperationsAssessmentService } from '../bitable-sync/monthly-operations-assessment.service';
 import { MonthlyOperationsMaintenanceService } from '../bitable-sync/monthly-operations-maintenance.service';
+import { MonthlyPatrolStocktakeService } from '../bitable-sync/monthly-patrol-stocktake.service';
 import { readMonthlyPatrolSource } from '../bitable-sync/monthly-patrol-source';
 import { unavailableMonthlyPatrolProgress, type MonthlyPatrolProgress } from '../../../shared/monthly-patrol-progress';
 import { TodayOperationsAlarmService } from '../bitable-sync/today-operations-alarm.service';
@@ -264,6 +265,7 @@ export class AttendanceAutomationCoordinatorService {
     private readonly monthlyAssessment?: MonthlyOperationsAssessmentService,
     private readonly monthlyMaintenance?: MonthlyOperationsMaintenanceService,
     @Optional() private readonly attendanceCorrection?: AttendanceCorrectionService,
+    @Optional() private readonly monthlyStocktake?: MonthlyPatrolStocktakeService,
   ) {}
 
   run(run: AttendanceAutomationRun): Promise<unknown> {
@@ -1740,17 +1742,22 @@ export class AttendanceAutomationCoordinatorService {
       }
     };
     const unavailable = unavailableMonthlyPatrolProgress();
-    const [maintenance, training, assessment] = await Promise.all([
+    const month = reportDate.slice(0, 7);
+    const [maintenance, training, assessment, stocktake] = await Promise.all([
       readGroup('月度维护', () => this.monthlyMaintenance?.getMonthlyPatrolProgress(reportDate),
         { maintenance: unavailable, unplanned: unavailable }),
       readMonthlyPatrolSource(
-        () => this.trainingDashboardService?.getMonthlyPatrolProgress(reportDate.slice(0, 7)),
+        () => this.trainingDashboardService?.getMonthlyPatrolProgress(month, true),
         () => this.logger.warn(`月度培训数据待核对：date=${reportDate}`),
       ),
       readGroup('风险排查和演练', () => this.monthlyAssessment?.getMonthlyPatrolProgress(reportDate),
         { risk: unavailable, drill: unavailable }),
+      readMonthlyPatrolSource(
+        () => this.monthlyStocktake?.getMonthlyPatrolProgress(month),
+        () => this.logger.warn(`月度盘点数据待核对：date=${reportDate}`),
+      ),
     ]);
-    return { ...maintenance, training, ...assessment };
+    return { ...maintenance, training, ...assessment, stocktake };
   }
 
   private async readMorningAlarmDashboard(date: string) {

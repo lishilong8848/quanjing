@@ -584,7 +584,7 @@ describe('AttendanceAutomationCoordinatorService morning brief', () => {
               direction: 'OnDuty',
               expectedAt: '2026-09-08 08:30:00',
               status: 'on_duty',
-              reason: '迟到',
+              reason: '未打卡',
             },
           ],
           excluded: [],
@@ -619,6 +619,9 @@ describe('AttendanceAutomationCoordinatorService morning brief', () => {
     const [card, businessDate] =
       patrolService.sendMorningBriefCard.mock.calls[0];
     expect(businessDate).toBe('2026-09-08');
+    expect(card.body.elements[0]).toMatchObject({
+      tag: 'collapsible_panel', element_id: 'daily_alerts', expanded: false,
+    });
     expect(JSON.stringify(card)).toContain('110站');
     expect(JSON.stringify(card)).toContain('邱少剑');
     expect(JSON.stringify(card)).toContain('异常跟进');

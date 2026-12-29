@@ -13,6 +13,7 @@ import {
   type PostgresJsDatabase,
 } from '@lark-apaas/fullstack-nestjs-core';
 import { HttpService } from '@nestjs/axios';
+import { setImmediate as yieldToIO } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { synchronizeRollingSchedule, readRollingScheduleRange, readRollingScheduleDisplayRevisions } from '../duty-schedule/rolling-schedule-sync';
 import { DutyLocalMonthSnapshots, dutyThreeMonthRange } from '../duty-schedule/duty-local-sync.snapshot';
@@ -115,7 +116,7 @@ import type {
   OrganizationPersonProfileSource,
 } from '@shared/organization-person-profile';
 import { resolvePreviousCampusOperationsShift } from '@shared/campus-operations-shift';
-import type { LeaveRequestImpactSchedule } from '@shared/leave-request-impact';
+import { getLeaveScheduleDateRange, type LeaveRequestImpactSchedule } from '@shared/leave-request-impact';
 import {
   DEFAULT_LEAVE_PERSON_PROFILE_TABLE_ID,
   DEFAULT_LEAVE_PERSON_PROFILE_WIKI_TOKEN,
@@ -614,9 +615,11 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     if (!approval.verified || !this.SCHEDULE_APP_TOKEN ||
         this.SCHEDULE_TABLE_ID !== LEAVE_MOVEMENT_SCHEDULE_TABLE) return;
     const rolling = dutyThreeMonthRange();
-    const requests = approval.requests.filter(request => request.manualBaseApproval &&
-      request.startAt && request.endAt && request.endAt.slice(0, 10) >= rolling.startDate &&
-      request.startAt.slice(0, 10) <= rolling.endDate);
+    const requests = approval.requests.filter(request => {
+      if (!request.manualBaseApproval || !request.startAt || !request.endAt) return false;
+      const dates = getLeaveScheduleDateRange(request.startAt, request.endAt);
+      return dates && dates.endDate >= rolling.startDate && dates.startDate <= rolling.endDate;
+    });
     if (!requests.length) return;
 
     const first = requests.map(request => request.startAt!.slice(0, 10)).sort()[0];
@@ -632,9 +635,22 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     const settled = { ...prepared };
     const range = { startDate, endDate };
     const current = projectManualLeaveByRoster(records, requests, range);
-    const prior = previous?.verified
-      ? projectManualLeaveByRoster(records, previous.requests.filter(request => request.manualBaseApproval), range)
+    // Only a current assignment missing from the ledger needs the previous
+    // snapshot to identify a substitute that has since been replaced.
+    const missingHistory = new Set<string>();
+    for (const [id, movements] of current) {
+      for (const requestId of movements.keys()) {
+        if (!Object.hasOwn(prepared[id]?.requests || {}, requestId)) missingHistory.add(requestId);
+      }
+    }
+    // Let incoming card callbacks run between roster matching and writeback.
+    await yieldToIO();
+    const prior = previous?.verified && missingHistory.size
+      ? projectManualLeaveByRoster(records, previous.requests.filter(request =>
+          request.manualBaseApproval && missingHistory.has(request.recordId),
+        ), range)
       : undefined;
+    if (prior) await yieldToIO();
     const verified = enrichScheduleRecordsWithLeaveApproval(records, {
       ...approval, requests: approval.requests.filter(request => !request.manualBaseApproval || request.platformManaged),
     });

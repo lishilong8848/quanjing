@@ -37,6 +37,7 @@ export function summarizeMonthlyRisk(
   month: string,
   summaries: BitableRecordItem[],
   details: BitableRecordItem[],
+  includeCompleted = false,
 ): MonthlyPatrolProgressSection {
   const totals = new Map<
     string,
@@ -143,15 +144,19 @@ export function summarizeMonthlyRisk(
       const pendingReview = total.checked - total.approved;
       uncheckedTotal += unchecked;
       pendingReviewTotal += pendingReview;
-      if (unchecked || pendingReview) {
+      if (includeCompleted || unchecked || pendingReview) {
         rows.push({ building, text: `未排查 ${unchecked} 项，待审核 ${pendingReview} 项` });
       }
     }
   }
   if (unassigned) rows.push({ text: '排查记录楼栋待核对' });
+  const total = [...totals.values()].reduce((sum, item) => sum + item.planned, 0);
   return {
     summary: valid ? `未排查 ${uncheckedTotal} 项，待审核 ${pendingReviewTotal} 项` : '排查数据待核对',
     rows,
+    ...(includeCompleted && valid ? {
+      counts: { total, completed: total - uncheckedTotal - pendingReviewTotal },
+    } : {}),
   };
 }
 
@@ -233,6 +238,7 @@ export function selectMonthlyDrillPlans(month: string, plans: BitableRecordItem[
 export function summarizeMonthlyDrills(
   month: string,
   plans: BitableRecordItem[],
+  includeCompleted = false,
 ): MonthlyPatrolProgressSection {
   const { selected, incomplete, currentMonthSeen } = selectMonthlyDrillPlans(month, plans);
   const counts = new Map<string, { planned: number; done: number }>();
@@ -252,7 +258,7 @@ export function summarizeMonthlyDrills(
     if (!count) continue;
     planned += count.planned;
     done += count.done;
-    if (count.done < count.planned) {
+    if (includeCompleted || count.done < count.planned) {
       rows.push({
         building: `${place}楼`,
         text: `完成 ${count.done}/${count.planned} 项，剩余 ${count.planned - count.done} 项`,
@@ -267,5 +273,6 @@ export function summarizeMonthlyDrills(
   return {
     summary: planned ? `完成 ${done}/${planned} 项，剩余 ${planned - done} 项` : '本月无演练计划',
     rows,
+    ...(includeCompleted && planned ? { counts: { total: planned, completed: done } } : {}),
   };
 }

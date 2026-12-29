@@ -29,6 +29,7 @@ import { MonthlyOperationsAssessmentController } from './monthly-operations-asse
 import { MonthlyOperationsAssessmentService } from './monthly-operations-assessment.service';
 import { MonthlyOperationsMaintenanceController } from './monthly-operations-maintenance.controller';
 import { MonthlyOperationsMaintenanceService } from './monthly-operations-maintenance.service';
+import { MonthlyPatrolStocktakeService } from './monthly-patrol-stocktake.service';
 import { MonthlyOperationsAlarmsController } from './monthly-operations-alarms.controller';
 import { MonthlyOperationsAlarmsService } from './monthly-operations-alarms.service';
 import { TodayOperationsOverviewService } from './today-operations-overview.service';
@@ -85,6 +86,7 @@ const databaseFallbackProviders =
     MonthlyOperationsChangesService,
     MonthlyOperationsAssessmentService,
     MonthlyOperationsMaintenanceService,
+    MonthlyPatrolStocktakeService,
     MonthlyOperationsAlarmsService,
     TodayOperationsOverviewService,
     TodayOperationsAnomalyGateway,
@@ -101,6 +103,7 @@ const databaseFallbackProviders =
     BitableSyncService,
     MonthlyOperationsAssessmentService,
     MonthlyOperationsMaintenanceService,
+    MonthlyPatrolStocktakeService,
     CertificateDashboardService,
     CertificateDashboardNotificationService,
     TrainingDashboardService,

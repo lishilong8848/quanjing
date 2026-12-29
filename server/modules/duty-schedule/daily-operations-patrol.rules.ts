@@ -37,6 +37,7 @@ export function detectFacilityMetricIssues(
     (_, index) => shiftDate(input.businessDate, -index - 1),
   );
   const issues: DailyOperationsPatrolIssue[] = [];
+  const pueReadings: NonNullable<DailyOperationsPatrolCheckResult['pueReadings']> = [];
   let evaluated = 0;
 
   for (const metric of input.metrics) {
@@ -45,31 +46,38 @@ export function detectFacilityMetricIssues(
     if (metric.key === 'averagePue' || metric.key === 'pue') {
       const date = requiredDates[0];
       const rows = historyByDate.get(date)?.rows ?? [];
+      const buildings = new Set(metric.includedBuildings ?? history.flatMap((day) => day.rows.map((row) => row.building)));
+      const readings: typeof pueReadings = PUE_BUILDINGS.filter(building => buildings.has(building)).map(building => ({
+        building,
+        rawValue: rows.find(row => row.building === building)?.value ?? null,
+      }));
+      pueReadings.push(...readings);
       if (!rows.length) {
         issues.push(issue('facility', `${date} PUE日数据缺失或不完整`,
           `${date} PUE未取得完整有效日数据`, date, 'unavailable', `${metric.key}:history:${date}`));
         continue;
       }
       const prior = historyByDate.get(requiredDates[1])?.rows ?? [];
-      const buildings = new Set(metric.includedBuildings ?? history.flatMap((day) => day.rows.map((row) => row.building)));
-      for (const building of PUE_BUILDINGS) {
-        if (!buildings.has(building)) continue;
-        const row = rows.find((item) => item.building === building);
-        if (!row) {
-          issues.push(issue('facility', `${building} PUE日数据缺失`,
-            `${date} ${building}未取得有效PUE值`, date, 'unavailable', `${metric.key}:${building}:current`));
+      for (const reading of readings) {
+        const { building, rawValue } = reading;
+        if (rawValue === null) {
+          const missing = issue('facility', `${building} PUE日数据缺失`,
+            `${date} ${building}未取得有效PUE值`, date, 'unavailable', `${metric.key}:${building}:current`);
+          reading.issueId = missing.id;
+          issues.push(missing);
           continue;
         }
         evaluated += 1;
-        if (isNormalPue(building, row.value)) continue;
+        if (isNormalPue(building, rawValue)) continue;
         const { min, max, label } = pueRange(building);
-        const direction = row.value < min ? `低于 ${min}` : `高于 ${max}`;
+        const direction = rawValue < min ? `低于 ${min}` : `高于 ${max}`;
         const finding = issue('facility', `${building} PUE ${direction}`,
-          `原始读数 ${row.value}，正常范围 ${label}`, date, 'warning', `${metric.key}:${building}:${date}`);
+          `原始读数 ${rawValue}，正常范围 ${label}`, date, 'warning', `${metric.key}:${building}:${date}`);
+        reading.issueId = finding.id;
         finding.facilityBuilding = building;
         const previous = prior.find((item) => item.building === building);
         if (previous && isNormalPue(building, previous.comparisonValue ?? previous.value)) {
-          finding.pueCorrection = { building, rawValue: row.value };
+          finding.pueCorrection = { building, rawValue };
         } else {
           finding.detail += `。${requiredDates[1]} 同楼 PUE 缺失或超限，未自动修正`;
         }
@@ -179,6 +187,7 @@ export function detectFacilityMetricIssues(
         : '未获得可判断指标',
     ),
     evaluatedDate: requiredDates[0],
+    ...(pueReadings.length ? { pueReadings } : {}),
   };
 }
 

@@ -26,6 +26,38 @@ describe('BitableSyncService approved leave schedule sync', () => {
 
   afterEach(() => jest.restoreAllMocks());
 
+  it('uses the returned roster dates, including leave after midnight on the last night shift', () => {
+    const request: approvalSource.ApprovedLeaveRequest = {
+      recordId: 'recAfterMidnight', manualBaseApproval: true, workflowApproved: true,
+      leaveStaff: ['实际值班人'], substituteStaff: ['替班人'], impactedScheduleRecordIds: [],
+      startAt: '2027-01-01T02:00', endAt: '2027-01-01T08:00',
+      building: 'B楼', team: 'A班', shift: '夜班',
+    };
+    let staffReads = 0;
+    const row = (record_id: string, date: string) => ({
+      record_id,
+      fields: {
+        排班日期: Date.parse(`${date}T00:00:00+08:00`), 机楼: 'B楼', 班组: 'A班', 班次: '夜班',
+        get '人员（文本）'() { staffReads++; return '原计划人'; },
+        '值班人员（实际）程序修改': '实际值班人',
+      },
+    });
+    const records = [row('recLastNight', '2026-12-31'), row('recEarlier', '2026-12-01')];
+    const history = Array.from({ length: 1140 }, (_, i) => ({
+      ...request, recordId: `recOld${i}`, startAt: '2026-11-04T18:00', endAt: '2026-11-05T09:00',
+    }));
+    const range = { startDate: '2026-11-01', endDate: '2026-12-31' };
+    const result = approvalSource.projectManualLeaveByRoster(records, [
+      ...history, request,
+      { ...request, recordId: 'recTooLate', startAt: '2027-01-01T09:00', endAt: '2027-01-01T10:00' },
+      { ...request, recordId: 'recLinkedElsewhere', impactedScheduleRecordIds: ['recEarlier'] },
+    ], range);
+    expect(result).toEqual(new Map([['recLastNight', new Map([[request.recordId, {
+      leave: ['实际值班人'], substitutes: ['替班人'],
+    }]])]]));
+    expect(staffReads).toBeLessThanOrEqual(records.length);
+  });
+
   it('matches a manual 白 leave for the 长白 team only to its long-white roster', () => {
     const date = '2026-12-07';
     const request = {

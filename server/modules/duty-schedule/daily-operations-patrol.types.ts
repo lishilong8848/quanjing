@@ -36,6 +36,12 @@ export interface DailyOperationsPatrolCheckResult {
   issues: DailyOperationsPatrolIssue[];
   /** The single day a facility metric check actually evaluated (patrol date - 1). */
   evaluatedDate?: string;
+  /** Keep the original readings even when the correction step updates the issue. */
+  pueReadings?: {
+    building: TodayOperationsKpiBuilding;
+    rawValue: number | null;
+    issueId?: string;
+  }[];
 }
 
 export interface DailyOperationsPatrolFacilityMetric {

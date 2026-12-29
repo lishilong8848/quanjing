@@ -1,5 +1,6 @@
 import type { ThresholdRecord, ThresholdSnapshot } from '../../shared/threshold-management.interface';
-import { applyCompletedAdjustments, watchAdjustmentHistory } from '../../client/src/pages/ThresholdManagement/adjustment-history';
+import type { ThresholdAdjustment } from '../../shared/threshold-adjustment.interface';
+import { applyCompletedAdjustments, indexThresholdChanges, watchAdjustmentHistory } from '../../client/src/pages/ThresholdManagement/adjustment-history';
 
 function row(id: string, version: number, updatedAt = String(version)): ThresholdRecord {
   return { id, version, updatedAt } as ThresholdRecord;
@@ -7,6 +8,31 @@ function row(id: string, version: number, updatedAt = String(version)): Threshol
 
 describe('threshold page history', () => {
   afterEach(() => { jest.useRealTimers(); });
+
+  it('groups only actual changes by threshold ID and orders them by effective time', () => {
+    const adjustment = {
+      id: 'approval', state: 'completed', before: { ...row('C', 2), value: '144.3' },
+      value: '144', engineer: { name: '李工' }, reason: '按设备铭牌修正',
+      submittedAt: '2026-12-08T01:00:00Z',
+      appliedRecord: { ...row('C', 3, '2026-12-18T07:10:00Z'), value: '144' },
+    } as ThresholdAdjustment;
+    const direct = {
+      id: 'direct', thresholdId: 'C', previousValue: '145', value: '144.3',
+      operator: '管理员', changedAt: '2026-12-10T09:20:00+08:00',
+    };
+    const history = indexThresholdChanges([
+      adjustment, adjustment,
+      { ...adjustment, id: 'waiting', state: 'pending' },
+      { ...adjustment, id: 'rejected', state: 'rejected' },
+      { ...adjustment, id: 'unchanged', before: { ...adjustment.before, value: '144' } },
+      { ...adjustment, id: 'unrelated', before: { ...adjustment.before, id: 'B' } },
+    ], [direct, direct]);
+    expect(history.get('C')).toEqual([{
+      id: 'approval', thresholdId: 'C', previousValue: '144.3', value: '144',
+      changedAt: '2026-12-18T07:10:00Z', operator: '李工', reason: '按设备铭牌修正',
+    }, direct]);
+    expect(history.has('B')).toBe(false);
+  });
 
   it('applies completed rows in order without reviving deleted rows or downgrading versions', () => {
     const snapshot: ThresholdSnapshot = { records: [row('a', 2), row('b', 3)], revision: 4, updatedAt: '3' };

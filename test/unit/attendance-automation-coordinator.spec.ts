@@ -1196,7 +1196,8 @@ describe('AttendanceAutomationCoordinatorService', () => {
     );
     const cards = patrol.sendMorningBriefCard.mock.calls.map(([card]) => JSON.stringify(card));
     expect(cards[0]).toContain('未排查 2 项');
-    expect(cards[0]).not.toContain('building=');
+    expect(cards[0]).toContain('building=A%E6%A5%BC');
+    expect(cards[0]).toContain('"element_id":"month_risk","expanded":false');
     expect(cards[1]).toContain('building=A%E6%A5%BC');
     expect(cards[1]).toContain('演练数据待核对');
     expect(cards[2]).toContain('数据待核对');
@@ -1431,7 +1432,7 @@ describe('AttendanceAutomationCoordinatorService', () => {
       );
 
     await send('2026-09-01');
-    expect(training.getMonthlyPatrolProgress).toHaveBeenCalledWith('2026-09');
+    expect(training.getMonthlyPatrolProgress).toHaveBeenCalledWith('2026-09', true);
     expect(maintenance.getMonthlyPatrolProgress).toHaveBeenCalledWith('2026-09-01');
     expect(JSON.stringify(patrol.sendMorningBriefCard.mock.calls[0][0])).toContain('签到 75%，考核通过 0%');
     await send('2026-09-25');

@@ -667,6 +667,21 @@ function formatWallClockHour(hourIndex: number): string {
   return `${new Date(hourIndex * HOUR_MS).toISOString().slice(0, 13)}:00`;
 }
 
+/** Inclusive roster dates whose shifts could overlap the half-open leave interval. */
+export function getLeaveScheduleDateRange(startAt: string, endAt: string) {
+  const start = parseShanghaiLocalDateTime(startAt);
+  const end = parseShanghaiLocalDateTime(endAt);
+  if (!start || !end || end.wallClockHourIndex <= start.wallClockHourIndex) return null;
+
+  // A shift belongs to its starting day, including the part worked after midnight.
+  const firstDay = Math.floor((start.wallClockHourIndex - POTENTIAL_SCHEDULE_WINDOW.endHour) / 24) + 1;
+  const lastDay = Math.ceil((end.wallClockHourIndex - POTENTIAL_SCHEDULE_WINDOW.startHour) / 24) - 1;
+  return {
+    startDate: formatWallClockHour(firstDay * 24).slice(0, 10),
+    endDate: formatWallClockHour(lastDay * 24).slice(0, 10),
+  };
+}
+
 export function selectDefaultLeaveTimeRange<
   T extends { startAt: string; endAt: string },
 >(ranges: readonly T[], notBeforeDateKey: string): T | null {

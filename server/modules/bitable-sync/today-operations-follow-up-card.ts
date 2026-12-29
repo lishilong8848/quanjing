@@ -12,10 +12,32 @@ export type FollowUpCardButton = {
 };
 type Update = Pick<TodayOperationsFollowUpUpdate, 'acknowledged' | 'completed' | 'treatmentMeasure'>;
 const PAGE_SIZE = 5;
-const MAX_CARD_BYTES = 28 * 1024;
+const MAX_MESSAGE_BYTES = 30 * 1024;
+const MAX_CARD_BYTES = MAX_MESSAGE_BYTES - 2 * 1024;
 
 export function buildFollowUpEntryButton(batchId: string): FollowUpCardButton {
   return navigation('异常跟进', batchId, 'list', 0, 'primary_filled');
+}
+
+// Feishu replaces the shared message on every callback and PATCH. Keep the
+// published overview intact and render the current follow-up below it.
+export function withPatrolSummary(summary: Card, page: Card): Card {
+  if (summary === page) return summary;
+  const body = summary.body as { elements?: Card[] } | undefined;
+  const details = (page.body as { elements?: Card[] } | undefined)?.elements;
+  if (!Array.isArray(body?.elements) || !Array.isArray(details)) return page;
+
+  const title = (page.header as { title: { content: string } }).title.content;
+  const section = [{ tag: 'hr' }, markdown(`**${title}**`), ...details];
+  const combined = { ...summary, body: { ...body, elements: [...body.elements, ...section] } };
+  if (Buffer.byteLength(JSON.stringify(combined), 'utf8') <= MAX_MESSAGE_BYTES) return combined;
+
+  // Large reports keep the daily totals and the complete form. The existing
+  // return button restores the original, unabridged report from the ledger.
+  const alerts = body.elements.find(item => item.element_id === 'daily_alerts');
+  const headline = (alerts?.header as { title?: Card } | undefined)?.title;
+  const elements = headline ? [headline, ...section] : section;
+  return { ...summary, body: { ...body, elements } };
 }
 
 export function buildFollowUpListCard(batchId: string, records: FollowUpCardRecord[], page: number, canUpdate: boolean): Card {

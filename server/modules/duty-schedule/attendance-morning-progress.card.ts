@@ -1,0 +1,125 @@
+import type { MonthlyPatrolProgress, MonthlyPatrolProgressSection } from '../../../shared/monthly-patrol-progress';
+import { patrolPanel, type PatrolCardElement } from './daily-operations-patrol.card';
+import type { AttendanceMorningBriefInput } from './attendance-morning-brief.card';
+
+type Project = keyof MonthlyPatrolProgress;
+type Links = AttendanceMorningBriefInput['monthlyProgressLinks'];
+
+const projects = [
+  { key: 'maintenance', label: '计划性维护', topic: 'assurance', kind: 'planned' },
+  { key: 'unplanned', label: '非计划性维护', topic: 'assurance', kind: 'unplanned' },
+  { key: 'drill', label: '演练', topic: 'assessment', kind: 'drill' },
+  { key: 'training', label: '培训' },
+  { key: 'risk', label: '风险排查', topic: 'assessment', kind: 'risk' },
+  { key: 'stocktake', label: '库房盘点' },
+] as const;
+
+export function buildMonthlyProgress(
+  month: string,
+  progress: MonthlyPatrolProgress,
+  links?: Links,
+): PatrolCardElement[] {
+  const maintenance = progress.maintenance.counts;
+  const stocktake = progress.stocktake?.counts;
+  const attention = [
+    ['维护逾期', maintenance?.overdue],
+    ['楼栋待核对', maintenance?.missingBuilding],
+    ['盘点差异', stocktake?.differences],
+  ] as const;
+  const items = attention.flatMap(([label, count]) => {
+    if (count === undefined) return [];
+    const text = `${label} ${count} 项`;
+    return [count ? `<font color="red">${text}</font>` : text];
+  });
+  const elements: PatrolCardElement[] = [];
+  if (items.length) {
+    elements.push({ tag: 'markdown', content: ['**本月关注**', ...items].join('　') });
+  }
+  elements.push({ tag: 'hr' }, { tag: 'markdown', content: `**本月任务进展 · ${month}**` });
+  for (const project of projects) {
+    const section = progress[project.key];
+    if (!section) continue;
+    const link = (label: string, building?: string) => {
+      if (project.key === 'stocktake') return label;
+      const base = project.key === 'training' ? links?.training : links?.monthlyOperations;
+      if (!base || !URL.canParse(base)) return label;
+      const url = new URL(base);
+      if (url.protocol !== 'https:' || url.username || url.password) return label;
+      url.searchParams.set('month', month);
+      if ('topic' in project) {
+        url.searchParams.set('topic', project.topic);
+        url.searchParams.set('kind', project.kind);
+      }
+      if (building) url.searchParams.set('building', building);
+      return `[${label}](${url.toString().replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
+    };
+    const label = project.key === 'drill' ? '演练（A–E 楼按实施楼栋计）' : project.label;
+    const details = [
+      `**${link(label)}**　${plain(section.summary)}`,
+      ...section.rows.map(row => row.building
+        ? `**${link(plain(row.building), row.building)}**　${detail(row.text)}`
+        : detail(row.text)),
+    ];
+    const title = `**${project.label}**　${headline(project.key, section)}`;
+    elements.push(patrolPanel(`month_${project.key}`, title, [
+      { tag: 'markdown', content: details.join('\n') },
+    ]));
+  }
+  return elements;
+}
+
+function headline(key: Project, section: MonthlyPatrolProgressSection): string {
+  const { counts, summary } = section;
+  if (key === 'training') {
+    // Older attendance snapshots have the two published rates but no raw counts.
+    const rates = /^签到 ([<>]?\d+(?:\.\d+)?%)，考核通过 ([<>]?\d+(?:\.\d+)?%)$/u.exec(summary);
+    if (!rates) return detail(summary);
+    const [, signedIn, passed] = rates;
+    const ratio = (rate: string) => Number.parseFloat(rate.replace(/[<>]/g, '')) / 100;
+    return [
+      `签到 <font color="blue">**${signedIn}**</font>　考核通过 <font color="blue">**${passed}**</font>`,
+      `${progressLine(ratio(signedIn), 8)}　${progressLine(ratio(passed), 8)}`,
+    ].join('\n');
+  }
+  if (!counts || !counts.total) {
+    return summary.includes('待核对') ? `<font color="orange">${plain(summary)}</font>` : detail(summary);
+  }
+  const { completed, total } = counts;
+  if (key === 'risk') {
+    return `${detail(summary)}${completed === total ? '　<font color="green">已完成</font>' : ''}`;
+  }
+  const label = key === 'stocktake' ? '已确认' : '已完成';
+  const percent = (100 * completed / total).toFixed(1);
+  const row = [`${label} ${completed}/${total} 项`, `<font color="blue">**${percent}%**</font>`];
+  if (key === 'maintenance' && counts.overdue) {
+    row.push(`<text_tag color="red">逾期 ${counts.overdue} 项</text_tag>`);
+  } else if (key === 'stocktake' && counts.differences) {
+    row.push(`<text_tag color="red">差异 ${counts.differences} 项</text_tag>`);
+  } else if (completed === total) {
+    row.push('<font color="green">已完成</font>');
+  } else if (key === 'unplanned' && counts.running) {
+    row.push(`进行中 ${counts.running} 项`);
+  } else {
+    row.push(`剩余 ${total - completed} 项`);
+  }
+  return `${row.join('　')}\n${progressLine(completed / total, 16)}`;
+}
+
+// Feishu panel titles accept Markdown. Keep the exact percentage next to the
+// short line so the total is readable even on clients that wrap the title.
+function progressLine(fraction: number, length: number): string {
+  const filled = Math.max(0, Math.min(length, Math.round(fraction * length)));
+  const active = filled ? `<font color="blue-400">${'━'.repeat(filled)}</font>` : '';
+  const rest = filled < length ? `<font color="grey-200">${'━'.repeat(length - filled)}</font>` : '';
+  return active + rest;
+}
+
+function detail(value: string): string {
+  return plain(value)
+    .replace(/(逾期未完成|账实差异|待审核|未排查) ([1-9]\d*) 项/g, '<font color="red">$&</font>')
+    .replace(/(\d+ 项楼栋待核对|数据待核对)/g, '<font color="orange">$&</font>');
+}
+
+function plain(value: string): string {
+  return value.replace(/[<>*_`\[\]\\]/g, '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+}

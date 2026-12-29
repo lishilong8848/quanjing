@@ -13,7 +13,7 @@ import { canAccessPage } from '@/access/access-policy';
 import { useAccess } from '@/access/AccessProvider';
 import { canUsePageAction } from '../business-action-access';
 import { alarmReadScope } from '../alarm-read-access';
-import { decideBusinessPermission } from '@shared/business-permissions';
+import { createBusinessPermissionEvaluator, decideBusinessPermission, isSignedInBusinessPrincipal } from '@shared/business-permissions';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -25,6 +25,7 @@ import {
   THRESHOLD_KINDS,
   WEAK_CURRENT_PROFESSION,
   type ThresholdRecord,
+  type ThresholdRemark,
 } from '@shared/threshold-management.interface';
 import { ThresholdHeader } from './ThresholdHeader';
 import { ThresholdDirectEdit } from './ThresholdForm';
@@ -35,6 +36,7 @@ import {
   thresholdDeviceIcon,
 } from './ThresholdDeviceRail';
 import { ThresholdMatrix } from './ThresholdMatrix';
+import { ThresholdRemarkDialog, type ThresholdRemarkControls } from './ThresholdRemark';
 import { weakCurrentAlertType, weakCurrentConvergenceRules } from './matrix-model';
 import { buildThresholdComparisonGroups } from './comparison-groups';
 import { THRESHOLD_BATCH_LIMIT } from '@shared/threshold-adjustment.interface';
@@ -42,6 +44,7 @@ import { BatchForm, type BatchSelection } from './ThresholdBatch';
 import './styles.css';
 
 import { useThresholdAdjustments } from './use-threshold-adjustments';
+import { indexThresholdChanges } from './adjustment-history';
 import {
   ThresholdAdjustmentForm,
   ThresholdAdjustmentHistory,
@@ -93,6 +96,10 @@ export function ThresholdPage({
     canReadHistory && (data.status === 'loading' || Boolean(data.snapshot)),
     canCreate,
   );
+  const changesById = useMemo(
+    () => canReadHistory ? indexThresholdChanges(adjustments.records, data.snapshot?.directChanges) : undefined,
+    [canReadHistory, adjustments.records, data.snapshot?.directChanges],
+  );
   const [adjusting, setAdjusting] = useState<ThresholdRecord | null>(null);
   const [selected, setSelected] = useState<Map<string, ThresholdRecord> | null>(null);
   const [reviewBatch, setReviewBatch] = useState(false);
@@ -108,7 +115,22 @@ export function ThresholdPage({
   const [onlyDifferences, setOnlyDifferences] = useState(false);
   const [comparisonKey, setComparisonKey] = useState('');
   const [detail, setDetail] = useState<string | null>(null);
+  const [remarkTarget, setRemarkTarget] = useState<{ record: ThresholdRecord; remark?: ThresholdRemark } | null>(null);
   const [announcement, setAnnouncement] = useState('');
+  const remarks = useMemo<ThresholdRemarkControls>(() => {
+    const decide = createBusinessPermissionEvaluator(access);
+    const editable = canUpdate && !readOnlyPage && isSignedInBusinessPrincipal(access);
+    return {
+      byId: data.remarks,
+      canEdit: record => editable && decide({
+        module: 'thresholds', action: 'update', building: record.building, specialty: record.profession,
+      }).allowed,
+      open: record => {
+        setDetail(null);
+        setRemarkTarget({ record, remark: data.remarks.get(record.id) });
+      },
+    };
+  }, [access, canUpdate, readOnlyPage, data.remarks]);
   useEffect(() => {
     if (data.status === 'denied') {
       setEditing(null);
@@ -116,6 +138,7 @@ export function ThresholdPage({
       setReviewBatch(false);
       setAdjusting(null);
       setDetail(null);
+      setRemarkTarget(null);
       setHistoryScope(null);
       setBuilding('');
       setConvergence('');
@@ -548,6 +571,8 @@ export function ThresholdPage({
                       <div className="threshold-matrix-scroll">
                         <ThresholdList
                           batch={batch}
+                          changesById={changesById}
+                          remarks={remarks}
                           records={scoped.filter(
                             (record) =>
                               !query ||
@@ -567,6 +592,8 @@ export function ThresholdPage({
                     ) : (
                       <ThresholdMatrix
                         batch={batch}
+                        changesById={changesById}
+                        remarks={remarks}
                         key={`${activeDevice}:${activeComparison?.key}:${query}:${kind}:${building}:${onlyDifferences}`}
                         records={scoped}
                         building={selectedBuilding}
@@ -602,6 +629,7 @@ export function ThresholdPage({
         {detail && (
           <ThresholdDetail
             record={data.records.find((r) => r.id === detail)}
+            remarks={remarks}
             onClose={() => setDetail(null)}
             onEdit={canDirectEdit || canCreate ? openEdit : undefined}
             onHistory={canReadHistory ? (record) => { setDetail(null); setHistoryScope(record.id); } : undefined}
@@ -610,6 +638,18 @@ export function ThresholdPage({
           />
         )}
       </Suspense>
+      {remarkTarget && (
+        <ThresholdRemarkDialog
+          record={remarkTarget.record}
+          remark={remarkTarget.remark}
+          editable={remarks.canEdit(remarkTarget.record)}
+          onClose={() => setRemarkTarget(null)}
+          onSave={async command => {
+            await data.saveRemark(command);
+            toast.success('备注已保存');
+          }}
+        />
+      )}
       {editing && (
         <ThresholdDirectEdit
           key={editing.id}

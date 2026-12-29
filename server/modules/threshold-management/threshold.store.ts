@@ -27,14 +27,18 @@ import {
 } from '../../../shared/threshold-bitable';
 import {
   THRESHOLD_KINDS,
+  THRESHOLD_REMARK_LIMIT,
   WEAK_CURRENT_PROFESSION,
   type ThresholdCommand,
   type ThresholdInput,
   type ThresholdMutationResult,
   type ThresholdRecord,
+  type ThresholdRemark,
+  type ThresholdRemarkCommand,
   type ThresholdSnapshot,
   type ThresholdSyncJob,
   type ThresholdSyncState,
+  type ThresholdValueChange,
 } from '../../../shared/threshold-management.interface';
 
 export type ThresholdMutationScopeCheck = (records: readonly ThresholdRecord[]) => void;
@@ -48,10 +52,33 @@ interface Ledger extends ThresholdSnapshot {
       fingerprint: string;
       result: ThresholdMutationResult;
       actor?: string;
+      actorName?: string;
       before?: ThresholdRecord | null;
     }
   >;
 }
+
+function directValueChange(
+  receipt: Ledger['mutations'][string],
+  canRead?: (record: ThresholdRecord) => boolean,
+): ThresholdValueChange | undefined {
+  const { actor, actorName, before, result } = receipt;
+  const after = result.record;
+  if (!actor?.startsWith('admin:') || !result.clientMutationId?.startsWith('threshold-direct-') ||
+      result.operation !== 'update' || !before || !after || before.id !== after.id ||
+      before.value === after.value ||
+      (result.sync && result.sync.state !== 'success')) return undefined;
+  if (canRead && (!canRead(before) || !canRead(after))) return undefined;
+  return {
+    id: result.clientMutationId,
+    thresholdId: after.id,
+    changedAt: after.updatedAt,
+    operator: actorName || '管理员',
+    previousValue: before.value,
+    value: after.value,
+  };
+}
+
 function mutationScopeRecords(ledger: Ledger, id: string): ThresholdRecord[] {
   const receipt = ledger.mutations[id];
   if (!receipt) throw new NotFoundException('同步任务不存在');
@@ -72,7 +99,7 @@ export class ThresholdStore {
   ) {
     this.path = resolve(path);
   }
-  list(snapshotOnly = false): ThresholdSnapshot {
+  list(snapshotOnly = false, canReadDirect?: (record: ThresholdRecord) => boolean): ThresholdSnapshot {
     let ledger = this.read();
     if (snapshotOnly && this.hasPendingSeeds(ledger)) {
       throw new ServiceUnavailableException('阈值台账正在等待初始化，请稍后查询');
@@ -87,10 +114,21 @@ export class ThresholdStore {
         return current;
       });
     const { records, revision, updatedAt } = ledger;
+    const directChanges: ThresholdValueChange[] = [];
+    if (!snapshotOnly && canReadDirect) {
+      const current = new Map(records.map(record => [record.id, record]));
+      for (const receipt of Object.values(ledger.mutations)) {
+        const change = directValueChange(receipt, canReadDirect);
+        const record = change && current.get(change.thresholdId);
+        if (change && record && canReadDirect(record)) directChanges.push(change);
+      }
+    }
     return {
       records: records.map(normalizeThresholdEquipment),
       revision,
       updatedAt,
+      ...(ledger.remarks?.length ? { remarks: ledger.remarks, remarksRevision: ledger.remarksRevision } : {}),
+      ...(directChanges.length ? { directChanges } : {}),
       ...(this.syncEnabled && !snapshotOnly
         ? {
             syncResults: Object.values(ledger.mutations)
@@ -101,6 +139,45 @@ export class ThresholdStore {
           }
         : {}),
     };
+  }
+  saveRemark(command: ThresholdRemarkCommand, operator: string | undefined, authorize: ThresholdMutationScopeCheck): ThresholdRemark {
+    if (!command || typeof command.thresholdId !== 'string' || !command.thresholdId.trim() ||
+        typeof command.text !== 'string' || !command.text.trim() || command.text.length > THRESHOLD_REMARK_LIMIT ||
+        !Number.isSafeInteger(command.expectedThresholdVersion) || command.expectedThresholdVersion < 1 ||
+        !Number.isSafeInteger(command.expectedRemarkVersion) || command.expectedRemarkVersion < 0 ||
+        Object.keys(command).some(key => !['thresholdId', 'text', 'expectedThresholdVersion', 'expectedRemarkVersion'].includes(key))) {
+      throw new BadRequestException('请填写有效的备注内容和版本');
+    }
+    const text = command.text.trim();
+    if (sensitiveText.test(text)) throw new BadRequestException('口令和密钥不能保存到阈值台账');
+    return this.withLock(() => {
+      const ledger = this.read();
+      this.importSeeds(ledger);
+      const record = ledger.records.find(row => row.id === command.thresholdId);
+      if (!record) throw new NotFoundException('阈值已删除，请刷新列表');
+      authorize([record]);
+      if (record.version !== command.expectedThresholdVersion)
+        throw new ConflictException('阈值已变化，请刷新后重新编辑备注');
+      const current = ledger.remarks?.find(item => item.thresholdId === record.id);
+      if (current?.text === text) return current;
+      if ((current?.version ?? 0) !== command.expectedRemarkVersion)
+        throw new ConflictException('备注已被修改，请刷新后重新编辑');
+
+      // Remarks have their own revision so a note cannot invalidate an approval
+      // or a Feishu snapshot already being read for this threshold.
+      const version = (ledger.remarksRevision ?? 0) + 1;
+      const remark: ThresholdRemark = {
+        thresholdId: record.id,
+        text,
+        version,
+        updatedAt: new Date().toISOString(),
+        ...(operator?.trim() ? { operator: operator.trim() } : {}),
+      };
+      ledger.remarksRevision = version;
+      ledger.remarks = [...(ledger.remarks ?? []).filter(item => item.thresholdId !== record.id), remark];
+      this.write(ledger);
+      return remark;
+    });
   }
   pendingSync(): ThresholdSyncJob[] {
     // Every poll still checks for other writers and re-evaluates leases. A claim
@@ -205,13 +282,15 @@ export class ThresholdStore {
       return true;
     });
   }
-  syncResults(ids: string[], authorize?: ThresholdMutationScopeCheck): ThresholdMutationResult[] {
+  syncResults(ids: string[], authorize?: ThresholdMutationScopeCheck, includeDirect = false): ThresholdMutationResult[] {
     const ledger = this.read();
     return ids.map((id) => {
       const receipt = ledger.mutations[id];
       if (!receipt) throw new NotFoundException('同步任务不存在');
       authorize?.(mutationScopeRecords(ledger, id));
-      return structuredClone(receipt.result);
+      const result = structuredClone(receipt.result);
+      const directChange = includeDirect && directValueChange(receipt);
+      return directChange ? { ...result, directChange } : result;
     });
   }
   finishSync(
@@ -319,15 +398,16 @@ export class ThresholdStore {
       };
     });
   }
-  mutate(command: ThresholdCommand, actor: string): ThresholdMutationResult {
-    const apply = this.prepareMutation(command, actor);
+  mutate(command: ThresholdCommand, actor: string, actorName?: string): ThresholdMutationResult {
+    const apply = this.prepareMutation(command, actor, actorName);
     return this.withLock(() => {
       const ledger = this.read();
       const revision = ledger.revision;
       this.importSeeds(ledger);
       const result = apply(ledger);
       if (ledger.revision !== revision) this.write(ledger);
-      return result;
+      const directChange = directValueChange(ledger.mutations[command.clientMutationId]);
+      return directChange ? { ...result, directChange } : result;
     });
   }
   mutateApprovedBatch(commands: readonly ThresholdCommand[]): Array<{ result: ThresholdMutationResult } | { error: Error }> {
@@ -355,7 +435,7 @@ export class ThresholdStore {
       return results;
     });
   }
-  private prepareMutation(command: ThresholdCommand, actor: string): (ledger: Ledger) => ThresholdMutationResult {
+  private prepareMutation(command: ThresholdCommand, actor: string, actorName?: string): (ledger: Ledger) => ThresholdMutationResult {
     if (
       !command ||
       !['create', 'update', 'delete'].includes(command.operation) ||
@@ -480,6 +560,7 @@ export class ThresholdStore {
         fingerprint,
         result,
         actor,
+        ...(actorName?.trim() ? { actorName: actorName.trim() } : {}),
         before,
       };
       return result;
@@ -566,6 +647,20 @@ export class ThresholdStore {
           throw new Error('invalid record');
         ids.add(record.id);
       }
+      if (value.remarks !== undefined) {
+        const seen = new Set<string>();
+        if (!Array.isArray(value.remarks) || !Number.isSafeInteger(value.remarksRevision) || value.remarksRevision! < 1)
+          throw new Error('invalid remarks');
+        for (const remark of value.remarks) {
+          if (!remark || !ids.has(remark.thresholdId) || seen.has(remark.thresholdId) ||
+              typeof remark.text !== 'string' || !remark.text.trim() || remark.text.length > THRESHOLD_REMARK_LIMIT ||
+              !Number.isSafeInteger(remark.version) || remark.version < 1 || remark.version > value.remarksRevision! ||
+              typeof remark.updatedAt !== 'string' || !Number.isFinite(Date.parse(remark.updatedAt)) ||
+              (remark.operator !== undefined && typeof remark.operator !== 'string'))
+            throw new Error('invalid remark');
+          seen.add(remark.thresholdId);
+        }
+      }
       for (const receipt of Object.values(value.mutations)) {
         if (
           !receipt ||
@@ -584,6 +679,10 @@ export class ThresholdStore {
     }
   }
   private write(ledger: Ledger) {
+    if (ledger.remarks?.length) {
+      const active = new Set(ledger.records.map(record => record.id));
+      ledger.remarks = ledger.remarks.filter(remark => active.has(remark.thresholdId));
+    }
     const temporary = `${this.path}.${randomUUID()}.tmp`;
     let descriptor: number | undefined;
     try {
@@ -602,6 +701,7 @@ export class ThresholdStore {
     }
   }
 }
+const sensitiveText = /密码|口令|密钥|secret|password|token/i;
 function validateInput(value: unknown): ThresholdInput {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     throw new BadRequestException('阈值内容无效');
@@ -642,7 +742,7 @@ function validateInput(value: unknown): ThresholdInput {
       result[field] = (input[field] as string).trim();
     }
   if (
-    /密码|口令|密钥|secret|password|token/i.test(
+    sensitiveText.test(
       `${result.parameter} ${result.section} ${result.note} ${result.range || ''}`,
     )
   )

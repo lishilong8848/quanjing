@@ -112,6 +112,7 @@ export function mapMaintenance(
 export function summarizeMonthlyMaintenance(
   source: MaintenanceResponse,
   businessDate: string,
+  includeCompleted = false,
 ): MonthlyPatrolProgressSection {
   if (source.status !== 'ready' && source.status !== 'empty')
     return unavailableMonthlyPatrolProgress();
@@ -146,6 +147,9 @@ export function summarizeMonthlyMaintenance(
     if (missingStatus) parts.push(`${missingStatus} 项执行状态待核对`);
     return {
       complete: done === records.length,
+      done,
+      running,
+      overdue,
       missingStatus,
       text: parts.join('，'),
     };
@@ -154,7 +158,7 @@ export function summarizeMonthlyMaintenance(
     const records = source.records.filter(row => row.building === building);
     if (!records.length) return [];
     const m = metrics(records);
-    return m.complete ? [] : [{ building, text: m.text }];
+    return m.complete && !includeCompleted ? [] : [{ building, text: m.text }];
   });
   const totals = source.records.length ? metrics(source.records) : undefined;
   const summary = totals ? [totals.text] : [];
@@ -166,5 +170,14 @@ export function summarizeMonthlyMaintenance(
   return {
     summary: summary.join('；') || (planned ? '本月无维护计划' : '本月无非计划性维护'),
     rows,
+    ...(includeCompleted && totals ? {
+      counts: {
+        total: source.records.length,
+        completed: totals.done,
+        running: totals.running,
+        overdue: totals.overdue,
+        missingBuilding,
+      },
+    } : {}),
   };
 }

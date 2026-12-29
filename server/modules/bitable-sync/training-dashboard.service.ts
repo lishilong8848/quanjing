@@ -164,7 +164,7 @@ export class TrainingDashboardService {
     });
   }
 
-  async getMonthlyPatrolProgress(month: string): Promise<MonthlyPatrolProgressSection> {
+  async getMonthlyPatrolProgress(month: string, includeCompleted = false): Promise<MonthlyPatrolProgressSection> {
     const participation = await this.getMonthlyPatrolParticipation(month);
     const totals = participation.reduce((sum, row) => ({
       assignments: sum.assignments + row.assignments,
@@ -176,7 +176,7 @@ export class TrainingDashboardService {
     return {
       summary: totals.assignments ? rates(totals) : '本月无应训人次',
       rows: participation
-        .filter(row => row.signedIn < row.assignments || row.passed < row.assignments)
+        .filter(row => includeCompleted || row.signedIn < row.assignments || row.passed < row.assignments)
         .map(row => ({ building: row.building, text: rates(row) })),
     };
   }

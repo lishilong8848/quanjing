@@ -39,23 +39,28 @@ describe('DailyOperationsPatrolService', () => {
     });
     for (const card of [brief, buildDailyOperationsPatrolCard(report)]) {
       const markdown: string[] = [];
+      const panels: unknown[] = [];
       JSON.stringify(card, (_key, element) => {
         if (element?.tag === 'markdown') markdown.push(element.content);
+        if (element?.tag === 'collapsible_panel') panels.push(element);
         return element;
       });
       const content = markdown.join('\n');
       expect(content).not.toContain('B楼其它检修');
       expect(content).toContain('B楼 用电 上升 900%');
+      expect(panels).toContainEqual(expect.objectContaining({ element_id: 'pue_A', expanded: false }));
       if (confirmed) {
-        const correctedLines = content.split('\n').filter(line => line.includes('已修正'));
-        expect(correctedLines.map(line => line.replace(/^\d+\. /u, ''))).toEqual([
-          '2026-11-19 · A楼 PUE 已修正为 1.125',
-        ]);
-        expect(content).not.toMatch(/0\.056|1\.127|A楼 PUE 下降|沿用 2026-11-18|A楼直流输出电压过低报警检修|A楼第二项检修|A楼 用电 上升 900%/u);
+        expect(content).toContain('已修正 1 项');
+        expect(content).toContain('0.056 → </font><font color="green">**1.125**');
+        expect(content).toContain('2026-11-19 · A楼 PUE 已修正为 1.125');
+        expect(content).toContain('沿用 2026-11-18');
+        expect(content).not.toMatch(/1\.127|A楼 PUE 下降|A楼直流输出电压过低报警检修|A楼第二项检修|A楼 用电 上升 900%/u);
       } else {
         expect(content).toMatch(/\n *原始读数 0\.056，正常范围 1～1\.5\n *整栋能耗数据修正未确认/u);
         expect(content).toMatch(/\n *当日以下检修可能导致数据异常：\n *A楼直流输出电压过低报警检修\n *A楼第二项检修/u);
-        expect(content).not.toContain('已修正');
+        expect(content).toContain('已修正 0 项');
+        expect(content).toContain('<text_tag color="red">待核对</text_tag>');
+        expect(content).not.toContain('PUE 已修正为');
         expect(content).toContain('A楼 用电 上升 900%');
       }
     }
@@ -81,12 +86,21 @@ describe('DailyOperationsPatrolService', () => {
     const report = await createService(fixture).collectReport('2026-12-13');
     expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledTimes(1);
     expect(fixture.kpi.correctPatrolFacility).toHaveBeenCalledWith('2026-12-12', 'D楼', 1.6);
-    const text = JSON.stringify(buildDailyOperationsPatrolCard(report));
-    expect(text).toContain('D楼 PUE 已修正为 1.3');
-    expect(text).toContain('E楼 PUE 低于 1.1');
-    expect(text).toContain('未自动修正');
-    expect(text).toContain('A楼 PUE日数据缺失');
-    expect(text).not.toContain('E楼 PUE 已修正');
+    const brief = buildAttendanceMorningBrief({
+      reportDate: '2026-12-13', fetchedAt: '2026-12-13 09:35', sections: [], patrol: report,
+      scheduleUrl: 'https://example.test/schedule', dashboardUrl: 'https://example.test/dashboard',
+    });
+    for (const card of [brief, buildDailyOperationsPatrolCard(report)]) {
+      const text = JSON.stringify(card);
+      expect(text).toContain('D楼 PUE 已修正为 1.3');
+      expect(text).toContain('E楼 PUE 低于 1.1');
+      expect(text).toContain('未自动修正');
+      expect(text).toContain('A楼 PUE日数据缺失');
+      expect(text).not.toContain('E楼 PUE 已修正');
+      expect(text.match(/"element_id":"pue_[A-E]","expanded":false/g)).toHaveLength(5);
+      expect(text).toContain('已修正 1 项');
+      expect(text).toContain(`待处理 ${report.totalIssues - 1} 项`);
+    }
   });
 
   it('collects all four checks and sends exactly one normal card', async () => {

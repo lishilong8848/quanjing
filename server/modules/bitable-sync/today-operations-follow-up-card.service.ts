@@ -9,7 +9,7 @@ import { hasBusinessPermissionSomewhere, personalPermissionPagePaths } from '../
 import { TodayOperationsAnomalyGateway } from './today-operations-anomaly.gateway';
 import { TodayOperationsFollowUpCardStore } from './today-operations-follow-up-card.store';
 import { parseFollowUpCardAction } from './today-operations-follow-up-card.callback';
-import { buildFollowUpEditCard, buildFollowUpListCard, buildFollowUpProcessingCard, buildFollowUpResultCard, buildFollowUpNavigationErrorCard } from './today-operations-follow-up-card';
+import { buildFollowUpEditCard, buildFollowUpListCard, buildFollowUpProcessingCard, buildFollowUpResultCard, buildFollowUpNavigationErrorCard, withPatrolSummary } from './today-operations-follow-up-card';
 import { followUpRecordFingerprint, type FollowUpCardCommand, type FollowUpCardSnapshot } from './today-operations-follow-up-card.types';
 
 @Injectable()
@@ -100,7 +100,7 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
           this.actor(action.actorOpenId, 'read');
           const current = await this.store.getSnapshot(action.batchId, action.messageId);
           this.assertApp(current);
-          await this.gateway.patchInteractiveCard(action.messageId, this.render(current, this.canUpdate(action.actorOpenId)));
+          await this.patchView(action.messageId, current, this.render(current, this.canUpdate(action.actorOpenId)));
           const after = await this.store.getSnapshot(action.batchId, action.messageId);
           if (this.navigation.get(action.messageId) === marker && action.action === 'edit' &&
             after.message?.view.kind === 'edit' && after.message.view.index === action.index &&
@@ -108,7 +108,7 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
               after.records[action.index].revision !== current.records[action.index].revision)) {
             this.actor(action.actorOpenId, 'read');
             this.assertApp(after);
-            await this.gateway.patchInteractiveCard(action.messageId, this.render(after, this.canUpdate(action.actorOpenId)));
+            await this.patchView(action.messageId, after, this.render(after, this.canUpdate(action.actorOpenId)));
           }
           if (action.action === 'edit' && this.navigation.get(action.messageId) === marker) {
             // Feishu does not report keystrokes. Never PATCH a second refreshed form over a visible draft.
@@ -136,7 +136,7 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
             const fallback = row.pendingCommandId || row.record.completed
               ? this.render(current, this.canUpdate(action.actorOpenId))
               : buildFollowUpNavigationErrorCard(action.batchId, row, index);
-            await this.gateway.patchInteractiveCard(action.messageId, fallback);
+            await this.patchView(action.messageId, current, fallback);
           }).catch(fallbackError => this.logger.warn(`异常跟进打开失败提示未更新，可从原按钮重试：${safeError(fallbackError)}`));
         })
           .finally(() => { if (this.navigation.get(action.messageId) === marker) this.navigation.delete(action.messageId); });
@@ -160,7 +160,10 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
     const card = claimed.command.stage === 'written' ? this.render(claimed.snapshot, true)
       : claimed.command.stage === 'completed' ? buildFollowUpResultCard(action.batchId, row, action.index)
         : buildFollowUpProcessingCard(row.record, claimed.command.update);
-    return { toast: { type: 'info', content: claimed.claimed ? '跟进已受理，正在同步' : '该记录已受理，请勿重复提交' }, card };
+    return {
+      toast: { type: 'info', content: claimed.claimed ? '跟进已受理，正在同步' : '该记录已受理，请勿重复提交' },
+      card: withPatrolSummary(claimed.snapshot.message.summary, card),
+    };
   }
 
   schedulePendingTasks(): void {
@@ -202,7 +205,7 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
             const index = current.records.findIndex(row => row.record.recordId === command.recordId);
             if (current.message?.view.kind !== 'edit' || current.message.view.index !== index) return;
             const row = { ...current.records[index], record: { ...current.records[index].record, treatmentMeasure: command.update.treatmentMeasure } };
-            await this.gateway.patchInteractiveCard(command.sourceMessageId,
+            await this.patchView(command.sourceMessageId, current,
               buildFollowUpResultCard(command.batchId, row, index, '暂未确认同步结果，本次填写已保留，后台将重试'));
           }).catch(patchError => this.logger.warn(`同步提示更新失败：${safeError(patchError)}`));
         }
@@ -227,10 +230,14 @@ export class TodayOperationsFollowUpCardService implements OnModuleInit, OnModul
           : view.kind === 'edit'
             ? buildFollowUpResultCard(snapshot.batch.id, row, index)
             : buildFollowUpListCard(snapshot.batch.id, snapshot.records.map((item, position) => position === index ? row : item), view.page, true);
-        await this.gateway.patchInteractiveCard(target.messageId, card);
+        await this.patchView(target.messageId, snapshot, card);
       });
       await this.store.markPatched(command.id, target.messageId);
     }
+  }
+
+  private patchView(messageId: string, snapshot: FollowUpCardSnapshot, page: Record<string, unknown>) {
+    return this.gateway.patchInteractiveCard(messageId, withPatrolSummary(snapshot.message!.summary, page));
   }
 
   private render(snapshot: FollowUpCardSnapshot, canUpdate: boolean): Record<string, unknown> {

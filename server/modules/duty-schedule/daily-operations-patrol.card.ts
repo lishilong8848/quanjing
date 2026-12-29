@@ -1,4 +1,4 @@
-import { pueRange } from '../bitable-sync/pue-range';
+import { isNormalPue, pueRange } from '../bitable-sync/pue-range';
 import type {
   DailyOperationsPatrolCheckResult,
   DailyOperationsPatrolIssue,
@@ -7,6 +7,79 @@ import type {
 import { buildFollowUpEntryButton } from '../bitable-sync/today-operations-follow-up-card';
 
 const MAX_EXPANDED_ISSUES = 8;
+
+export type PatrolCardElement = { tag: string; [key: string]: unknown };
+
+export function patrolPanel(id: string, title: string, elements: PatrolCardElement[]): PatrolCardElement {
+  return {
+    tag: 'collapsible_panel',
+    element_id: id,
+    expanded: false,
+    vertical_spacing: '6px',
+    header: {
+      title: { tag: 'markdown', content: title },
+      padding: '6px 0px',
+      icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: 180,
+    },
+    elements,
+  };
+}
+
+export function buildPatrolPueSection(report: DailyOperationsPatrolReport | null) {
+  const check = report?.checks.find(item => item.key === 'facility');
+  const issues = new Map(check?.issues.map(issue => [issue.id, issue]));
+  // Saved attendance briefs from before per-building readings only have the correction.
+  const readings = check?.pueReadings ?? [...issues.values()].flatMap(issue =>
+    issue.pueCorrection ? [{ ...issue.pueCorrection, issueId: issue.id }] : [],
+  );
+  const issueIds = new Set<string>();
+  const pending: PatrolCardElement[] = [];
+  const corrected: PatrolCardElement[] = [];
+  const normal: PatrolCardElement[] = [];
+  const date = check?.evaluatedDate || check?.issues[0]?.date || '';
+  for (const { building, rawValue, issueId } of readings) {
+    const issue = issueId ? issues.get(issueId) : undefined;
+    if (issue) issueIds.add(issue.id);
+    const { min, max, label } = pueRange(building);
+    const id = `pue_${building[0]}`;
+    const limit = `<font color="grey">正常范围 ${label}</font>`;
+    const value = issue?.pueCorrection?.correctedValue;
+    if (issue && value !== undefined && isNormalPue(building, value)) {
+      const title = `**${building}**　<font color="grey">${rawValue} → </font><font color="green">**${value}**</font>　${limit}　<text_tag color="green">已修正</text_tag>`;
+      corrected.push(patrolPanel(id, title, [{
+        tag: 'markdown',
+        content: [patrolCorrectedLine(issue), escapeMarkdown(issue.pueCorrection?.resultNote)].filter(Boolean).join('\n'),
+      }]));
+    } else if (rawValue === null || !isNormalPue(building, rawValue)) {
+      const delta = rawValue === null ? '' : rawValue < min
+        ? `低于下限 ${Number((min - rawValue).toPrecision(10))}`
+        : `超上限 ${Number((rawValue - max).toPrecision(10))}`;
+      const reading = rawValue === null ? '数据缺失' : `${rawValue}　${delta}`;
+      const title = `**${building}**　<font color="red">**${reading}**</font>　${limit}　<text_tag color="red">待核对</text_tag>`;
+      const detail = issue
+        ? [`${escapeMarkdown(issue.date)} · ${escapeMarkdown(issue.title)}`, escapeMarkdown(issue.detail), ...patrolCorrectionLines(issue.pueCorrection)]
+        : [`${escapeMarkdown(date)} · ${building} PUE ${reading}，正常范围 ${label}`];
+      pending.push(patrolPanel(id, title, [{ tag: 'markdown', content: detail.join('\n') }]));
+    } else {
+      const title = `**${building}**　<font color="green">${rawValue}</font>　${limit}`;
+      normal.push(patrolPanel(id, title, [{
+        tag: 'markdown',
+        content: `${escapeMarkdown(date)} · ${building} PUE ${rawValue}，在正常范围 ${label} 内`,
+      }]));
+    }
+  }
+  const elements: PatrolCardElement[] = [];
+  if (readings.length) {
+    elements.push({ tag: 'markdown', content: `**昨日 PUE**　<font color="grey">${escapeMarkdown(date)}</font>` },
+      ...pending, ...corrected);
+    if (normal.length) {
+      elements.push(patrolPanel('pue_normal', `<font color="green">正常楼栋 ${normal.length} 栋</font>`, normal));
+    }
+  }
+  return { elements, issueIds, correctedCount: corrected.length };
+}
 
 export interface DailyOperationsPatrolCardOptions {
   dashboardUrl?: string;
@@ -20,8 +93,9 @@ export function buildDailyOperationsPatrolCard(
 ): Record<string, unknown> {
   const issueCount = report.checks.reduce((sum, check) => sum + check.count, 0);
   const hasAlerts = issueCount > 0;
+  const pue = buildPatrolPueSection(report);
   const issues = report.checks.flatMap((check) => check.issues)
-    .sort((left, right) => Number(Boolean(right.pueCorrection)) - Number(Boolean(left.pueCorrection)));
+    .filter(item => !pue.issueIds.has(item.id));
   const visibleIssues = issues.slice(0, MAX_EXPANDED_ISSUES);
   const remaining = Math.max(0, issues.length - visibleIssues.length);
   const actionElements = buildActions(options);
@@ -31,34 +105,29 @@ export function buildDailyOperationsPatrolCard(
       content: [
         `**巡视日期**  ${escapeMarkdown(report.businessDate)}`,
         `**巡视范围**  ${escapeMarkdown(report.startDate)} 至 ${escapeMarkdown(report.endDate)}`,
-        `**总体结果**  ${hasAlerts ? `<font color="red">发现 ${issueCount} 项需关注</font>` : '<font color="green">未发现异常</font>'}`,
+        `**异常汇总**  ${hasAlerts ? `<font color="red">待处理 ${issueCount - pue.correctedCount} 项</font>　<font color="green">已修正 ${pue.correctedCount} 项</font>` : '<font color="green">未发现异常</font>'}`,
       ].join('\n'),
     },
     { tag: 'hr' },
-    ...report.checks.map(buildCheckRow),
+    ...report.checks.map(check => buildCheckRow(check, check.key === 'facility' ? pue.correctedCount : 0)),
+    ...pue.elements,
   ];
 
-  if (hasAlerts) {
+  if (issues.length) {
     elements.push(
       { tag: 'hr' },
-      { tag: 'markdown', content: '**重点关注**' },
-      {
+      patrolPanel('patrol_details', `**其他巡视异常**　${issues.length} 项`, [{
         tag: 'markdown',
         content: [
-          ...visibleIssues.map(
-            (item, index) => {
-              const corrected = patrolCorrectedLine(item);
-              return corrected
-                ? `${index + 1}. ${corrected}`
-                : [`${index + 1}. **${escapeMarkdown(item.title)}**${item.date ? ` · ${escapeMarkdown(item.date)}` : ''}`,
-                  escapeMarkdown(item.detail), ...patrolCorrectionLines(item.pueCorrection)].join('\n   ');
-            },
-          ),
+          ...visibleIssues.map((item, index) => [
+            `${index + 1}. <font color="red">**${escapeMarkdown(item.title)}**</font>${item.date ? ` · ${escapeMarkdown(item.date)}` : ''}`,
+            escapeMarkdown(item.detail),
+          ].join('\n   ')),
           ...(remaining > 0
             ? [`<font color="grey">另 ${remaining} 项请打开看板核对</font>`]
             : []),
         ].join('\n'),
-      },
+      }]),
     );
   }
 
@@ -94,13 +163,17 @@ export function buildDailyOperationsPatrolCard(
 
 function buildCheckRow(
   check: DailyOperationsPatrolCheckResult,
+  correctedCount: number,
 ): Record<string, unknown> {
+  const pendingCount = check.count - correctedCount;
   const status =
     check.status === 'normal'
       ? '<font color="green">✅ 未发现异常</font>'
       : check.status === 'unavailable'
         ? `<font color="orange">⚠️ ${check.count} 项数据异常</font>`
-        : `<font color="red">● ${check.count} 项需关注</font>`;
+        : pendingCount
+          ? `<font color="red">● ${pendingCount} 项需关注</font>`
+          : `<font color="green">已修正 ${correctedCount} 项</font>`;
   return {
     tag: 'column_set',
     horizontal_spacing: '8px',

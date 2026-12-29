@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 import { TodayOperationsFollowUpCardService } from './today-operations-follow-up-card.service';
 import { TodayOperationsFollowUpCardStore } from './today-operations-follow-up-card.store';
+import { buildAttendanceMorningBrief } from '../duty-schedule/attendance-morning-brief.card';
 import type { TodayOperationsFollowUpRecord, TodayOperationsFollowUpUpdate } from './today-operations-anomaly.types';
 
 // Tests explicitly run recovery, so delayed callbacks cannot start hidden work after assertions.
@@ -111,6 +112,42 @@ describe('TodayOperationsFollowUpCardService', () => {
     expect(snapshot.message?.view).toEqual({ kind: 'edit', index: 0 });
     expect(gateway.updateFollowUp).not.toHaveBeenCalled();
     expect(gateway.patchInteractiveCard).not.toHaveBeenCalled();
+  });
+
+  it('keeps the published patrol brief visible throughout an E楼 PUE follow-up, including the callback and the background result', async () => {
+    const id = await service.prepare(['recA'], '2026-12-29');
+    const brief = buildAttendanceMorningBrief({
+      reportDate: '2026-12-29', fetchedAt: '2026-12-29 09:35', sections: [],
+      scheduleUrl: 'https://example.test/monthly-schedule', dashboardUrl: 'https://example.test/today-operations-panorama',
+      followUpCardId: id,
+      patrol: {
+        businessDate: '2026-12-29', startDate: '2026-12-29', endDate: '2027-01-05', generatedAt: '2026-12-29T01:35:00Z',
+        evaluatedFacilityPoints: 1, totalIssues: 1, hasAlerts: true,
+        checks: [{ key: 'facility', label: '用电 / PUE / 水耗', status: 'alert', count: 1, summary: 'E楼待核对',
+          issues: [{ id: 'pue', check: 'facility', title: 'E楼 PUE', date: '2026-12-28', severity: 'warning', detail: '低于下限' }],
+          pueReadings: [{ building: 'E楼', rawValue: 0, issueId: 'pue' }] }],
+      },
+    });
+    await service.bindMessage(id, messageA, brief);
+    const check = (card: typeof brief, text: string) => {
+      expect(card.header).toEqual(brief.header);
+      expect(card.body.elements.slice(0, brief.body.elements.length)).toEqual(brief.body.elements);
+      expect(JSON.stringify(card)).toContain(text);
+    };
+    await service.handle(view(id, 'list'));
+    await eventually(() => expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(1));
+    check(gateway.patchInteractiveCard.mock.calls[0][1], '填写跟进');
+    await service.handle(view(id, 'edit'));
+    await eventually(() => expect(gateway.patchInteractiveCard).toHaveBeenCalledTimes(2));
+    check(gateway.patchInteractiveCard.mock.calls[1][1], '保存本条跟进');
+    const response = await service.handle(submit(id, { status: 'acknowledged', measure: '等待采集器核验' }));
+    check(response.card as typeof brief, '正在同步');
+    await service.runPendingTasks();
+    check(gateway.patchInteractiveCard.mock.calls[2][1], '已知悉，待处理');
+    expect(gateway.updateFollowUp).toHaveBeenCalledTimes(1);
+    expect((await store.getSnapshot(id, messageA)).message?.summary).toEqual(brief);
+    await service.handle(view(id, 'summary'));
+    await eventually(() => expect(gateway.patchInteractiveCard).toHaveBeenLastCalledWith(messageA, brief));
   });
 
   it.each(['message', 'batch', 'index', 'app'] as const)('rejects a forged %s binding before starting work', async kind => {

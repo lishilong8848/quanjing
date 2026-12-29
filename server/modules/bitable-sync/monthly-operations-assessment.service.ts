@@ -147,14 +147,14 @@ export class MonthlyOperationsAssessmentService {
           ...RISK_INSPECTION_SOURCE,
           fieldNames: ['楼栋', '风险编号', '检查项目', '检查地点', '排查周期', '排查时间', '审核时间'],
         }),
-      ]).then(([summaries, details]) => summarizeMonthlyRisk(month, summaries, details))),
+      ]).then(([summaries, details]) => summarizeMonthlyRisk(month, summaries, details, true))),
       readMonthlyPatrolSource(() => read({
         ...ASSESSMENT_SOURCES.drill,
         fieldNames: [
           '计划ID', '计划编号', '最后更新', '计划演练时间', '实际演练时间', '创建时间', '演练年份', '演练月份',
           '实施区域', '演练状态', '执行状态', '审批状态',
         ],
-      }).then(plans => summarizeMonthlyDrills(month, plans))),
+      }).then(plans => summarizeMonthlyDrills(month, plans, true))),
     ]);
     return { risk, drill };
   }

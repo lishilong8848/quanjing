@@ -35,7 +35,7 @@ export class MonthlyOperationsMaintenanceService {
     const start = `${month}-01`;
     const end = new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
     const read = (kind: MaintenanceType) => readMonthlyPatrolSource(() =>
-      this.get(kind, start, end, true).then(source => summarizeMonthlyMaintenance(source, businessDate)),
+      this.get(kind, start, end, true).then(source => summarizeMonthlyMaintenance(source, businessDate, true)),
     );
     const [planned, unplanned] = await Promise.all([read('planned'), read('unplanned')]);
     return {

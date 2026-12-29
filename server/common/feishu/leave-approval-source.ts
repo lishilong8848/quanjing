@@ -6,6 +6,7 @@ import {
 } from '../config/external-services.config';
 import {
   calculateLeaveRequestImpact,
+  getLeaveScheduleDateRange,
   type LeaveRequestImpactSchedule,
 } from '../../../shared/leave-request-impact';
 import type { MonthlyScheduleLeaveAssignment } from '../../../shared/api.interface';
@@ -1012,15 +1013,17 @@ function dedupeLeaveAssignments(
   });
 }
 
+function readScheduleDate(record: BitableRecordItem): string | null {
+  return extractDateValue(pickField(record.fields || {}, [...SCHEDULE_DATE_FIELD_CANDIDATES]));
+}
+
 function buildLeaveImpactSchedule(
   scheduleRecord: BitableRecordItem,
   leaveName: string,
 ): LeaveRequestImpactSchedule | null {
   const recordId = getRecordId(scheduleRecord);
   const fields = scheduleRecord.fields || {};
-  const scheduleDate = extractDateValue(
-    pickField(fields, [...SCHEDULE_DATE_FIELD_CANDIDATES]),
-  );
+  const scheduleDate = readScheduleDate(scheduleRecord);
   if (!recordId || !scheduleDate) return null;
 
   const buildingText = extractDisplayText(
@@ -1045,11 +1048,7 @@ function buildLeaveImpactSchedule(
   };
 }
 
-export function projectManualLeaveMovement(
-  record: BitableRecordItem,
-  requests: readonly ApprovedLeaveRequest[],
-  allowMultipleOnSingleRoster = false,
-): { leave: string[]; substitutes: string[] } {
+function readManualRoster(record: BitableRecordItem) {
   const fields = record.fields || {};
   const rostered = new Set(extractStaffNames(pickField(fields, [
     'fldJi5bxBG', '人员（文本）', '人员文本', '人员', '长白班',
@@ -1059,7 +1058,25 @@ export function projectManualLeaveMovement(
     .find(field => Object.hasOwn(fields, field));
   const actualNames = new Set(extractStaffNames(actualField === undefined ? undefined : fields[actualField]).map(normalizeStaffName));
   const recordedLeave = new Set(extractStaffNames(pickField(fields, [...RAW_LEAVE_STAFF_FIELD_CANDIDATES])).map(normalizeStaffName));
-  const recordId = getRecordId(record);
+  return { record, recordId: getRecordId(record), rostered, actualField, actualNames, recordedLeave };
+}
+
+type ManualRoster = ReturnType<typeof readManualRoster>;
+
+export function projectManualLeaveMovement(
+  record: BitableRecordItem,
+  requests: readonly ApprovedLeaveRequest[],
+  allowMultipleOnSingleRoster = false,
+) {
+  return projectManualRosterMovement(readManualRoster(record), requests, allowMultipleOnSingleRoster);
+}
+
+function projectManualRosterMovement(
+  roster: ManualRoster,
+  requests: readonly ApprovedLeaveRequest[],
+  allowMultipleOnSingleRoster = false,
+): { leave: string[]; substitutes: string[] } {
+  const { record, recordId, rostered, actualField, actualNames, recordedLeave } = roster;
   const leave = new Set<string>();
   const substitutes = new Set<string>();
   for (const request of requests) {
@@ -1094,16 +1111,54 @@ export function projectManualLeaveMovement(
   return { leave: [...leave], substitutes: [...substitutes] };
 }
 
+function indexManualLeaveRoster(records: readonly BitableRecordItem[]) {
+  type Row = ManualRoster & { date: string };
+  const byId = new Map<string, Row>();
+  const byStaff = new Map<string, Row[]>();
+  const rosterDates = new Set<string>();
+  for (const record of records) {
+    const date = readScheduleDate(record);
+    if (!date) continue;
+    const row = { ...readManualRoster(record), date };
+    if (!row.recordId) continue;
+    rosterDates.add(date);
+    byId.set(row.recordId, row);
+    // Include all three sources so an actual shift change or an earlier leave
+    // write can still be found when the request has no linked roster IDs.
+    for (const name of new Set([...row.rostered, ...row.actualNames, ...row.recordedLeave])) {
+      const rows = byStaff.get(name) || [];
+      rows.push(row);
+      byStaff.set(name, rows);
+    }
+  }
+  const dates = [...rosterDates].sort();
+  return (request: ApprovedLeaveRequest): ManualRoster[] => {
+    if (!request.startAt || !request.endAt || !dates.length) return [];
+    const range = getLeaveScheduleDateRange(request.startAt, request.endAt);
+    if (!range || range.endDate < dates[0] || range.startDate > dates.at(-1)!) return [];
+    const candidates = request.impactedScheduleRecordIds.length
+      ? request.impactedScheduleRecordIds.map(id => byId.get(id))
+      : request.leaveStaff.flatMap(name => byStaff.get(normalizeStaffName(name)) || []);
+    return [...new Set(candidates)].filter((row): row is Row =>
+      !!row && row.date >= range.startDate && row.date <= range.endDate,
+    );
+  };
+}
+
 export function projectManualLeaveByRoster(
   records: readonly BitableRecordItem[],
   requests: readonly ApprovedLeaveRequest[],
   range: { startDate: string; endDate: string },
 ) {
   const result = new Map<string, Map<string, ReturnType<typeof projectManualLeaveMovement>>>();
+  if (!requests.length || !records.length) return result;
+  const findCandidates = indexManualLeaveRoster(records);
   for (const request of requests) {
+    const candidates = findCandidates(request);
+    if (!candidates.length) continue;
     let matchingRequest = request;
-    const matches = (candidate: ApprovedLeaveRequest) => records.filter(record =>
-      projectManualLeaveMovement(record, [{ ...candidate, substituteStaff: [] }]).leave.length,
+    const matches = (candidate: ApprovedLeaveRequest) => candidates.filter(row =>
+      projectManualRosterMovement(row, [{ ...candidate, substituteStaff: [] }]).leave.length,
     );
     let matched = matches(matchingRequest);
     if (request.workflowApproved && !request.impactedScheduleRecordIds.length && !matched.length) {
@@ -1124,7 +1179,7 @@ export function projectManualLeaveByRoster(
       // building/shift rows for the same person.
       if (request.leaveStaff.length !== 1) continue;
       const name = request.leaveStaff[0];
-      const schedules = matched.map(record => buildLeaveImpactSchedule(record, name))
+      const schedules = matched.map(row => buildLeaveImpactSchedule(row.record, name))
         .filter((row): row is LeaveRequestImpactSchedule => row !== null);
       const impact = calculateLeaveRequestImpact(schedules, {
         leaveStaffName: name, startAt: request.startAt || '', endAt: request.endAt || '',
@@ -1137,13 +1192,12 @@ export function projectManualLeaveByRoster(
           request.endAt.slice(0, 10) > range.endDate) continue;
       if (matched.length !== 1) continue;
     }
-    for (const record of matched) {
-      const movement = projectManualLeaveMovement(record, [matchingRequest], matched.length === 1);
+    for (const row of matched) {
+      const movement = projectManualRosterMovement(row, [matchingRequest], matched.length === 1);
       if (!movement.leave.length) continue;
-      const id = getRecordId(record);
-      const assignments = result.get(id) || new Map();
+      const assignments = result.get(row.recordId) || new Map();
       assignments.set(request.recordId, movement);
-      result.set(id, assignments);
+      result.set(row.recordId, assignments);
     }
   }
   return result;

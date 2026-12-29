@@ -9,9 +9,11 @@ import { ThresholdDialogContent as DialogContent } from './ThresholdDialogConten
 import { Button } from '@/components/ui/button';
 import { WEAK_CURRENT_PROFESSION, type ThresholdRecord } from '@shared/threshold-management.interface';
 import { weakCurrentAlarmLevel, weakCurrentAlertType } from './matrix-model';
+import { thresholdRemarkText, type ThresholdRemarkControls } from './ThresholdRemark';
 
 export function ThresholdDetail({
   record,
+  remarks,
   onClose,
   onEdit,
   onHistory,
@@ -20,6 +22,7 @@ export function ThresholdDetail({
   editLabel = '申请调整',
 }: {
   record: ThresholdRecord | undefined;
+  remarks?: ThresholdRemarkControls;
   onClose: () => void;
   onEdit?: (record: ThresholdRecord) => void;
   onHistory?: (record: ThresholdRecord) => void;
@@ -27,6 +30,7 @@ export function ThresholdDetail({
   syncing: boolean;
   editLabel?: string;
 }) {
+  const remark = record && remarks?.byId.get(record.id);
   return (
     <Dialog
       open
@@ -68,7 +72,8 @@ export function ThresholdDetail({
                 ] : [['参数分组', record.section], ['参数类型', record.kind]]),
                 ['运行范围', record.range],
                 ['告警使能', record.enabled],
-                ['备注', record.note],
+                ['备注', remark?.text ?? record.note],
+                ...(remark && record.note ? [['原表备注', record.note]] : []),
                 [
                   '原表',
                   record.source
@@ -84,6 +89,11 @@ export function ThresholdDetail({
               ))}
             </dl>
             <DialogFooter className="threshold-detail-actions">
+              {remarks?.canEdit(record) && (
+                <Button variant="outline" onClick={() => remarks.open(record)}>
+                  {thresholdRemarkText(record, remark) ? '修改备注' : '添加备注'}
+                </Button>
+              )}
               {onHistory && <Button variant="outline" onClick={() => onHistory(record)}>此项调整记录</Button>}
               {onDelete && (
                 <Button

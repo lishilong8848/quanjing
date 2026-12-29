@@ -3,6 +3,8 @@ import { ArrowLeftRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { SelectFiltered, type BatchSelection } from './ThresholdBatch';
+import type { ThresholdChangeIndex } from './ThresholdChangeBadge';
+import { ThresholdCellBadges, type ThresholdRemarkControls } from './ThresholdRemark';
 import { filteredBatchRecords, matchesQuery } from './batch-model';
 import {
   Tooltip,
@@ -27,6 +29,8 @@ const CAMPUS_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼'];
 
 function MatrixCell({
   batch,
+  changesById,
+  remarks,
   record,
   column,
   row,
@@ -36,6 +40,8 @@ function MatrixCell({
   onDetail,
 }: {
   batch?: BatchSelection;
+  changesById?: ThresholdChangeIndex;
+  remarks?: ThresholdRemarkControls;
   record?: ThresholdRecord;
   column: MatrixColumn;
   row: MatrixRow;
@@ -104,11 +110,19 @@ function MatrixCell({
           </span>
         )}
       </div>
+      <ThresholdCellBadges
+        record={record}
+        label={[column.building, column.location, row.section, alarmLevel, row.parameter].filter(Boolean).join(' · ')}
+        changesById={changesById}
+        remarks={remarks}
+      />
     </td>
   );
 }
 export const ThresholdMatrix = memo(function ThresholdMatrix({
   batch,
+  changesById,
+  remarks,
   records,
   query,
   onlyDifferences,
@@ -117,6 +131,8 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
   building,
 }: {
   batch?: BatchSelection;
+  changesById?: ThresholdChangeIndex;
+  remarks?: ThresholdRemarkControls;
   records: ThresholdRecord[];
   building?: string;
   query: string;
@@ -268,6 +284,8 @@ export const ThresholdMatrix = memo(function ThresholdMatrix({
               {visible.map((row, index) => (
                 <MatrixRowView
                   batch={batch}
+                  changesById={changesById}
+                  remarks={remarks}
                   key={row.key}
                   row={row}
                   columns={model.columns}
@@ -331,6 +349,8 @@ function MatrixRowView({
 }: {
   row: MatrixRow;
   batch?: BatchSelection;
+  changesById?: ThresholdChangeIndex;
+  remarks?: ThresholdRemarkControls;
   columns: MatrixColumn[];
   showSection: boolean;
   showParameter: boolean;

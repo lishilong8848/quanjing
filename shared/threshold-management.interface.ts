@@ -30,10 +30,36 @@ export interface ThresholdRecord extends ThresholdInput {
     noteCell?: string;
   } | null;
 }
+export interface ThresholdValueChange {
+  id: string;
+  thresholdId: string;
+  changedAt: string;
+  operator: string;
+  previousValue: string;
+  value: string;
+  reason?: string;
+}
+export const THRESHOLD_REMARK_LIMIT = 4000;
+export interface ThresholdRemark {
+  thresholdId: string;
+  text: string;
+  version: number;
+  updatedAt: string;
+  operator?: string;
+}
+export interface ThresholdRemarkCommand {
+  thresholdId: string;
+  text: string;
+  expectedThresholdVersion: number;
+  expectedRemarkVersion: number;
+}
 export interface ThresholdSnapshot {
   records: ThresholdRecord[];
   revision: number;
   updatedAt: string;
+  remarks?: ThresholdRemark[];
+  remarksRevision?: number;
+  directChanges?: ThresholdValueChange[];
   syncResults?: ThresholdMutationResult[];
   sourceSync?: ThresholdSourceSync;
 }
@@ -57,6 +83,7 @@ export interface ThresholdMutationResult {
   record: ThresholdRecord | null;
   revision: number;
   updatedAt: string;
+  directChange?: ThresholdValueChange;
   sync?: ThresholdSyncState;
 }
 export interface ThresholdSyncState {

@@ -1,7 +1,7 @@
 import {
   buildFollowUpEntryButton, buildFollowUpListCard, buildFollowUpEditCard,
   buildFollowUpProcessingCard, buildFollowUpResultCard,
-  buildFollowUpNavigationErrorCard,
+  buildFollowUpNavigationErrorCard, withPatrolSummary,
 } from './today-operations-follow-up-card';
 import { parseFollowUpCardAction } from './today-operations-follow-up-card.callback';
 import type { FollowUpCardRecord } from './today-operations-follow-up-card.types';
@@ -29,6 +29,27 @@ describe('daily follow-up card presentation', () => {
     const entry = buildFollowUpEntryButton(batch);
     expect(parseButton(entry)).toMatchObject({ kind: 'view', action: 'list', batchId: batch, page: 0 });
     expect(JSON.stringify(entry)).not.toContain('open_url');
+  });
+
+  it('preserves the daily counts and complete form even when the report fills the Feishu size limit', () => {
+    const summary = {
+      schema: '2.0', config: { update_multi: true },
+      header: { title: { tag: 'plain_text', content: '南通每日运维巡视同步 · 2026-12-29' } },
+      body: { elements: [{
+        tag: 'collapsible_panel', element_id: 'daily_alerts',
+        header: { title: { tag: 'markdown', content: '**异常汇总**　巡视关注 1 项' } },
+        elements: [{ tag: 'markdown', content: '明细'.repeat(5_000) }],
+      }] },
+    };
+    const page = buildFollowUpEditCard(batch, row(), 0);
+    const combined = withPatrolSummary(summary, page);
+    const text = JSON.stringify(combined);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(30 * 1024);
+    expect(combined.header).toEqual(summary.header);
+    expect(text).toContain('巡视关注 1 项');
+    expect(text).toContain('保存本条跟进');
+    expect(text).toContain('返回巡视摘要');
+    expect(withPatrolSummary(summary, summary)).toEqual(summary);
   });
 
   it('shows five actual records per page with stable batch indexes and a summary return', () => {

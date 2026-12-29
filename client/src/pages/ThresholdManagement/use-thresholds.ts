@@ -6,12 +6,15 @@ import {
   type ThresholdMutationResult,
   type ThresholdOverlay,
   type ThresholdRecord,
+  type ThresholdRemarkCommand,
   type ThresholdSnapshot,
+  type ThresholdValueChange,
 } from '@shared/threshold-management.interface';
 import {
   getThresholds,
   isUncertainThresholdError,
   mutateThreshold,
+  saveThresholdRemark,
   thresholdError,
   getThresholdSource,
   acceptThresholdCloud,
@@ -30,7 +33,14 @@ export function useThresholds(identity: string) {
   const [error, setError] = useState('');
   const [sourceError, setSourceError] = useState('');
   const [overlay, setOverlay] = useState<ThresholdOverlay>({});
-  const sync = useThresholdSync(snapshot?.syncResults, status !== 'denied');
+  const acceptDirectChange = useCallback((change: ThresholdValueChange) => {
+    const previous = cache.get(identity);
+    if (!previous || previous.directChanges?.some(item => item.id === change.id)) return;
+    const next = { ...previous, directChanges: [...(previous.directChanges || []), change] };
+    cache.set(identity, next);
+    if (mounted.current) setSnapshot(next);
+  }, [identity]);
+  const sync = useThresholdSync(snapshot?.syncResults, status !== 'denied', acceptDirectChange);
   const busy = useRef(new Set<string>());
   const epoch = useRef(0);
   const query = useRef<AbortController | null>(null);
@@ -101,11 +111,10 @@ export function useThresholds(identity: string) {
         const next = await getThresholdSource(controller.signal);
         if (controller.signal.aborted) return;
         setSourceError(next.sourceSync.error || '');
-        if (
-          next.sourceSync.state === 'ready' &&
-          !busy.current.size &&
-          next.revision > (cache.get(identity)?.revision || 0)
-        )
+        const current = cache.get(identity);
+        const remarksChanged = (next.remarksRevision ?? 0) > (current?.remarksRevision ?? 0);
+        if (!busy.current.size && (remarksChanged ||
+            (next.sourceSync.state === 'ready' && next.revision > (current?.revision ?? 0))))
           await refresh();
         else if (next.sourceSync.state !== snapshot.sourceSync?.state) {
           const previous = cache.get(identity);
@@ -164,6 +173,7 @@ export function useThresholds(identity: string) {
         );
         cache.set(identity, next);
         if (mounted.current) setSnapshot(next);
+        if (result.directChange) acceptDirectChange(result.directChange);
         sync.add(result);
         return result;
       } catch (cause) {
@@ -183,7 +193,26 @@ export function useThresholds(identity: string) {
           });
       }
     },
-    [identity, sync.add],
+    [identity, sync.add, acceptDirectChange],
+  );
+  const saveRemark = useCallback(async (command: ThresholdRemarkCommand) => {
+    const remark = await saveThresholdRemark(command);
+    const previous = cache.get(identity);
+    if (!mounted.current || !previous?.records.some(record => record.id === remark.thresholdId)) return;
+    const current = previous.remarks?.find(item => item.thresholdId === remark.thresholdId);
+    if (current && current.version >= remark.version) return;
+    // A concurrent refresh must not replace a confirmed remark with an older snapshot.
+    epoch.current += 1;
+    const next = {
+      ...previous,
+      remarks: [...(previous.remarks ?? []).filter(item => item.thresholdId !== remark.thresholdId), remark],
+    };
+    cache.set(identity, next);
+    setSnapshot(next);
+  }, [identity]);
+  const remarks = useMemo(
+    () => new Map(snapshot?.remarks?.map(remark => [remark.thresholdId, remark])),
+    [snapshot?.remarks],
   );
   const records = useMemo(
     () => applyThresholdOverlay(snapshot?.records || [], overlay),
@@ -237,6 +266,8 @@ export function useThresholds(identity: string) {
   );
   return {
     records,
+    remarks,
+    saveRemark,
     status,
     refreshing,
     error,

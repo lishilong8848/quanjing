@@ -2,6 +2,8 @@ import { axiosForBackend } from '@lark-apaas/client-toolkit/utils/getAxiosForBac
 import type {
   ThresholdCommand,
   ThresholdMutationResult,
+  ThresholdRemark,
+  ThresholdRemarkCommand,
   ThresholdSnapshot,
   ThresholdSourceSync,
 } from '@shared/threshold-management.interface';
@@ -43,6 +45,18 @@ export async function mutateThreshold(
     (command.operation !== 'delete' && !data.record?.id)
   )
     throw new Error('保存结果未确认，请重试');
+  return data;
+}
+export async function saveThresholdRemark(command: ThresholdRemarkCommand): Promise<ThresholdRemark> {
+  const { data } = await axiosForBackend({
+    url: '/api/threshold-management/remarks',
+    method: 'POST',
+    data: command,
+    timeout: 15000,
+  });
+  if (data?.thresholdId !== command.thresholdId || data.text !== command.text.trim() ||
+      !Number.isSafeInteger(data.version) || data.version < 1 || !Number.isFinite(Date.parse(data.updatedAt)))
+    throw new Error('备注保存结果未确认，请重试');
   return data;
 }
 export function thresholdError(error: unknown): string {
@@ -105,7 +119,7 @@ export async function retryThresholdSync(
 }
 export async function getThresholdSource(
   signal: AbortSignal,
-): Promise<{ sourceSync: ThresholdSourceSync; revision: number }> {
+): Promise<{ sourceSync: ThresholdSourceSync; revision: number; remarksRevision?: number }> {
   const { data } = await axiosForBackend({
     url: '/api/threshold-management/sync/source',
     method: 'GET',

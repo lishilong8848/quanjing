@@ -247,7 +247,7 @@ export function ThresholdForm({
             {field('enabled', '告警使能')}
             {field('range', '运行范围')}
             <div className="threshold-field threshold-span">
-              <Label htmlFor="threshold-note">备注</Label>
+              <Label htmlFor="threshold-note">原表备注</Label>
               <Textarea
                 id="threshold-note"
                 rows={2}
