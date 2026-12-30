@@ -8,7 +8,8 @@ function row(id: string, building: string, result: string, period = month) {
   return {
     record_id: id,
     fields: {
-      库存条目ID: id, 楼栋: building, 盘点月份: period,
+      库存条目ID: id, 楼栋: building, 盘点月份: period, 物品名称: '滤网', 物品类别号: 'A2044',
+      差异数量: result === '盘亏' ? -2 : 1, 单位: '片',
       盘点状态: result === '未确认' ? '待盘' : '已确认', 盘点结果: result,
     },
   };
@@ -25,8 +26,10 @@ it('counts the current month by unique item and building, including both types o
     summary: '已确认 3/4 项，待盘点 1 项，账实差异 2 项',
     counts: { total: 4, completed: 3, differences: 2 },
     rows: [
-      { building: 'A楼', text: '已确认 1/2 项，待盘点 1 项，账实差异 1 项' },
-      { building: 'H楼', text: '已确认 2/2 项，待盘点 0 项，账实差异 1 项' },
+      { building: 'A楼', text: '已确认 1/2 项，待盘点 1 项，账实差异 1 项',
+        exceptions: [{ title: '滤网', code: 'A2044', detail: '盘盈 1片' }] },
+      { building: 'H楼', text: '已确认 2/2 项，待盘点 0 项，账实差异 1 项',
+        exceptions: [{ title: '滤网', code: 'A2044', detail: '盘亏 2片' }] },
     ],
   });
   expect(read).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({

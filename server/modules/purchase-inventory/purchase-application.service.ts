@@ -56,8 +56,16 @@ import { PurchaseManagerApprovalService } from './purchase-manager-approval.serv
 import { comparisonAttachmentIssue } from '../../../shared/purchase-comparison-attachments';
 import { purchaseApplicationToday } from '../../../shared/purchase-application-date';
 import { readPurchaseSource } from './purchase-source-read';
+import {
+  isInventoryLedgerPreparationPending,
+  readInventoryLedgerSpecialty,
+  readInventoryMovementMaterialValue,
+  readInventorySpecification,
+  readInventoryUnit,
+} from '../inventory-management/inventory-inbound-catalog.rules';
 
-const CATALOG_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const REFERENCE_CACHE_TTL_MS = 4 * 60 * 60 * 1000;
+const INVENTORY_SEARCH_CACHE_TTL_MS = 60_000;
 /** Internal activation remains absent until lifecycle delivery and recovery are ready. */
 export const PURCHASE_LIFECYCLE_NEW_APPLICATIONS = 'PURCHASE_LIFECYCLE_NEW_APPLICATIONS';
 export const PURCHASE_LIFECYCLE_READINESS = 'PURCHASE_LIFECYCLE_READINESS';
@@ -176,24 +184,56 @@ export class PurchaseApplicationService {
     params: PurchaseApplicationCatalogSearchParams,
     forceRefresh = false,
   ): Promise<PurchaseApplicationCatalogItem[]> {
-    const appToken = await this.resolveAppToken();
-    const tableId = readEnv('FEISHU_ITEM_CATEGORY_TABLE_ID');
+    const building = clean(params.building);
+    const source = parseFeishuBitableLink(readEnv('FEISHU_WAREHOUSE_SOURCE_URL'));
+    const tableId = readEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID');
+    if (!tableId) throw new ServiceUnavailableException('库房库存台账尚未配置');
+    const appToken = await resolveBitableAppToken(this.httpService, {
+      appToken: readEnv('FEISHU_WAREHOUSE_APP_TOKEN') || source.appToken,
+      wikiToken: source.wikiToken,
+      tableName: '库房库存台账',
+    });
+    // The shared link opens the A楼 view. Scope the underlying ledger to the requested building.
     const records = await readPurchaseSource(this.httpService, {
       appToken,
       tableId,
-      tableName: '物品类别',
-      cacheTtlMs: CATALOG_CACHE_TTL_MS,
+      tableName: '库存台账',
+      filter: building ? { conjunction: 'and', conditions: [
+        { field_name: '楼栋', operator: 'is', value: [building] },
+      ] } : undefined,
+      cacheTtlMs: INVENTORY_SEARCH_CACHE_TTL_MS,
+      allowStale: false,
       forceRefresh,
     });
+    return this.filterCatalog(params, records
+      .filter(record => !isInventoryLedgerPreparationPending(record))
+      .map(mapInventoryRecord));
+  }
+
+  // Repair requests need the original specialty and catalog IDs for existing allocations.
+  async searchRepairPartsCatalog(
+    params: PurchaseApplicationCatalogSearchParams,
+    forceRefresh = false,
+  ): Promise<PurchaseApplicationCatalogItem[]> {
+    const records = await readPurchaseSource(this.httpService, {
+      appToken: await this.resolveAppToken(),
+      tableId: readEnv('FEISHU_ITEM_CATEGORY_TABLE_ID'),
+      tableName: '物品类别',
+      cacheTtlMs: REFERENCE_CACHE_TTL_MS,
+      forceRefresh,
+    });
+    return this.filterCatalog(params, records.map(mapCatalogRecord));
+  }
+
+  private filterCatalog(params: PurchaseApplicationCatalogSearchParams, items: PurchaseApplicationCatalogItem[]) {
     const query = clean(params.query).toLocaleLowerCase('zh-CN');
     const building = clean(params.building);
     const primaryCategory = clean(params.primaryCategory);
     const secondaryCategory = clean(params.secondaryCategory);
     const limit = clampLimit(params.limit);
 
-    return records
-      .map(mapCatalogRecord)
-      .filter((item) => item.name)
+    return items
+      .filter((item) => item.recordId && item.name)
       .filter((item) => !building || item.building === building)
       .filter(
         (item) => !primaryCategory || item.primaryCategory === primaryCategory,
@@ -299,7 +339,7 @@ export class PurchaseApplicationService {
       tableId,
       viewId,
       tableName: '在职人员',
-      cacheTtlMs: CATALOG_CACHE_TTL_MS,
+      cacheTtlMs: REFERENCE_CACHE_TTL_MS,
       forceRefresh,
     });
 
@@ -1363,6 +1403,24 @@ function mapCatalogRecord(
     specification: fieldText(fields, ['规格型号、设备序列号']),
     brand: fieldText(fields, ['品牌']),
     unit: fieldText(fields, ['计数单位']),
+  };
+}
+
+function mapInventoryRecord(
+  record: BitableRecordItem,
+): PurchaseApplicationCatalogItem {
+  const fields = record.fields || {};
+  return {
+    recordId: getRecordId(record),
+    sku: readInventoryMovementMaterialValue(fields.物品类别号).trim(),
+    name: readInventoryMovementMaterialValue(fields.名称).trim(),
+    building: fieldText(fields, ['楼栋']),
+    specialty: readInventoryLedgerSpecialty(record).trim(),
+    primaryCategory: fieldText(fields, ['一级分类']),
+    secondaryCategory: fieldText(fields, ['二级分类']),
+    specification: readInventorySpecification(fields).trim(),
+    brand: readInventoryMovementMaterialValue(fields.品牌).trim(),
+    unit: readInventoryUnit(fields.计数单位),
   };
 }
 

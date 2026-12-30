@@ -4518,6 +4518,31 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  async readVacancyOvertimeRoster(startDate: string, endDate: string, ids?: string[]) {
+    const source = this.scheduleSource('schedule');
+    const records = ids ? await fetchBitableRecordsByIds(this.httpService, source, ids)
+      : await fetchBitableRecords(this.httpService, {
+        ...source, forceRefresh: true, strict: true, allowStale: false,
+        filter: { conjunction: 'and', conditions: [
+          { field_name: '缺岗替班人员', operator: 'isNotEmpty', value: [] },
+          { field_name: '排班日期', operator: 'isGreater', value: ['ExactDate', String(Date.parse(startDate + 'T00:00:00+08:00') - 86400000)] },
+          { field_name: '排班日期', operator: 'isLess', value: ['ExactDate', String(Date.parse(endDate + 'T00:00:00+08:00') + 86400000)] },
+        ] },
+      });
+    return records.map(record => {
+      const fields = record.fields || {};
+      const names = extractDisplayValues(pickField(fields, ['缺岗替班人员', 'fldVhIK9z2']))
+        .flatMap(value => this.splitStaffNames(value));
+      return {
+        recordId: getRecordId(record), scheduleDate: this.scheduleRecordDate(record),
+        building: extractDisplayText(pickField(fields, ['机楼', '楼栋', '值守机楼', 'fldnP4gXMn'])),
+        team: extractDisplayText(pickField(fields, ['班组', '班别', 'fldE9Gwnk7'])),
+        shift: extractDisplayText(pickField(fields, ['班次', '值班班次', 'fldqPpOgW5'])),
+        names: [...new Set(names)].sort(),
+      };
+    });
+  }
+
   async readSubstituteOvertimePersonnel() {
     const [directory, profiles] = await Promise.all([
       this.getCachedActivePersonnelDirectory(),

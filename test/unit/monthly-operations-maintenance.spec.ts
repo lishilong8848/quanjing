@@ -124,7 +124,10 @@ describe('维护推进数据适配', () => {
       const service = new MonthlyOperationsMaintenanceService({} as never);
       const card = await service.getMonthlyPatrolProgress(range.asOf);
       expect(card.maintenance.summary).toBe('计划 255 项，已完成 8 项（3.1%），进行中 10 项，未开始 237 项，逾期未完成 0 项；已计入的 3 项楼栋待核对');
-      expect(card.maintenance.rows.map(row => row.building)).toEqual(['A楼']);
+      expect(card.maintenance.rows).toEqual([
+        { building: 'A楼', text: '计划 252 项，已完成 5 项（2.0%）' },
+        { text: '计划 3 项，已完成 3 项（100.0%）' },
+      ]);
       expect(card.unplanned.summary).toBe('共 4 项，已完成 0 项，进行中 4 项');
     } finally {
       fetch.mockRestore();
@@ -193,7 +196,7 @@ describe('维护推进数据适配', () => {
       const card = await service.getMonthlyPatrolProgress('2026-12-25');
       expect(card.maintenance).toMatchObject({
         summary: expect.stringContaining('计划 2 项，已完成 1 项'),
-        rows: [{ building: 'A楼', text: '计划 2 项，已完成 1 项（50.0%），进行中 0 项，未开始 1 项，逾期未完成 0 项' }],
+        rows: [{ building: 'A楼', text: '计划 2 项，已完成 1 项（50.0%）' }],
       });
       const current = await service.get('planned', '2026-12-01', '2026-12-25');
       expect(current.records.map(item => item.id)).toEqual(['early']);

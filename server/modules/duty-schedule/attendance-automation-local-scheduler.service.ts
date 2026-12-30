@@ -92,21 +92,17 @@ export class AttendanceAutomationLocalSchedulerService
           ? this.scheduleNextRun(run.scheduledAt)
           : null;
         const queuedNextTimer = this.nextRunTimer;
-        void this.runSafely(run)
-          .then((succeeded) => {
-            if (!succeeded) this.scheduleFinalRecovery(run);
-          })
-          .finally(() => {
-            if (
-              this.started &&
-              queuedNextRun &&
-              queuedNextTimer &&
-              this.nextRunTimer === queuedNextTimer &&
-              queuedNextRun.scheduledAt.getTime() < Date.now()
-            ) {
-              this.scheduleNextRun(run.scheduledAt);
-            }
-          });
+        void this.runSafely(run).finally(() => {
+          if (
+            this.started &&
+            queuedNextRun &&
+            queuedNextTimer &&
+            this.nextRunTimer === queuedNextTimer &&
+            queuedNextRun.scheduledAt.getTime() < Date.now()
+          ) {
+            this.scheduleNextRun(run.scheduledAt);
+          }
+        });
       },
       Math.max(1_000, run.scheduledAt.getTime() - Date.now()),
     );
@@ -181,8 +177,7 @@ export class AttendanceAutomationLocalSchedulerService
           continue;
         }
       }
-      const succeeded = await this.runSafely(run);
-      if (!succeeded) this.scheduleFinalRecovery(run);
+      await this.runSafely(run);
     }
     await this.recoverExternalSyncsSafely();
   }
@@ -194,19 +189,22 @@ export class AttendanceAutomationLocalSchedulerService
     ) {
       return true;
     }
+    let succeeded = false;
     try {
       const result = (await this.coordinator.run(run)) as {
         inProgress?: boolean;
       } | null;
-      return !result?.inProgress;
+      succeeded = !result?.inProgress;
     } catch (error) {
       this.logger.error(
         `考勤自动化任务失败：task=${run.task}, date=${run.date}, error=${error instanceof Error ? error.message : String(error)}`,
       );
-      return false;
     } finally {
+      // A backlog of archive or correction jobs must not delay the final-check retry.
+      if (!succeeded) this.scheduleFinalRecovery(run);
       await this.recoverExternalSyncsSafely();
     }
+    return succeeded;
   }
 
   private async recoverExternalSyncsSafely(): Promise<void> {
@@ -308,9 +306,7 @@ export class AttendanceAutomationLocalSchedulerService
       if (!this.started || run.date !== getShanghaiDateKey(new Date())) {
         return;
       }
-      void this.runSafely(run).then((succeeded) => {
-        if (!succeeded) this.scheduleFinalRecovery(run);
-      });
+      void this.runSafely(run);
     }, retryDelay);
     timer.unref?.();
     this.recoveryTimer = timer;

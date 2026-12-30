@@ -18,7 +18,8 @@ export function patrolPanel(id: string, title: string, elements: PatrolCardEleme
     vertical_spacing: '6px',
     header: {
       title: { tag: 'markdown', content: title },
-      padding: '6px 0px',
+      // Feishu rejects the two-value shorthand for collapsible panel headers.
+      padding: '6px 0px 6px 0px',
       icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey', size: '16px 16px' },
       icon_position: 'right',
       icon_expanded_angle: 180,

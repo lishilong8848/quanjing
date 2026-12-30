@@ -76,6 +76,25 @@ describe('DailyOperationsPatrolGateway', () => {
     expect(post.mock.calls[1][1]).not.toHaveProperty('open_id');
   });
 
+  it('keeps the Feishu card validation error when HTTP 400 rejects the post', async () => {
+    process.env.FEISHU_APP_ID = 'cli_test_app';
+    process.env.FEISHU_APP_SECRET = 'test_secret';
+    const post = jest.fn()
+      .mockResolvedValueOnce({ data: { code: 0, tenant_access_token: 'tenant-test' } })
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: {
+          status: 400,
+          data: { code: 230099, msg: 'ErrCode: 10002; ErrMsg: invalid panel header padding;' },
+        },
+        config: { headers: { Authorization: 'Bearer tenant-test' } },
+      });
+    const gateway = new DailyOperationsPatrolGateway({ axiosRef: { post } } as unknown as HttpService);
+    const message = await gateway.sendCard({ schema: '2.0' }, '2026-09-07').catch(error => error.message);
+    expect(message).toContain('HTTP 400，飞书错误码 230099，子错误码 10002，invalid panel header padding');
+    expect(message).not.toContain('tenant-test');
+  });
+
   it('updates an existing daily card by message id', async () => {
     process.env.FEISHU_APP_ID = 'cli_test_app';
     process.env.FEISHU_APP_SECRET = 'test_secret';

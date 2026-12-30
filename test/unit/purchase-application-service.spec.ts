@@ -62,6 +62,9 @@ describe('PurchaseApplicationService catalog reads', () => {
   const originalEnv = {
     sourceUrl: process.env.FEISHU_PURCHASE_INVENTORY_SOURCE_URL,
     catalogTableId: process.env.FEISHU_ITEM_CATEGORY_TABLE_ID,
+    warehouseTableId: process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID,
+    warehouseApp: process.env.FEISHU_WAREHOUSE_APP_TOKEN,
+    warehouseSource: process.env.FEISHU_WAREHOUSE_SOURCE_URL,
     submissionTableId: process.env.FEISHU_PURCHASE_SUBMISSION_TABLE_ID,
     executionTableId: process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID,
     employeeSourceUrl: process.env.FEISHU_ACTIVE_EMPLOYEE_SOURCE_URL,
@@ -82,6 +85,9 @@ describe('PurchaseApplicationService catalog reads', () => {
     process.env.FEISHU_PURCHASE_INVENTORY_SOURCE_URL =
       'https://vnet.feishu.cn/wiki/SiW9wuy9DiIsykkTkNUcM0HfnSb';
     process.env.FEISHU_ITEM_CATEGORY_TABLE_ID = 'tblhdbfhazvxIlmX';
+    process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID = 'tblpVtCm9X0YYcdN';
+    process.env.FEISHU_WAREHOUSE_APP_TOKEN = 'warehouse-app';
+    process.env.FEISHU_WAREHOUSE_SOURCE_URL = 'https://vnet.feishu.cn/base/warehouse-app?table=tblpVtCm9X0YYcdN&view=vewUY3AYxn';
     process.env.FEISHU_PURCHASE_SUBMISSION_TABLE_ID = 'tblIfmOB4VTUMmMh';
     process.env.FEISHU_PURCHASE_EXECUTION_TABLE_ID = 'tblKmajonrdwW7Z0';
     process.env.FEISHU_ACTIVE_EMPLOYEE_SOURCE_URL =
@@ -94,6 +100,9 @@ describe('PurchaseApplicationService catalog reads', () => {
   afterAll(() => {
     restoreEnv('FEISHU_PURCHASE_INVENTORY_SOURCE_URL', originalEnv.sourceUrl);
     restoreEnv('FEISHU_ITEM_CATEGORY_TABLE_ID', originalEnv.catalogTableId);
+    restoreEnv('FEISHU_WAREHOUSE_INVENTORY_TABLE_ID', originalEnv.warehouseTableId);
+    restoreEnv('FEISHU_WAREHOUSE_APP_TOKEN', originalEnv.warehouseApp);
+    restoreEnv('FEISHU_WAREHOUSE_SOURCE_URL', originalEnv.warehouseSource);
     restoreEnv(
       'FEISHU_PURCHASE_SUBMISSION_TABLE_ID',
       originalEnv.submissionTableId,
@@ -123,7 +132,7 @@ describe('PurchaseApplicationService catalog reads', () => {
     restoreEnv('FEISHU_ORG_VIEW_ID', originalEnv.orgViewId);
   });
 
-  it('filters catalog records and trims dirty Feishu option values', async () => {
+  it('searches only the warehouse ledger, scopes by building and trims dirty Feishu option values', async () => {
     (fetchBitableRecords as jest.Mock).mockResolvedValue([
       {
         record_id: 'rec-a4-paper',
@@ -131,10 +140,10 @@ describe('PurchaseApplicationService catalog reads', () => {
           SourceID: 'source-a4',
           名称: ' A4纸 ',
           楼栋: ' H楼 ',
-          专业: ' 其他 ',
+          所属设备: ' 配电 ',
           一级分类: ' D消耗类 ',
           二级分类: ' 办公耗材D2 ',
-          '规格型号、设备序列号': '80g 500张',
+          规格型号: '80g 500张',
           品牌: '得力',
           计数单位: ' 包 ',
           物品类别号: 'D2-001',
@@ -162,11 +171,14 @@ describe('PurchaseApplicationService catalog reads', () => {
       limit: 50,
     });
 
+    expect(resolveBitableAppToken).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ appToken: 'warehouse-app' }));
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(1);
     expect(fetchBitableRecords).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
         appToken: 'app-token',
-        tableId: 'tblhdbfhazvxIlmX',
+        tableId: 'tblpVtCm9X0YYcdN',
+        filter: { conjunction: 'and', conditions: [{ field_name: '楼栋', operator: 'is', value: ['H楼'] }] },
       }),
     );
     expect(result).toEqual([
@@ -175,7 +187,7 @@ describe('PurchaseApplicationService catalog reads', () => {
         sku: 'D2-001',
         name: 'A4纸',
         building: 'H楼',
-        specialty: '其他',
+        specialty: '电气',
         primaryCategory: 'D消耗类',
         secondaryCategory: '办公耗材D2',
         specification: '80g 500张',
@@ -183,6 +195,42 @@ describe('PurchaseApplicationService catalog reads', () => {
         unit: '包',
       },
     ]);
+  });
+
+  it('matches warehouse codes and specifications, keeping zero stock and excluding unfinished inbound rows', async () => {
+    const fields = {
+      名称: '空调过滤网', 楼栋: 'A楼', 物品类别号: 'A2034', 剩余库存: 0,
+      规格型号: [{ type: 'text', text: '1212X' }, { type: 'text', text: '375X30' }],
+      一级分类: 'A备品备件类', 二级分类: '常备件A2',
+    };
+    (fetchBitableRecords as jest.Mock).mockResolvedValue([
+      { record_id: 'rec1', fields },
+      { record_id: 'rec2', fields: { ...fields, 入库创建标识: '采购:test',
+        采购入库准备参数: JSON.stringify({ version: 1, status: 'prepared' }) } },
+      { record_id: 'rec3', fields: { ...fields, 二级分类: '其他' } },
+    ]);
+    const service = new PurchaseApplicationService({ axiosRef: {} } as never);
+    for (const query of ['a2034', '12x375', '过滤']) {
+      await expect(service.searchCatalog({ building: 'A楼', secondaryCategory: '常备件A2', query }))
+        .resolves.toEqual([expect.objectContaining({ recordId: 'rec1', specification: '1212X375X30' })]);
+    }
+  });
+
+  it('does not fall back to the item category table when the warehouse ledger is missing', async () => {
+    delete process.env.FEISHU_WAREHOUSE_INVENTORY_TABLE_ID;
+    const service = new PurchaseApplicationService({ axiosRef: {} } as never);
+    await expect(service.searchCatalog({ query: 'A4' })).rejects.toThrow('库房库存台账尚未配置');
+    expect(fetchBitableRecords).not.toHaveBeenCalled();
+  });
+
+  it('keeps the independent repair parts lookup tied to its existing specialty and record ID', async () => {
+    (fetchBitableRecords as jest.Mock).mockResolvedValue([{ record_id: 'recRepair', fields: {
+      名称: '风机', 楼栋: 'C楼', 专业: '暖通', 物品类别号: 'A2020',
+    } }]);
+    const service = new PurchaseApplicationService({ axiosRef: {} } as never);
+    await expect(service.searchRepairPartsCatalog({ building: 'C楼', query: '风机' }))
+      .resolves.toEqual([expect.objectContaining({ recordId: 'recRepair', specialty: '暖通' })]);
+    expect(fetchBitableRecords).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ tableId: 'tblhdbfhazvxIlmX' }));
   });
 
   it('sorts exact name matches first and clamps the result to 50 rows', async () => {

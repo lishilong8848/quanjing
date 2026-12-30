@@ -48,7 +48,7 @@ function fixture() {
   const workflow = {
     isEnabled: jest.fn().mockReturnValue(true),
     acceptSubstitutionApplication: jest.fn(),
-    retireSubstitutionApplication: jest.fn(async (recordId: string) => {
+    retireSubstitutionApplication: jest.fn(async (recordId: string, _key: string) => {
       const row = rows.find(entry => entry.recordId === recordId);
       if (row) row.fields.加班工作流状态 = '已驳回';
     }),
@@ -57,8 +57,101 @@ function fixture() {
     clientMutationId: row.fields.请求唯一ID,
   }))) };
   const service = new LeaveSubstituteOvertimeService(bitable as never, leave as never, overtime as never, workflow as never, store as never);
-  return { service, rows, bitable, leave, overtime, workflow };
+  return { service, rows, bitable, leave, overtime, workflow, store };
 }
+
+describe('缺岗替班人员直接填入排班底表', () => {
+  const now = new Date('2026-11-30T15:59:59Z');
+  function vacancy() {
+    const f = fixture();
+    const source = { recordId: 'recDuty', scheduleDate: date, team: 'B班', shift: '白', building: 'A楼', names: ['替班甲'] };
+    const list = jest.fn(async (_start: string, _end: string, ids?: string[]) =>
+      !ids && !source.names.length ? [] : [structuredClone(source)]);
+    Object.assign(f.bitable, { readVacancyOvertimeRoster: list });
+    f.bitable.getCachedLeaveRequestImpactSchedules.mockResolvedValue(['2026-11-16',date,'2026-11-18'].map(scheduleDate =>
+      ({ scheduleDate, dutyStaffActual: [], recordId: 'recSchedule' })));
+    f.bitable.readSubstituteOvertimePersonnel.mockResolvedValue([
+      { openId: 'ou_sub', name: '替班甲', buildings: ['A'], shift: 'C班', position: '值班员' },
+      { openId: 'ou_next', name: '替班乙', buildings: ['C'], shift: 'A班', position: '值班长' },
+      { openId: 'ou_long', name: '长白甲', buildings: ['A'], shift: '长白', position: '主管' },
+    ]);
+    const ledger: any[] = [];
+    f.store.listApplications.mockImplementation(async () => structuredClone(ledger));
+    f.workflow.acceptSubstitutionApplication.mockImplementation(async (clientMutationId, snapshot) => {
+      ledger.push({ clientMutationId, snapshot, phase: 'approval_pending' });
+    });
+    f.workflow.retireSubstitutionApplication.mockImplementation(async (id, key) => {
+      f.rows.splice(f.rows.findIndex(item => item.recordId === id), 1);
+      ledger.find(item => item.clientMutationId === key).phase = 'source_deleted';
+    });
+    return { ...f, source, list, ledger, run: () => f.service.reconcileVacancies(now, true) };
+  }
+
+  it('本月白班扣除午休，重复轮询不再申请，换人和清空只撤回本排班的自动申请', async () => {
+    const { run, list, source, rows, workflow } = vacancy();
+    await run();
+    expect(list).toHaveBeenCalledWith('2026-11-01', '2026-11-30');
+    expect(rows[0].fields).toMatchObject({ 加班时长: 8, 加班人员姓名: '替班甲', 加班原因: '缺岗替班自动申请' });
+    const original = rows[0].fields.请求唯一ID;
+    await run();
+    expect(workflow.acceptSubstitutionApplication).toHaveBeenCalledTimes(1);
+    source.names = ['替班乙'];
+    await run();
+    expect(workflow.retireSubstitutionApplication).toHaveBeenCalledWith('recAuto1', original);
+    expect(rows.map(r => r.fields.加班人员姓名)).toEqual(['替班乙']);
+    source.names = ['替班甲'];
+    await run();
+    expect(rows[0].fields.请求唯一ID).not.toEqual(original);
+    source.names = [];
+    await run();
+    expect(rows).toHaveLength(0);
+    expect(workflow.acceptSubstitutionApplication).toHaveBeenCalledTimes(3);
+  });
+
+  it('夜班跨日按15小时送审，长白、110站和以前月份不生成', async () => {
+    const { run, source, rows } = vacancy();
+    source.shift = '夜';
+    source.building = '110站';
+    await run();
+    source.building = 'A楼';
+    source.scheduleDate = '2026-10-31';
+    await run();
+    source.scheduleDate = date;
+    source.names = ['长白甲'];
+    await run();
+    expect(rows).toHaveLength(0);
+    source.names = ['长白甲', '替班乙'];
+    await run();
+    expect(rows.map(row => row.fields)).toEqual([expect.objectContaining({
+      加班时长: 15, 加班人员姓名: '替班乙', 加班开始时间: at(18), 加班结束时间: at(9) + 86400000,
+    })]);
+  });
+
+  it('清空已确认的替班人员时保留审批结果，标记人工核对且不重复写入', async () => {
+    const { run, source, ledger, rows, workflow, overtime } = vacancy();
+    await run();
+    ledger[0].phase = 'confirmed';
+    rows[0].fields.加班工作流状态 = '已确认';
+    source.names = [];
+    await run();
+    await run();
+    expect(rows[0].fields.加班工作流错误).toContain('人工核对');
+    expect(overtime.updateOvertimeRecord).toHaveBeenCalledTimes(1);
+    expect(workflow.retireSubstitutionApplication).not.toHaveBeenCalled();
+  });
+
+  it('手工记录已覆盖或写入前名单已变动时不创建也不撤回', async () => {
+    const { run, source, rows, workflow, list, overtime } = vacancy();
+    rows.push({ recordId: 'recManual', fields: { 加班人员: [{ id: 'ou_sub' }], 加班开始时间: at(9),
+      加班结束时间: at(18), 加班工作流状态: '已审批', 请求唯一ID: 'manual' } });
+    await run();
+    source.names = ['替班乙'];
+    list.mockResolvedValueOnce([structuredClone(source)]).mockResolvedValueOnce([{ ...source, names: [] }]);
+    await run();
+    expect(overtime.createSubstitutionOvertimeRecord).not.toHaveBeenCalled();
+    expect(workflow.retireSubstitutionApplication).not.toHaveBeenCalled();
+  });
+});
 
 describe('leave substitution generates pending overtime applications', () => {
   it('overlaps reads and verifies the source again before creating overtime', async () => {

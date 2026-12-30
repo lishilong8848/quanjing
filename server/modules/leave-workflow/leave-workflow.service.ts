@@ -209,9 +209,12 @@ export class LeaveWorkflowService {
 
   async reconcileSubstituteOvertimeSources(): Promise<void> {
     if (this.substituteOvertime) {
-      await this.substituteOvertime.reconcileChangedSources(
-        await this.store.listApplications(), id => this.store.getApplication(id),
-      );
+      const results = await Promise.allSettled([
+        this.store.listApplications().then(applications =>
+          this.substituteOvertime!.reconcileChangedSources(applications, id => this.store.getApplication(id))),
+        this.substituteOvertime.reconcileVacancies(),
+      ]);
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
     }
   }
 

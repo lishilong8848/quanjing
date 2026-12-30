@@ -553,7 +553,7 @@ export function validatePurchaseApplicationForUi(
       add(
         'itemName',
         item.mode === 'existing'
-          ? '请从目录选择已有物品'
+          ? '请从库存台账选择已有物品'
           : '请填写新增物品名称',
       );
     }

@@ -18,6 +18,8 @@ import type { LeaveWorkflowApplicationEntry } from './leave-workflow.store';
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const AUTO_PREFIX = 'overtime-request-leave-';
+// Keep the protected substitution namespace for manual-submit and attendance guards.
+const VACANCY_PREFIX = AUTO_PREFIX + 'vacancy-';
 const WITHDRAWN = new Set(['已撤回', '已撤销', '已取消', '已作废', '已驳回']);
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const leavePrefix = (id: string) => AUTO_PREFIX + hash(id).slice(0, 24) + '-';
@@ -124,8 +126,16 @@ export class LeaveSubstituteOvertimeService {
       // Legacy approved records are not precise enough to create extra hours.
       throw new ServiceUnavailableException('请先核对逐班替班安排，再生成加班申请');
     }
+    await this.applyShifts(prefix, revision, shifts, async () => await this.sourceState(application) === 'current');
+  }
+
+  private async applyShifts(
+    prefix: string, revision: number, shifts: Map<string, SubstituteOvertimeInterval[]>,
+    stillCurrent: () => Promise<boolean>, vacancyPeople?: Awaited<ReturnType<BitableSyncService['readSubstituteOvertimePersonnel']>>,
+  ) {
     if (!shifts.size) {
-      await this.retireOwned(prefix, await this.gateway.readSubstitutionOvertimeRecords());
+      const records = await this.gateway.readSubstitutionOvertimeRecords();
+      if (!vacancyPeople || await stillCurrent()) await this.retireOwned(prefix, records);
       return;
     }
     const periods = [...shifts.values()].flat();
@@ -136,8 +146,8 @@ export class LeaveSubstituteOvertimeService {
     const endDate = date(through);
     const [recorded, people, schedules] = await Promise.all([
       this.gateway.readSubstitutionOvertimeRecords(),
-      this.bitable.readSubstituteOvertimePersonnel(),
-      this.bitable.getCachedLeaveRequestImpactSchedules(startDate, endDate, { originalOnly: true }),
+      vacancyPeople ?? this.bitable.readSubstituteOvertimePersonnel(),
+      this.bitable.getCachedLeaveRequestImpactSchedules(startDate, endDate, { originalOnly: true, ...(vacancyPeople ? { freshRoster: true } : {}) }),
     ]);
     const owned = this.ownedRows(prefix, recorded);
     const coveredDays = new Set(schedules.map(row => row.scheduleDate));
@@ -203,13 +213,13 @@ export class LeaveSubstituteOvertimeService {
     }
     // Verify once more before changing either workflow. New rows are written
     // only after obsolete pending rows have been retired.
-    if (await this.sourceState(application) !== 'current') {
-      await this.retireOwned(prefix, owned);
+    if (!await stillCurrent()) {
+      if (!vacancyPeople) await this.retireOwned(prefix, owned);
       return;
     }
     await this.retireOwned(prefix, owned.filter(row => !retained.has(row.recordId)));
     for (const { id, fingerprint, interval, person } of desired) {
-      const reason = '请休假替班自动申请';
+      const reason = vacancyPeople ? '缺岗替班自动申请' : '请休假替班自动申请';
       const hours = calculateOvertimePayableHours(interval.startMs, interval.endMs);
       const matches = owned.filter(row => fieldText(row.fields, '请求唯一ID') === id);
       if (matches.length > 1) throw new ServiceUnavailableException('系统替班加班申请重复，请核对');
@@ -235,10 +245,73 @@ export class LeaveSubstituteOvertimeService {
     }
   }
 
+  async reconcileVacancies(now = new Date(), currentMonthOnly = false) {
+    if (!this.workflow.isEnabled()) return;
+    const startDate = new Date(now.getTime() + 8 * HOUR).toISOString().slice(0, 7) + '-01';
+    const end = new Date(startDate + 'T00:00:00Z');
+    end.setUTCMonth(end.getUTCMonth() + (currentMonthOnly ? 1 : 2), 0);
+    const endDate = end.toISOString().slice(0, 10);
+    const [roster, ledger] = await Promise.all([
+      this.bitable.readVacancyOvertimeRoster(startDate, endDate), this.store.listApplications(),
+    ]);
+    const prior = ledger.filter(entry => entry.clientMutationId.startsWith(VACANCY_PREFIX));
+    const tracked = prior.filter(entry => !['rejected', 'source_deleted'].includes(entry.phase) ||
+      (entry.phase === 'source_deleted' && entry.lastError));
+    // A cleared cell disappears from the filtered result. Verify its row by ID before retiring it.
+    const known = new Set(roster.map(row => row.recordId));
+    const missing = new Set<string>();
+    for (const entry of tracked) {
+      const date = new Date(Date.parse(entry.snapshot.plannedStartAt) + 8 * HOUR).toISOString().slice(0, 10);
+      const id = entry.clientMutationId.slice(VACANCY_PREFIX.length).split('-')[0];
+      if (date >= startDate && date <= endDate && !known.has(id)) missing.add(id);
+    }
+    if (missing.size) roster.push(...await this.bitable.readVacancyOvertimeRoster(startDate, endDate, [...missing]));
+    if (!roster.length) return;
+    const people = await this.bitable.readSubstituteOvertimePersonnel();
+    for (const row of roster) {
+      const { recordId, scheduleDate, names } = row;
+      if (!/^rec[a-zA-Z0-9]+$/.test(recordId) || !scheduleDate || scheduleDate < startDate || scheduleDate > endDate ||
+          !row.building || row.building.includes('110')) continue;
+      const prefix = VACANCY_PREFIX + recordId + '-';
+      const history = prior.filter(entry => entry.clientMutationId.startsWith(prefix));
+      try {
+        const shifts = new Map<string, SubstituteOvertimeInterval[]>();
+        const kind = resolveLeaveScheduleKind({ ...row, dutyStaffActual: [] });
+        if (kind !== 'white' && kind !== 'night') continue;
+        const group = createLeaveRequestShiftGroups([{
+          recordId, date: scheduleDate, building: row.building, team: row.team,
+          shift: row.shift, kind, scheduledHours: 0, leaveHours: 0, countedHours: 0,
+        }])[0];
+        const interval = requireInterval(group.startAt, group.endAt);
+        for (const name of names) {
+          const matches = people.filter(person => person.name === name);
+          if (matches.length !== 1 || !matches[0].openId) throw new Error('替班姓名无法唯一匹配');
+          const person = matches[0];
+          if (person.shift?.includes('长白') || person.buildings.some(value => value.includes('110'))) continue;
+          if (!/^[ABCD]班$/u.test(person.shift || '')) throw new Error('替班人班组待核对');
+          shifts.set(person.openId, [interval]);
+        }
+        const current = history.filter(entry => entry.phase !== 'source_deleted' || entry.lastError);
+        if (current.length === shifts.size && current.every(entry =>
+          entry.phase !== 'source_deleted' && shifts.has(entry.snapshot.applicantOpenId) &&
+          Date.parse(entry.snapshot.plannedStartAt) === interval.startMs &&
+          Date.parse(entry.snapshot.plannedEndAt) === interval.endMs)) continue;
+        const revision = 1 + history.filter(entry => entry.phase === 'source_deleted').length;
+        await withOvertimeSubmissionLock([prefix, ...names, ...current.map(entry => entry.snapshot.applicantName)], () =>
+          this.applyShifts(prefix, revision, shifts, async () => {
+            const [fresh] = await this.bitable.readVacancyOvertimeRoster(startDate, endDate, [recordId]);
+            return !!fresh && JSON.stringify(fresh) === JSON.stringify(row);
+          }, people));
+      } catch (error) {
+        this.logger.warn(`缺岗替班加班待核对 ${recordId} ${error instanceof Error ? error.message.slice(0, 120) : ''}`);
+      }
+    }
+  }
+
   async reconcileChangedSources(applications: LeaveWorkflowApplicationEntry[], readCurrent: (id: string) => Promise<LeaveWorkflowApplicationEntry | null>): Promise<void> {
     if (!this.workflow.isEnabled()) return;
     const pending = new Set((await this.store.listApplications())
-      .filter(row => row.clientMutationId.startsWith(AUTO_PREFIX) &&
+      .filter(row => row.clientMutationId.startsWith(AUTO_PREFIX) && !row.clientMutationId.startsWith(VACANCY_PREFIX) &&
         (row.phase !== 'source_deleted' || Boolean(row.lastError)))
       .map(row => row.clientMutationId.slice(0, AUTO_PREFIX.length + 25)));
     if (!pending.size) return;
@@ -299,7 +372,7 @@ export class LeaveSubstituteOvertimeService {
       }
       if (state === 'approved') {
         const message = '替班已调整，关联加班已审批或确认，请人工核对';
-        if (fieldText(row.fields, '加班工作流错误') !== message) {
+        if (fieldText(row.fields, '加班工作流错误') !== extractDisplayText(message)) {
           await this.gateway.updateOvertimeRecord(row.recordId, { 加班工作流错误: message });
         }
         needsReview = true;

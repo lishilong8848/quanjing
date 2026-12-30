@@ -18,6 +18,7 @@ export function buildMonthlyProgress(
   month: string,
   progress: MonthlyPatrolProgress,
   links?: Links,
+  maxDetailsPerProject = Infinity,
 ): PatrolCardElement[] {
   const maintenance = progress.maintenance.counts;
   const stocktake = progress.stocktake?.counts;
@@ -54,12 +55,28 @@ export function buildMonthlyProgress(
       return `[${label}](${url.toString().replace(/\(/g, '%28').replace(/\)/g, '%29')})`;
     };
     const label = project.key === 'drill' ? '演练（A–E 楼按实施楼栋计）' : project.label;
-    const details = [
-      `**${link(label)}**　${plain(section.summary)}`,
-      ...section.rows.map(row => row.building
-        ? `**${link(plain(row.building), row.building)}**　${detail(row.text)}`
-        : detail(row.text)),
-    ];
+    const summary = project.key === 'maintenance'
+      ? section.summary.replace(/，逾期未完成 0 项(?!（)/u, '') : section.summary;
+    const details = [`**${link(label)}**　${plain(summary)}`];
+    let remaining = maxDetailsPerProject;
+    let omitted = 0;
+    for (const row of section.rows) {
+      const prefix = row.building ? `**${link(plain(row.building), row.building)}**　`
+        : project.key === 'maintenance' ? '<font color="orange">**楼栋待核对**</font>　' : '';
+      details.push(prefix + detail(row.text));
+      if (!row.exceptions?.length) continue;
+      const shown = row.exceptions.slice(0, remaining);
+      remaining -= shown.length;
+      omitted += row.exceptions.length - shown.length;
+      const kind = project.key === 'stocktake' ? '差异' : '逾期';
+      details.push(`<font color="red">**${kind}${shown.length ? '明细' : ''} · ${row.exceptions.length} 项**</font>`);
+      for (const [index, item] of shown.entries()) {
+        const name = plain(item.title, true);
+        const meta = [plain(item.code, true), plain(item.detail, true)].filter(Boolean).join(' · ');
+        details.push(`${index + 1}．${name}\n<font color="grey">${meta}</font>`);
+      }
+    }
+    if (omitted) details.push(`另有 ${omitted} 项明细，请查看${link(project.label)}台账`);
     const title = `**${project.label}**　${headline(project.key, section)}`;
     elements.push(patrolPanel(`month_${project.key}`, title, [
       { tag: 'markdown', content: details.join('\n') },
@@ -120,6 +137,7 @@ function detail(value: string): string {
     .replace(/(\d+ 项楼栋待核对|数据待核对)/g, '<font color="orange">$&</font>');
 }
 
-function plain(value: string): string {
-  return value.replace(/[<>*_`\[\]\\]/g, '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+function plain(value: string, keepUnderscores = false): string {
+  const text = value.replace(/[<>*`\[\]\\]/g, '').replace(/[\r\n]+/g, ' ').slice(0, 300);
+  return keepUnderscores ? text : text.replace(/_/g, '');
 }

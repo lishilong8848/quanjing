@@ -1,8 +1,14 @@
 export const MONTHLY_OPERATION_BUILDINGS = ['A楼', 'B楼', 'C楼', 'D楼', 'E楼', 'H楼', '110站'] as const;
 
+export interface MonthlyPatrolException {
+  title: string;
+  code: string;
+  detail: string;
+}
+
 export interface MonthlyPatrolProgressSection {
   summary: string;
-  rows: { building?: string; text: string }[];
+  rows: { building?: string; text: string; exceptions?: MonthlyPatrolException[] }[];
   // Earlier saved morning briefs only have summary and rows.
   counts?: {
     total: number;

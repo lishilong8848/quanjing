@@ -3,6 +3,7 @@ import { Injectable } from '@nestjs/common';
 import { WAREHOUSE_BUILDINGS } from '../../../shared/inventory-management.interface';
 import {
   unavailableMonthlyPatrolProgress,
+  type MonthlyPatrolException,
   type MonthlyPatrolProgressSection,
 } from '../../../shared/monthly-patrol-progress';
 import { readEnv } from '../../common/config/external-services.config';
@@ -24,15 +25,16 @@ export class MonthlyPatrolStocktakeService {
       appToken: readEnv('FEISHU_STOCKTAKE_RESULTS_BASE') || STOCKTAKE_RESULTS_BASE,
       tableId: readEnv('FEISHU_STOCKTAKE_RESULTS_TABLE') || STOCKTAKE_RESULTS_TABLE,
       tableName: '库存盘点记录',
-      fieldNames: ['库存条目ID', '楼栋', '盘点月份', '盘点状态', '盘点结果'],
+      fieldNames: ['库存条目ID', '楼栋', '盘点月份', '盘点状态', '盘点结果', '物品名称', '物品类别号', '差异数量', '单位'],
       filter: { conjunction: 'and', conditions: [{ field_name: '盘点月份', operator: 'is', value: [month] }] },
       forceRefresh: true,
       allowStale: false,
       strict: true,
     });
     const seen = new Set<string>();
-    const buildings = new Map<string, { total: number; completed: number; differences: number }>();
     const counts = { total: 0, completed: 0, differences: 0 };
+    type BuildingResult = typeof counts & { exceptions: MonthlyPatrolException[] };
+    const buildings = new Map<string, BuildingResult>();
     for (const { fields = {} } of records) {
       if (stocktakeCellText(fields['盘点月份']) !== month) continue;
       const id = stocktakeCellText(fields['库存条目ID']).trim();
@@ -46,8 +48,17 @@ export class MonthlyPatrolStocktakeService {
         return unavailableMonthlyPatrolProgress();
       }
       seen.add(id);
-      const row = buildings.get(building) ?? { total: 0, completed: 0, differences: 0 };
+      const row: BuildingResult = buildings.get(building) ?? { total: 0, completed: 0, differences: 0, exceptions: [] };
       buildings.set(building, row);
+      if (difference) {
+        const delta = stocktakeCellText(fields['差异数量']).trim();
+        row.exceptions.push({
+          title: stocktakeCellText(fields['物品名称']).trim() || '物品名称待核对',
+          code: stocktakeCellText(fields['物品类别号']).trim(),
+          detail: delta && Number.isFinite(Number(delta))
+            ? `${result} ${Math.abs(Number(delta))}${stocktakeCellText(fields['单位'])}` : result,
+        });
+      }
       for (const target of [row, counts]) {
         target.total++;
         if (confirmed) target.completed++;
@@ -62,7 +73,7 @@ export class MonthlyPatrolStocktakeService {
       counts,
       rows: WAREHOUSE_BUILDINGS.flatMap(building => {
         const row = buildings.get(building);
-        return row ? [{ building, text: describe(row) }] : [];
+        return row ? [{ building, text: describe(row), ...(row.exceptions.length ? { exceptions: row.exceptions } : {}) }] : [];
       }),
     };
   }

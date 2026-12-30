@@ -5,6 +5,7 @@ import {
 } from '../../server/modules/duty-schedule/attendance-automation.scheduler';
 import { getTodayAttendanceFinalTasks } from '../../server/modules/duty-schedule/today-attendance.tasks';
 import { summarizeMonthlyDrills } from '../../server/modules/bitable-sync/month-end-progress.model';
+import { mapMaintenance, summarizeMonthlyMaintenance } from '../../server/modules/bitable-sync/monthly-operations-maintenance.model';
 
 const input = {
   reportDate: '2026-09-08',
@@ -112,6 +113,7 @@ it('groups by building and person, distinguishes directions, dates and capacity 
   expect(card.body.elements.length).toBeLessThanOrEqual(5);
   expect(card.body.elements[0]).toMatchObject({
     tag: 'collapsible_panel', element_id: 'daily_alerts', expanded: false,
+    header: { padding: '6px 0px 6px 0px' },
   });
   expect(text).toContain('text_tag');
   expect(text).toContain('异常跟进');
@@ -222,6 +224,71 @@ describe('unified monthly morning progress', () => {
   const build = (reportDate: string) =>
     buildAttendanceMorningBrief({ ...input, reportDate, monthlyProgress, monthlyProgressLinks });
 
+  const plannedCard = (extra: Record<string, unknown>[] = []) => {
+    const range = { start: '2026-12-01', end: '2026-12-31', asOf: '2026-12-29' };
+    const records = [
+      ...Array.from({ length: 47 }, (_, i) => ({ 楼栋: 'A楼', 维护实施状态: i < 45 ? '正常结束' : '未开始' })),
+      ...extra,
+    ].map((fields, i) => ({
+      record_id: String(i), fields: {
+        计划开始维护时间: range.start, 计划结束维护时间: '2026-12-29 09:30',
+        维护总项: '未逾期任务', 维护编号: `WH-${i}`, ...fields,
+      },
+    }));
+    const maintenance = summarizeMonthlyMaintenance({
+      kind: 'planned', status: 'ready', syncedAt: null, range, ...mapMaintenance('planned', records, range),
+    }, range.asOf, true);
+    return buildAttendanceMorningBrief({ ...input, reportDate: range.asOf,
+      monthlyProgress: { ...monthlyProgress, maintenance }, monthlyProgressLinks });
+  };
+
+  it('shows only plan and completion per building without overdue detail at the exact cutoff', () => {
+    const card = plannedCard();
+    const panel = JSON.stringify(card.body.elements.find(e => e.element_id === 'month_maintenance'));
+    expect(panel).toContain('计划 47 项，已完成 45 项（95.7%）');
+    expect(panel).not.toMatch(/逾期|未逾期任务|WH-|楼栋待核对/);
+  });
+
+  it('lists overdue work once under the right building or a separate unassigned group', () => {
+    const card = plannedCard([
+      { 楼栋: 'B楼', 维护实施状态: '进行中', 计划结束维护时间: '2026-12-29 09:29', 维护总项: '水泵维护' },
+      { 楼栋: 'B楼', 维护实施状态: '正常结束', 计划结束维护时间: '2026-12-02' },
+      { 楼栋: '', 维护实施状态: '延期未开始', 计划结束维护时间: null, 维护总项: 'EA118_C01机房空调维护' },
+      { 楼栋: '未知', 维护实施状态: '延期未开始', 维护总项: '监控主机维护' },
+      { 楼栋: 'C楼', 维护实施状态: '', 计划结束维护时间: '2026-12-01' },
+    ]);
+    const panel = card.body.elements.find(e => e.element_id === 'month_maintenance')!;
+    expect(JSON.stringify(panel.header)).toContain('逾期 3 项');
+    const body = JSON.stringify(panel.elements);
+    expect(body).toMatch(/A楼.*B楼.*逾期明细 · 1 项.*水泵维护.*WH-47.*2026-12-29 09:29.*C楼.*楼栋待核对.*逾期明细 · 2 项.*EA118_C01机房空调维护.*截止时间待核对.*监控主机维护/);
+    expect(body.match(/WH-/g)).toHaveLength(3);
+    expect(body).not.toMatch(/未逾期任务|building=undefined/);
+  });
+
+  it('lists stock discrepancies only for affected buildings and treats item names as text', () => {
+    const stocktake = { ...monthlyProgress.stocktake, rows: [
+      { building: 'A楼', text: '已确认 1/1 项，待盘点 0 项，账实差异 0 项' },
+      { building: 'D楼', text: '已确认 1/1 项，待盘点 0 项，账实差异 1 项',
+        exceptions: [{ title: '<at id=all>滤网</at>', code: 'A2044', detail: '盘亏 2片' }] },
+    ] };
+    const card = buildAttendanceMorningBrief({ ...input, monthlyProgress: { ...monthlyProgress, stocktake } });
+    const body = JSON.stringify(card.body.elements.find(e => e.element_id === 'month_stocktake'));
+    expect(body).toMatch(/D楼.*差异明细 · 1 项.*滤网.*A2044.*盘亏 2片/);
+    expect(body).not.toMatch(/<at |差异明细 · 0 项/);
+  });
+
+  it('keeps the totals, the other panels and follow-up actions when exception details exceed the budget', () => {
+    const card = plannedCard(Array.from({ length: 260 }, () => ({
+      楼栋: 'B楼', 维护实施状态: '延期未开始', 维护总项: '冷水机组季度维护'.repeat(12),
+    })));
+    const text = JSON.stringify(card);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(30 * 1024);
+    expect(text).toContain('逾期 260 项');
+    expect(text).toMatch(/另有 \d+ 项明细/);
+    expect(text).toContain('month_training');
+    expect(findButton(card, '异常跟进')).toBeDefined();
+  });
+
   it('labels the monthly drill count and counts a joint plan for each included building', () => {
     const drill = summarizeMonthlyDrills('2026-11', [
       { record_id: 'joint', fields: { 计划ID: 'joint', 演练年份: '2026', 演练月份: '11', 演练状态: '未开始', 实施区域: 'A楼、B楼' } },
@@ -248,7 +315,7 @@ describe('unified monthly morning progress', () => {
     for (const panel of panels) {
       expect(panel).toMatchObject({
         tag: 'collapsible_panel', expanded: false,
-        header: { title: { tag: 'markdown' }, icon_position: 'right' },
+        header: { title: { tag: 'markdown' }, padding: '6px 0px 6px 0px', icon_position: 'right' },
         elements: [expect.objectContaining({ tag: 'markdown' })],
       });
       expect(JSON.stringify(panel.header)).not.toContain('building=');

@@ -46,7 +46,7 @@ export class RepairPartsPurchase {
 
   async options(actor: PartsActor, scope: RepairPartsScope, specialty: string, query: string, fresh = false) {
     const building = warehouse(scope);
-    const rows = await this.applications.searchCatalog({ building, query, limit: 100 }, fresh);
+    const rows = await this.applications.searchRepairPartsCatalog({ building, query, limit: 100 }, fresh);
     return rows.filter(row => row.building === building && !!row.specialty && (!specialty || row.specialty === specialty) &&
       allowed(actor, { scope, specialty: row.specialty }, 'purchase', 'create')).map(row => ({
         ...row, building, catalogRecordId: row.recordId, inventoryRecordId: '', location: '', availableQuantity: 0,

@@ -15,7 +15,13 @@ describe('purchase application dashboard entry', () => {
       'client/src/pages/PurchaseInventoryManagement/PurchaseApplicationDialog.tsx',
     ),
     'utf8',
-  );
+  ).replace(/\r\n/g, '\n');
+
+  it('identifies the warehouse ledger as the source for existing items', () => {
+    expect(dialog).toContain('已有物品从飞书库存台账检索');
+    expect(dialog).not.toContain('已有物品从飞书物品类别表检索');
+    expect(dialog).toContain('已关联库存台账');
+  });
 
   it('opens the batch application dialog from the guarded header action and apply query', () => {
     expect(source).toContain(

@@ -96,14 +96,23 @@ export function buildAttendanceMorningBrief(input: AttendanceMorningBriefInput) 
   if (input.monthlyProgress) {
     const index = elements.length - 1;
     const month = input.reportDate.slice(0, 7);
-    const monthly = buildMonthlyProgress(month, input.monthlyProgress, input.monthlyProgressLinks);
+    let monthly = buildMonthlyProgress(month, input.monthlyProgress, input.monthlyProgressLinks);
     elements.splice(index, 0, ...monthly);
     if (overBudget()) {
-      // Retain the daily details and all actions when optional monthly links are large.
-      const compact = buildMonthlyProgress(month, input.monthlyProgress);
-      elements.splice(index, monthly.length, ...compact);
+      // Drop optional links first, then shorten long lists without losing counts or actions.
+      const replace = (next: PatrolCardElement[]) => {
+        elements.splice(index, monthly.length, ...next);
+        monthly = next;
+      };
+      replace(buildMonthlyProgress(month, input.monthlyProgress));
+      let limit = Math.max(...Object.values(input.monthlyProgress).map(section =>
+        section?.rows.reduce((n, row) => n + (row.exceptions?.length ?? 0), 0) ?? 0));
+      while (limit > 0 && overBudget()) {
+        limit = Math.floor(limit / 2);
+        replace(buildMonthlyProgress(month, input.monthlyProgress, undefined, limit));
+      }
       if (overBudget()) {
-        elements.splice(index, compact.length, { tag: 'markdown', content: `本月任务进展 · ${month}　请在全景平台查看` });
+        replace([{ tag: 'markdown', content: `本月任务进展 · ${month}　请在全景平台查看` }]);
         if (overBudget()) elements.splice(index, 1);
       }
     }

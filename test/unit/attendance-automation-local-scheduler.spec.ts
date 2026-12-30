@@ -556,7 +556,7 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
     scheduler.onModuleDestroy();
   });
 
-  it('retries a failed 09:35 catch-up on the same day', async () => {
+  it('retries a failed 09:35 catch-up while historical corrections are still running', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-09-09T01:36:00.000Z'));
     process.env = {
       ...originalEnv,
@@ -572,13 +572,20 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
       .fn()
       .mockRejectedValueOnce(new Error('temporary failure'))
       .mockResolvedValueOnce({ success: true });
+    let finishCorrections!: () => void;
+    const pendingCorrections = new Promise<void>((resolve) => {
+      finishCorrections = resolve;
+    });
+    const recoverPendingCorrections = jest.fn().mockReturnValue(pendingCorrections);
     const scheduler = new AttendanceAutomationLocalSchedulerService({
       run,
+      recoverPendingCorrections,
     } as any);
 
     scheduler.onModuleInit();
     await jest.advanceTimersByTimeAsync(1_000);
     expect(run).toHaveBeenCalledTimes(1);
+    expect(recoverPendingCorrections).toHaveBeenCalled();
 
     await jest.advanceTimersByTimeAsync(1_000);
     expect(run).toHaveBeenCalledTimes(2);
@@ -586,6 +593,9 @@ describe('AttendanceAutomationLocalSchedulerService configuration', () => {
       task: 'morning-off-duty-check',
       date: '2026-09-09',
     });
+    finishCorrections();
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(run).toHaveBeenCalledTimes(2);
     scheduler.onModuleDestroy();
   });
 

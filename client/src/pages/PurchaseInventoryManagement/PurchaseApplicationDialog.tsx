@@ -794,8 +794,8 @@ export function PurchaseApplicationDialog({
     if (existingTimer) window.clearTimeout(existingTimer);
     const sequence = (searchSequence.current.get(lineId) || 0) + 1;
     searchSequence.current.set(lineId, sequence);
+    setCatalogResults((current) => ({ ...current, [lineId]: [] }));
     if (!query.trim()) {
-      setCatalogResults((current) => ({ ...current, [lineId]: [] }));
       setCatalogLoading((current) => ({ ...current, [lineId]: false }));
       catalogSearchKeyRef.current.delete(lineId);
       return;
@@ -842,7 +842,7 @@ export function PurchaseApplicationDialog({
         }
       } catch {
         if (principalRequestGate.isCurrent(requestGeneration)) {
-          toast.error('物品目录搜索失败');
+          toast.error('库存台账搜索失败');
         }
       } finally {
         if (
@@ -1637,7 +1637,7 @@ export function PurchaseApplicationDialog({
                   采购物品明细
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  已有物品从飞书物品类别表检索，新增物品可直接填写
+                  已有物品从飞书库存台账检索，新增物品可直接填写
                 </p>
               </div>
               <Button
@@ -2387,7 +2387,7 @@ function CatalogOrNameInput(props: ItemEditorProps) {
           aria-describedby={errors.itemName ? errorId : undefined}
           disabled={disabled}
           className="h-8 bg-white pl-8 pr-8 text-xs"
-          placeholder="搜索名称/SKU/规格"
+          placeholder="搜索名称/类别号/规格"
           onChange={(event) => props.onSearch(event.target.value)}
         />
         {searching && (
@@ -2421,12 +2421,12 @@ function CatalogOrNameInput(props: ItemEditorProps) {
         !item.catalogRecordId &&
         results.length === 0 && (
           <p className="mt-1 text-[11px] text-slate-400">
-            输入关键词检索飞书物品目录
+            按当前楼栋和分类检索库存台账
           </p>
         )}
       {item.catalogRecordId && (
         <p className="mt-1 truncate text-[11px] text-emerald-600">
-          已关联目录 {item.sku || item.catalogRecordId}
+          已关联库存台账 {item.sku || ''}
         </p>
       )}
     </div>

@@ -6,6 +6,7 @@ import {
   Injectable,
 } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import { isAxiosError } from 'axios';
 import {
   getFeishuAuthPayload,
   readEnv,
@@ -100,7 +101,19 @@ export class DailyOperationsPatrolGateway {
         uuid,
       },
       requestConfig(await this.getTenantAccessToken()),
-    );
+    ).catch((error: unknown) => {
+      // Axios rejects HTTP 400 before assertFeishuSuccess sees the card error.
+      if (!isAxiosError(error) || !error.response) throw error;
+      const { status, data } = error.response;
+      if (!Number.isInteger(data?.code)) throw error;
+      const message = String(data.msg ?? '');
+      const subCode = /ErrCode:\s*(\d+)/u.exec(message)?.[1];
+      const reason = /ErrMsg:\s*([a-zA-Z ]{1,80})(?:;|$)/u.exec(message)?.[1];
+      const details = [`HTTP ${status}`, `飞书错误码 ${data.code}`];
+      if (subCode) details.push(`子错误码 ${subCode}`);
+      if (reason) details.push(reason.trim());
+      throw new BadGatewayException(`${failureMessage}：${details.join('，')}`);
+    });
     assertFeishuSuccess(response.data, failureMessage);
     const messageId = clean(response.data?.data?.message_id);
     if (!MESSAGE_ID_PATTERN.test(messageId)) {

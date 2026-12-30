@@ -136,7 +136,8 @@ export function buildOvertimeSourceDeletedCard(
       text: {
         tag: 'lark_md',
         content:
-          (substituteChanged ? '**原请假替班已取消或调整**' : '**底表记录已删除**') +
+          (substituteChanged ? snapshot.reason === '缺岗替班自动申请'
+            ? '**原缺岗替班已取消或调整**' : '**原请假替班已取消或调整**' : '**底表记录已删除**') +
           "\n<font color='grey'>审批和确认已终止，不再提醒</font>",
       },
     },

@@ -12,6 +12,7 @@ import { assessmentDate } from './monthly-operations-assessment.model';
 import {
   MONTHLY_OPERATION_BUILDINGS,
   unavailableMonthlyPatrolProgress,
+  type MonthlyPatrolException,
   type MonthlyPatrolProgressSection,
 } from '../../../shared/monthly-patrol-progress';
 const text = (v: unknown) => extractDisplayText(v).trim();
@@ -118,7 +119,8 @@ export function summarizeMonthlyMaintenance(
     return unavailableMonthlyPatrolProgress();
   const asOf = Date.parse(`${businessDate}T09:30:00+08:00`);
   const planned = source.kind === 'planned';
-  const metrics = (records: MaintenanceRow[]) => {
+  const metrics = (records: MaintenanceRow[], collectDetails = false) => {
+    const exceptions: MonthlyPatrolException[] = [];
     let done = 0, running = 0, notStarted = 0, overdue = 0, overdueUnknown = 0, missingStatus = 0;
     for (const row of records) {
       if (row.done) {
@@ -131,17 +133,28 @@ export function summarizeMonthlyMaintenance(
       else if (!row.running && execution.includes('未开始')) notStarted++;
       if (!planned) continue;
       const end = row.detail.find(detail => detail.label === '计划结束')?.value;
-      if (row.tags.includes('延期未开始')) overdue++;
-      else if (!end) overdueUnknown++;
-      else if (Date.parse(end) < asOf) {
-        if (execution) overdue++;
-        else overdueUnknown++;
+      const endTime = end ? Date.parse(end) : NaN;
+      const expired = endTime < asOf;
+      if (row.tags.includes('延期未开始') || (expired && execution)) {
+        overdue++;
+        if (collectDetails) {
+          const deadline = Number.isFinite(endTime)
+            ? new Date(endTime + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ')
+            : null;
+          exceptions.push({
+            title: row.title,
+            code: row.code,
+            detail: [deadline ? `计划截止 ${deadline}` : '截止时间待核对', execution].filter(Boolean).join(' · '),
+          });
+        }
+      } else if (!Number.isFinite(endTime) || expired) {
+        overdueUnknown++;
       }
     }
-    const summary = planned
-      ? `计划 ${records.length} 项，已完成 ${done} 项（${(100 * done / records.length).toFixed(1)}%），进行中 ${running} 项`
-      : `共 ${records.length} 项，已完成 ${done} 项，进行中 ${running} 项`;
-    const parts = [summary];
+    const progress = planned
+      ? `计划 ${records.length} 项，已完成 ${done} 项（${(100 * done / records.length).toFixed(1)}%）`
+      : `共 ${records.length} 项，已完成 ${done} 项`;
+    const parts = [progress, `进行中 ${running} 项`];
     if (notStarted) parts.push(`未开始 ${notStarted} 项`);
     if (planned) parts.push(`逾期未完成 ${overdue} 项${overdueUnknown ? `（另 ${overdueUnknown} 项待核对）` : ''}`);
     if (missingStatus) parts.push(`${missingStatus} 项执行状态待核对`);
@@ -151,21 +164,35 @@ export function summarizeMonthlyMaintenance(
       running,
       overdue,
       missingStatus,
+      progress,
+      exceptions,
       text: parts.join('，'),
     };
   };
-  const rows = MONTHLY_OPERATION_BUILDINGS.flatMap(building => {
-    const records = source.records.filter(row => row.building === building);
-    if (!records.length) return [];
-    const m = metrics(records);
-    return m.complete && !includeCompleted ? [] : [{ building, text: m.text }];
-  });
+  const rows: MonthlyPatrolProgressSection['rows'] = [];
+  const compact = planned && includeCompleted;
+  const addBuilding = (records: MaintenanceRow[], building?: string) => {
+    if (!records.length) return;
+    const m = metrics(records, compact);
+    if (m.complete && !includeCompleted) return;
+    rows.push({
+      ...(building ? { building } : {}),
+      text: compact ? m.progress : m.text,
+      ...(m.exceptions.length ? { exceptions: m.exceptions } : {}),
+    });
+  };
+  for (const building of MONTHLY_OPERATION_BUILDINGS) {
+    addBuilding(source.records.filter(row => row.building === building), building);
+  }
   const totals = source.records.length ? metrics(source.records) : undefined;
   const summary = totals ? [totals.text] : [];
   const excluded = source.invalid - (totals?.missingStatus ?? 0);
   if (excluded > 0) summary.push(`另有 ${excluded} 条记录未计入，归属日期或记录标识待核对`);
-  const missingBuilding = source.records.filter(row =>
-    !MONTHLY_OPERATION_BUILDINGS.some(building => building === row.building)).length;
+  const unassigned = source.records.filter(row =>
+    !MONTHLY_OPERATION_BUILDINGS.some(building => building === row.building));
+  const missingBuilding = unassigned.length;
+  // Keep the same records as the total, even if the sheet has no usable building.
+  if (compact) addBuilding(unassigned);
   if (missingBuilding) summary.push(`已计入的 ${missingBuilding} 项楼栋待核对`);
   return {
     summary: summary.join('；') || (planned ? '本月无维护计划' : '本月无非计划性维护'),
