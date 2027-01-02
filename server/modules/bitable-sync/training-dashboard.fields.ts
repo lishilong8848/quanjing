@@ -67,7 +67,6 @@ const ACTIVE_PLAN_FIELDS = [
 const NEW_HIRE_SCORE_FIELDS = [
   '新员工',
   '人员',
-  '人员（文本）',
   '楼栋',
   '入职日期',
   '计划考核截止日期',

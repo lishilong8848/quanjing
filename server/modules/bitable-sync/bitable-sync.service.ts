@@ -905,6 +905,9 @@ export class BitableSyncService implements OnModuleInit, OnModuleDestroy {
       tableId: this.FESTIVAL_IMPORTANT_TABLE_ID,
       viewId: this.FESTIVAL_IMPORTANT_VIEW_ID || undefined,
       tableName: 'festival-important-duty',
+      cacheTtlMs: 120_000,
+      strict: true,
+      allowStale: false,
       forceRefresh,
     });
   }

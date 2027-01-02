@@ -90,7 +90,7 @@ function getCacheDirectory(): string {
   );
 }
 
-function buildConfigSignature(legacyEmployeeField = false): string {
+function buildConfigSignature(legacyEmployeeField = false, legacyNewHireText = false): string {
   return JSON.stringify(
     TRAINING_TABLE_CONFIGS.map((config) => ({
       key: config.key,
@@ -100,7 +100,9 @@ function buildConfigSignature(legacyEmployeeField = false): string {
           ? config.fieldNames.map((name) =>
               name === '员工 （文本）' ? '员工' : name,
             )
-          : config.fieldNames,
+          : legacyNewHireText && config.key === 'newHireScores'
+            ? [...config.fieldNames, '人员（文本）']
+            : config.fieldNames,
       ),
     })).sort((left, right) => left.key.localeCompare(right.key)),
   );
@@ -120,9 +122,11 @@ function isValidSnapshot(
     value.version === SNAPSHOT_VERSION &&
     typeof value.savedAt === 'string' &&
     Number.isFinite(Date.parse(value.savedAt)) &&
-    // Accept only this field rename; table IDs and every other field must match.
+    // Older snapshots may also contain the retired new-hire text column.
     (value.configSignature === buildConfigSignature() ||
-      value.configSignature === buildConfigSignature(true)) &&
+      value.configSignature === buildConfigSignature(true) ||
+      value.configSignature === buildConfigSignature(false, true) ||
+      value.configSignature === buildConfigSignature(true, true)) &&
     isCompleteSources(value.sources)
   );
 }

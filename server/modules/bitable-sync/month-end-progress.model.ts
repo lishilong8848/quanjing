@@ -242,12 +242,31 @@ export function summarizeMonthlyDrills(
 ): MonthlyPatrolProgressSection {
   const { selected, incomplete, currentMonthSeen } = selectMonthlyDrillPlans(month, plans);
   const counts = new Map<string, { planned: number; done: number }>();
-  for (const { areas, done } of selected) {
+  const drillDetails: NonNullable<MonthlyPatrolProgressSection['drillDetails']> = {
+    registered: 0, pendingReview: [], pendingDrill: [],
+  };
+  for (const { row, areas, done } of selected) {
+    const fields = row.fields ?? {};
+    const actual = businessTimestamp(fields['实际演练时间']);
+    const status = text(fields['演练状态']);
     for (const place of areas.filter(area => buildings.includes(area))) {
       const count = counts.get(place) ?? { planned: 0, done: 0 };
       count.planned++;
       if (done) count.done++;
       counts.set(place, count);
+      if (!includeCompleted) continue;
+      if (actual) drillDetails.registered++;
+      if (status !== '待评估' && status !== '待演练') continue;
+      const planned = businessTimestamp(fields['计划演练时间']);
+      const item = {
+        building: `${place}楼`,
+        title: text(fields['演练场景']) || '未填写演练场景',
+        planId: text(fields['计划ID']) || text(fields['计划编号']),
+        ...(actual ? { actualTime: shanghaiDrillTime(actual) } : {}),
+        ...(planned ? { plannedTime: shanghaiDrillTime(planned) } : {}),
+      };
+      const list = status === '待评估' ? drillDetails.pendingReview : drillDetails.pendingDrill;
+      list.push(item);
     }
   }
   const rows: MonthlyPatrolProgressSection['rows'] = [];
@@ -273,6 +292,10 @@ export function summarizeMonthlyDrills(
   return {
     summary: planned ? `完成 ${done}/${planned} 项，剩余 ${planned - done} 项` : '本月无演练计划',
     rows,
-    ...(includeCompleted && planned ? { counts: { total: planned, completed: done } } : {}),
+    ...(includeCompleted && planned ? { counts: { total: planned, completed: done }, drillDetails } : {}),
   };
+}
+
+function shanghaiDrillTime(iso: string): string {
+  return new Date(Date.parse(iso) + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
 }

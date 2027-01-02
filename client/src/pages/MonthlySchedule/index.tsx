@@ -188,6 +188,7 @@ import {
   upsertExceptionFollowUpItemInIndex,
 } from '@shared/exception-follow-up-match';
 import { toast } from 'sonner';
+import { festivalDutyNames } from './festival-duty';
 import { getHolidayInfo, getLongWhiteRestInfo } from '@/utils/holidays';
 import { UniversalLink } from '@lark-apaas/client-toolkit/components/UniversalLink';
 import { buildTravelStaffGroups } from './travel-staff-groups';
@@ -683,7 +684,6 @@ type LongWhiteScheduleCache = Map<
   string,
   {
     longWhiteDutyBuildings: LongWhiteDutyStaffByBuilding[];
-    festivalSchedules: FestivalSchedule[];
     leaveStaffData: TodayLeaveStaffByBuilding[];
     fetchedAt: number;
   }
@@ -2745,7 +2745,59 @@ function EmergencyDutyAdjustmentPanel({
 }
 
 // 今日前后日期值班信息组件 - 磨玻璃效果
+type FestivalWindow = {
+  scope: string;
+  schedules: FestivalSchedule[];
+  status: 'ready' | 'loading' | 'error';
+};
+
+function useFestivalWindow(enabled: boolean, identity: string, date: string, refresh: number): FestivalWindow {
+  const scope = enabled ? JSON.stringify([identity, date]) : '';
+  const [windowData, setWindowData] = useState<FestivalWindow>();
+  useEffect(() => {
+    if (!scope) {
+      setWindowData(undefined);
+      return;
+    }
+    let disposed = false;
+    let pending = false;
+    const load = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const result = await getFestivalSchedules(
+          addDaysToDateKey(date, -1) || date,
+          addDaysToDateKey(date, 1) || date,
+        );
+        if (!disposed) setWindowData({ scope, schedules: result.schedules, status: 'ready' });
+      } catch (error) {
+        if (!disposed) {
+          logger.error('加载节日重保排班数据失败', error);
+          setWindowData(previous => ({
+            scope, schedules: previous?.scope === scope ? previous.schedules : [], status: 'error',
+          }));
+        }
+      } finally {
+        pending = false;
+      }
+    };
+    const refreshVisible = () => {
+      if (!document.hidden) void load();
+    };
+    void load();
+    const timer = window.setInterval(refreshVisible, 120_000);
+    document.addEventListener('visibilitychange', refreshVisible);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshVisible);
+    };
+  }, [date, scope, refresh]);
+  return windowData?.scope === scope ? windowData : { scope, schedules: [], status: 'loading' };
+}
+
 interface TodayAndNearbySchedulesProps {
+  festival: FestivalWindow;
   selectedDate: Date;
   schedules: MonthlySchedule[];
   getScheduleByDateAndBuilding: (
@@ -2764,6 +2816,7 @@ interface TodayAndNearbySchedulesProps {
 }
 
 function TodayAndNearbySchedules({
+  festival,
   selectedDate,
   schedules,
   getScheduleByDateAndBuilding,
@@ -2820,6 +2873,7 @@ function TodayAndNearbySchedules({
         {relevantDays.map(({ date, isToday, label }) => {
           const dateStr = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
           const holidayInfo = getHolidayInfo(dateStr);
+          const guards = holidayInfo.isHoliday ? festivalDutyNames(festival.schedules, dateStr) : [];
           const emergencyDuty = getEmergencyDutyByDate(dateStr);
           const sealing = getSealingInfoByDate(dateStr);
 
@@ -2872,7 +2926,20 @@ function TodayAndNearbySchedules({
                     </span>
                   )}
                 </div>
-                {/* 应急人员右侧 */}
+                {guards.length ? (
+                  <div className="max-w-[45%] text-right text-[10px] font-semibold leading-4 text-emerald-700"
+                    data-emergency-duty-state="festival">
+                    重保：{guards.map(name => (
+                      <StaffProfilePopover key={name} name={name} profile={getStaffProfile(personProfileMap, name)}
+                        className="ml-1 whitespace-nowrap" />
+                    ))}
+                    {festival.status === 'error' && <span className="text-amber-700">（上次结果）</span>}
+                  </div>
+                ) : holidayInfo.isHoliday && festival.scope && festival.status !== 'ready' ? (
+                  <span className="text-[10px] text-slate-500">
+                    {festival.status === 'loading' ? '重保加载中' : '重保读取失败'}
+                  </span>
+                ) : (
                 <div
                   data-emergency-duty-state={
                     emergencyDuty.loadState === 'error' &&
@@ -2894,6 +2961,7 @@ function TodayAndNearbySchedules({
                     profileMap={personProfileMap}
                   />
                 </div>
+                )}
               </div>
 
               {/* 楼栋值班信息 */}
@@ -3365,6 +3433,7 @@ function TodayPersonnelMovementCard({
 
 // 今日长白班在岗一览组件
 interface TodayEngineersOnDutyProps {
+  festival: FestivalWindow;
   selectedDate: Date;
   personProfileMap: StaffProfileMap;
   readTodayLeaveStaff?: TodayLeaveReader;
@@ -3374,6 +3443,7 @@ interface TodayEngineersOnDutyProps {
 }
 
 function TodayEngineersOnDuty({
+  festival,
   selectedDate,
   personProfileMap,
   readTodayLeaveStaff,
@@ -3384,9 +3454,7 @@ function TodayEngineersOnDuty({
   const [longWhiteDutyBuildings, setLongWhiteDutyBuildings] = useState<
     LongWhiteDutyStaffByBuilding[]
   >([]);
-  const [festivalSchedules, setFestivalSchedules] = useState<
-    FestivalSchedule[]
-  >([]);
+  const festivalNames = festivalDutyNames(festival.schedules, formatDateKey(selectedDate));
   const [leaveStaffData, setLeaveStaffData] = useState<
     TodayLeaveStaffByBuilding[]
   >([]);
@@ -3431,7 +3499,6 @@ function TodayEngineersOnDuty({
 
     if (cached) {
       setLongWhiteDutyBuildings(cached.longWhiteDutyBuildings);
-      setFestivalSchedules(cached.festivalSchedules);
       setLeaveStaffData(cached.leaveStaffData);
       setLoading(false);
 
@@ -3442,54 +3509,30 @@ function TodayEngineersOnDuty({
       if (!preserveExistingOnError) setLoading(true);
     }
 
-    let festivalScheduleLoadFailed = false;
-    const fetchFestivalSchedulesForDate = async (): Promise<
-      FestivalSchedule[]
-    > => {
-      try {
-        const festivalData = await getFestivalSchedules(dateStr, dateStr);
-        return festivalData.schedules || [];
-      } catch (festivalError) {
-        logger.error('加载节日重保排班数据失败', festivalError);
-        festivalScheduleLoadFailed = true;
-        return [];
-      }
-    };
-
     try {
       if (!isLongWhiteWorkday) {
-        const festivalSchedulesForDate = await fetchFestivalSchedulesForDate();
 
         if (requestId !== loadSeqRef.current) {
-          return;
-        }
-        if (festivalScheduleLoadFailed && preserveExistingOnError) {
           return;
         }
 
         longWhiteScheduleCache.set(cacheKey, {
           longWhiteDutyBuildings: [],
-          festivalSchedules: festivalSchedulesForDate,
           leaveStaffData: [],
           fetchedAt: Date.now(),
         });
         setLongWhiteDutyBuildings([]);
         setLeaveStaffData([]);
-        setFestivalSchedules(festivalSchedulesForDate);
         return;
       }
 
       // 同时获取排班数据和请假数据
-      const [dutyData, leaveData, festivalSchedulesForDate] = await Promise.all(
+      const [dutyData, leaveData] = await Promise.all(
         [
           getLongWhiteDutyStaff(dateStr),
           readTodayLeaveStaff?.(dateStr),
-          fetchFestivalSchedulesForDate(),
         ],
       );
-      if (festivalScheduleLoadFailed && preserveExistingOnError) {
-        return;
-      }
 
       const buildings = dutyData.buildings || [];
       const leaveStaffDataForDate = leaveData?.buildings || [];
@@ -3500,19 +3543,16 @@ function TodayEngineersOnDuty({
 
       longWhiteScheduleCache.set(cacheKey, {
         longWhiteDutyBuildings: buildings,
-        festivalSchedules: festivalSchedulesForDate,
         leaveStaffData: leaveStaffDataForDate,
         fetchedAt: Date.now(),
       });
       setLongWhiteDutyBuildings(buildings);
       setLeaveStaffData(leaveStaffDataForDate);
-      setFestivalSchedules(festivalSchedulesForDate);
     } catch (error) {
       logger.error('加载长白班在岗人员失败', error);
       // 出错时清空数据，避免显示旧数据
       if (requestId === loadSeqRef.current && !preserveExistingOnError) {
         setLongWhiteDutyBuildings([]);
-        setFestivalSchedules([]);
         setLeaveStaffData([]);
       }
     } finally {
@@ -3600,7 +3640,9 @@ function TodayEngineersOnDuty({
           )}
         </div>
         <div className="flex items-center gap-3">
-          {festivalSchedules.length > 0 ? (
+          {festival.status === 'error' ? (
+            <span className="text-xs text-amber-700">重保读取失败{festivalNames.length ? '，显示上次结果' : ''}</span>
+          ) : festivalNames.length > 0 ? (
             <span className="rounded-full bg-purple-100 px-2 py-0.5 text-xs font-medium text-purple-700">
               节日重保
             </span>
@@ -3619,7 +3661,11 @@ function TodayEngineersOnDuty({
       </div>
 
       {/* 如果有非值班排班数据，显示楼栋分组 */}
-      {!isLongWhiteWorkday && festivalSchedules.length === 0 ? (
+      {!isLongWhiteWorkday && !festivalNames.length && festival.status !== 'ready' ? (
+        <div className="py-4 text-center text-sm text-slate-500">
+          {festival.status === 'loading' ? '正在加载重保排班…' : '暂无可用重保数据，请刷新重试'}
+        </div>
+      ) : !isLongWhiteWorkday && festivalNames.length === 0 ? (
         <div
           className="flex min-h-[92px] items-center justify-center rounded-lg border border-dashed border-emerald-200/60 bg-emerald-50/35 px-4 py-5 text-center"
           title={`${longWhiteRestReason}不上班`}
@@ -3637,7 +3683,7 @@ function TodayEngineersOnDuty({
           </div>
         </div>
       ) : longWhiteDutyBuildings.length > 0 &&
-        festivalSchedules.length === 0 ? (
+        festivalNames.length === 0 ? (
         <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-6 lg:grid-cols-7">
           {BUILDING_ORDER.filter((key) => key !== 'station_110').map(
             (buildingKey) => {
@@ -3731,16 +3777,14 @@ function TodayEngineersOnDuty({
             },
           )}
         </div>
-      ) : festivalSchedules.length > 0 ? (
+      ) : festivalNames.length > 0 ? (
         <div className="flex min-h-[92px] items-center rounded-lg border border-blue-100/70 bg-white/70 px-4 py-4">
           <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
             <span className="border-l-2 border-blue-400 pl-2 text-xs font-semibold text-blue-700">
               节日重保
             </span>
             {orderStaffNames(
-              festivalSchedules.flatMap((schedule) =>
-                splitStaffDisplayNames(schedule.appStaffText),
-              ),
+              festivalNames,
               personProfileMap,
               true,
             ).map((name, index) => (
@@ -4293,6 +4337,9 @@ function MonthlySchedulePageContent() {
     useState(false);
   const [calendarFollowUpMonth, setCalendarFollowUpMonth] = useState(selectedDate);
   const [localSnapshotRefreshToken, setLocalSnapshotRefreshToken] = useState(0);
+  const festival = useFestivalWindow(
+    canReadPersonnelSchedule && !access.isLoading, scheduleReadScope.identity, selectedDateKey, localSnapshotRefreshToken,
+  );
   const [workCalendarRevision, setWorkCalendarRevision] = useState(0);
   const readTodayLeaveStaff = useMemo<TodayLeaveReader>(() => {
     const inFlight = new Map<string, ReturnType<typeof getTodayLeaveStaff>>();
@@ -11242,6 +11289,7 @@ function MonthlySchedulePageContent() {
 
           {/* 今日前后日期值班信息 - 磨玻璃效果展示区 */}
           {canReadMonthlySchedule && !access.isLoading && <TodayAndNearbySchedules
+              festival={festival}
             selectedDate={selectedDate}
             schedules={schedules}
             getScheduleByDateAndBuilding={getScheduleByDateAndBuilding}
@@ -11269,6 +11317,7 @@ function MonthlySchedulePageContent() {
           {canReadPersonnelSchedule && !access.isLoading && (
           <div data-screenshot-extra="true">
             <TodayEngineersOnDuty
+              festival={festival}
               selectedDate={selectedDate}
               personProfileMap={personProfileMap}
               readTodayLeaveStaff={canReadMonthlySchedule ? readTodayLeaveStaff : undefined}

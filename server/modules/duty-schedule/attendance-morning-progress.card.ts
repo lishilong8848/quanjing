@@ -1,13 +1,12 @@
 import type { MonthlyPatrolProgress, MonthlyPatrolProgressSection } from '../../../shared/monthly-patrol-progress';
-import { patrolPanel, type PatrolCardElement } from './daily-operations-patrol.card';
+import { escapeMarkdown, patrolPanel, type PatrolCardElement } from './daily-operations-patrol.card';
 import type { AttendanceMorningBriefInput } from './attendance-morning-brief.card';
 
-type Project = keyof MonthlyPatrolProgress;
+type Project = Exclude<keyof MonthlyPatrolProgress, 'unplanned'>;
 type Links = AttendanceMorningBriefInput['monthlyProgressLinks'];
 
 const projects = [
   { key: 'maintenance', label: '计划性维护', topic: 'assurance', kind: 'planned' },
-  { key: 'unplanned', label: '非计划性维护', topic: 'assurance', kind: 'unplanned' },
   { key: 'drill', label: '演练', topic: 'assessment', kind: 'drill' },
   { key: 'training', label: '培训' },
   { key: 'risk', label: '风险排查', topic: 'assessment', kind: 'risk' },
@@ -57,6 +56,7 @@ export function buildMonthlyProgress(
     const label = project.key === 'drill' ? '演练（A–E 楼按实施楼栋计）' : project.label;
     const summary = project.key === 'maintenance'
       ? section.summary.replace(/，逾期未完成 0 项(?!（)/u, '') : section.summary;
+    const drill = project.key === 'drill' ? section.drillDetails : undefined;
     const details = [`**${link(label)}**　${plain(summary)}`];
     let remaining = maxDetailsPerProject;
     let omitted = 0;
@@ -78,11 +78,39 @@ export function buildMonthlyProgress(
     }
     if (omitted) details.push(`另有 ${omitted} 项明细，请查看${link(project.label)}台账`);
     const title = `**${project.label}**　${headline(project.key, section)}`;
-    elements.push(patrolPanel(`month_${project.key}`, title, [
+    const content: PatrolCardElement[] = [
       { tag: 'markdown', content: details.join('\n') },
-    ]));
+    ];
+    if (drill) content.push(...drillPanels(drill, remaining, link(project.label)));
+    elements.push(patrolPanel(`month_${project.key}`, title, content));
   }
   return elements;
+}
+
+function drillPanels(
+  drill: NonNullable<MonthlyPatrolProgressSection['drillDetails']>,
+  limit: number,
+  link: string,
+): PatrolCardElement[] {
+  const groups = [
+    { id: 'month_drill_review', label: '待评估', color: 'orange', items: drill.pendingReview },
+    { id: 'month_drill_pending', label: '待演练', color: 'red', items: drill.pendingDrill },
+  ].filter(group => group.items.length);
+  return groups.map(({ id, label, color, items }, index) => {
+    const shown = items.slice(0, Math.ceil(limit / (groups.length - index)));
+    limit -= shown.length;
+    const lines = shown.map(item => {
+      const time = item.actualTime ? `实际 ${item.actualTime}`
+        : item.plannedTime ? `计划 ${item.plannedTime} · 未登记实际时间` : '未登记演练时间';
+      return `**${item.building}**　${escapeMarkdown(item.title, 160)}\n` +
+        `<font color="grey">计划 ID ${escapeMarkdown(item.planId, 80)} · ${time}</font>`;
+    });
+    if (shown.length < items.length) {
+      lines.push(`另有 ${items.length - shown.length} 项明细，请查看${link}台账`);
+    }
+    const title = `<font color="${color}">**${label} ${items.length} 项**</font>`;
+    return patrolPanel(id, title, [{ tag: 'markdown', content: lines.join('\n') }]);
+  });
 }
 
 function headline(key: Project, section: MonthlyPatrolProgressSection): string {
@@ -108,14 +136,26 @@ function headline(key: Project, section: MonthlyPatrolProgressSection): string {
   const label = key === 'stocktake' ? '已确认' : '已完成';
   const percent = (100 * completed / total).toFixed(1);
   const row = [`${label} ${completed}/${total} 项`, `<font color="blue">**${percent}%**</font>`];
+  if (key === 'drill' && section.drillDetails) {
+    const { registered, pendingReview, pendingDrill } = section.drillDetails;
+    const other = total - completed - pendingReview.length - pendingDrill.length;
+    const pending = [
+      `<font color="orange">待评估 ${pendingReview.length} 项</font>`,
+      `<font color="red">待演练 ${pendingDrill.length} 项</font>`,
+    ];
+    if (other > 0) pending.push(`其他未完成 ${other} 项`);
+    return [
+      row.join('　'),
+      `已登记实际演练时间 ${registered}/${total} 项（${(100 * registered / total).toFixed(1)}%）`,
+      pending.join('　'),
+    ].join('\n');
+  }
   if (key === 'maintenance' && counts.overdue) {
     row.push(`<text_tag color="red">逾期 ${counts.overdue} 项</text_tag>`);
   } else if (key === 'stocktake' && counts.differences) {
     row.push(`<text_tag color="red">差异 ${counts.differences} 项</text_tag>`);
   } else if (completed === total) {
     row.push('<font color="green">已完成</font>');
-  } else if (key === 'unplanned' && counts.running) {
-    row.push(`进行中 ${counts.running} 项`);
   } else {
     row.push(`剩余 ${total - completed} 项`);
   }

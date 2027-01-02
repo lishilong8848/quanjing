@@ -30,7 +30,7 @@ import {
   getShanghaiDateKey,
   getTodayAttendanceFinalTasks,
 } from './today-attendance.tasks';
-import { normalizeBuildingForFrontend, normalizeShiftForFrontend } from '../../common/feishu/bitable-direct-read';
+import { supersededAttendanceKeys } from './attendance-roster';
 import { DutyScheduleService } from './duty-schedule.service';
 import { excludesApprovedLeave } from './attendance-approved-leave';
 
@@ -342,8 +342,8 @@ export class TodayAttendanceSnapshotService {
     const activeEntries = snapshot.entries.filter(
       entry => !excludesApprovedLeave(entry, approvedLeave || []),
     );
-    const mismatched = snapshot.displayScope === 'today'
-      ? await this.findMissingPunchShiftMismatches(snapshot.date, activeEntries, approvedLeave)
+    const mismatched = this.schedules
+      ? await supersededAttendanceKeys(this.schedules, activeEntries, approvedLeave)
       : new Set<string>();
     const entries = activeEntries.filter(entry => !mismatched.has(entry.key));
     const newlyExcluded = snapshot.entries.length - entries.length;
@@ -360,57 +360,6 @@ export class TodayAttendanceSnapshotService {
     };
   }
 
-  private async findMissingPunchShiftMismatches(
-    date: string,
-    entries: readonly TodayAttendanceEntry[],
-    approvedLeave: Awaited<ReturnType<AttendanceAutomationFeishuGateway['readApprovedAttendanceLeave']>> | undefined,
-  ): Promise<Set<string>> {
-    const mismatched = new Set<string>();
-    if (!this.schedules) return mismatched;
-    const candidates = entries.flatMap(entry => {
-      if (!/^(?:未打卡|未查询到有效打卡|NotSigned)$/iu.test(entry.reason?.trim() || '')) return [];
-      if (!/^(?:白(?:班)?|夜(?:班)?|长白(?:班)?)$/u.test(entry.shiftLabel.trim())) return [];
-      const shift = normalizeShiftForFrontend(entry.shiftLabel);
-      const rosterDate = shift === 'night' && entry.direction === 'OffDuty'
-        ? shiftDateKey(date, -1)
-        : date;
-      const building = normalizeBuildingForFrontend(entry.building);
-      return building ? [{ entry, shift, building, rosterDate }] : [];
-    });
-    if (!candidates.length) return mismatched;
-
-    const from = candidates.some(row => row.rosterDate !== date) ? shiftDateKey(date, -1) : date;
-    const approval = approvedLeave ? { verified: true, requests: [...approvedLeave] } : undefined;
-    const schedules = this.schedules;
-    try {
-      const [rows, longWhite] = await Promise.all([
-        schedules.getDutySchedules(from, date, approval),
-        schedules.getLongWhiteDutyStaff?.(date, Boolean(approval), approval),
-      ]);
-      const roster = rows.map(row => ({
-        date: row.scheduleDate,
-        building: row.building,
-        shift: row.team === 'long_white' ? 'long_white' : row.shift,
-        people: [...row.dutyStaffActual, ...(row.substituteStaff || [])],
-      }));
-      roster.push(...(longWhite?.buildings || []).map(row => ({
-        date, building: row.building, shift: 'long_white',
-        people: [...row.staff, ...(row.substituteStaff || [])],
-      })));
-      for (const { entry, rosterDate, building, shift } of candidates) {
-        const name = entry.name.replace(/\s+/g, '');
-        const personShifts = roster.filter(row => row.date === rosterDate && row.building === building &&
-          ['white', 'night', 'long_white'].includes(row.shift) &&
-          row.people.some(person => person.replace(/\s+/g, '') === name));
-        if (personShifts.length && !personShifts.some(row => row.shift === shift)) {
-          mismatched.add(entry.key);
-        }
-      }
-    } catch (error) {
-      this.logger.warn(`今日考勤排班班次核验失败：${safeErrorMessage(error)}`);
-    }
-    return mismatched;
-  }
 
 }
 

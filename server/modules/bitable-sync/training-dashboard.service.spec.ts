@@ -281,6 +281,25 @@ describe('TrainingDashboardService', () => {
     expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
   });
 
+  it('retries on the first read after cooldown even if a failed manual sync had a recent good bundle', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate'] });
+    const service = new TrainingDashboardService({ axiosRef: {} } as never);
+    const first = await service.refresh('2026-07');
+    jest.mocked(fetchBitableRecords).mockRejectedValue(new Error('unavailable'));
+    expect((await service.refresh('2026-07')).sourceStatus).toBe('stale');
+    installLiveSources();
+    jest.advanceTimersByTime(299_000);
+    expect((await service.getDashboard('2026-07')).sourceStatus).toBe('stale');
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(14);
+    jest.advanceTimersByTime(1_000);
+    await Promise.all([service.getDashboard('2026-07'), service.getDashboard('2026-06')]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const recovered = await service.getDashboard('2026-07');
+    expect(recovered.sourceStatus).toBe('fresh');
+    expect(recovered.syncedAt).not.toBe(first.syncedAt);
+    expect(fetchBitableRecords).toHaveBeenCalledTimes(21);
+  });
+
   it('strictly reads only the seven visible-dashboard tables and caches both latest and resolved-month keys', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-07-18T03:00:00.000Z'));
 
@@ -426,6 +445,23 @@ describe('TrainingDashboardService', () => {
     const dashboard = await service.refresh('2026-07');
     expect(dashboard.details.participationRolesUnavailable).toBe(true);
     expect(buildParticipationRows(dashboard).every(row => row.attendance.rate === null && row.assessment.rate === null)).toBe(true);
+  });
+
+  it.each(['人员', '新员工'])('reads new hires using %s without requesting the retired text field', async field => {
+    const sources = validSources();
+    sources.newHireScores[0].fields = {
+      [field]: [{ id: 'ou-new', name: '新员工' }],
+      入职日期: '2026-07-01',
+    };
+    installLiveSources(sources);
+    const dashboard = await new TrainingDashboardService({ axiosRef: {} } as never).refresh('2026-07');
+    const query = jest.mocked(fetchBitableRecords).mock.calls.find(
+      ([, options]) => configForTableId(options.tableId).key === 'newHireScores',
+    )![1];
+    expect(query.fieldNames).toEqual(expect.arrayContaining(['人员', '新员工']));
+    expect(query.fieldNames).not.toContain('人员（文本）');
+    expect(dashboard.sourceStatus).toBe('fresh');
+    expect(dashboard.summary.monthlyNewHires).toBe(1);
   });
 
   it('projects the current legacy final-score field from the new-hire score table', () => {

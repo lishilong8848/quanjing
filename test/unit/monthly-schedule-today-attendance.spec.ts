@@ -142,7 +142,7 @@ describe('monthly schedule core runtime', () => {
     );
 
     expect(component).toContain("sourceStatus === 'pending'");
-    expect(component).toContain('等待 09:30 考勤终检');
+    expect(component).toContain('等待 09:35 考勤终检');
     expect(component).toContain('考勤终检正在补跑');
     expect(component).toContain('考勤终检本轮未执行');
     expect(component).toContain('下次自动重试');
@@ -172,15 +172,15 @@ describe('monthly schedule core runtime', () => {
     expect(component).toContain("snapshot?.displayScope === 'previous-day'");
     expect(component).toContain('昨日（${snapshot.date}）');
     expect(component).not.toContain('当前展示昨日 {snapshot.date} 考勤结果');
-    expect(component).not.toContain('今日考勤将在 09:30 终检后更新');
+    expect(component).not.toContain('今日考勤将在 09:35 终检后更新');
   });
 
   it.each([
-    ['2026-09-09T01:29:59.000Z', 1_000],
-    ['2026-09-09T01:30:00.000Z', (9 * 60 + 5) * 60_000],
-    ['2026-09-09T10:34:59.000Z', 1_000],
+    ['2026-09-09T01:34:59.000Z', 1_000],
+    ['2026-09-09T01:35:00.000Z', (9 * 60 + 5) * 60_000],
+    ['2026-09-09T10:39:59.000Z', 1_000],
     ['2026-09-09T15:59:59.000Z', 1_000],
-    ['2026-09-09T16:00:00.000Z', (9 * 60 + 30) * 60_000],
+    ['2026-09-09T16:00:00.000Z', (9 * 60 + 35) * 60_000],
   ])(
     'refreshes at the exact Shanghai check/day boundary from %s',
     (now, delay) => {
@@ -204,7 +204,7 @@ describe('monthly schedule core runtime', () => {
     },
   );
 
-  it('refreshes automatically while the 09:30 run is recovering', () => {
+  it('refreshes automatically while the 09:35 run is recovering', () => {
     const hook = readFileSync(
       join(
         process.cwd(),

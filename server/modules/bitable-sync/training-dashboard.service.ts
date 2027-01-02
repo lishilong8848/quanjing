@@ -42,6 +42,7 @@ import { readEmployeeOnboardingConfig } from './employee-onboarding.config';
 
 const LATEST_KEY = 'latest';
 const DASHBOARD_CACHE_TTL_MS = 60 * 1000;
+const SOURCE_RETRY_DELAY_MS = 5 * 60 * 1000;
 const SOURCE_BUNDLE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const BITABLE_RECORD_CACHE_TTL_MS = 60 * 60 * 1000;
 const MAX_SNAPSHOT_CACHE_KEYS = 24;
@@ -50,6 +51,15 @@ const STALE_ERROR_MESSAGE = '源数据同步失败，已展示上次成功结果
 const BACKGROUND_SYNC_MESSAGE = '培训数据正在后台同步，完成后将自动更新';
 const DEFAULT_TRAINING_PASS_SCORE = 80;
 const PARTICIPATION_SOURCE_KEYS = ['activeScores', 'activePlans'];
+
+function trainingFeishuCode(error: unknown): number | undefined {
+  const failure = error as {
+    feishuCode?: number;
+    response?: { data?: { code?: number } };
+  } | null;
+  const code = Number(failure?.feishuCode ?? failure?.response?.data?.code);
+  return Number.isSafeInteger(code) ? code : undefined;
+}
 
 interface CachedDashboardSnapshot {
   snapshot: CampusTrainingDashboardResponse;
@@ -75,7 +85,7 @@ export class TrainingDashboardService {
   >();
   private lastGoodSources: CachedTrainingSources | null = null;
   private activeSourceRefresh: Promise<TrainingDashboardSources> | null = null;
-  private sourceRefreshFailed = false;
+  private retrySourcesAt: number | null = null;
   private storedSourceLoad: Promise<void> | null = null;
   private appTokenPromise: Promise<string> | null = null;
 
@@ -90,6 +100,7 @@ export class TrainingDashboardService {
     if (
       !forceRefresh &&
       cached &&
+      (this.retrySourcesAt === null || Date.now() < this.retrySourcesAt) &&
       Date.now() - cached.cachedAt < DASHBOARD_CACHE_TTL_MS
     ) {
       return Promise.resolve(cached.snapshot);
@@ -209,12 +220,11 @@ export class TrainingDashboardService {
     requestKey: string,
   ): Promise<CampusTrainingDashboardResponse> {
     await this.loadStoredSources();
-    if (
-      !this.sourceRefreshFailed &&
-      (!this.lastGoodSources ||
-        Date.now() - this.lastGoodSources.cachedAt >=
-          SOURCE_BUNDLE_CACHE_TTL_MS)
-    ) {
+    const refreshDue = this.retrySourcesAt !== null
+      ? Date.now() >= this.retrySourcesAt
+      : !this.lastGoodSources ||
+        Date.now() - this.lastGoodSources.cachedAt >= SOURCE_BUNDLE_CACHE_TTL_MS;
+    if (refreshDue) {
       this.refreshSourcesInBackground();
     }
     const dashboard = await this.buildSourceDashboard(requestedMonth);
@@ -260,7 +270,7 @@ export class TrainingDashboardService {
         errorMessage: BACKGROUND_SYNC_MESSAGE,
       };
     }
-    return this.sourceRefreshFailed
+    return this.retrySourcesAt !== null
       ? markSnapshotStale(
           dashboard,
           this.lastGoodSources
@@ -291,7 +301,7 @@ export class TrainingDashboardService {
       return this.activeSourceRefresh;
     }
 
-    this.sourceRefreshFailed = false;
+    this.retrySourcesAt = null;
     this.lastGoodSnapshots.clear();
     let refresh!: Promise<TrainingDashboardSources>;
     refresh = this.loadLiveSources(forceRefresh)
@@ -306,7 +316,7 @@ export class TrainingDashboardService {
         return sources;
       })
       .catch((error: unknown) => {
-        this.sourceRefreshFailed = true;
+        this.retrySourcesAt = Date.now() + SOURCE_RETRY_DELAY_MS;
         throw error;
       })
       .finally(() => {
@@ -345,15 +355,16 @@ export class TrainingDashboardService {
               assertTrainingTableQuality(config, items),
           });
           const records = await read(config.fieldNames).catch((error: unknown) => {
-            const failure = error as { feishuCode?: number; response?: { data?: { code?: number } } } | null;
-            if (config.key === 'activeStats' && Number(failure?.feishuCode ?? failure?.response?.data?.code) === 1254045) {
+            if (config.key === 'activeStats' && trainingFeishuCode(error) === 1254045) {
               return read(LEGACY_ACTIVE_STATS_FIELDS);
             }
             throw error;
           });
           return [config.key, records] as const;
         } catch (error: unknown) {
-          this.logger.warn(`园区培训来源读取失败：${config.tableName}`);
+          const code = trainingFeishuCode(error);
+          const reason = code === undefined ? '' : `（飞书错误码 ${code}）`;
+          this.logger.warn(`园区培训来源读取失败：${config.tableName}${reason}`);
           throw error;
         }
       }),

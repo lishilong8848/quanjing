@@ -6,9 +6,22 @@ export interface MonthlyPatrolException {
   detail: string;
 }
 
+export interface MonthlyPatrolDrillItem {
+  building: string;
+  title: string;
+  planId: string;
+  actualTime?: string;
+  plannedTime?: string;
+}
+
 export interface MonthlyPatrolProgressSection {
   summary: string;
   rows: { building?: string; text: string; exceptions?: MonthlyPatrolException[] }[];
+  drillDetails?: {
+    registered: number;
+    pendingReview: MonthlyPatrolDrillItem[];
+    pendingDrill: MonthlyPatrolDrillItem[];
+  };
   // Earlier saved morning briefs only have summary and rows.
   counts?: {
     total: number;
@@ -22,7 +35,8 @@ export interface MonthlyPatrolProgressSection {
 
 export interface MonthlyPatrolProgress {
   maintenance: MonthlyPatrolProgressSection;
-  unplanned: MonthlyPatrolProgressSection;
+  // Older saved briefs may contain this section. New patrol cards omit it.
+  unplanned?: MonthlyPatrolProgressSection;
   training: MonthlyPatrolProgressSection;
   risk: MonthlyPatrolProgressSection;
   drill: MonthlyPatrolProgressSection;

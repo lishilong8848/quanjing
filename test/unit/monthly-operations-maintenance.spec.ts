@@ -103,7 +103,7 @@ describe('维护推进数据适配', () => {
     expect(summarizeMonthlyMaintenance({ ...empty, kind: 'unplanned', ...unplanned }, range.asOf).summary)
       .toBe('共 1 项，已完成 0 项，进行中 1 项');
   });
-  it('公式占位不算任务，缺楼栋保留总量，四项非计划性维护独立显示', async () => {
+  it('巡视简报只读取计划性维护，公式占位不算任务，缺楼栋保留总量', async () => {
     const placeholder = { record_id: 'blank', fields: {
       维护编号: { value: ['自动编号'] }, 维护实施状态: '未开始',
       '维护实施状态（新）': '确认中', 更新时间: Date.parse('2026-12-02T00:00:00Z'),
@@ -114,11 +114,7 @@ describe('维护推进数据适配', () => {
       楼栋: i < 3 ? '' : 'A楼', 计划开始维护时间: '2026-12-01', 计划结束维护时间: '2026-12-31',
       维护实施状态: i < 8 ? '正常结束' : i < 18 ? '进行中' : '未开始',
     }));
-    const unplanned = ['A楼','C楼','D楼','E楼'].map((building, i) => record(`u${i}`, {
-      楼栋: building, 计划开始维护时间: '', 实际开始时间: '2026-12-01', 维护状态: '进行中',
-    }));
-    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, source) =>
-      source.tableName === '非计划性维护推进' ? unplanned : [placeholder, ...planned]);
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockResolvedValue([placeholder, ...planned]);
     const snapshot = jest.spyOn(bitable, 'readLatestPersistedBitableRecordSnapshot').mockResolvedValue(null);
     try {
       const service = new MonthlyOperationsMaintenanceService({} as never);
@@ -128,7 +124,9 @@ describe('维护推进数据适配', () => {
         { building: 'A楼', text: '计划 252 项，已完成 5 项（2.0%）' },
         { text: '计划 3 项，已完成 3 项（100.0%）' },
       ]);
-      expect(card.unplanned.summary).toBe('共 4 项，已完成 0 项，进行中 4 项');
+      expect(card).not.toHaveProperty('unplanned');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ tableName: '计划性维护推进' }));
     } finally {
       fetch.mockRestore();
       snapshot.mockRestore();
@@ -149,27 +147,18 @@ describe('维护推进数据适配', () => {
     expect(card.summary).toBe('计划 2 项，已完成 0 项（0.0%），进行中 0 项，未开始 1 项，逾期未完成 1 项（另 1 项待核对），1 项执行状态待核对；另有 1 条记录未计入，归属日期或记录标识待核对');
     expect(card.rows[0].text).toContain('1 项执行状态待核对');
   });
-  it.each(['planned', 'unplanned'] as const)('维护 %s 来源永久挂起时保留另一项，并清理限时计时器', async stalled => {
+  it('计划性维护来源永久挂起时显示待核对，并清理限时计时器', async () => {
     jest.useFakeTimers();
     try {
       const service = new MonthlyOperationsMaintenanceService({} as never);
-      const get = jest.spyOn(service, 'get').mockImplementation(async (kind) => {
-        if (kind === stalled) return new Promise<MaintenanceResponse>(() => {});
-        await new Promise<void>(resolve => setTimeout(resolve, 34_999));
-        return {
-          kind, status: 'empty', records: [], invalid: 0, syncedAt: null,
-          range: { start: '2026-12-01', end: '2026-12-31', asOf: '2026-12-25' },
-        };
-      });
+      const get = jest.spyOn(service, 'get').mockReturnValue(new Promise<MaintenanceResponse>(() => {}));
       const progress = service.getMonthlyPatrolProgress('2026-12-25');
       await jest.advanceTimersByTimeAsync(35_000);
       await expect(progress).resolves.toEqual({
-        maintenance: { summary: stalled === 'planned' ? '数据待核对' : '本月无维护计划', rows: [] },
-        unplanned: { summary: stalled === 'unplanned' ? '数据待核对' : '本月无非计划性维护', rows: [] },
+        maintenance: { summary: '数据待核对', rows: [] },
       });
       expect(get.mock.calls).toEqual([
         ['planned', '2026-12-01', '2026-12-31', true],
-        ['unplanned', '2026-12-01', '2026-12-31', true],
       ]);
       expect(jest.getTimerCount()).toBe(0);
     } finally {
@@ -178,8 +167,7 @@ describe('维护推进数据适配', () => {
   });
   it('25 日简报与页面的整月计划均保留月底未开始项，按今日截止的较短区间只看当日之前', async () => {
     jest.useFakeTimers().setSystemTime(new Date('2026-12-25T01:30:00Z'));
-    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async (_http, source) => {
-      if (source.tableName === '非计划性维护推进') return [];
+    const fetch = jest.spyOn(bitable, 'fetchBitableRecords').mockImplementation(async () => {
       return [
         record('early', { 计划开始维护时间: '2026-12-04', 维护实施状态: '正常结束' }),
         record('future', { 计划开始维护时间: '2026-12-31', 计划结束维护时间: '2026-12-31 12:00' }),

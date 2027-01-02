@@ -547,11 +547,9 @@ describe('MonthlySchedule local snapshot auto-refresh integration', () => {
     expect(pageSource).toContain('readSchedulePersonnelMovements(schedules, date)');
     expect(pageSource).toContain('monthlyScheduleCache.has(getScheduleMonthKey(personnelMovementsDate))');
     expect(pageSource).toContain("loadState === 'loading' && !hasData");
-    expect(
-      pageSource.match(
-        /festivalScheduleLoadFailed && preserveExistingOnError/g,
-      ),
-    ).toHaveLength(2);
+    expect(pageSource).toContain('previous?.scope === scope ? previous.schedules : []');
+    expect(pageSource.match(/festival=\{festival\}/g)).toHaveLength(2);
+    expect(pageSource).toContain('if (!disposed) setWindowData');
   });
 
   it('propagates a local-only token without turning local reloads into Feishu force refreshes', () => {

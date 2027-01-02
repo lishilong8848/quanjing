@@ -30,12 +30,16 @@ describe('智航四源只读边界', () => {
       return [{
         record_id: 'dec', fields: {
           计划ID: 'd', 计划演练时间: '2026-11-28', 演练年份: '2026', 演练月份: 'Dec',
-          实施区域: 'C楼', 演练状态: '待评估',
+          实施区域: 'C楼', 演练状态: '待评估', 演练场景: '市政断水',
         },
       }];
     });
     const result = await service.getMonthlyPatrolProgress('2026-12-01');
-    expect(result.drill).toMatchObject({ summary: '完成 0/1 项，剩余 1 项', rows: [{ building: 'C楼' }] });
+    expect(result.drill).toMatchObject({
+      summary: '完成 0/1 项，剩余 1 项',
+      rows: [{ building: 'C楼' }],
+      drillDetails: { registered: 0, pendingReview: [{ building: 'C楼', title: '市政断水', planId: 'd' }] },
+    });
     expect(result.risk).toEqual({ summary: '数据待核对', rows: [] });
     const sources = jest.mocked(fetchBitableRecords).mock.calls.map(([, options]) => options);
     expect(sources.map(s => s.tableId).sort()).toEqual([
@@ -47,7 +51,7 @@ describe('智航四源只读边界', () => {
     expect(sources.find(s => s.tableId === 'tblNddknaoXp2ASG')?.fieldNames)
       .toEqual(expect.arrayContaining(['楼栋', '排查时间', '审核时间']));
     expect(sources.find(s => s.tableId === ASSESSMENT_SOURCES.drill.tableId)?.fieldNames)
-      .toEqual(expect.arrayContaining(['实施区域', '演练月份', '演练年份', '计划演练时间', '实际演练时间', '创建时间']));
+      .toEqual(expect.arrayContaining(['实施区域', '演练场景', '演练月份', '演练年份', '计划演练时间', '实际演练时间', '创建时间']));
     expect(readLatestPersistedBitableRecordSnapshot).not.toHaveBeenCalled();
   });
   it('演练读取超时仍返回本期风险核对结果，并且清理两项定时器', async () => {

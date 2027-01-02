@@ -94,6 +94,24 @@ describe('training-dashboard.snapshot-store', () => {
     }
   });
 
+  it('reads a previous new-hire text-column snapshot without accepting unrelated field changes', async () => {
+    const sources = completeSources('before-retirement');
+    await writeTrainingDashboardSourceSnapshot(sources);
+    const file = join(cacheDir, SNAPSHOT_FILE_NAME);
+    const snapshot = JSON.parse(await readFile(file, 'utf8'));
+    const entries = JSON.parse(snapshot.configSignature);
+    const hires = entries.find((entry: { key: string }) => entry.key === 'newHireScores');
+    for (const field of ['人员（文本）', '未知字段']) {
+      hires.fieldNames.push(field);
+      hires.fieldNames.sort((a: string, b: string) => a.localeCompare(b));
+      snapshot.configSignature = JSON.stringify(entries);
+      await writeFile(file, JSON.stringify(snapshot));
+      const stored = await readTrainingDashboardSourceSnapshot();
+      if (field === '人员（文本）') expect(stored?.sources).toEqual(sources);
+      else expect(stored).toBeNull();
+    }
+  });
+
   it('serializes concurrent writes so the final file is one complete bundle with no temp residue', async () => {
     const first = completeSources('first');
     const second = completeSources('second');

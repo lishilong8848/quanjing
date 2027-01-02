@@ -22448,7 +22448,16 @@ export class DutyScheduleService {
         verifiedApprovalSnapshot && startDate && endDate ? { startDate, endDate } : undefined,
       );
       return records
-        .map((record) => this.mapFeishuScheduleRecord(record))
+        .map((record) => {
+          const row = this.mapFeishuScheduleRecord(record);
+          if (!verifiedApprovalSnapshot || !row || (row.team !== 'long_white' && row.shift !== 'long_white')) return row;
+          // Match the vacancy coverage used by getLongWhiteDutyStaff for multi-day checks.
+          const substitutes = extractDisplayValues(
+            pickField(record.fields || {}, ['缺岗替班', '缺岗替班人员', '缺岗替代', '缺岗人员替班', 'fldVhIK9z2']),
+          ).flatMap(value => this.splitDutyPersonText(value));
+          if (substitutes.length) row.dutyStaffActual = [...new Set([...row.dutyStaffActual, ...substitutes])];
+          return row;
+        })
         .filter((schedule): schedule is MonthlySchedule => {
           if (!schedule?.scheduleDate) return false;
           if (startDate && schedule.scheduleDate < startDate) return false;

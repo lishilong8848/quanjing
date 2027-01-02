@@ -29,19 +29,16 @@ export const MAINTENANCE_SOURCES = {
 @Injectable()
 export class MonthlyOperationsMaintenanceService {
   constructor(@Inject(HttpService) private readonly http: HttpService) {}
-  async getMonthlyPatrolProgress(businessDate: string): Promise<Pick<MonthlyPatrolProgress, 'maintenance' | 'unplanned'>> {
+  async getMonthlyPatrolProgress(businessDate: string): Promise<Pick<MonthlyPatrolProgress, 'maintenance'>> {
     const month = businessDate.slice(0, 7);
     const [year, number] = month.split('-').map(Number);
     const start = `${month}-01`;
     const end = new Date(Date.UTC(year, number, 0)).toISOString().slice(0, 10);
-    const read = (kind: MaintenanceType) => readMonthlyPatrolSource(() =>
-      this.get(kind, start, end, true).then(source => summarizeMonthlyMaintenance(source, businessDate, true)),
-    );
-    const [planned, unplanned] = await Promise.all([read('planned'), read('unplanned')]);
-    return {
-      maintenance: planned,
-      unplanned,
-    };
+    const maintenance = await readMonthlyPatrolSource(async () => {
+      const source = await this.get('planned', start, end, true);
+      return summarizeMonthlyMaintenance(source, businessDate, true);
+    });
+    return { maintenance };
   }
 
   async get(

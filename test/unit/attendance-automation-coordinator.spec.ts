@@ -1404,7 +1404,6 @@ describe('AttendanceAutomationCoordinatorService', () => {
     const maintenance = {
       getMonthlyPatrolProgress: jest.fn().mockResolvedValue({
         maintenance: { summary: '计划 3 项，已完成 1 项', rows: [] },
-        unplanned: { summary: '本月无非计划性维护', rows: [] },
       }),
     };
     const service = new AttendanceAutomationCoordinatorService(

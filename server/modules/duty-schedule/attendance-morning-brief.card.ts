@@ -105,8 +105,11 @@ export function buildAttendanceMorningBrief(input: AttendanceMorningBriefInput) 
         monthly = next;
       };
       replace(buildMonthlyProgress(month, input.monthlyProgress));
-      let limit = Math.max(...Object.values(input.monthlyProgress).map(section =>
-        section?.rows.reduce((n, row) => n + (row.exceptions?.length ?? 0), 0) ?? 0));
+      let limit = Math.max(...Object.entries(input.monthlyProgress)
+        .filter(([key]) => key !== 'unplanned')
+        .map(([, section]) => section?.rows.reduce((n, row) => n + (row.exceptions?.length ?? 0), 0) ?? 0),
+        (input.monthlyProgress.drill.drillDetails?.pendingReview.length ?? 0) +
+          (input.monthlyProgress.drill.drillDetails?.pendingDrill.length ?? 0));
       while (limit > 0 && overBudget()) {
         limit = Math.floor(limit / 2);
         replace(buildMonthlyProgress(month, input.monthlyProgress, undefined, limit));

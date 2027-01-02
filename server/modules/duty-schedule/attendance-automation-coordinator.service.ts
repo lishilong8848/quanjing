@@ -1745,7 +1745,7 @@ export class AttendanceAutomationCoordinatorService {
     const month = reportDate.slice(0, 7);
     const [maintenance, training, assessment, stocktake] = await Promise.all([
       readGroup('月度维护', () => this.monthlyMaintenance?.getMonthlyPatrolProgress(reportDate),
-        { maintenance: unavailable, unplanned: unavailable }),
+        { maintenance: unavailable }),
       readMonthlyPatrolSource(
         () => this.trainingDashboardService?.getMonthlyPatrolProgress(month, true),
         () => this.logger.warn(`月度培训数据待核对：date=${reportDate}`),

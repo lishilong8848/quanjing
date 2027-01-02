@@ -152,7 +152,7 @@ export class MonthlyOperationsAssessmentService {
         ...ASSESSMENT_SOURCES.drill,
         fieldNames: [
           '计划ID', '计划编号', '最后更新', '计划演练时间', '实际演练时间', '创建时间', '演练年份', '演练月份',
-          '实施区域', '演练状态', '执行状态', '审批状态',
+          '实施区域', '演练场景', '演练状态', '执行状态', '审批状态',
         ],
       }).then(plans => summarizeMonthlyDrills(month, plans, true))),
     ]);

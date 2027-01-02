@@ -54,6 +54,8 @@ import type {
   TodayAttendanceCorrectionEvidenceQuery,
 } from '@shared/today-attendance.interface';
 import { AttendanceCorrectionEvidenceStorageService } from './attendance-correction-evidence-storage.service';
+import { DutyScheduleService } from './duty-schedule.service';
+import { supersededAttendanceKeys } from './attendance-roster';
 import { excludesApprovedLeave } from './attendance-approved-leave';
 
 const DEFAULT_ATTENDANCE_APP_TOKEN = 'KdCZbSL5CaTErKsFwFucddA5nYd';
@@ -175,6 +177,7 @@ export class AttendanceAutomationFeishuGateway {
     private readonly correctionEvidenceStorage?: AttendanceCorrectionEvidenceStorageService,
     @Optional()
     private readonly attendanceClient?: DingTalkAttendanceClient,
+    @Optional() private readonly schedules?: DutyScheduleService,
   ) {}
 
   async readApprovedAttendanceLeave(): Promise<ApprovedLeaveRequest[]> {
@@ -638,10 +641,14 @@ export class AttendanceAutomationFeishuGateway {
       forceRefresh: true,
       strict: true,
     });
-    return {
-      ...buildArchivedAttendanceSummary(businessDate, records, includeRecheckTargets),
-      archiveRecordCount: records.length,
-    };
+    const summary = buildArchivedAttendanceSummary(businessDate, records, includeRecheckTargets);
+    if (includeRecheckTargets && this.schedules && summary.anomalies.length) {
+      const leave = await this.readApprovedAttendanceLeaveForDisplay();
+      const removed = await supersededAttendanceKeys(this.schedules, summary.anomalies, leave);
+      summary.anomalies = summary.anomalies.filter(item => !removed.has(item.key));
+      summary.recheckTargets = summary.recheckTargets?.filter(item => !removed.has(item.expectation.key));
+    }
+    return { ...summary, archiveRecordCount: records.length };
   }
 
   async readArchivedAttendancePeriod(
@@ -708,7 +715,12 @@ export class AttendanceAutomationFeishuGateway {
           readResults: this.attendanceClient?.listAttendanceResults.bind(this.attendanceClient),
         })
       : latest;
-    return buildArchivedAttendancePeriodSummary(startDate, endDate, results, deduplicateSubstitutionOvertime);
+    const summary = buildArchivedAttendancePeriodSummary(startDate, endDate, results, deduplicateSubstitutionOvertime);
+    if (!this.schedules || !summary.anomalies.length) return summary;
+    const leave = await this.readApprovedAttendanceLeaveForDisplay();
+    const removed = await supersededAttendanceKeys(this.schedules, summary.anomalies, leave);
+    const anomalies = summary.anomalies.filter(item => !removed.has(item.key) && !excludesApprovedLeave(item, leave));
+    return { ...summary, anomalies, checkedCount: summary.checkedCount - (summary.anomalies.length - anomalies.length) };
   }
 
   async readArchivedAttendanceRecheckTargets(
